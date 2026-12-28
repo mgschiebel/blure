@@ -52,7 +52,7 @@ Update the Status column when claiming/finishing a brief. `TODO` → `DOING (own
 | WS-1.6 | `WS-1.6-tui-panes.md` | TUI pane shell + lists/disasm/hexdump/console | engine types | DONE |
 
 Wave 1 landed in `packages/engine/{bin,arch,anal,pe,macho,format}.blood`,
-`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 31 passing tests.
+`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 35 passing tests.
 Wave 2 briefs below are the next fan-out.
 
 Interface freezes for Wave 1:
@@ -67,7 +67,7 @@ Parallel after Wave 1 integration; briefs to be written:
 
 - WS-2.1 x86-64 disassembler completeness (full opcode map, groups, prefixes, SSE/AVX subset
   policy, syntax options).
-- WS-2.2 AArch64 disassembler (framework reuse from WS-1.3).
+- WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms + generic `engine.disassemble` dispatch; full opcode map and analysis blocks remain.
 - WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
 - WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details (if not finished in 1.1).
 - WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained

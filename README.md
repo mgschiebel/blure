@@ -12,7 +12,7 @@ a structured Model Context Protocol interface added. See [`docs/PORT_PLAN.md`](d
 for the full scope, phases, and workstreams.
 
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
-> currently ships ELF64/PE/Mach-O loaders, an x86-64 disassembler and static analysis core, an
+> currently ships ELF64/PE/Mach-O loaders, an x86-64 disassembler (plus common AArch64 forms) and static analysis core, an
 > MCP stdio/remote server with 22 structured tools, and a multi-pane TUI shell. The rest is planned in
 > `docs/`.
 
@@ -21,7 +21,7 @@ for the full scope, phases, and workstreams.
 - `packages/engine` — binary image model; ELF64 (sections, segments, symbols, imports/exports,
   strings, relocations, dynamic libraries, interpreter, soname), PE32+ (sections, imports,
   exports, strings) and Mach-O 64 (thin + fat: segments, sections, symbols, dylibs) loaders built
-  on Blood's `binfmt`; x86-64 instruction decoder; static analysis (function discovery, basic
+  on Blood's `binfmt`; x86-64 instruction decoder; common AArch64 decoder; generic arch-aware disassembly; static analysis (function discovery, basic
   blocks, xrefs); byte search, hexdump and formatting helpers.
 - `packages/cutter.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
   `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
