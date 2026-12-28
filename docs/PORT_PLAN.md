@@ -96,7 +96,7 @@ Done in this repo:
 
 ### Phase 1 — Static analysis MVP (x86-64 ELF64)
 
-**Status: Wave 1 landed.** All six Wave 1 workstreams are implemented and tested (29 tests):
+**Status: Wave 1 landed.** All six Wave 1 workstreams are implemented and tested (31 tests):
 ELF64 deep metadata, PE/Mach-O loaders, x86-64 decoder, analysis core, MCP tools, and the TUI
 pane shell. Remaining Phase 1 polish moves into Wave 2 (broader x86-64 coverage, more tools).
 
@@ -120,6 +120,10 @@ Exit criteria:
 - `blood check`, `blood test`, `blood build` for both binaries in CI.
 
 ### Phase 2 — Static parity and breadth
+
+**Status: Wave 2 transport slice landed** — `packages/protocol`, authenticated TLS HTTP MCP
+(`/mcp`) + daemon RPC (`/rpc/*`), and `cutter-tui --connect` (verified headlessly with
+`scripts/verify_remote_pty.py`). Remaining Wave 2 engine/UI breadth below is next.
 
 Parallel waves after Wave 1:
 

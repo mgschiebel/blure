@@ -39,6 +39,32 @@ DTOs).
 | `packages/cutter.mcp` | binary (`cutter.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
 | `packages/cutter.tui` | binary (`cutter.tui.main`) | `engine`, `tui` | Terminal UI shell |
 
+Landed Wave 2 (transports):
+
+| Package | Kind | Deps | Purpose |
+|---|---|---|---|
+| `packages/protocol` | library | `engine` | Wire DTOs: `Snapshot`, `InstructionInfo`, RPC request/response structs |
+
+```sh
+cutter-mcp                               # stdio MCP (handshake + modern eras)
+cutter-mcp --listen HOST:PORT --token T [--tls-cert FILE --tls-key FILE --tls-name NAME] [--tls-ca-out FILE]
+cutter-tui [path]                        # local engine
+cutter-tui --connect https://HOST:PORT --token T --ca CA.pem [path]
+```
+
+HTTP endpoints (all require `Authorization: Bearer T` except `GET /health`):
+- `POST /mcp` — MCP JSON-RPC; `initialize` allocates an `Mcp-Session-Id` session; notifications
+  return 202; other requests without an id use the shared `default` engine session.
+- `POST /rpc/open` `{path}` → protocol `Snapshot`; sets the daemon engine session.
+- `POST /rpc/snapshot` `{}` → current `Snapshot`.
+- `POST /rpc/disassemble` `{addr,count}` → `{instructions:[InstructionInfo]}` (x86-64).
+- `POST /rpc/read` `{addr,len}` → `{data:[u8]}` (≤1 MiB).
+- TLS: user-supplied cert/key or generated ephemeral P-256 CA+leaf for `localhost`; CA PEM
+  written to `--tls-ca-out` (default `cutter-mcp-ca.pem`) for `--ca` on the TUI.
+- Security: bearer token required for `--listen` (or `CUTTER_MCP_TOKEN`), TLS always on,
+  loopback bind by default; remote binds are allowed but authenticated + encrypted. Blood
+  crypto/TLS are unaudited pre-alpha (risk accepted per `docs/DECISIONS.md`).
+
 Target expansion (as workstreams land):
 
 ```

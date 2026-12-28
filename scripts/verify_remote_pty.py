@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Headless verification for cutter-mcp remote TLS/auth + cutter-tui --connect.
+
+Starts `cutter-mcp --listen` with an auto-generated CA/leaf (TLS) and bearer token, verifies
+/health, auth failures, /rpc/* and /mcp over HTTPS, then runs `cutter-tui --connect` under a
+PTY (no display) and checks remote sections/disassembly rendering and clean exit.
+
+Usage: python3 scripts/verify_remote_pty.py [dist-dir] [sample-binary]
+"""
+import fcntl
+import http.client
+import json
+import os
+import pty
+import select
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def https_req(ctx, port, method, path, body=None, headers=None):
+    c = http.client.HTTPSConnection("localhost", port, context=ctx, timeout=10)
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    c.request(method, path, body=body, headers=h)
+    r = c.getresponse()
+    data = r.read().decode()
+    hdrs = {k.lower(): v for k, v in r.getheaders()}
+    status = r.status
+    c.close()
+    return status, hdrs, data
+
+
+def main():
+    root = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+    dist = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "dist")
+    target = sys.argv[2] if len(sys.argv) > 2 else "/bin/ls"
+    mcp_bin = os.path.join(dist, "cutter-mcp")
+    tui_bin = os.path.join(dist, "cutter-tui")
+    for p in (mcp_bin, tui_bin, target):
+        if not os.path.exists(p):
+            print(f"skip: missing {p}", file=sys.stderr)
+            return 2
+
+    tmp = tempfile.mkdtemp(prefix="cutter-remote-")
+    ca = os.path.join(tmp, "ca.pem")
+    port = free_port()
+    token = "test-token-remote"
+    log_path = os.path.join(tmp, "server.log")
+    log = open(log_path, "w")
+    srv = subprocess.Popen(
+        [mcp_bin, "--listen", f"127.0.0.1:{port}", "--token", token, "--tls-ca-out", ca],
+        stdout=log, stderr=log,
+    )
+    checks = {}
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            txt = open(log_path).read() if os.path.exists(log_path) else ""
+            if os.path.exists(ca) and "listening" in txt:
+                break
+            time.sleep(0.1)
+        checks["server_started"] = "listening" in open(log_path).read()
+        ctx = ssl.create_default_context(cafile=ca)
+
+        st, _, body = https_req(ctx, port, "GET", "/health")
+        checks["health_ok"] = st == 200 and "ok" in body
+
+        st, _, _ = https_req(ctx, port, "POST", "/rpc/open", json.dumps({"path": target}))
+        checks["rpc_requires_auth"] = st == 401
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/open", json.dumps({"path": target}),
+                                {"Authorization": "Bearer wrong"})
+        checks["rpc_rejects_bad_token"] = st == 401
+
+        auth = {"Authorization": f"Bearer {token}"}
+        st, _, body = https_req(ctx, port, "POST", "/rpc/open", json.dumps({"path": target}), auth)
+        snap = json.loads(body) if st == 200 else {}
+        checks["rpc_open_ok"] = st == 200 and snap.get("info", {}).get("format") == "ELF64"
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/snapshot", "{}", auth)
+        checks["rpc_snapshot_ok"] = st == 200 and len(json.loads(body).get("sections", [])) > 5
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/disassemble",
+                                json.dumps({"addr": snap.get("info", {}).get("entry", 0), "count": 3}), auth)
+        insns = json.loads(body).get("instructions", []) if st == 200 else []
+        checks["rpc_disassemble_ok"] = st == 200 and len(insns) >= 2
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/read",
+                                json.dumps({"addr": snap.get("info", {}).get("entry", 0), "len": 16}), auth)
+        checks["rpc_read_ok"] = st == 200 and len(json.loads(body).get("data", [])) == 16
+
+        init_msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                               "clientInfo": {"name": "verify", "version": "1"}}}
+        st, hdrs, body = https_req(ctx, port, "POST", "/mcp", json.dumps(init_msg), auth)
+        sid = hdrs.get("mcp-session-id", "")
+        checks["mcp_initialize_ok"] = st == 200 and "serverInfo" in body and bool(sid)
+
+        st, _, _ = https_req(ctx, port, "POST", "/mcp",
+                             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                             {**auth, "Mcp-Session-Id": sid})
+        checks["mcp_initialized_ok"] = st == 202
+
+        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "open", "arguments": {"path": target}}}
+        st, _, body = https_req(ctx, port, "POST", "/mcp", json.dumps(call),
+                                {**auth, "Mcp-Session-Id": sid})
+        checks["mcp_tools_call_ok"] = st == 200 and "ELF64" in body
+
+        # Remote TUI under a PTY (headless; no display).
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env["LANG"] = "C.UTF-8"
+        tui = subprocess.Popen(
+            [tui_bin, "--connect", f"https://localhost:{port}", "--token", token, "--ca", ca, target],
+            stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True, close_fds=True,
+        )
+        os.close(slave)
+        out = bytearray()
+
+        def pump(sec):
+            end = time.time() + sec
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError:
+                        return
+                    if not chunk:
+                        return
+                    out.extend(chunk)
+
+        pump(1.2)
+        initial = bytes(out).decode("utf-8", errors="replace")
+        checks["tui_remote_initial"] = "ELF64" in initial and "[Sections]" in initial and ".note.gnu.build-id" in initial
+        os.write(master, b"6")
+        pump(0.6)
+        dis = bytes(out).decode("utf-8", errors="replace")
+        checks["tui_remote_disasm"] = "Disassembly" in dis and "endbr64" in dis
+        os.write(master, b"q")
+        pump(0.5)
+        try:
+            rc = tui.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(os.getpgid(tui.pid), signal.SIGTERM)
+            rc = None
+        os.close(master)
+        checks["tui_remote_clean_exit"] = rc == 0
+
+        # Auth error path on TUI: wrong token should show an error and exit on q.
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        tui2 = subprocess.Popen(
+            [tui_bin, "--connect", f"https://localhost:{port}", "--token", "wrong", "--ca", ca, target],
+            stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True, close_fds=True,
+        )
+        os.close(slave)
+        out2 = bytearray()
+        end = time.time() + 1.2
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if chunk:
+                    out2.extend(chunk)
+        os.write(master, b"q")
+        time.sleep(0.2)
+        try:
+            tui2.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(os.getpgid(tui2.pid), signal.SIGTERM)
+        os.close(master)
+        checks["tui_remote_auth_error"] = b"unauthorized" in bytes(out2) or b"server returned 401" in bytes(out2)
+
+        ok = all(checks.values())
+        print(json.dumps({"ok": ok, "port": port, "checks": checks}, indent=2))
+        return 0 if ok else 1
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=2)
+        except Exception:
+            srv.kill()
+        log.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -52,7 +52,7 @@ Update the Status column when claiming/finishing a brief. `TODO` → `DOING (own
 | WS-1.6 | `WS-1.6-tui-panes.md` | TUI pane shell + lists/disasm/hexdump/console | engine types | DONE |
 
 Wave 1 landed in `packages/engine/{bin,arch,anal,pe,macho,format}.blood`,
-`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 29 passing tests.
+`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 31 passing tests.
 Wave 2 briefs below are the next fan-out.
 
 Interface freezes for Wave 1:
@@ -78,8 +78,11 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
 - WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
 - WS-2.11 `packages/protocol`: backend-neutral DTOs + dispatcher shared by MCP/daemon/TUI.
-- WS-2.12 Remote transports: `cutter-mcp --listen` (HTTP/SSE MCP) and daemon JSON-RPC;
-  auth/localhost defaults; TUI `--connect URL` backend.
+  **DONE** (`packages/protocol`, snapshot conversion, JSON roundtrip tests).
+- WS-2.12 Remote transports: `cutter-mcp --listen` (TLS HTTP MCP `/mcp` + daemon `/rpc/*`);
+  bearer auth; auto-generated or supplied TLS certs; TUI `--connect URL --token --ca`.
+  **DONE (first slice)** — 14-check headless script `scripts/verify_remote_pty.py`; SSE
+  streaming and persistent handshake sessions beyond single-request HTTP remain for follow-up.
 - WS-2.13 TUI panes: functions/strings/imports/exports/search/graph/console/menus/overlays;
   themes/keymap/config.
 - WS-2.14 Command engine (`engine/cmd`) for console commands + scriptable TUI.

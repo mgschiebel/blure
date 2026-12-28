@@ -27,6 +27,13 @@ for the full scope, phases, and workstreams.
   `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`,
   `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`,
   `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`.
+- `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
+  by the daemon and TUI backend.
+- `packages/cutter-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
+  `--tls-cert/--tls-key`, auto-generated CA written to `--tls-ca-out`) exposing `/mcp` (MCP
+  handshake-era sessions) and `/rpc/*` (daemon) endpoints.
+- `packages/cutter.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
+  fetches a protocol snapshot and disassembly/bytes over the authenticated TLS daemon API.
 - `packages/cutter.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
   functions, imports, exports, strings), hexdump and disassembly panes with cursor scrolling,
   selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a row to

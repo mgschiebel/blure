@@ -49,6 +49,9 @@ blood test 'cutter.tui.renders binary info'      # name substring match
 
 # Headless TUI check over a PTY: keys, mouse, resize/SIGWINCH, clean exit (no display needed)
 python3 scripts/verify_tui_pty.py dist/cutter-tui /bin/ls
+
+# Headless remote check: TLS + auth + /rpc + /mcp + cutter-tui --connect over a PTY
+python3 scripts/verify_remote_pty.py dist /bin/ls
 ```
 
 `blood test` exits `2` when no test matches the filter. Tests that use host services need a provider: `provide { std.sys.Host } { ... }`. For

@@ -1,0 +1,276 @@
+/// Remote HTTP transport for cutter-mcp: authenticated, TLS-only MCP endpoint + daemon RPC.
+namespace cutter.mcp
+
+@derive(std.Json)
+priv struct RpcPeek {
+    pub method: str
+}
+
+/// One MCP protocol session over HTTP (handshake-era) with its own engine session.
+pub struct HttpSession {
+    pub id: str,
+    pub protocol: mcp.Session,
+    pub engine: Server,
+}
+
+/// Shared server state protected by one mutex (daemon RPC session + MCP sessions).
+pub struct HttpState {
+    pub rpc: Server,
+    pub sessions: Vec<Option<HttpSession>>,
+    pub next_session: u64,
+}
+
+fn http_error(status: u16, message: str) -> http.Response {
+    http.Response.json(status, cutter.protocol.ErrorResponse { message: message.clone() })
+}
+
+fn http_auth_ok(req: http.Request, token: str) -> bool {
+    if req.bearer() is .Some(got) {
+        let a: [u8] = got
+        let b: [u8] = token
+        if a.len() == b.len() && a.len() > 0 {
+            return std.crypto.ct_eq(a, b)
+        }
+    }
+    false
+}
+
+fn peek_method(body: [u8]) -> str {
+    let text = std.text.from_utf8_slice(body) ?? ""
+    let parsed = try { std.json.decode<RpcPeek>(text)? } catch { std.json.Bad { .. } => return "" }
+    parsed.method
+}
+
+/// HTTP application exposing `/mcp` (MCP) and `/rpc/*` (daemon RPC), all behind bearer auth.
+pub layer McpHttpApp(move auth_token: str): http.App needs { std.sys.Fs } {
+    let shared: std.sync.Shared<std.sync.Mutex<HttpState>> = std.sync.Shared.new_mutex<HttpState>(HttpState {
+        rpc: Server { image: .None, seek: 0 },
+        sessions: Vec.new(),
+        next_session: 1,
+    })
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/mcp", 0)?
+        b.add(.Get, "/health", 1)?
+        b.add(.Post, "/rpc/open", 2)?
+        b.add(.Post, "/rpc/snapshot", 3)?
+        b.add(.Post, "/rpc/read", 4)?
+        b.add(.Post, "/rpc/disassemble", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let route = req.route_id
+        if route == 1 {
+            return http.Response.text(200, "ok\n")
+        }
+        if !http_auth_ok(req, auth_token) {
+            return http_error(401, "unauthorized")
+        }
+        if route == 0 {
+            return handle_mcp_request(mut req, shared, auth_token)
+        } else if route == 2 {
+            return handle_open_request(mut req, shared)
+        } else if route == 3 {
+            return handle_snapshot_request(shared)
+        } else if route == 4 {
+            return handle_read_request(mut req, shared)
+        } else if route == 5 {
+            return handle_disassemble_request(mut req, shared)
+        }
+        http_error(404, "not found")
+    }
+}
+
+fn new_mcp_session() -> Option<HttpSession> {
+    let catalog = match try { build_catalog()? } {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let protocol = match try { mcp.Session.new(mcp.Session.Config.new("cutter-mcp", "0.1.0"), move catalog)? } {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    .Some(HttpSession {
+        id: "",
+        protocol,
+        engine: Server { image: .None, seek: 0 },
+    })
+}
+
+fn handle_mcp_request(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<HttpState>>, _token: str) -> http.Response needs { std.sys.Fs } {
+    let body = std.slice.to_vec(req.body_bytes())
+    let method = peek_method(body.view_of())
+    let header_id = match req.header("mcp-session-id") {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let want_new = header_id.is_empty() && method == "initialize"
+    let want_default = header_id.is_empty() && !want_new
+
+    return std.sync.Shared.with_mutex<HttpState, http.Response>(shared, { mut st: HttpState => mcp_session_request(mut st, body, header_id, want_new, want_default) })
+}
+
+priv fn mcp_session_request(
+    mut st: HttpState,
+    body: Vec<u8>,
+    header_id: str,
+    want_new: bool,
+    want_default: bool,
+) -> http.Response needs { std.sys.Fs } {
+    let idx: Option<u64> = .None
+    let assigned_id = ""
+    if !header_id.is_empty() {
+        for i in 0..st.sessions.len() {
+            if st.sessions[i] is .Some(slot) {
+                if slot.id == header_id {
+                    idx = .Some(i)
+                    break
+                }
+            }
+        }
+        if idx is .None {
+            return http_error(404, "session not found")
+        }
+    } else if want_new {
+        let .Some(slot) = new_mcp_session() else {
+            return http_error(500, "cannot create MCP session")
+        }
+        let id = "s${st.next_session}"
+        st.next_session += 1
+        slot.id = id.clone()
+        st.sessions.push(.Some(move slot))
+        idx = .Some(st.sessions.len() - 1)
+        assigned_id = id
+    } else {
+        let existing: Option<u64> = .None
+        for i in 0..st.sessions.len() {
+            if st.sessions[i] is .Some(slot) {
+                if slot.id == "default" {
+                    existing = .Some(i)
+                    break
+                }
+            }
+        }
+        if existing is .Some(i) {
+            idx = existing
+        } else {
+            let .Some(slot) = new_mcp_session() else {
+                return http_error(500, "cannot create MCP session")
+            }
+            slot.id = "default"
+            st.sessions.push(.Some(move slot))
+            idx = .Some(st.sessions.len() - 1)
+        }
+    }
+    let .Some(i) = idx else {
+        return http_error(500, "internal session error")
+    }
+    let taken = std.mem.replace<Option<HttpSession>>(mut st.sessions[i], .None)
+    let .Some(slot) = taken else {
+        return http_error(500, "session busy")
+    }
+    let mut_slot = slot
+    let ev = mut_slot.protocol.feed(body.view_of())
+    if ev is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let out = handle_tool(mut mut_slot.engine, call)
+                let _ = mut_slot.protocol.reply_tool(call.id, move out)
+            }
+            _ => ()
+        }
+    }
+    let out_text = ""
+    let out_count: u64 = 0
+    for out in mut_slot.protocol.take_outbound() {
+        if out_count > 0 {
+            out_text.push("\n")
+        }
+        out_text.push(std.text.from_utf8_slice(out.bytes.view_of()) ?? "")
+        out_count += 1
+    }
+    st.sessions[i] = .Some(move mut_slot)
+    let resp = if out_text.is_empty() {
+        http.Response.empty(202)
+    } else if out_count == 1 {
+        http.Response.bytes(200, std.bytes.of_str(out_text)).with_added_header("Content-Type", "application/json")
+    } else {
+        http.Response.bytes(200, std.bytes.of_str(out_text)).with_added_header("Content-Type", "application/x-ndjson")
+    }
+    let _ = want_default
+    if assigned_id.is_empty() {
+        resp
+    } else {
+        resp.with_added_header("Mcp-Session-Id", assigned_id)
+    }
+}
+
+fn handle_open_request(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<HttpState>>) -> http.Response needs { std.sys.Fs } {
+    let body = req.body_bytes()
+    let args = try { std.json.decode_bytes<cutter.protocol.OpenRequest>(body)? } catch {
+        std.json.Bad { .. } => return http_error(400, "invalid open request"),
+    }
+    let img = try { engine.load(args.path)? } catch {
+        std.sys.IoError { kind, .. } => return http_error(404, "cannot open file: ${kind.message()}"),
+    }
+    let snap = cutter.protocol.Snapshot.from_image(img)
+    let entry = img.info.entry
+    let next = Server { image: .Some(move img), seek: entry }
+    return std.sync.Shared.with_mutex<HttpState, http.Response>(shared, { mut st: HttpState => {
+        st.rpc = next
+        http.Response.json(200, snap)
+    } })
+}
+
+fn handle_snapshot_request(shared: std.sync.Shared<std.sync.Mutex<HttpState>>) -> http.Response {
+    return std.sync.Shared.with_mutex<HttpState, http.Response>(shared, { mut st: HttpState => {
+        if st.rpc.image is .Some(img) {
+            http.Response.json(200, cutter.protocol.Snapshot.from_image(img))
+        } else {
+            http_error(404, "no binary open")
+        }
+    } })
+}
+
+fn handle_read_request(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<HttpState>>) -> http.Response {
+    let body = std.slice.to_vec(req.body_bytes())
+    let args = try { std.json.decode_bytes<cutter.protocol.ReadRequest>(body.view_of())? } catch {
+        std.json.Bad { .. } => return http_error(400, "invalid read request"),
+    }
+    if args.len > 1_048_576 {
+        return http_error(400, "len too large")
+    }
+    return std.sync.Shared.with_mutex<HttpState, http.Response>(shared, { mut st: HttpState => {
+        if st.rpc.image is .Some(img) {
+            let data = img.read_upto(args.addr, args.len) ?? Vec.new()
+            http.Response.json(200, cutter.protocol.ReadResponse { data })
+        } else {
+            http_error(404, "no binary open")
+        }
+    } })
+}
+
+fn handle_disassemble_request(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<HttpState>>) -> http.Response {
+    let body = std.slice.to_vec(req.body_bytes())
+    let args = try { std.json.decode_bytes<cutter.protocol.DisassembleRequest>(body.view_of())? } catch {
+        std.json.Bad { .. } => return http_error(400, "invalid disassemble request"),
+    }
+    if args.count == 0 || args.count > 4096 {
+        return http_error(400, "count must be between 1 and 4096")
+    }
+    return std.sync.Shared.with_mutex<HttpState, http.Response>(shared, { mut st: HttpState => {
+        if st.rpc.image is .Some(img) {
+            if !(img.info.arch is .X86_64) {
+                return http_error(400, "disassembly is only implemented for x86-64 binaries")
+            }
+            let insns = engine.disassemble_x86_64(img, args.addr, args.count)
+            let out = cutter.protocol.instructions_from_engine(insns)
+            http.Response.json(200, cutter.protocol.DisassembleResponse { instructions: out })
+        } else {
+            http_error(404, "no binary open")
+        }
+    } })
+}
