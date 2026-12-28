@@ -1,0 +1,148 @@
+# Workstreams: fanned-out porting workflow
+
+This repo is designed to be worked on by several contributors or opencode sessions in parallel.
+Each unit of work is a **workstream** with a self-contained brief under `docs/workstreams/`, an
+explicit file scope, and acceptance tests.
+
+## How the fan-out works
+
+1. **Pick a brief** from `docs/workstreams/` (wave tables below). If a feature has no brief yet,
+   write one from the template and open an issue with the workstream template.
+2. **One branch / worktree / agent session per workstream.**
+   - Branch: `ws/<id>-<slug>`, e.g. `ws/1.3-x86-disasm`.
+   - Commits: prefix `[WS 1.3]`.
+3. **Respect file scope.** A brief lists the files/packages it owns. Shared interfaces
+   (`packages/engine/types.blood`, `packages/engine/format.blood`, MCP catalog ownership,
+   later `packages/protocol`) are frozen during a wave. If you need a contract change, make it
+   small, update the docs (`docs/ARCHITECTURE.md`), and flag it in your PR/summary.
+4. **Workstream done means:** code + tests in scope, `blood check` and `blood test` pass,
+   both binaries still build (`blood build cutter.mcp.main ...`, `blood build cutter.tui.main ...`),
+   and the summary states what was not tested / remaining risks.
+5. **Integrator checkpoint** at the end of each wave: run the full gate, resolve interface
+   drift, update the status table, and merge.
+
+### Running an opencode subagent session
+
+Start a session in a worktree of this repo with this prompt:
+
+```
+Read AGENTS.md, docs/BLOOD_NOTES.md, docs/ARCHITECTURE.md, and docs/WORKSTREAMS.md.
+Then implement the workstream in docs/workstreams/<BRIEF>.md.
+Stay within the brief's file scope. Run `blood check` and `blood test` and build both binaries
+before finishing. Do not weaken existing tests. Report what you did not test and any risks.
+```
+
+Use one session per brief; do not point two sessions at the same files at the same time.
+Put `export PATH="$HOME/.blood/bin:$PATH"` in the agent's environment (Blood 0.0.25).
+
+## Status board
+
+Update the Status column when claiming/finishing a brief. `TODO` → `DOING (owner)` → `REVIEW`
+→ `DONE`.
+
+### Wave 1 — Static analysis MVP (in progress)
+
+| ID | Brief | Scope | Depends on | Status |
+|---|---|---|---|---|
+| WS-1.1 | `WS-1.1-elf64-metadata.md` | ELF64 deep metadata in `engine/bin` | — | DONE |
+| WS-1.2 | `WS-1.2-pe-macho.md` | PE + Mach-O loaders in `engine/bin` | — | DONE |
+| WS-1.3 | `WS-1.3-x86-64-disasm.md` | x86-64 disassembler in `engine/arch` | — | DONE |
+| WS-1.4 | `WS-1.4-analysis.md` | Functions, blocks, xrefs in `engine/anal` | types.blood; decode API from WS-1.3 | DONE |
+| WS-1.5 | `WS-1.5-mcp-analysis-tools.md` | MCP disasm/function/xref/search tools | engine types; can stub until 1.3/1.4 land | DONE |
+| WS-1.6 | `WS-1.6-tui-panes.md` | TUI pane shell + lists/disasm/hexdump/console | engine types | DONE |
+
+Wave 1 landed in `packages/engine/{bin,arch,anal,pe,macho,format}.blood`,
+`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 29 passing tests.
+Wave 2 briefs below are the next fan-out.
+
+Interface freezes for Wave 1:
+
+- `packages/engine/types.blood` — existing types keep their names/fields; additions allowed.
+- `packages/cutter.mcp/catalog.blood` — owned by WS-1.5; other workstreams must not edit it.
+- `packages/cutter.tui/app.blood` — owned by WS-1.6.
+
+### Wave 2 — Breadth and remote/daemon (planned)
+
+Parallel after Wave 1 integration; briefs to be written:
+
+- WS-2.1 x86-64 disassembler completeness (full opcode map, groups, prefixes, SSE/AVX subset
+  policy, syntax options).
+- WS-2.2 AArch64 disassembler (framework reuse from WS-1.3).
+- WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
+- WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details (if not finished in 1.1).
+- WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained
+  fixups; DEX/COFF/WASM loaders.
+- WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
+- WS-2.7 C type parser + types pane/tools.
+- WS-2.8 Classes/RTTI/vtables + demangling.
+- WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
+- WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
+- WS-2.11 `packages/protocol`: backend-neutral DTOs + dispatcher shared by MCP/daemon/TUI.
+- WS-2.12 Remote transports: `cutter-mcp --listen` (HTTP/SSE MCP) and daemon JSON-RPC;
+  auth/localhost defaults; TUI `--connect URL` backend.
+- WS-2.13 TUI panes: functions/strings/imports/exports/search/graph/console/menus/overlays;
+  themes/keymap/config.
+- WS-2.14 Command engine (`engine/cmd`) for console commands + scriptable TUI.
+- WS-2.15 Project format save/load, config system.
+
+### Wave 3 — Debugger parity (planned)
+
+- WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
+  maps, threads, backtrace).
+- WS-3.2 AArch64 debugger; GDB remote protocol.
+- WS-3.3 TUI debug panes (registers, stack, breakpoints, threads, backtrace, maps).
+- WS-3.4 MCP debug tools + debugger session model.
+
+### Wave 4 — Full UX parity and decompiler (planned)
+
+- WS-4.1 Graph/CFG/call-graph rendering in TUI (`pkg/graph` + canvas).
+- WS-4.2 Native decompiler (design after IL exists; large dedicated effort).
+- WS-4.3 Heap analysis (glibc), basefind, FLIRT UI, types interaction, write commands.
+- WS-4.4 Themes, layouts, preferences, shortcuts, welcome/help, plugin API (Blood/Lua).
+- WS-4.5 Remainder of Cutter widget/dialog parity checklist.
+
+### Wave 5 — Hardening and release (planned)
+
+- Fuzzing/property tests, benchmarks, packaging/releases, docs site, migration guide.
+
+## Brief template
+
+```markdown
+# WS-X.Y — Title
+
+## Goal
+One paragraph describing the observable outcome.
+
+## Background / references
+Upstream files to study (Cutter/rizin paths), docs, existing Blood packages.
+
+## File scope
+Exact files/packages you own; what you must NOT edit.
+
+## Interfaces
+Types/functions/contracts you expose or consume. Frozen shared interfaces.
+
+## Work items
+Numbered concrete steps, including edge cases and malformed input.
+
+## Acceptance tests
+Concrete `blood test` cases and MCP/TUI behavior to verify.
+
+## Commands
+blood check / blood test / blood build commands.
+
+## Out of scope
+Explicitly deferred pieces.
+```
+
+## Integration protocol
+
+At the end of a wave the integrator:
+
+1. Runs `blood pkg lock`, `blood check`, `blood test`, `blood lint`, builds both binaries, and
+   runs the MCP stdio smoke test (`initialize` → `tools/list` → `tools/call open` →
+   `tools/call hexdump`).
+2. Reviews changes to frozen interfaces and updates `docs/ARCHITECTURE.md`.
+3. Updates this status board and creates the next wave's briefs.
+4. If a Blood bug was hit, confirms it is recorded in `docs/BLOOD_NOTES.md` with a minimal repro
+   and workaround.

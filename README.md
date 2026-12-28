@@ -1,0 +1,97 @@
+# blood-cutter
+
+**Cutter, ported to the [Blood](https://blood-lang.org) language.**
+
+A terminal-first reverse-engineering platform: a native Blood analysis engine, a full-featured
+MCP server (`cutter-mcp`), and a TUI (`cutter-tui`) that runs against the engine in-process or
+connects to a local/remote `cutter-mcp` daemon.
+
+This is an independent port of [Cutter](https://github.com/rizinorg/cutter) (C++/Qt) and its
+[rizin](https://github.com/rizinorg/rizin) engine, with the Qt GUI replaced by a terminal UI and
+a structured Model Context Protocol interface added. See [`docs/PORT_PLAN.md`](docs/PORT_PLAN.md)
+for the full scope, phases, and workstreams.
+
+> **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
+> currently ships ELF64/PE/Mach-O loaders, an x86-64 disassembler and static analysis core, an
+> MCP stdio server with 19 structured tools, and a multi-pane TUI shell. The rest is planned in
+> `docs/`.
+
+## What works today
+
+- `packages/engine` — binary image model; ELF64 (sections, segments, symbols, imports/exports,
+  strings, relocations, dynamic libraries, interpreter, soname), PE32+ (sections, imports,
+  exports, strings) and Mach-O 64 (thin + fat: segments, sections, symbols, dylibs) loaders built
+  on Blood's `binfmt`; x86-64 instruction decoder; static analysis (function discovery, basic
+  blocks, xrefs); byte search, hexdump and formatting helpers.
+- `packages/cutter.mcp` — MCP server over stdio with structured tools: `open`, `info`,
+  `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`,
+  `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`,
+  `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`.
+- `packages/cutter.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
+  functions, imports, exports, strings), hexdump and disassembly panes with cursor scrolling,
+  selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a row to
+  select it, click the selected row again to jump to it, click an instruction/hexdump line to
+  seek there, wheel to scroll. Headless `tui.TestApp` tests.
+
+### Screenshots
+
+`cutter-tui /bin/ls` (captured from a real PTY session, rendered with xterm.js):
+
+![cutter-tui sections pane](docs/assets/tui-sections.png)
+
+![cutter-tui disassembly pane](docs/assets/tui-disassembly.png)
+
+## Quick start
+
+Requirements: Linux x86-64 (Haswell/Zen or newer, glibc 2.27+) or macOS 15+ arm64; Clang 16+.
+The toolchain is pinned to Blood `0.0.25` by `workspace.blood`.
+
+```sh
+# Install Blood (see https://github.com/anomalyco/blood#get-started)
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+blood pkg lock
+blood check
+blood test
+
+# Build both binaries
+mkdir -p dist
+blood build cutter.mcp.main -o dist/cutter-mcp
+blood build cutter.tui.main -o dist/cutter-tui
+
+# Run
+./dist/cutter-tui /bin/ls
+./dist/cutter-mcp        # newline-delimited JSON-RPC over stdio
+```
+
+## Repository layout
+
+```
+workspace.blood          Blood workspace manifest (members, toolchain pin, grants)
+blood-lint.json          Linter configuration (lexicon enabled)
+packages/
+  engine/                Reverse-engineering engine library (rizin port)
+  cutter.mcp/            MCP server + backend daemon binary
+  cutter.tui/            Terminal UI binary
+docs/
+  PORT_PLAN.md           Scope, parity inventory, phases, milestones
+  ARCHITECTURE.md        Package graph, data model, MCP surface, transports
+  WORKSTREAMS.md         Fanned-out contributor/agent workflow
+  BLOOD_NOTES.md         Blood 0.0.25 syntax notes, gotchas, workarounds
+  UPSTREAM.md            Cutter/rizin module mapping and attribution
+  workstreams/           Self-contained briefs, one per workstream
+.github/                 CI, issue and PR templates
+```
+
+## Contributing
+
+Read [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md) (for coding agents), and
+[`docs/WORKSTREAMS.md`](docs/WORKSTREAMS.md). Pick a workstream brief in `docs/workstreams/`,
+open a branch, and send a PR.
+
+## License
+
+[AGPL-3.0-or-later](LICENSE). This project ports behavior from Cutter (GPL-3.0-or-later) and
+rizin (LGPL-3.0-or-later); see [`NOTICE`](NOTICE) and [`docs/UPSTREAM.md`](docs/UPSTREAM.md) for
+attribution. Blood itself is MIT-licensed and is used as an external toolchain/dependency.

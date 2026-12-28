@@ -1,0 +1,184 @@
+# Architecture
+
+## Product shape
+
+Two binaries, one shared engine:
+
+- **`cutter-mcp`** — MCP server with structured tools, plus the backend services daemon.
+  - `cutter-mcp` (default): newline-delimited JSON-RPC over stdio for local MCP clients.
+  - `cutter-mcp --listen ADDR`: remote MCP over HTTP/SSE (planned, WS-2.x).
+  - `cutter-mcp daemon --listen ADDR`: backend daemon serving TUI clients and MCP clients
+    (planned, WS-2.x).
+- **`cutter-tui`** — terminal reverse-engineering workspace.
+  - default: in-process engine (fast, no daemon required).
+  - `--connect URL`: attach to a `cutter-mcp` daemon or remote server (planned, WS-2.x).
+
+```
+                 +------------------------------+
+                 |          engine              |  pure Blood library
+                 |  bin | arch | anal | io | ...|  no UI, no MCP types
+                 +--------------+---------------+
+                                |
+          +---------------------+----------------------+
+          |                                            |
+  +-------v--------+                          +--------v--------+
+  | cutter.mcp     |  <-- MCP + daemon        | cutter.tui      |  <-- TUI
+  |  stdio / http  |  <-- JSON-RPC            |  local / remote |
+  +----------------+                          +-----------------+
+```
+
+`engine` must not depend on `cutter.mcp`, `cutter.tui`, or any UI/transport package. Frontends
+depend on `engine` (and later on a shared `protocol` package for backend-neutral tool/model
+DTOs).
+
+## Current workspace packages
+
+| Package | Kind | Deps | Purpose |
+|---|---|---|---|
+| `packages/engine` | library | `binfmt` | Binary model, ELF64 loader, formatting |
+| `packages/cutter.mcp` | binary (`cutter.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
+| `packages/cutter.tui` | binary (`cutter.tui.main`) | `engine`, `tui` | Terminal UI shell |
+
+Target expansion (as workstreams land):
+
+```
+packages/engine/
+  types.blood        shared model (frozen interface; changes go through docs)
+  bin.blood, format.blood
+  bin/               per-format loaders (elf.blood, pe.blood, macho.blood, ...)
+  arch/              per-architecture decode + format (x86_64.blood, aarch64.blood, ...)
+  anal/              functions, blocks, xrefs, vars, classes, types
+  io/                maps, seek, patching
+  il/                ESIL/RzIL parse + emulation
+  flags/, search/, sign/, demangle/, debug/, cmd/, config/, project/
+packages/protocol/   backend-neutral JSON-RPC API DTOs and dispatcher (MCP + daemon + TUI client)
+packages/core/       Cutter app layer: configuration, themes, keymap, layouts, plugins
+```
+
+## Engine data model (frozen for Wave 1)
+
+Defined in `packages/engine/types.blood`. Workstream changes must extend, not rename/remove,
+these without a documented contract change:
+
+- `Image { info, data, sections, segments, symbols, strings, ... }`
+- `BinaryInfo { path, format, arch, bits, little_endian, entry, image_base }`
+- `Section { name, addr, size, offset, perms, kind }`
+- `Segment { name, addr, size, offset, perms, kind }`
+- `Symbol { name, addr, size, kind, bind, import }`
+- `TextString { addr, text }`
+- `Instruction { addr, size, bytes, mnemonic, operands }`
+- `BasicBlock { addr, size }`
+- `Function { name, addr, size, blocks }`
+
+Planned model additions (Wave 1+): `Reloc`, `ImportRef` (library + name), `ExportRef`,
+`Xref { from, to, kind }`, `IoMap`, `Flag`, `TypeDef`, `ClassDef`, `EntryPoint`, `DebugState`.
+Landed in Wave 1: `Reloc`, `Xref`, `XrefKind`, `Analysis`, `Instruction.target`, and `Image`
+fields `relocs`, `needed_libs`, `interp`, `soname`. Keep all types owned values (no borrowed
+views in stored models); use `.clone()` or `std.slice.to_vec` at boundaries.
+
+`Image.from_bytes(path, move data)` detects format from magic; `engine.load(path)` reads a file
+via `std.sys.Fs`. `Image.section_at(addr)` and `Image.read_at(addr, len)` map virtual
+addresses to bytes through sections (NWB/NOBITS sections have no file bytes and return `.None`).
+
+## MCP surface
+
+Structured tools only (no raw rizin command passthrough). Current catalog lives in
+`packages/cutter.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
+separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
+conflict-free.
+
+| Domain | Tools (status) |
+|---|---|
+| Session | `open`, `info`, `seek` (done); `close`, `state`, `io_maps` (planned) |
+| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings` (done); `list_entries`, `list_relocs`, `list_classes`, `list_vtables`, `list_resources`, `list_headers` (planned) |
+| Data | `hexdump`, `search_bytes`, `search_strings` (done); `read_bytes`, `search_rop`, `patch_bytes` (planned) |
+| Disassembly | `disassemble`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
+| Analysis | `analyze`, `xrefs_to`, `xrefs_from` (done); `call_graph`, `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
+| Types | `parse_type`, `list_types`, `apply_type` (planned) |
+| Config | `get_config`, `set_config` (planned) |
+| Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
+| Project | `save_project`, `load_project` (planned) |
+
+Conventions:
+
+- Mutating tools are marked with `Tool.Annotations` (readOnlyHint / destructiveHint).
+- Structured results use `@derive(std.Json)` DTOs in `tools/*.blood`; text results only for
+  display formats such as hexdumps.
+- Tool arguments are validated by JSON Schema in the catalog and by `call.decode<T>()` with
+  `@std.Json(deny_unknown_fields)`.
+- MCP resources (planned): `cutter://session/info`, `cutter://binary/sections`,
+  `cutter://binary/strings`, etc., as read-only views of tool data.
+- MCP prompts (planned): guided workflows (for example "triage a binary"), implemented after
+  the tool surface stabilizes.
+
+## Transports and daemon design
+
+Blood's `mcp` package is a sans-I/O state machine (`Session.feed` / `take_outbound`) and
+`mcp.stdio.Runner` is the stdio transport. The same `mcp.Session` should sit behind HTTP
+request/response handlers for `--listen`, using `pkg/http` (SSE/Streamable HTTP) — do not fork
+protocol logic.
+
+Daemon mode for the TUI serves the same tool dispatcher over JSON-RPC/HTTP. The TUI's backend
+trait (once `protocol` exists):
+
+```
+Backend:
+  open(path) -> Info
+  sections() -> [Section]
+  disassemble(addr, count) -> [Instruction]
+  ...
+```
+
+- Local backend: direct calls into `engine`.
+- Remote backend: HTTP/JSON-RPC client to `cutter-mcp daemon` or a remote MCP endpoint.
+- Session isolation: one engine state per connection/session; remote mode must authenticate
+  (design item before exposing beyond loopback) and cap request sizes (MCP defaults to 4 MiB).
+- Do not bind remote listeners to public interfaces by default; default to `127.0.0.1`.
+
+## TUI design
+
+- `pkg/tui` is a retained-frame, whole-cell toolkit with focus, widgets, `tui.VList` for
+  virtualized lists, overlays, and `tui.TestApp` for headless tests. No GTK/Qt/GPU.
+- App state in `packages/cutter.tui/app.blood`; `main.blood` wires the runtime and host layers.
+- Layout target: menu/command bar, left sidebar (file/sections/functions/lists), main pane
+  (disassembly/hexdump/graph/decompiler), right or bottom inspector (info/registers/xrefs),
+  status bar, and a console overlay. Panes are separate files (`panes/*.blood`) so workstreams
+  can add them in parallel after the shell (WS-1.6) defines the pane interface.
+- All file-derived text goes through `v.text_untrusted` (terminal hazard sanitization).
+- Keyboard: vim-style navigation, `/` search, `:` console/command palette via `pkg/fuzzy`,
+  `Tab`/`Shift-Tab` focus, `q` quit; keymap isolated in `keymap.blood` for later customization.
+- Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
+  to select it, click the selected row again (or Enter) to seek/jump; click a disassembly or
+  hexdump line to seek there; mouse wheel up/down scrolls the selection or content cursor
+  (same semantics as `k`/`j`). Click targets are wired as `tui` widget messages in `draw`;
+  wheel events (not click messages) are handled in `on_event`.
+- Remote mode replaces direct engine calls with the `Backend` interface; drawing code is
+  backend-agnostic.
+
+## Security and trust boundaries
+
+- Binary parsers: bounds-check every offset/length; malformed input returns `.None`/error and
+  never traps. Add malformed-input tests for every parser.
+- MCP server: treat JSON arguments as untrusted; reject unknown fields; limit result sizes
+  (strings limit, hexdump max 4096); no shell-outs based on arguments; MCP stdio runner already
+  enforces max line bytes and rejects embedded newlines in outbound frames.
+- Path arguments: opening files is the user's request; daemon/remote mode must restrict or
+  confirm filesystem access (future auth/allowlist design).
+- Debugger: never execute debuggee memory as Blood; ptrace operations are host-privileged and
+  must validate pids/addresses.
+- Crypto: Blood crypto/TLS packages are unaudited; avoid using them for security-critical paths.
+
+## Testing and CI
+
+- `blood check`, `blood test`, `blood lint`, and `blood build` for both binaries in CI
+  (`.github/workflows/ci.yml`).
+- Unit tests in sibling `*_tests.blood`; parser tests use synthetic byte arrays plus a few real
+  ELF files (`/bin/ls` under `provide { std.sys.Host }`).
+- TUI tests are headless via `tui.TestApp` (including `TestApp.resize(cols, rows)` for viewport
+  changes). `scripts/verify_tui_pty.py` additionally runs the built binary under a pure PTY with
+  no display: sends keys, SGR mouse clicks/wheel, resizes the PTY + `SIGWINCH` (120×40 → 80×24 →
+  60×20 → 40×12), checks that frames are emitted and content stays correct, and verifies a clean
+  exit (CI runs it).
+- MCP tests spawn the built binary (or call the session state machine directly) and send
+  newline-delimited JSON-RPC messages; keep a regression script for `initialize` → `tools/list`
+  → `tools/call` → `tools/call` (open + hexdump).
