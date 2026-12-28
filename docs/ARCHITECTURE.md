@@ -124,7 +124,7 @@ conflict-free.
 | Types | `parse_type`, `list_types`, `apply_type` (planned) |
 | Config | `get_config`, `set_config` (planned) |
 | Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
-| Project | `save_project`, `load_project` (planned) |
+| Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
 
 Conventions:
 
