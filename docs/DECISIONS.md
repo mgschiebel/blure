@@ -6,7 +6,7 @@ defaults for all future work unless explicitly revised here.
 | Topic | Decision |
 |---|---|
 | Project name | **blure** — Blood Language Universal Reversing Everything (`github.com/mgschiebel/blure`). |
-| Versioning | Semantic versioning while pre-1.0 (`0.x.y`). **1.0.0 is blocked** until the Blood language reaches GA and TLS is GA/audited; no release may declare 1.0 on unaudited crypto/TLS. Initial pre-alpha tag: `v0.1.0`. |
+| Versioning | Semantic versioning while pre-1.0 (`0.x.y`). **1.0.0 is blocked** until the Blood language reaches GA and TLS is GA/audited; no release may declare 1.0 on unaudited crypto/TLS. Tags: `v0.1.0` (initial pre-alpha), `v0.2.0` (multi-arch/format/MCP/TUI waves). |
 | Definition of done | Full rizin + Cutter parity: all formats/arches, debugger, decompiler, all Cutter panes/dialogs/plugins, native Blood implementations. |
 | Architectures | All rizin arches. Order: x86-64 → AArch64 → x86 (32) → ARM/Thumb → MIPS/RISC-V/PPC → WASM/6502/others. |
 | Binary formats | Finish ELF64 detail + ELF32, PE detail, Mach-O detail first; then DEX, COFF, WASM, raw/firmware, archives; all formats for 1:1 parity by the end. |
