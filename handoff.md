@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `6080748`
-  `[WS 2.15] MCP session config: get_config/set_config defaults + validation tests`.
+- Latest feature commit before this handoff update: `d23018a`
+  `[WS 2.7] MCP apply_type address associations + list_types applied entries + tests`.
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,7 +20,7 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (75 tests passing), both binaries built, both headless PTY scripts passing.
+  (76 tests passing), both binaries built, both headless PTY scripts passing.
 
 ## User working preferences / standing instructions
 
@@ -52,7 +52,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock                  # only if package.blood deps/grants changed; run sequentially
 blood check
 blood lint                      # currently 0 findings
-blood test                      # currently 75 passing
+blood test                      # currently 76 passing
 python3 scripts/check_secrets.py # tracked-file secret scan (must print ok)
 mkdir -p dist
 blood build blure.mcp.main -o dist/blure-mcp
@@ -71,6 +71,7 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 ## Commits landed (newest feature first)
 
+- `d23018a` WS-2.7 — MCP `apply_type` address associations + `list_types` applied entries.
 - `6080748` WS-2.15 — MCP session config (`get_config`/`set_config`, default sizes/counts).
 - `d74f04b` WS-2.7 — MCP `parse_type`/`list_types` + session type store.
 - `2c462c6` WS-2.7 — C type parser foundation (structs/unions/enums/typedefs/pointers/arrays).
@@ -101,14 +102,14 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 |---|---|
 | `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
-| `packages/blure.mcp` | 28 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
+| `packages/blure.mcp` | 29 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 8 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`); search command filters Strings; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
 
 ## Known limitations / Wave 2 debt (intentional partial slices)
 
 - **WS-2.7 types**: C parser subset (no function pointers, bitfields, anonymous/nested structs,
-  forward typedefs, full C11 grammar); `apply_type` and TUI types pane not started; session
-  types not persisted in projects.
+  forward typedefs, full C11 grammar); `apply_type` MCP address associations done but TUI
+  types pane not started; session types/applied associations not persisted in projects.
 - **WS-2.15 projects/config**: project file only path + seek; no annotations/flags/comments;
   no TUI project commands; config is session-local MCP defaults only (no persisted config,
   theme/keymap/layout settings).
@@ -136,9 +137,8 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 ## Next steps (suggested wave order toward Wave 2 static parity)
 
-1. **WS-2.7 finish**: `apply_type` MCP tool / address-type annotations, TUI types pane,
-   richer C grammar (function pointers, bitfields, anonymous structs, forward decls), type
-   persistence in projects.
+1. **WS-2.7 finish**: TUI types pane, richer C grammar (function pointers, bitfields,
+   anonymous structs, forward decls), type/address-association persistence in projects.
 2. **WS-2.15 finish**: annotations/flags/comments model in engine/protocol/projects, TUI
    `save`/`load` project commands, persisted config + theme/keymap foundation.
 3. **WS-2.8**: C++ Itanium demangler, classes/RTTI/vtable detection in engine, MCP list_classes/
