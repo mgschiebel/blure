@@ -65,8 +65,9 @@ Interface freezes for Wave 1:
 
 Parallel after Wave 1 integration; briefs to be written:
 
-- WS-2.1 x86-64 disassembler completeness (full opcode map, groups, prefixes, SSE/AVX subset
-  policy, syntax options).
+- WS-2.1 x86-64 disassembler completeness — **PARTIAL DONE**: string/flag/system/I/O/moffs/
+  segment/loop forms and a common SSE subset in `packages/engine/arch.blood`; AVX/VEX, x87 and
+  remaining SSE/SSE2 groups remain. Brief: `WS-2.1-x86-64-completeness.md`.
 - WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms + generic `engine.disassemble` dispatch; full opcode map and analysis blocks remain.
 - WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
 - WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details (if not finished in 1.1).
