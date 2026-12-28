@@ -105,6 +105,10 @@ def main():
                                 json.dumps({"addr": snap.get("info", {}).get("entry", 0), "len": 16}), auth)
         checks["rpc_read_ok"] = st == 200 and len(json.loads(body).get("data", [])) == 16
 
+        st, _, body = https_req(ctx, port, "POST", "/rpc/functions", "{}", auth)
+        fns = json.loads(body).get("functions", []) if st == 200 else []
+        checks["rpc_functions_ok"] = st == 200 and any(f.get("name") == "main" for f in fns)
+
         init_msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                     "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                "clientInfo": {"name": "verify", "version": "1"}}}
@@ -156,6 +160,10 @@ def main():
         pump(0.6)
         dis = bytes(out).decode("utf-8", errors="replace")
         checks["tui_remote_disasm"] = "Disassembly" in dis and "endbr64" in dis
+        os.write(master, b"2")
+        pump(0.5)
+        fnscreen = bytes(out).decode("utf-8", errors="replace")
+        checks["tui_remote_functions"] = "main" in fnscreen
         os.write(master, b"q")
         pump(0.5)
         try:
