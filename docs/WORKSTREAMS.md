@@ -68,7 +68,10 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.1 x86-64 disassembler completeness — **PARTIAL DONE**: string/flag/system/I/O/moffs/
   segment/loop forms and a common SSE subset in `packages/engine/arch.blood`; AVX/VEX, x87 and
   remaining SSE/SSE2 groups remain. Brief: `WS-2.1-x86-64-completeness.md`.
-- WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms + generic `engine.disassemble` dispatch; full opcode map and analysis blocks remain.
+- WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms,
+  STP/LDP, CSEL*, literal loads, sized/signed loads/stores, generic dispatch and analysis
+  blocks/xrefs including ADR/ADRP data refs; full opcode map, post/pre-index single loads and
+  SIMD/FP/atomics remain. Brief: `WS-2.2-aarch64-depth.md`.
 - WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
   **PARTIAL DONE**: RISC-V RV32I/RV64I+M (`packages/engine/riscv.blood`), ARM A32/Thumb
   common subsets (`packages/engine/arm.blood`, generic dispatch, ELF32 Thumb entry mapping,
