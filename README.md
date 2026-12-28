@@ -37,11 +37,12 @@ for the full scope, phases, and workstreams.
 - `packages/blure.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
   fetches a protocol snapshot and disassembly/bytes over the authenticated TLS daemon API.
 - `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
-  functions, imports, exports, strings), hexdump and disassembly panes with cursor scrolling,
-  selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a row to
-  select it, click the selected row again to jump to it, click an instruction/hexdump line to
-  seek there, wheel to scroll. `:` opens the Blood-native command console (`seek <addr>`,
-  `pane <name>`, `entry`, `help`, `quit`); `Tab` cycles panes. Headless `tui.TestApp` tests.
+  functions, imports, exports, strings), xrefs pane, hexdump and disassembly panes with cursor
+  scrolling, selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a
+  row to select it, click the selected row again to jump to it, click an instruction/hexdump
+  line to seek there, wheel to scroll. `:` opens the Blood-native command console (`seek
+  <addr>`, `pane <name>`, `search [text]`, `entry`, `help`, `quit`); `Tab` cycles panes.
+  Headless `tui.TestApp` tests.
 
 ### Screenshots
 

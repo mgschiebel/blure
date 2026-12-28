@@ -59,6 +59,7 @@ HTTP endpoints (all require `Authorization: Bearer T` except `GET /health`):
 - `POST /rpc/snapshot` `{}` → current `Snapshot`.
 - `POST /rpc/disassemble` `{addr,count}` → `{instructions:[InstructionInfo]}` (x86-64).
 - `POST /rpc/read` `{addr,len}` → `{data:[u8]}` (≤1 MiB).
+- `POST /rpc/xrefs` `{addr}` → `{xrefs:[{from,to,kind}]}` (incoming xrefs to `addr`).
 - TLS: user-supplied cert/key or generated ephemeral P-256 CA+leaf for `localhost`; CA PEM
   written to `--tls-ca-out` (default `blure-mcp-ca.pem`) for `--ca` on the TUI.
 - Security: bearer token required for `--listen` (or `BLURE_MCP_TOKEN`), TLS always on,
@@ -172,11 +173,12 @@ Backend:
   status bar, and a console overlay. Panes are separate files (`panes/*.blood`) so workstreams
   can add them in parallel after the shell (WS-1.6) defines the pane interface.
 - All file-derived text goes through `v.text_untrusted` (terminal hazard sanitization).
-- Keyboard: vim-style navigation (`j`/`k`), `Enter` jump, `Tab` cycles panes, `1`–`7` direct
+- Keyboard: vim-style navigation (`j`/`k`), `Enter` jump, `Tab` cycles panes, `1`–`8` direct
   panes, `q` quit, `:` opens the Blood-native command console. Console grammar (`command.blood`):
   `seek <addr>` (hex `0x…` or decimal; aliases `s`, `goto`), `pane <name>` (`sections`,
-  `functions`, `imports`, `exports`, `strings`, `disassembly`, `hexdump` + short aliases),
-  `search [text]` (`find`; filters strings, empty clears), `entry`, `help` (`?`), `quit` (`q`).
+  `functions`, `imports`, `exports`, `strings`, `disassembly`, `hexdump`, `xrefs` + short
+  aliases), `search [text]` (`find`; filters strings, empty clears), `entry`, `help` (`?`),
+  `quit` (`q`). The Xrefs pane lists incoming xrefs to `seek`; `Enter` jumps to the source.
   `Esc` cancels, Backspace edits. Command semantics are intentionally Blood-native, not
   rizin-compatible (per `docs/DECISIONS.md`).
 - Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
