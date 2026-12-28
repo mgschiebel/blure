@@ -80,6 +80,10 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained
   fixups; DEX/COFF/WASM loaders.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
+  **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs now work for
+  AArch64 and RISC-V in addition to x86-64 (`packages/engine/anal.blood`); indirect targets,
+  switch tables, variables/types and noreturn remain. Brief:
+  `WS-2.6-analysis-arch-blocks.md`.
 - WS-2.7 C type parser + types pane/tools.
 - WS-2.8 Classes/RTTI/vtables + demangling.
 - WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
