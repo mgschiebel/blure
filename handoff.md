@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `63d279b`
-  `[WS 2.8/2.9] MCP demangle/inquiry/diff_file tools + tests`.
+- Latest feature commit before this handoff update: `f9e1e66`
+  `[WS 2.9] Signature matching module (hex/wildcard/nibble masks + image search) + tests`.
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,7 +20,7 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (102 tests passing), both binaries built, both headless PTY scripts passing.
+  (105 tests passing), both binaries built, both headless PTY scripts passing.
 
 ## User working preferences / standing instructions
 
@@ -52,7 +52,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock                  # only if package.blood deps/grants changed; run sequentially
 blood check
 blood lint                      # currently 0 findings
-blood test                      # currently 102 passing
+blood test                      # currently 105 passing
 python3 scripts/check_secrets.py # tracked-file secret scan (must print ok)
 mkdir -p dist
 blood build blure.mcp.main -o dist/blure-mcp
@@ -71,6 +71,7 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 ## Commits landed (newest feature first)
 
+- `f9e1e66` WS-2.9 — signature matching module (`sign.blood`: parse/match/search/image).
 - `63d279b` WS-2.8/2.9 — MCP `demangle`/`inquiry`/`diff_file` tools + tests.
 - `80c1fc9` WS-2.9 — file magic/inquiry module (`magic.blood`) + Mach-O endian fix.
 - `71c60fb` WS-2.8 — Itanium C++ demangler (`demangle.blood`).
@@ -104,7 +105,7 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 | Package | Status |
 |---|---|
-| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). |
+| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
 | `packages/blure.mcp` | 32 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 8 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`); search command filters Strings; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
@@ -130,8 +131,9 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
   fusion.
 - **WS-2.8**: Itanium demangler and MCP `demangle` tool done, but classes/RTTI/vtable detection
   and TUI demangle integration remain.
-- **WS-2.9**: file magic/inquiry, bounded binary diff and MCP `inquiry`/`diff_file` tools done,
-  but FLIRT/signatures and TUI integration remain.
+- **WS-2.9**: file magic/inquiry, bounded binary diff, MCP `inquiry`/`diff_file` tools, and
+  FLIRT-style wildcard/nibble signature matching (`sign.blood`) done; full FLIRT `.sig` formats
+  and TUI integration remain.
 - **WS-2.10**: IL/emulation/syscalls not started.
 - **WS-2.12 remote**: single-request HTTP handshake sessions; no SSE/streaming/multi-request
   notifications; `/rpc` has one shared engine session (no per-client isolation).
@@ -150,8 +152,8 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
    `save`/`load` project commands, persisted config + theme/keymap foundation.
 3. **WS-2.8**: classes/RTTI/vtable detection in engine, MCP demangle/list_classes/
    list_vtables and TUI pane (Itanium demangler already in `demangle.blood`).
-4. **WS-2.9**: FLIRT/signature matching, MCP magic/inquiry/diff tools and TUI hooks (magic and
-   diff engine modules already in place).
+4. **WS-2.9**: full FLIRT `.sig`/`.pat` format support and MCP/TUI signature UI (basic
+   signatures, magic/inquiry, diff and MCP magic/diff tools already in place).
 5. **WS-2.10**: IL/ESIL or RzIL-style VM, x86-64 emulation subset, syscall stubs, MCP/TUI hooks.
 6. **WS-2.4/2.5 depth**: ELF versioned symbols/notes/DWARF, PE relocs/resources/PDB/export
    detail, Mach-O rebases/chained fixups, raw/firmware/archives, WASM/Dalvik decoders.
