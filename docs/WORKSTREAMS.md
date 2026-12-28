@@ -83,8 +83,9 @@ Parallel after Wave 1 integration; briefs to be written:
   `WS-2.3-ppc-decoder.md`.
 - WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details — **PARTIAL DONE**:
   little-endian ELF32 loader (sections/segments/symbols/strings/REL+RELA/needed/soname/interp)
-  in `packages/engine/elf32.blood`; versioned symbols, notes/DWARF, big-endian remain. Brief:
-  `WS-2.4-elf32-loader.md`.
+  in `packages/engine/elf32.blood` and ELF note/build-id parsing (`packages/engine/elf_notes.blood`);
+  versioned symbols, DWARF, big-endian and loader/MCP integration remain. Briefs:
+  `WS-2.4-elf32-loader.md`, `WS-2.4-elf-notes.md`.
 - WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained
   fixups; DEX/COFF/WASM loaders. **PARTIAL DONE**: WASM module loader
   (`packages/engine/wasm.blood`: sections, imports/exports, code offsets, start entry, strings),
