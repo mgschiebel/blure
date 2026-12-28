@@ -175,8 +175,9 @@ Backend:
   panes, `q` quit, `:` opens the Blood-native command console. Console grammar (`command.blood`):
   `seek <addr>` (hex `0x…` or decimal; aliases `s`, `goto`), `pane <name>` (`sections`,
   `functions`, `imports`, `exports`, `strings`, `disassembly`, `hexdump` + short aliases),
-  `entry`, `help` (`?`), `quit` (`q`). `Esc` cancels, Backspace edits. Command semantics are
-  intentionally Blood-native, not rizin-compatible (per `docs/DECISIONS.md`).
+  `search [text]` (`find`; filters strings, empty clears), `entry`, `help` (`?`), `quit` (`q`).
+  `Esc` cancels, Backspace edits. Command semantics are intentionally Blood-native, not
+  rizin-compatible (per `docs/DECISIONS.md`).
 - Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
   to select it, click the selected row again (or Enter) to seek/jump; click a disassembly or
   hexdump line to seek there; mouse wheel up/down scrolls the selection or content cursor

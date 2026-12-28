@@ -95,7 +95,9 @@ Parallel after Wave 1 integration; briefs to be written:
   **DONE (first slice)** — 14-check headless script `scripts/verify_remote_pty.py`; SSE
   streaming and persistent handshake sessions beyond single-request HTTP remain for follow-up.
 - WS-2.13 TUI panes: functions/strings/imports/exports/search/graph/console/menus/overlays;
-  themes/keymap/config.
+  themes/keymap/config. **PARTIAL DONE**: console `search [text]`/`find` filter for Strings pane
+  with match count/clear/jump, plus RISC-V arch display support; xrefs/graph/decompiler panes
+  and themes/config remain. Brief: `WS-2.13-tui-search.md`.
 - WS-2.14 Command engine — **PARTIAL DONE**: Blood-native TUI console parser/evaluator (`:seek`, `:pane`, `:entry`, `:help`, `:quit`, Tab cycling) in `packages/blure.tui/command.blood`; richer engine command surface remains.
 - WS-2.15 Project format save/load, config system.
 
