@@ -72,9 +72,11 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
   **PARTIAL DONE**: RISC-V RV32I/RV64I+M (`packages/engine/riscv.blood`), ARM A32/Thumb
   common subsets (`packages/engine/arm.blood`, generic dispatch, ELF32 Thumb entry mapping,
-  analysis blocks/xrefs) and little-endian MIPS32/64 common (`packages/engine/mips.blood`)
-  are in; PPC, full ARM/Thumb-2, RVC compressed instructions remain. Briefs:
-  `WS-2.3-riscv-decoder.md`, `WS-2.3-arm-thumb-decoder.md`, `WS-2.3-mips-decoder.md`.
+  analysis blocks/xrefs), little-endian MIPS32/64 common (`packages/engine/mips.blood`) and
+  little-endian PowerPC common (`packages/engine/ppc.blood`) are in; full ARM/Thumb-2,
+  big-endian targets and RVC compressed instructions remain. Briefs:
+  `WS-2.3-riscv-decoder.md`, `WS-2.3-arm-thumb-decoder.md`, `WS-2.3-mips-decoder.md`,
+  `WS-2.3-ppc-decoder.md`.
 - WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details — **PARTIAL DONE**:
   little-endian ELF32 loader (sections/segments/symbols/strings/REL+RELA/needed/soname/interp)
   in `packages/engine/elf32.blood`; versioned symbols, notes/DWARF, big-endian remain. Brief:
