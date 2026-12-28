@@ -1,0 +1,190 @@
+# Handoff — blure (Blood Language Universal Reversing Everything)
+
+Reconnect file for the autonomous porting session. Keep it updated (and tracked on `origin/main`)
+so a fresh session can resume without relying on chat history. This is working handoff material,
+not release documentation; remove/trim before publishing a release site.
+
+## Current state (snapshot)
+
+- Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
+  (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
+- Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
+- Latest feature commit before this handoff update: `6080748`
+  `[WS 2.15] MCP session config: get_config/set_config defaults + validation tests`.
+- Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
+- Semver policy (recorded in `docs/DECISIONS.md`):
+  - Stay on `0.x.y` while pre-1.0.
+  - **1.0.0 is blocked** until Blood language reaches GA and TLS is GA/audited.
+  - Existing tags: `v0.1.0` (initial pre-alpha), `v0.2.0` (multi-arch/format/MCP/TUI waves).
+- Working directory is still `/home/mike/projects/blood-cutter`; repo/package/binary names are
+  `blure`.
+- `handoff.md` is now tracked on `main` as the reconnect mechanism.
+- Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
+  (75 tests passing), both binaries built, both headless PTY scripts passing.
+
+## User working preferences / standing instructions
+
+- Respond/commit in **waves**: one workstream per commit pushed directly to `origin/main`.
+- **Continue autonomously without pausing** unless explicitly waiting on human input. The user
+  assumes work continues; do not stop for routine check-ins.
+- Keep `handoff.md` updated as the reconnect mechanism to avoid reset risk.
+- Keep **1.0.0 blocked** on Blood GA + GA/audited TLS; continue semver `0.x` releases.
+- Continue until **Wave 2 static parity is complete** (see remaining work below), using the
+  decisions/records in `docs/DECISIONS.md` and `docs/WORKSTREAMS.md`.
+- Commit per wave + push to `origin/main`; after each wave run the full gate and update docs
+  status/counts/briefs.
+
+## Environment
+
+- Blood `0.0.25` pinned in `workspace.blood`, installed at `~/.blood/bin/blood`.
+- `export PATH="$HOME/.blood/bin:$PATH"` before any Blood command.
+- Linux x86-64 host (Omarchy). Do not resize the user's real terminal for tests; use headless
+  PTY scripts.
+- Git identity configured; `origin` = `https://github.com/mgschiebel/blure.git`.
+- Cached Blood packages live under `~/.cache/blood/v1/pkgs/<hash>` (source readable; handy for
+  `mcp`/`tui` APIs). `blood show --all <Symbol>` and `blood map <pkg>` inspect packages.
+- Do not commit binaries in `dist/` (ignored). `handoff.md` is tracked now.
+
+## Gate (must pass before each commit)
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood pkg lock                  # only if package.blood deps/grants changed; run sequentially
+blood check
+blood lint                      # currently 0 findings
+blood test                      # currently 75 passing
+mkdir -p dist
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
+
+# Headless TUI (keys, SGR mouse, resize/SIGWINCH, clean exit)
+python3 scripts/verify_tui_pty.py dist/blure-tui /bin/ls
+
+# Headless remote (TLS+auth /health, 401s, /rpc/*, /mcp, TUI --connect, auth-error path)
+python3 scripts/verify_remote_pty.py dist /bin/ls
+```
+
+Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
+`docs/ARCHITECTURE.md`, `docs/WORKSTREAMS.md`, `docs/DECISIONS.md`, relevant
+`docs/workstreams/WS-*.md`.
+
+## Commits landed (newest feature first)
+
+- `6080748` WS-2.15 — MCP session config (`get_config`/`set_config`, default sizes/counts).
+- `d74f04b` WS-2.7 — MCP `parse_type`/`list_types` + session type store.
+- `2c462c6` WS-2.7 — C type parser foundation (structs/unions/enums/typedefs/pointers/arrays).
+- `c7081da` WS-2.5 — DEX loader (tables, code symbols, sections/strings).
+- `a4b528f` — release bump to 0.2.0 (tag `v0.2.0`).
+- `79c7910` WS-2.5 — COFF object loader (sections/symbols/imports/relocs/strings).
+- `4094ee8` WS-2.1 — x86-64 bit-scan/count, double-shifts, SSE2 moves/converts/shuffles.
+- `07c0539` WS-2.2 — AArch64 depth: STP/LDP, CSEL*, literal LDR, sized/signed load/store,
+  ADR/ADRP data xrefs.
+- `8cc8528` WS-2.15 — native JSON project save/load MCP tools.
+- `54cbd47` WS-2.5 — WASM module loader.
+- `3515e85` WS-2.13 — TUI xrefs pane + `/rpc/xrefs` + remote sync.
+- `d8600ee` WS-2.16 — MCP resources + prompts over stdio/HTTP + unified event dispatch.
+- `1435c77` WS-2.3 — PowerPC common decoder, ELF mapping, analysis, TUI arch.
+- `3871c67` WS-2.3 — MIPS32/64 common decoder, ELF mapping, analysis, TUI arch; versioning policy.
+- `9bdbc7b` (tag `v0.1.0`) WS-2.3 — ARM A32/Thumb common decoder, ELF32 Thumb mapping,
+  analysis blocks.
+- `b1aec54` WS-2.13 — TUI string search command + RISC-V display support.
+- `6ee9d90` WS-2.6 — multi-arch analysis: AArch64/RISC-V blocks + call/jump/cond xrefs.
+- `a23c580` WS-2.3 — RISC-V RV32I/RV64I+M decoder + generic dispatch.
+- `da9f94a` WS-2.4 — ELF32 loader.
+- `ae3060a` WS-2.1 — x86-64 decoder breadth (string/flag/system/IO/loop/moffs + SSE subset).
+- `9443f6a` — rename project to blure (`blure.mcp`, `blure.tui`, `blure.protocol`).
+
+## Packages / current implementation
+
+| Package | Status |
+|---|---|
+| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). |
+| `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
+| `packages/blure.mcp` | 28 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
+| `packages/blure.tui` | 8 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`); search command filters Strings; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
+
+## Known limitations / Wave 2 debt (intentional partial slices)
+
+- **WS-2.7 types**: C parser subset (no function pointers, bitfields, anonymous/nested structs,
+  forward typedefs, full C11 grammar); `apply_type` and TUI types pane not started; session
+  types not persisted in projects.
+- **WS-2.15 projects/config**: project file only path + seek; no annotations/flags/comments;
+  no TUI project commands; config is session-local MCP defaults only (no persisted config,
+  theme/keymap/layout settings).
+- **WS-2.5 formats**: PE detail missing (resources/relocs/PDB/export detail); Mach-O detail
+  missing (rebases/chained fixups); ELF64/ELF32 detail missing (versioned symbols/notes/DWARF/
+  big-endian); no raw/firmware/BIOS/archive loaders; DEX/WASM/Dalvik/WASM decoders missing
+  (loaders are metadata-only).
+- **WS-2.1/2.2/2.3 arches**: x86-64 lacks AVX/VEX, x87, remaining SSE2/SSSE3/group/privileged
+  forms, 32-bit x86; AArch64 lacks full opcode map, post/pre-index single loads, FP/SIMD,
+  atomics; ARM lacks full Thumb-2/media/VFP/IT/NEON; MIPS lacks BE/COP/DSP/MMI/MIPS16;
+  PPC lacks BE/rotates/bitfields/indexed/Altivec/VSX; RISC-V lacks RVC/FP/vector/crypto.
+- **WS-2.6 analysis**: no indirect call/jump resolution (PLT/GOT), switch tables, variables,
+  types/calling-convention inference, noreturn detection; no ADRP+ADD/RISC-V AUIPC data xref
+  fusion.
+- **WS-2.8/2.9/2.10**: classes/RTTI/vtables/demangling, FLIRT/signatures/magic/diffing,
+  IL/emulation/syscalls not started.
+- **WS-2.12 remote**: single-request HTTP handshake sessions; no SSE/streaming/multi-request
+  notifications; `/rpc` has one shared engine session (no per-client isolation).
+- **WS-2.13/2.14 TUI**: no graph/CFG/call-graph, decompiler, menus/overlays, themes/keymap/
+  config; console has only seek/pane/search/entry/help/quit.
+- **Wave 3+**: debugger, decompiler, plugins/Lua, project/config persistence, standalone
+  test corpus/fuzzing/benchmarks/packaging/docs site not started.
+- Blood 0.0.25/TLS/crypto are pre-alpha/unaudited; remote TLS auth is accepted risk documented
+  in SECURITY/DECISIONS; 1.0.0 remains blocked.
+
+## Next steps (suggested wave order toward Wave 2 static parity)
+
+1. **WS-2.7 finish**: `apply_type` MCP tool / address-type annotations, TUI types pane,
+   richer C grammar (function pointers, bitfields, anonymous structs, forward decls), type
+   persistence in projects.
+2. **WS-2.15 finish**: annotations/flags/comments model in engine/protocol/projects, TUI
+   `save`/`load` project commands, persisted config + theme/keymap foundation.
+3. **WS-2.8**: C++ Itanium demangler, classes/RTTI/vtable detection in engine, MCP list_classes/
+   list_vtables and TUI pane.
+4. **WS-2.9**: FLIRT/signature matching, magic/inquiry, binary diffing.
+5. **WS-2.10**: IL/ESIL or RzIL-style VM, x86-64 emulation subset, syscall stubs, MCP/TUI hooks.
+6. **WS-2.4/2.5 depth**: ELF versioned symbols/notes/DWARF, PE relocs/resources/PDB/export
+   detail, Mach-O rebases/chained fixups, raw/firmware/archives, WASM/Dalvik decoders.
+7. **WS-2.1/2.2/2.3 completeness**: x86-64 AVX/x87/more SSE, x86 32-bit, AArch64 remaining,
+   ARM/Thumb-2 full, big-endian MIPS/PPC, RVC/FP/vector gaps.
+8. **WS-2.6 depth**: indirect/PLT/GOT resolution, switch tables, variables/types/calling
+   conventions/noreturn.
+9. **WS-2.13/2.14 TUI**: graph/call-graph/CFG canvas, decompiler pane once IL exists, console
+   command expansion, menus/overlays, themes/keymap/config.
+10. **WS-2.12 follow-up**: SSE streaming, persistent MCP sessions, per-session daemon isolation.
+11. Write remaining Wave 2 briefs in `docs/workstreams/`; scaffold standalone `tests/` corpus
+    before full port completion (required by DECISIONS).
+
+## Blood 0.0.25 notes added since BLOOD_NOTES
+
+- `if let` is rejected: use `if expr is .Some(x) { ... }` (binding form works).
+- `?` only works in functions whose return/failure type accepts it; for `Image`-returning
+  parsers use `?? 0` (and ensure parens: `(u32_le(...) ?? 0).to_u64()`, not
+  `u32_le(...) ?? 0.to_u64()` which misparses).
+- `priv` items/functions are visible across files of the same namespace/package (e.g.
+  `unknown_image`, `scan_strings`, `u32_le`, `to_function_out` reused across files).
+- `blood show --all <Symbol>` prints struct/source snippets; `blood map <pkg>` works with cached
+  packages in `~/.cache/blood/v1/pkgs/<hash>` (readable source for MCP/TUI APIs).
+- `std.sys.Fs.write(path, std.bytes.of_str(text))` writes bytes; `std.r#test.TempDir` exists
+  for test temp dirs.
+- `blood pkg lock` can report "package changed during the operation" if run while files are
+  changing/parallel edits; rerun sequentially.
+- When adding fields to shared MCP `Server`/TUI `UiState`, update all struct literals and tests;
+  layouts/tab width assumptions at 60 cols are covered by TUI tests (compact tab labels needed
+  after adding pane 8).
+- `@derive(Eq, Show)` structs can `.clone()` in this codebase; `priv` lints require `@derive(Copy)`
+  for value-only structs (`WasmSec`) and avoid namespace stutter (`SessionConfig`, not
+  `McpConfig`).
+
+## Reconnect protocol
+
+1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md`, relevant recent
+   `docs/workstreams/WS-*.md`, and `docs/BLOOD_NOTES.md`.
+2. Run gate (`blood check`, `blood lint`, `blood test`, build both binaries, both PTY scripts)
+   to confirm baseline.
+3. Pick the next Wave 2 workstream from the list above (write a brief if missing), implement
+   code + tests + docs/status updates, commit with `[WS X.Y] ...`, push `origin main`.
+4. Update this `handoff.md` after each batch of waves (current commit, test count, status,
+   remaining work) and commit/push it so a reset loses nothing.
+5. Continue without pausing unless genuinely blocked or the user says stop.
