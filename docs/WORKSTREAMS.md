@@ -52,7 +52,7 @@ Update the Status column when claiming/finishing a brief. `TODO` → `DOING (own
 | WS-1.6 | `WS-1.6-tui-panes.md` | TUI pane shell + lists/disasm/hexdump/console | engine types | DONE |
 
 Wave 1 landed in `packages/engine/{bin,arch,anal,pe,macho,format}.blood`,
-`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 35 passing tests.
+`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 37 passing tests.
 Wave 2 briefs below are the next fan-out.
 
 Interface freezes for Wave 1:
@@ -85,7 +85,7 @@ Parallel after Wave 1 integration; briefs to be written:
   streaming and persistent handshake sessions beyond single-request HTTP remain for follow-up.
 - WS-2.13 TUI panes: functions/strings/imports/exports/search/graph/console/menus/overlays;
   themes/keymap/config.
-- WS-2.14 Command engine (`engine/cmd`) for console commands + scriptable TUI.
+- WS-2.14 Command engine — **PARTIAL DONE**: Blood-native TUI console parser/evaluator (`:seek`, `:pane`, `:entry`, `:help`, `:quit`, Tab cycling) in `packages/cutter.tui/command.blood`; richer engine command surface remains.
 - WS-2.15 Project format save/load, config system.
 
 ### Wave 3 — Debugger parity (planned)

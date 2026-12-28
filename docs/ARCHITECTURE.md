@@ -171,8 +171,12 @@ Backend:
   status bar, and a console overlay. Panes are separate files (`panes/*.blood`) so workstreams
   can add them in parallel after the shell (WS-1.6) defines the pane interface.
 - All file-derived text goes through `v.text_untrusted` (terminal hazard sanitization).
-- Keyboard: vim-style navigation, `/` search, `:` console/command palette via `pkg/fuzzy`,
-  `Tab`/`Shift-Tab` focus, `q` quit; keymap isolated in `keymap.blood` for later customization.
+- Keyboard: vim-style navigation (`j`/`k`), `Enter` jump, `Tab` cycles panes, `1`–`7` direct
+  panes, `q` quit, `:` opens the Blood-native command console. Console grammar (`command.blood`):
+  `seek <addr>` (hex `0x…` or decimal; aliases `s`, `goto`), `pane <name>` (`sections`,
+  `functions`, `imports`, `exports`, `strings`, `disassembly`, `hexdump` + short aliases),
+  `entry`, `help` (`?`), `quit` (`q`). `Esc` cancels, Backspace edits. Command semantics are
+  intentionally Blood-native, not rizin-compatible (per `docs/DECISIONS.md`).
 - Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
   to select it, click the selected row again (or Enter) to seek/jump; click a disassembly or
   hexdump line to seek there; mouse wheel up/down scrolls the selection or content cursor

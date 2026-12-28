@@ -96,7 +96,7 @@ Done in this repo:
 
 ### Phase 1 — Static analysis MVP (x86-64 ELF64)
 
-**Status: Wave 1 landed.** All six Wave 1 workstreams are implemented and tested (35 tests):
+**Status: Wave 1 landed.** All six Wave 1 workstreams are implemented and tested (37 tests):
 ELF64 deep metadata, PE/Mach-O loaders, x86-64 decoder, analysis core, MCP tools, and the TUI
 pane shell. Remaining Phase 1 polish moves into Wave 2 (broader x86-64 coverage, more tools).
 

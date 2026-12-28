@@ -39,7 +39,8 @@ for the full scope, phases, and workstreams.
   functions, imports, exports, strings), hexdump and disassembly panes with cursor scrolling,
   selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a row to
   select it, click the selected row again to jump to it, click an instruction/hexdump line to
-  seek there, wheel to scroll. Headless `tui.TestApp` tests.
+  seek there, wheel to scroll. `:` opens the Blood-native command console (`seek <addr>`,
+  `pane <name>`, `entry`, `help`, `quit`); `Tab` cycles panes. Headless `tui.TestApp` tests.
 
 ### Screenshots
 
