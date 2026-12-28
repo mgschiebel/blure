@@ -7,6 +7,7 @@ nibble masks, plus buffer and mapped-image search with bounded results.
 ## File scope
 - `packages/engine/sign.blood` (new)
 - `packages/engine/sign_tests.blood` (new)
+- MCP `search_signature` tool integration (`tools_extra.blood`, catalog, tests)
 - `docs/workstreams/WS-2.9-signature-matching.md`
 - `docs/WORKSTREAMS.md`, `handoff.md`
 
@@ -26,4 +27,4 @@ build both binaries and run both PTY scripts.
 
 ## Out of scope
 Full FLIRT `.sig`/`.pat` binary format parsing, CRC16/tail checks, function-boundary anchored
-matches, MCP/TUI integration, signature generation from reference binaries.
+matches, TUI integration, signature generation from reference binaries.
