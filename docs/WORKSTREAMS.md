@@ -16,7 +16,7 @@ explicit file scope, and acceptance tests.
    later `packages/protocol`) are frozen during a wave. If you need a contract change, make it
    small, update the docs (`docs/ARCHITECTURE.md`), and flag it in your PR/summary.
 4. **Workstream done means:** code + tests in scope, `blood check` and `blood test` pass,
-   both binaries still build (`blood build cutter.mcp.main ...`, `blood build cutter.tui.main ...`),
+   both binaries still build (`blood build blure.mcp.main ...`, `blood build blure.tui.main ...`),
    and the summary states what was not tested / remaining risks.
 5. **Integrator checkpoint** at the end of each wave: run the full gate, resolve interface
    drift, update the status table, and merge.
@@ -52,14 +52,14 @@ Update the Status column when claiming/finishing a brief. `TODO` → `DOING (own
 | WS-1.6 | `WS-1.6-tui-panes.md` | TUI pane shell + lists/disasm/hexdump/console | engine types | DONE |
 
 Wave 1 landed in `packages/engine/{bin,arch,anal,pe,macho,format}.blood`,
-`packages/cutter.mcp/tools*.blood` and `packages/cutter.tui/app.blood` with 37 passing tests.
+`packages/blure.mcp/tools*.blood` and `packages/blure.tui/app.blood` with 37 passing tests.
 Wave 2 briefs below are the next fan-out.
 
 Interface freezes for Wave 1:
 
 - `packages/engine/types.blood` — existing types keep their names/fields; additions allowed.
-- `packages/cutter.mcp/catalog.blood` — owned by WS-1.5; other workstreams must not edit it.
-- `packages/cutter.tui/app.blood` — owned by WS-1.6.
+- `packages/blure.mcp/catalog.blood` — owned by WS-1.5; other workstreams must not edit it.
+- `packages/blure.tui/app.blood` — owned by WS-1.6.
 
 ### Wave 2 — Breadth and remote/daemon (planned)
 
@@ -79,13 +79,13 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
 - WS-2.11 `packages/protocol`: backend-neutral DTOs + dispatcher shared by MCP/daemon/TUI.
   **DONE** (`packages/protocol`, snapshot conversion, JSON roundtrip tests).
-- WS-2.12 Remote transports: `cutter-mcp --listen` (TLS HTTP MCP `/mcp` + daemon `/rpc/*`);
+- WS-2.12 Remote transports: `blure-mcp --listen` (TLS HTTP MCP `/mcp` + daemon `/rpc/*`);
   bearer auth; auto-generated or supplied TLS certs; TUI `--connect URL --token --ca`.
   **DONE (first slice)** — 14-check headless script `scripts/verify_remote_pty.py`; SSE
   streaming and persistent handshake sessions beyond single-request HTTP remain for follow-up.
 - WS-2.13 TUI panes: functions/strings/imports/exports/search/graph/console/menus/overlays;
   themes/keymap/config.
-- WS-2.14 Command engine — **PARTIAL DONE**: Blood-native TUI console parser/evaluator (`:seek`, `:pane`, `:entry`, `:help`, `:quit`, Tab cycling) in `packages/cutter.tui/command.blood`; richer engine command surface remains.
+- WS-2.14 Command engine — **PARTIAL DONE**: Blood-native TUI console parser/evaluator (`:seek`, `:pane`, `:entry`, `:help`, `:quit`, Tab cycling) in `packages/blure.tui/command.blood`; richer engine command surface remains.
 - WS-2.15 Project format save/load, config system.
 
 ### Wave 3 — Debugger parity (planned)

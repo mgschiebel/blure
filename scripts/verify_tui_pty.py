@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Headless PTY verification for cutter-tui: keyboard input, resize/SIGWINCH, clean exit.
+"""Headless PTY verification for blure-tui: keyboard input, resize/SIGWINCH, clean exit.
 
 Runs without a display or real terminal window (pure pseudo-terminal), so it is safe in CI
 and on desktop setups where resizing a terminal window would affect the desktop itself.
 
-Usage: python3 scripts/verify_tui_pty.py [path/to/cutter-tui] [path/to/ELF-binary]
+Usage: python3 scripts/verify_tui_pty.py [path/to/blure-tui] [path/to/ELF-binary]
 """
 import fcntl
 import json
@@ -84,9 +84,9 @@ class PtySession:
 
 
 def main():
-    binary = sys.argv[1] if len(sys.argv) > 1 else "dist/cutter-tui"
+    binary = sys.argv[1] if len(sys.argv) > 1 else "dist/blure-tui"
     target = sys.argv[2] if len(sys.argv) > 2 else "/bin/ls"
-    for path, label in ((binary, "cutter-tui binary"), (target, "sample binary")):
+    for path, label in ((binary, "blure-tui binary"), (target, "sample binary")):
         if not os.path.exists(path):
             print(f"skip: {label} not found: {path}", file=sys.stderr)
             return 2
@@ -96,7 +96,7 @@ def main():
 
     sess.pump(0.8)
     initial = bytes(sess.out).decode("utf-8", errors="replace")
-    checks["initial_render"] = ("cutter-tui" in initial) and ("ELF64" in initial) and ("[Sections]" in initial)
+    checks["initial_render"] = ("blure-tui" in initial) and ("ELF64" in initial) and ("[Sections]" in initial)
 
     mark = sess.resize(80, 24)
     sess.pump(0.5)

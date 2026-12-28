@@ -2,13 +2,13 @@
 
 ## Goal
 
-Extend `cutter-mcp` with structured tools for disassembly, functions, xrefs, search, and
+Extend `blure-mcp` with structured tools for disassembly, functions, xrefs, search, and
 analysis, and add automated tests that drive the MCP session state machine. Also expose
 `list_segments` (already in the engine model) and keep the existing tools working.
 
 ## Background / references
 
-- Current server: `packages/cutter.mcp/{main.blood, catalog.blood, tools.blood, state.blood}`.
+- Current server: `packages/blure.mcp/{main.blood, catalog.blood, tools.blood, state.blood}`.
 - Reference MCP usage (Blood skill): `mcp.Session.feed` + `mcp.stdio.Runner`; tool result
   helpers `mcp.Tool.Result.text/error/structured`; args decoding via
   `call.decode<T>()` with `@derive(std.Json) @std.Json(deny_unknown_fields)`.
@@ -30,10 +30,10 @@ integration. Do not break the existing 9 tools or their schemas.
 
 Own:
 
-- `packages/cutter.mcp/**` (all files)
-- New `packages/cutter.mcp/tools_tests.blood`
+- `packages/blure.mcp/**` (all files)
+- New `packages/blure.mcp/tools_tests.blood`
 
-Do not edit `packages/engine/**` or `packages/cutter.tui/**`; if engine APIs are missing,
+Do not edit `packages/engine/**` or `packages/blure.tui/**`; if engine APIs are missing,
 report the gap instead of editing engine files outside your scope (coordinate, or use only
 existing APIs).
 
@@ -88,18 +88,18 @@ Notes:
 
 ## Acceptance tests
 
-- `blood test packages/cutter.mcp` (and full `blood test`) passes.
+- `blood test packages/blure.mcp` (and full `blood test`) passes.
 - Build binary and smoke-test over stdin:
 
 ```sh
-mkdir -p dist && blood build cutter.mcp.main -o dist/cutter-mcp
+mkdir -p dist && blood build blure.mcp.main -o dist/blure-mcp
 printf '%s\n' \
  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' \
  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"open","arguments":{"path":"/bin/ls"}}}' \
  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hexdump","arguments":{"len":16}}}' \
- | timeout 10 ./dist/cutter-mcp
+ | timeout 10 ./dist/blure-mcp
 ```
 
 - `blood check` passes.

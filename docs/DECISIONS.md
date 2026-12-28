@@ -5,6 +5,7 @@ defaults for all future work unless explicitly revised here.
 
 | Topic | Decision |
 |---|---|
+| Project name | **blure** — Blood Language Universal Reversing Everything (`github.com/mgschiebel/blure`). |
 | Definition of done | Full rizin + Cutter parity: all formats/arches, debugger, decompiler, all Cutter panes/dialogs/plugins, native Blood implementations. |
 | Architectures | All rizin arches. Order: x86-64 → AArch64 → x86 (32) → ARM/Thumb → MIPS/RISC-V/PPC → WASM/6502/others. |
 | Binary formats | Finish ELF64 detail + ELF32, PE detail, Mach-O detail first; then DEX, COFF, WASM, raw/firmware, archives; all formats for 1:1 parity by the end. |

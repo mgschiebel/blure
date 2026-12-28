@@ -4,14 +4,14 @@
 
 Two binaries, one shared engine:
 
-- **`cutter-mcp`** — MCP server with structured tools, plus the backend services daemon.
-  - `cutter-mcp` (default): newline-delimited JSON-RPC over stdio for local MCP clients.
-  - `cutter-mcp --listen ADDR`: remote MCP over HTTP/SSE (planned, WS-2.x).
-  - `cutter-mcp daemon --listen ADDR`: backend daemon serving TUI clients and MCP clients
+- **`blure-mcp`** — MCP server with structured tools, plus the backend services daemon.
+  - `blure-mcp` (default): newline-delimited JSON-RPC over stdio for local MCP clients.
+  - `blure-mcp --listen ADDR`: remote MCP over HTTP/SSE (planned, WS-2.x).
+  - `blure-mcp daemon --listen ADDR`: backend daemon serving TUI clients and MCP clients
     (planned, WS-2.x).
-- **`cutter-tui`** — terminal reverse-engineering workspace.
+- **`blure-tui`** — terminal reverse-engineering workspace.
   - default: in-process engine (fast, no daemon required).
-  - `--connect URL`: attach to a `cutter-mcp` daemon or remote server (planned, WS-2.x).
+  - `--connect URL`: attach to a `blure-mcp` daemon or remote server (planned, WS-2.x).
 
 ```
                  +------------------------------+
@@ -22,12 +22,12 @@ Two binaries, one shared engine:
           +---------------------+----------------------+
           |                                            |
   +-------v--------+                          +--------v--------+
-  | cutter.mcp     |  <-- MCP + daemon        | cutter.tui      |  <-- TUI
+  | blure.mcp     |  <-- MCP + daemon        | blure.tui      |  <-- TUI
   |  stdio / http  |  <-- JSON-RPC            |  local / remote |
   +----------------+                          +-----------------+
 ```
 
-`engine` must not depend on `cutter.mcp`, `cutter.tui`, or any UI/transport package. Frontends
+`engine` must not depend on `blure.mcp`, `blure.tui`, or any UI/transport package. Frontends
 depend on `engine` (and later on a shared `protocol` package for backend-neutral tool/model
 DTOs).
 
@@ -36,8 +36,8 @@ DTOs).
 | Package | Kind | Deps | Purpose |
 |---|---|---|---|
 | `packages/engine` | library | `binfmt` | Binary model, ELF64 loader, formatting |
-| `packages/cutter.mcp` | binary (`cutter.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
-| `packages/cutter.tui` | binary (`cutter.tui.main`) | `engine`, `tui` | Terminal UI shell |
+| `packages/blure.mcp` | binary (`blure.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
+| `packages/blure.tui` | binary (`blure.tui.main`) | `engine`, `tui` | Terminal UI shell |
 
 Landed Wave 2 (transports):
 
@@ -46,10 +46,10 @@ Landed Wave 2 (transports):
 | `packages/protocol` | library | `engine` | Wire DTOs: `Snapshot`, `InstructionInfo`, RPC request/response structs |
 
 ```sh
-cutter-mcp                               # stdio MCP (handshake + modern eras)
-cutter-mcp --listen HOST:PORT --token T [--tls-cert FILE --tls-key FILE --tls-name NAME] [--tls-ca-out FILE]
-cutter-tui [path]                        # local engine
-cutter-tui --connect https://HOST:PORT --token T --ca CA.pem [path]
+blure-mcp                               # stdio MCP (handshake + modern eras)
+blure-mcp --listen HOST:PORT --token T [--tls-cert FILE --tls-key FILE --tls-name NAME] [--tls-ca-out FILE]
+blure-tui [path]                        # local engine
+blure-tui --connect https://HOST:PORT --token T --ca CA.pem [path]
 ```
 
 HTTP endpoints (all require `Authorization: Bearer T` except `GET /health`):
@@ -60,8 +60,8 @@ HTTP endpoints (all require `Authorization: Bearer T` except `GET /health`):
 - `POST /rpc/disassemble` `{addr,count}` → `{instructions:[InstructionInfo]}` (x86-64).
 - `POST /rpc/read` `{addr,len}` → `{data:[u8]}` (≤1 MiB).
 - TLS: user-supplied cert/key or generated ephemeral P-256 CA+leaf for `localhost`; CA PEM
-  written to `--tls-ca-out` (default `cutter-mcp-ca.pem`) for `--ca` on the TUI.
-- Security: bearer token required for `--listen` (or `CUTTER_MCP_TOKEN`), TLS always on,
+  written to `--tls-ca-out` (default `blure-mcp-ca.pem`) for `--ca` on the TUI.
+- Security: bearer token required for `--listen` (or `BLURE_MCP_TOKEN`), TLS always on,
   loopback bind by default; remote binds are allowed but authenticated + encrypted. Blood
   crypto/TLS are unaudited pre-alpha (risk accepted per `docs/DECISIONS.md`).
 
@@ -109,7 +109,7 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 ## MCP surface
 
 Structured tools only (no raw rizin command passthrough). Current catalog lives in
-`packages/cutter.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
+`packages/blure.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
 separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
 conflict-free.
 
@@ -132,8 +132,8 @@ Conventions:
   display formats such as hexdumps.
 - Tool arguments are validated by JSON Schema in the catalog and by `call.decode<T>()` with
   `@std.Json(deny_unknown_fields)`.
-- MCP resources (planned): `cutter://session/info`, `cutter://binary/sections`,
-  `cutter://binary/strings`, etc., as read-only views of tool data.
+- MCP resources (planned): `blure://session/info`, `blure://binary/sections`,
+  `blure://binary/strings`, etc., as read-only views of tool data.
 - MCP prompts (planned): guided workflows (for example "triage a binary"), implemented after
   the tool surface stabilizes.
 
@@ -156,7 +156,7 @@ Backend:
 ```
 
 - Local backend: direct calls into `engine`.
-- Remote backend: HTTP/JSON-RPC client to `cutter-mcp daemon` or a remote MCP endpoint.
+- Remote backend: HTTP/JSON-RPC client to `blure-mcp daemon` or a remote MCP endpoint.
 - Session isolation: one engine state per connection/session; remote mode must authenticate
   (design item before exposing beyond loopback) and cap request sizes (MCP defaults to 4 MiB).
 - Do not bind remote listeners to public interfaces by default; default to `127.0.0.1`.
@@ -165,7 +165,7 @@ Backend:
 
 - `pkg/tui` is a retained-frame, whole-cell toolkit with focus, widgets, `tui.VList` for
   virtualized lists, overlays, and `tui.TestApp` for headless tests. No GTK/Qt/GPU.
-- App state in `packages/cutter.tui/app.blood`; `main.blood` wires the runtime and host layers.
+- App state in `packages/blure.tui/app.blood`; `main.blood` wires the runtime and host layers.
 - Layout target: menu/command bar, left sidebar (file/sections/functions/lists), main pane
   (disassembly/hexdump/graph/decompiler), right or bottom inspector (info/registers/xrefs),
   status bar, and a console overlay. Panes are separate files (`panes/*.blood`) so workstreams

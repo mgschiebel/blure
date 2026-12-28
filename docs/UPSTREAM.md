@@ -16,7 +16,7 @@ port. Do not add them as submodules or link their libraries.
 | rizin | LGPL-3.0-or-later (`../cutter/rizin/COPYING*`) | Engine library and tools |
 | Blood | MIT | Toolchain, std, and packages |
 
-blood-cutter is AGPL-3.0-or-later. AGPL-3.0 §13 permits combining with GPL-3.0 code, so porting
+blure is AGPL-3.0-or-later. AGPL-3.0 §13 permits combining with GPL-3.0 code, so porting
 behavior from Cutter/rizin is compatible. Keep this file and `NOTICE` intact, and do not paste
 code from unrelated projects with incompatible licenses.
 
@@ -34,7 +34,7 @@ Line counts are `.c` + `.h` under `librz/<dir>` from the local checkout.
 | `debug/` | 34,472 | `engine/debug/` | P3 | Linux x86-64 ptrace backend first (breakpoints, step/continue, registers, maps, threads, backtrace); then gdb remote protocol, arm64, other OSes. |
 | `type/` | 16,387 | `engine/types/` | P2 | C type parser/printer, type matching, variable/arg types. |
 | `hash/` | 14,866 | `engine/hash/` | P2 | Checksums/entropy/hash algorithms; note Blood crypto packages are unaudited. |
-| `main/` | 12,064 | `cutter.mcp`, `cutter.tui`, `core/` | P0 shape | CLI entry points, batch mode, task reporting. |
+| `main/` | 12,064 | `blure.mcp`, `blure.tui`, `core/` | P0 shape | CLI entry points, batch mode, task reporting. |
 | `io/` | 11,982 | `engine/io/` | P0 (file), P3 (debug) | IO maps, seek, file/debug/malloc backends, patching, permissions. |
 | `cons/` | 11,680 | replaced by TUI | — | Terminal/line editing; `pkg/tui` + `pkg/terminal` cover this. |
 | `il/` | 11,185 | `engine/il/` | P2 | RzIL/ESIL parsing and emulation. |
@@ -89,7 +89,7 @@ SymbolsOptions, InterfaceOptions, RizinConfigOptions, ColorThemeEdit, Preference
 Core services (`../cutter/src/core`, `common/`, `plugins/`, `shortcuts/`):
 
 - MainWindow orchestration → TUI app shell and pane manager.
-- CutterApplication / Main → `cutter-tui` and `cutter-mcp` entry points.
+- CutterApplication / Main → `blure-tui` and `blure-mcp` entry points.
 - Configuration / TempConfig → `engine.config` + `core` settings.
 - RizinWrapper / RizinCpp / CutterJson → `engine` API and `std.json`.
 - Sessions / DebugController → session model in `protocol` + `engine.debug`.

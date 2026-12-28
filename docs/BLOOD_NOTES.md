@@ -27,7 +27,7 @@ reaches host services fails at build time with:
 ```
 
 `blood check` accepts it; only `build`/`run` fail. A package can have only one `pub fn main()`
-used as its `entry`; put binaries in separate packages (`cutter.mcp`, `cutter.tui`) rather than
+used as its `entry`; put binaries in separate packages (`blure.mcp`, `blure.tui`) rather than
 adding extra entry functions that need host services.
 
 Related upstream issue: <https://github.com/anomalyco/blood/issues/5277> (`?`/`catch` on error
@@ -63,7 +63,7 @@ Derives: `@derive(Copy)`, `@derive(Eq, Show)`, `@derive(std.Json)` are the ones 
   `catch`/`?` rather than keeping a dead arm.
 - `main() -> u8` can either declare `fails { ... }` and let Blood print uncaught failures, or
   wrap the body in `try { ... } catch { ... => { eprintln(...); 1 } }` (the pattern used in
-  `cutter.mcp/main.blood`). If `main` catches every failure, do not add an unreachable catch
+  `blure.mcp/main.blood`). If `main` catches every failure, do not add an unreachable catch
   arm in `main`.
 - `std.sys.Stdio.write_out` takes `[u8]`; a `str` coerces. `write_out(...)?` needs
   `needs { std.sys.Stdio }` and `fails { std.sys.IoError }`.
@@ -82,15 +82,15 @@ Derives: `@derive(Copy)`, `@derive(Eq, Show)`, `@derive(std.Json)` are the ones 
 
 ## Packages, caps, grants
 
-- Package names use ASCII letters/digits/`_`/`.`; hyphens are rejected (`cutter.mcp`, not
-  `cutter-mcp`).
+- Package names use ASCII letters/digits/`_`/`.`; hyphens are rejected (`blure.mcp`, not
+  `blure-mcp`).
 - Workspace members: `workspace.blood` → `Workspace { members: ["packages/*"] toolchain: "0.0.25" }`.
   Workspace member deps in member `package.blood`: `Dep { name: "engine" }`.
 - Add external packages with `blood pkg add <name>`; it prints the exact `Dep` and needed
   `Grant` lines. Put transitive grants in `workspace.blood`; a grant's `via` must start at a
   root dep that some member declares, otherwise `pkg lock` errors:
   `the grant's via must start at a root Dep, not tui`.
-- `cutter.tui` currently needs:
+- `blure.tui` currently needs:
   - `ffi: Ffi {}` in its `package.blood`;
   - `Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }`;
   - in `workspace.blood`:
@@ -106,7 +106,7 @@ Derives: `@derive(Copy)`, `@derive(Eq, Show)`, `@derive(std.Json)` are the ones 
 - `mcp.Session` is a sans-I/O state machine: `session.feed(line_bytes)` → `Option<mcp.Event>`;
   replies queue via `session.reply_*`; outbound frames are drained with
   `session.take_outbound()` or by `mcp.stdio.Runner`.
-- Working server shape (see `packages/cutter.mcp/main.blood`):
+- Working server shape (see `packages/blure.mcp/main.blood`):
   `Catalog.new(tools: [...])`, `Session.new(Config.new(name, version), catalog)`,
   `mcp.stdio.Runner.new()`, loop `runner.next(mut session)?` matching `.Some(.CallTool(call))`,
   `let _ = session.reply_tool(call.id, move result)`.
@@ -124,7 +124,7 @@ Derives: `@derive(Copy)`, `@derive(Eq, Show)`, `@derive(std.Json)` are the ones 
 
 ## TUI package (`tui`, `terminal`, `ui.tokens`)
 
-- `packages/cutter.tui/main.blood` is the reference app shape:
+- `packages/blure.tui/main.blood` is the reference app shape:
   `provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys,
   terminal.TermWakeCtlSys } { ... }`, `tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark,
   terminal.caps_from_env(), config)`, `terminal.WakeChannel.open()`,

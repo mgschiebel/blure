@@ -31,7 +31,7 @@ Own:
 - `packages/engine/bin_tests.blood` and new `*_tests.blood` files in `packages/engine/`.
 - `packages/engine/types.blood`: additive-only changes if needed.
 
-Do not edit `cutter.mcp/**` or `cutter.tui/**`.
+Do not edit `blure.mcp/**` or `blure.tui/**`.
 
 ## Interfaces
 
@@ -91,8 +91,8 @@ blood check packages/engine
 blood test packages/engine
 blood check
 blood test
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 ```
 
 ## Out of scope

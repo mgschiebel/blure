@@ -1,4 +1,4 @@
-# Contributing to blood-cutter
+# Contributing to blure
 
 Thanks for helping port Cutter to Blood! This is a large project; the work is split into
 self-contained workstreams so multiple contributors (human or coding agent) can work in parallel.
@@ -36,8 +36,8 @@ blood check                                      # type/ownership/effects check,
 blood test                                       # all tests
 blood lint                                       # style/naming advice (also fixes with --fix)
 mkdir -p dist
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 ```
 
 Run one package or test:
@@ -45,12 +45,12 @@ Run one package or test:
 ```sh
 blood check packages/engine
 blood test packages/engine
-blood test 'cutter.tui.renders binary info'      # name substring match
+blood test 'blure.tui.renders binary info'      # name substring match
 
 # Headless TUI check over a PTY: keys, mouse, resize/SIGWINCH, clean exit (no display needed)
-python3 scripts/verify_tui_pty.py dist/cutter-tui /bin/ls
+python3 scripts/verify_tui_pty.py dist/blure-tui /bin/ls
 
-# Headless remote check: TLS + auth + /rpc + /mcp + cutter-tui --connect over a PTY
+# Headless remote check: TLS + auth + /rpc + /mcp + blure-tui --connect over a PTY
 python3 scripts/verify_remote_pty.py dist /bin/ls
 ```
 
@@ -59,9 +59,9 @@ python3 scripts/verify_remote_pty.py dist /bin/ls
 ## Repository conventions
 
 - **Packages** live under `packages/<name>/` and are listed by `packages/*` in `workspace.blood`.
-  Package names use dots, never hyphens (`cutter.mcp`, not `cutter-mcp`).
+  Package names use dots, never hyphens (`blure.mcp`, not `blure-mcp`).
 - **Package boundaries are interfaces.** `engine` has no UI and no MCP dependencies. Frontends
-  (`cutter.mcp`, `cutter.tui`) talk to `engine`; shared protocol types will live in their own
+  (`blure.mcp`, `blure.tui`) talk to `engine`; shared protocol types will live in their own
   package once the daemon/remote client lands.
 - **One workstream per branch/PR.** Branch as `ws/<id>-<slug>` (for example
   `ws/1.3-x86-disasm`). Keep PRs focused on the workstream's file scope.

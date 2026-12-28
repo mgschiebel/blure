@@ -2,14 +2,14 @@
 
 ## Goal
 
-Turn the minimal `cutter-tui` shell into a navigable multi-pane terminal workspace: sidebar
+Turn the minimal `blure-tui` shell into a navigable multi-pane terminal workspace: sidebar
 panes for sections/functions/imports/exports/strings, a main hexdump/disassembly pane, a status
 bar, keyboard navigation, and a headless test harness for pane rendering. This is the layout
 foundation for future Cutter widget parity.
 
 ## Background / references
 
-- Current UI: `packages/cutter.tui/{main.blood, app.blood, app_tests.blood}`.
+- Current UI: `packages/blure.tui/{main.blood, app.blood, app_tests.blood}`.
 - Blood `tui` package README + INTERFACE.md in the package cache
   (`~/.cache/blood/v1/pkgs/*/README.md` matching `tui`): `tui.Runtime`, `tui.View`, `tui.Box`,
   `v.col`/`v.row`/`v.scroll`, `tui.VList`, `tui.TestApp`, `tui.kit` widgets (table/panel/
@@ -23,10 +23,10 @@ foundation for future Cutter widget parity.
 
 Own:
 
-- `packages/cutter.tui/**` (all files: `main.blood`, `app.blood`, `app_tests.blood`, new
+- `packages/blure.tui/**` (all files: `main.blood`, `app.blood`, `app_tests.blood`, new
   `panes/*.blood`, `keymap.blood`, `theme.blood` as needed).
 
-Do not edit `packages/engine/**` or `packages/cutter.mcp/**`.
+Do not edit `packages/engine/**` or `packages/blure.mcp/**`.
 
 ## Interfaces
 
@@ -47,7 +47,7 @@ pub enum Pane {
   rather than rendering everything; keep rendering bounded.
 - All external strings (symbol names, section names, string values) must use
   `v.text_untrusted`.
-- Loading: `cutter-tui <path>` (already in `main.blood`); missing file shows an error state.
+- Loading: `blure-tui <path>` (already in `main.blood`); missing file shows an error state.
 - Keep `UiMsg`/`update`/`on_event` or an equivalent clear event model; keep `draw` a pure
   function of state for headless testing.
 
@@ -65,7 +65,7 @@ pub enum Pane {
 4. Status bar and key hints; optional command console input (`:`/`/` using `tui.text_input`)
    deferred to WS-2.13 unless trivial — do not block on it.
 5. Headless tests in `app_tests.blood` using `tui.TestApp`:
-   - Render with `/bin/ls` (under `provide { std.sys.Host }`): contains `cutter-tui`, `ELF64`,
+   - Render with `/bin/ls` (under `provide { std.sys.Host }`): contains `blure-tui`, `ELF64`,
      sections/imports strings, status/key hints.
    - Missing file state renders an error message.
    - Pane switching updates visible content (drive keys via `app.press`/`TestApp` or call
@@ -77,20 +77,20 @@ pub enum Pane {
 
 ## Acceptance tests
 
-- `blood test packages/cutter.tui` and full `blood test` pass.
-- `blood build cutter.tui.main -o dist/cutter-tui` builds.
+- `blood test packages/blure.tui` and full `blood test` pass.
+- `blood build blure.tui.main -o dist/blure-tui` builds.
 - Headless `TestApp` tests cover each pane and missing-file error.
 
 ## Commands
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check packages/cutter.tui
-blood test packages/cutter.tui
+blood check packages/blure.tui
+blood test packages/blure.tui
 blood check
 blood test
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 ```
 
 ## Out of scope

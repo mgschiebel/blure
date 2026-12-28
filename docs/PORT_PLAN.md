@@ -5,10 +5,10 @@
 Port Cutter (C++/Qt) and its rizin engine (C) to native Blood, dropping C/C++ dependencies
 except the Blood toolchain and Blood packages:
 
-1. Replace the Qt GUI with a terminal UI (`cutter-tui`).
-2. Add a full MCP interface (`cutter-mcp`) with structured tools over both stdio and remote
+1. Replace the Qt GUI with a terminal UI (`blure-tui`).
+2. Add a full MCP interface (`blure-mcp`) with structured tools over both stdio and remote
    transports.
-3. `cutter-mcp` also acts as the backend services daemon; `cutter-tui` can run locally or
+3. `blure-mcp` also acts as the backend services daemon; `blure-tui` can run locally or
    connect to a local/remote backend at runtime.
 4. Reach full feature parity with Cutter/rizin over time (static analysis, formats, arches,
    debugger, graphs, decompiler, types, themes, plugins).
@@ -21,7 +21,7 @@ Driving decisions made with the user:
 - TUI: use Blood's native `pkg/tui` (already exists; no notcurses port needed).
 - MCP: existing `pkg/mcp` + `pkg/mcp.stdio` + `pkg/jsonrpc`/`pkg/http`; structured tools only
   (no raw command passthrough); stdio and remote transports.
-- Binaries: two (`cutter-mcp`, `cutter-tui`).
+- Binaries: two (`blure-mcp`, `blure-tui`).
 
 ## Reality check
 
@@ -71,10 +71,10 @@ Detailed mapping tables live in [`UPSTREAM.md`](UPSTREAM.md).
   search, flags/spaces, maps, seek, patching, projects.
 - **Debugger** (`engine/debug`, `engine/reg`): Linux x86-64 ptrace, breakpoints, step/continue,
   registers, memory, threads, backtrace, maps; gdb remote; more OS/arch later.
-- **Cutter UX** (`cutter.tui`, `core`): every widget as a TUI pane, dialogs as overlays,
+- **Cutter UX** (`blure.tui`, `core`): every widget as a TUI pane, dialogs as overlays,
   themes, keymap/shortcuts, layouts, preferences, console/command palette, graphs, decompiler
   view, plugins.
-- **MCP** (`cutter.mcp`, `protocol`): structured tools for every engine capability, resources,
+- **MCP** (`blure.mcp`, `protocol`): structured tools for every engine capability, resources,
   prompts, stdio + HTTP/SSE, daemon mode, auth.
 
 ## Phases and exit criteria
@@ -89,10 +89,10 @@ Done in this repo:
 - CI workflow and issue/PR templates.
 - `engine`: ELF64 loader via `binfmt` (sections, segments, symbols, imports/exports, strings,
   entry, arch detection, vaddr reads), hexdump formatting; tests.
-- `cutter.mcp`: MCP stdio server with 9 structured tools (`open`, `info`, `list_sections`,
+- `blure.mcp`: MCP stdio server with 9 structured tools (`open`, `info`, `list_sections`,
   `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`); tested
   end-to-end.
-- `cutter.tui`: TUI shell showing info, sections, hexdump; j/k/q handling; headless tests.
+- `blure.tui`: TUI shell showing info, sections, hexdump; j/k/q handling; headless tests.
 
 ### Phase 1 — Static analysis MVP (x86-64 ELF64)
 
@@ -113,16 +113,16 @@ Workstreams (Wave 1, see `docs/workstreams/`):
 
 Exit criteria:
 
-- `cutter-mcp` exposes and tests `disassemble`, `list_functions`, `function_info`, `xrefs_to`,
+- `blure-mcp` exposes and tests `disassemble`, `list_functions`, `function_info`, `xrefs_to`,
   `search_strings`/`search_bytes`, `analyze_all` on `/bin/ls`.
-- `cutter-tui` navigates a binary: sections/functions/imports/strings panes, disassembly pane
+- `blure-tui` navigates a binary: sections/functions/imports/strings panes, disassembly pane
   with cursor, hexdump pane, console/command bar; headless tests for each pane.
 - `blood check`, `blood test`, `blood build` for both binaries in CI.
 
 ### Phase 2 — Static parity and breadth
 
 **Status: Wave 2 transport slice landed** — `packages/protocol`, authenticated TLS HTTP MCP
-(`/mcp`) + daemon RPC (`/rpc/*`), and `cutter-tui --connect` (verified headlessly with
+(`/mcp`) + daemon RPC (`/rpc/*`), and `blure-tui --connect` (verified headlessly with
 `scripts/verify_remote_pty.py`). Remaining Wave 2 engine/UI breadth below is next.
 
 Parallel waves after Wave 1:

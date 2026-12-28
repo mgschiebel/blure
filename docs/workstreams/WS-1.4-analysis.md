@@ -31,7 +31,7 @@ Own:
   `Function.xrefs`? Prefer a separate `Xrefs` result or `Image` fields; document).
 - `packages/engine/anal.blood` public API.
 
-Do not edit `cutter.mcp/**` or `cutter.tui/**`. Avoid editing `bin.blood` except append-only
+Do not edit `blure.mcp/**` or `blure.tui/**`. Avoid editing `bin.blood` except append-only
 glue if needed.
 
 ## Interfaces
@@ -109,8 +109,8 @@ blood check packages/engine
 blood test packages/engine
 blood check
 blood test
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 ```
 
 ## Out of scope

@@ -1,7 +1,7 @@
 # Agent instructions
 
 This is a Blood workspace that ports Cutter (C++/Qt) and rizin (C) to native Blood, replacing the
-GUI with a TUI (`cutter-tui`) and adding an MCP server (`cutter-mcp`).
+GUI with a TUI (`blure-tui`) and adding an MCP server (`blure-mcp`).
 
 ## Before writing code
 
@@ -22,8 +22,8 @@ blood pkg lock                  # after changing package.blood deps/grants
 blood check [PATH...]           # fast type/ownership/effects check
 blood test [PATH_OR_NAME...]    # run tests (exit 2 if no test matches)
 blood lint [--fix]
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 ```
 
 ## Rules
@@ -52,5 +52,5 @@ blood build cutter.tui.main -o dist/cutter-tui
 - Indexing a borrowed `Vec` yields a view: `.clone()` before storing it, or
   `std.slice.to_vec(slice)` for `[T]` → `Vec<T>`.
 - `catch` arms must be reachable from the body's failure set (`unreachable_catch_arm`).
-- `cutter.tui` needs `ffi: Ffi {}` and `caps: [.Env], allow_ffi: true` on its `tui` dep; the
+- `blure.tui` needs `ffi: Ffi {}` and `caps: [.Env], allow_ffi: true` on its `tui` dep; the
   transitive `terminal` grant lives in `workspace.blood`. `mcp.stdio` needs `caps: [.Stdio]`.

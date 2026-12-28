@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Headless verification for cutter-mcp remote TLS/auth + cutter-tui --connect.
+"""Headless verification for blure-mcp remote TLS/auth + blure-tui --connect.
 
-Starts `cutter-mcp --listen` with an auto-generated CA/leaf (TLS) and bearer token, verifies
-/health, auth failures, /rpc/* and /mcp over HTTPS, then runs `cutter-tui --connect` under a
+Starts `blure-mcp --listen` with an auto-generated CA/leaf (TLS) and bearer token, verifies
+/health, auth failures, /rpc/* and /mcp over HTTPS, then runs `blure-tui --connect` under a
 PTY (no display) and checks remote sections/disassembly rendering and clean exit.
 
 Usage: python3 scripts/verify_remote_pty.py [dist-dir] [sample-binary]
@@ -50,8 +50,8 @@ def main():
     root = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
     dist = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "dist")
     target = sys.argv[2] if len(sys.argv) > 2 else "/bin/ls"
-    mcp_bin = os.path.join(dist, "cutter-mcp")
-    tui_bin = os.path.join(dist, "cutter-tui")
+    mcp_bin = os.path.join(dist, "blure-mcp")
+    tui_bin = os.path.join(dist, "blure-tui")
     for p in (mcp_bin, tui_bin, target):
         if not os.path.exists(p):
             print(f"skip: missing {p}", file=sys.stderr)

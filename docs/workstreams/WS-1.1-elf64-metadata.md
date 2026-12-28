@@ -30,7 +30,7 @@ Own:
 - `packages/engine/types.blood`: **additive** changes only (new structs/fields/helpers; do not
   rename/remove existing fields).
 
-Do not edit `packages/cutter.mcp/**` or `packages/cutter.tui/**`.
+Do not edit `packages/blure.mcp/**` or `packages/blure.tui/**`.
 
 ## Interfaces
 
@@ -91,8 +91,8 @@ blood check packages/engine
 blood test packages/engine
 blood check
 blood test
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 ```
 
 ## Out of scope

@@ -16,8 +16,8 @@
 - [ ] `blood check`
 - [ ] `blood test`
 - [ ] `blood lint`
-- [ ] `blood build cutter.mcp.main -o dist/cutter-mcp`
-- [ ] `blood build cutter.tui.main -o dist/cutter-tui`
+- [ ] `blood build blure.mcp.main -o dist/blure-mcp`
+- [ ] `blood build blure.tui.main -o dist/blure-tui`
 - [ ] New/updated tests describe the behavior (no weakened tests)
 
 ## Interface / contract changes

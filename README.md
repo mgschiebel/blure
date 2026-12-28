@@ -1,10 +1,11 @@
-# blood-cutter
+# blure
 
-**Cutter, ported to the [Blood](https://blood-lang.org) language.**
+**Blood Language Universal Reversing Everything** — Cutter, ported to the
+[Blood](https://blood-lang.org) language.
 
 A terminal-first reverse-engineering platform: a native Blood analysis engine, a full-featured
-MCP server (`cutter-mcp`), and a TUI (`cutter-tui`) that runs against the engine in-process or
-connects to a local/remote `cutter-mcp` daemon.
+MCP server (`blure-mcp`), and a TUI (`blure-tui`) that runs against the engine in-process or
+connects to a local/remote `blure-mcp` daemon.
 
 This is an independent port of [Cutter](https://github.com/rizinorg/cutter) (C++/Qt) and its
 [rizin](https://github.com/rizinorg/rizin) engine, with the Qt GUI replaced by a terminal UI and
@@ -23,19 +24,19 @@ for the full scope, phases, and workstreams.
   exports, strings) and Mach-O 64 (thin + fat: segments, sections, symbols, dylibs) loaders built
   on Blood's `binfmt`; x86-64 instruction decoder; common AArch64 decoder; generic arch-aware disassembly; static analysis (function discovery, basic
   blocks, xrefs); byte search, hexdump and formatting helpers.
-- `packages/cutter.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
+- `packages/blure.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
   `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
   `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`,
   `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`,
   `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
-- `packages/cutter-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
+- `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
   `--tls-cert/--tls-key`, auto-generated CA written to `--tls-ca-out`) exposing `/mcp` (MCP
   handshake-era sessions) and `/rpc/*` (daemon) endpoints.
-- `packages/cutter.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
+- `packages/blure.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
   fetches a protocol snapshot and disassembly/bytes over the authenticated TLS daemon API.
-- `packages/cutter.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
+- `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
   functions, imports, exports, strings), hexdump and disassembly panes with cursor scrolling,
   selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a row to
   select it, click the selected row again to jump to it, click an instruction/hexdump line to
@@ -44,11 +45,11 @@ for the full scope, phases, and workstreams.
 
 ### Screenshots
 
-`cutter-tui /bin/ls` (captured from a real PTY session, rendered with xterm.js):
+`blure-tui /bin/ls` (captured from a real PTY session, rendered with xterm.js):
 
-![cutter-tui sections pane](docs/assets/tui-sections.png)
+![blure-tui sections pane](docs/assets/tui-sections.png)
 
-![cutter-tui disassembly pane](docs/assets/tui-disassembly.png)
+![blure-tui disassembly pane](docs/assets/tui-disassembly.png)
 
 ## Quick start
 
@@ -66,12 +67,12 @@ blood test
 
 # Build both binaries
 mkdir -p dist
-blood build cutter.mcp.main -o dist/cutter-mcp
-blood build cutter.tui.main -o dist/cutter-tui
+blood build blure.mcp.main -o dist/blure-mcp
+blood build blure.tui.main -o dist/blure-tui
 
 # Run
-./dist/cutter-tui /bin/ls
-./dist/cutter-mcp        # newline-delimited JSON-RPC over stdio
+./dist/blure-tui /bin/ls
+./dist/blure-mcp        # newline-delimited JSON-RPC over stdio
 ```
 
 ## Repository layout
@@ -81,8 +82,8 @@ workspace.blood          Blood workspace manifest (members, toolchain pin, grant
 blood-lint.json          Linter configuration (lexicon enabled)
 packages/
   engine/                Reverse-engineering engine library (rizin port)
-  cutter.mcp/            MCP server + backend daemon binary
-  cutter.tui/            Terminal UI binary
+  blure.mcp/            MCP server + backend daemon binary
+  blure.tui/            Terminal UI binary
 docs/
   PORT_PLAN.md           Scope, parity inventory, phases, milestones
   ARCHITECTURE.md        Package graph, data model, MCP surface, transports
