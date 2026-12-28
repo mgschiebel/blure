@@ -93,10 +93,11 @@ Parallel after Wave 1 integration; briefs to be written:
   WASM/Dalvik decoders, PE/Mach-O detail remain. Briefs: `WS-2.5-wasm-loader.md`,
   `WS-2.5-coff-loader.md`, `WS-2.5-dex-loader.md`.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
-  **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs now work for
-  AArch64 and RISC-V in addition to x86-64 (`packages/engine/anal.blood`); indirect targets,
-  switch tables, variables/types and noreturn remain. Brief:
-  `WS-2.6-analysis-arch-blocks.md`.
+  **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs work for
+  x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V (`packages/engine/anal.blood`), plus x86-64
+  RIP-relative GOT/PLT indirect call resolution (`packages/engine/resolve.blood`); switch
+  tables, variables/types, calling conventions/noreturn and non-x86 indirect forms remain.
+  Briefs: `WS-2.6-analysis-arch-blocks.md`, `WS-2.6-indirect-call-resolution.md`.
 - WS-2.7 C type parser + types pane/tools. **PARTIAL DONE**: pure-Blood C type parser
   (`packages/engine/ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64
   layout + malformed input errors), MCP `parse_type`/`list_types` session type store,
