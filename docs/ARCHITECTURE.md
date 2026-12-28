@@ -132,10 +132,11 @@ Conventions:
   display formats such as hexdumps.
 - Tool arguments are validated by JSON Schema in the catalog and by `call.decode<T>()` with
   `@std.Json(deny_unknown_fields)`.
-- MCP resources (planned): `blure://session/info`, `blure://binary/sections`,
-  `blure://binary/strings`, etc., as read-only views of tool data.
-- MCP prompts (planned): guided workflows (for example "triage a binary"), implemented after
-  the tool surface stabilizes.
+- MCP resources (static, JSON): `blure://session/info`, `blure://binary/snapshot`,
+  `blure://binary/functions`, `blure://binary/relocs` as read-only views of tool data.
+- MCP prompts (static): `triage` (`focus` optional), `explain_function` (`function`
+  required), `find_strings` (`query` required); handlers live in `resources.blood` and are
+  routed by `dispatch_event` in stdio, HTTP and tests.
 
 ## Transports and daemon design
 

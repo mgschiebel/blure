@@ -15,7 +15,7 @@ for the full scope, phases, and workstreams.
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
 > currently ships ELF64/ELF32/PE/Mach-O loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
 > decoders and a static analysis core, an MCP stdio/remote server with 22 structured tools,
-> and a multi-pane TUI shell. The rest is planned in `docs/`.
+> resources and prompts, and a multi-pane TUI shell. The rest is planned in `docs/`.
 
 ## What works today
 
