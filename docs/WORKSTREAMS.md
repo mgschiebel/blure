@@ -118,8 +118,10 @@ Parallel after Wave 1 integration; briefs to be written:
   remain. Briefs: `WS-2.13-tui-search.md`, `WS-2.13-tui-xrefs-pane.md`.
 - WS-2.14 Command engine — **PARTIAL DONE**: Blood-native TUI console parser/evaluator (`:seek`, `:pane`, `:entry`, `:help`, `:quit`, Tab cycling) in `packages/blure.tui/command.blood`; richer engine command surface remains.
 - WS-2.15 Project format save/load, config system. **PARTIAL DONE**: native JSON project v1
-  (path + seek) via MCP `save_project`/`load_project`; annotations/config/TUI project commands
-  and config system remain. Brief: `WS-2.15-project-save-load.md`.
+  (path + seek) via MCP `save_project`/`load_project`, and per-session MCP config
+  (`get_config`/`set_config` for default disassembly/hexdump/read sizes); annotations/TUI
+  project commands/persisted config files/theme/layout remain. Briefs:
+  `WS-2.15-project-save-load.md`, `WS-2.15-config-system.md`.
 - WS-2.16 MCP resources/prompts — **DONE**: static `blure://session/info`,
   `blure://binary/{snapshot,functions,relocs}` resources and `triage`/`explain_function`/
   `find_strings` prompts over stdio + HTTP. Brief: `WS-2.16-mcp-resources-prompts.md`.
