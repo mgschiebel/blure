@@ -87,8 +87,10 @@ Parallel after Wave 1 integration; briefs to be written:
   `WS-2.4-elf32-loader.md`.
 - WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained
   fixups; DEX/COFF/WASM loaders. **PARTIAL DONE**: WASM module loader
-  (`packages/engine/wasm.blood`: sections, imports/exports, code offsets, start entry, strings);
-  WASM decoder, PE/Mach-O detail, DEX/COFF remain. Brief: `WS-2.5-wasm-loader.md`.
+  (`packages/engine/wasm.blood`: sections, imports/exports, code offsets, start entry, strings)
+  and COFF object loader (`packages/engine/coff.blood`: sections/symbols/imports/relocs/strings);
+  WASM decoder, PE/Mach-O detail, DEX remain. Briefs: `WS-2.5-wasm-loader.md`,
+  `WS-2.5-coff-loader.md`.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
   **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs now work for
   AArch64 and RISC-V in addition to x86-64 (`packages/engine/anal.blood`); indirect targets,

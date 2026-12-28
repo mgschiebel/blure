@@ -13,7 +13,8 @@ a structured Model Context Protocol interface added. See [`docs/PORT_PLAN.md`](d
 for the full scope, phases, and workstreams.
 
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
-> currently ships ELF64/ELF32/PE/Mach-O/WASM loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
+> currently ships ELF64/ELF32/PE/Mach-O/COFF/WASM loaders,
+> x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
 > decoders and a static analysis core, an MCP stdio/remote server with 24 structured tools,
 > resources and prompts, and a multi-pane TUI shell. The rest is planned in `docs/`.
 
