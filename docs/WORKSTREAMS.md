@@ -70,9 +70,10 @@ Parallel after Wave 1 integration; briefs to be written:
   remaining SSE/SSE2 groups remain. Brief: `WS-2.1-x86-64-completeness.md`.
 - WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms + generic `engine.disassemble` dispatch; full opcode map and analysis blocks remain.
 - WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
-  **PARTIAL DONE**: RISC-V RV32I/RV64I+M decoder (`packages/engine/riscv.blood`, generic dispatch);
-  ARM/Thumb, MIPS, PPC and RVC compressed instructions remain. Brief:
-  `WS-2.3-riscv-decoder.md`.
+  **PARTIAL DONE**: RISC-V RV32I/RV64I+M (`packages/engine/riscv.blood`) and ARM A32/Thumb
+  common subsets (`packages/engine/arm.blood`, generic dispatch, ELF32 Thumb entry mapping,
+  analysis blocks/xrefs) are in; MIPS, PPC, full ARM/Thumb-2, RVC compressed instructions
+  remain. Briefs: `WS-2.3-riscv-decoder.md`, `WS-2.3-arm-thumb-decoder.md`.
 - WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details — **PARTIAL DONE**:
   little-endian ELF32 loader (sections/segments/symbols/strings/REL+RELA/needed/soname/interp)
   in `packages/engine/elf32.blood`; versioned symbols, notes/DWARF, big-endian remain. Brief:
