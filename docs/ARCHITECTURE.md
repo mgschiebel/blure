@@ -35,7 +35,7 @@ DTOs).
 
 | Package | Kind | Deps | Purpose |
 |---|---|---|---|
-| `packages/engine` | library | `binfmt` | Binary model, ELF64 loader, formatting |
+| `packages/engine` | library | `binfmt` | Binary model, ELF64/ELF32/PE/Mach-O loaders, formatting |
 | `packages/blure.mcp` | binary (`blure.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
 | `packages/blure.tui` | binary (`blure.tui.main`) | `engine`, `tui` | Terminal UI shell |
 

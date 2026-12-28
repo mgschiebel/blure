@@ -70,7 +70,10 @@ Parallel after Wave 1 integration; briefs to be written:
   remaining SSE/SSE2 groups remain. Brief: `WS-2.1-x86-64-completeness.md`.
 - WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms + generic `engine.disassemble` dispatch; full opcode map and analysis blocks remain.
 - WS-2.3 ARM / Thumb, MIPS, RISC-V, PPC disassemblers — one workstream per architecture.
-- WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details (if not finished in 1.1).
+- WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details — **PARTIAL DONE**:
+  little-endian ELF32 loader (sections/segments/symbols/strings/REL+RELA/needed/soname/interp)
+  in `packages/engine/elf32.blood`; versioned symbols, notes/DWARF, big-endian remain. Brief:
+  `WS-2.4-elf32-loader.md`.
 - WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained
   fixups; DEX/COFF/WASM loaders.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
