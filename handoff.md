@@ -9,8 +9,10 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `51a9dea`
-  `[WS 2.9] MCP search_signature tool + tests`.
+- Latest feature commit before this handoff update: `ec6e5a0`
+  `[WS 2.4] ELF note parsing module + tests`. (An IL VM worker on branch
+  `ws/2.10-esil-vm` may still be running in worktree `/home/mike/projects/blure-ws210-il`; check
+  `herdr agent list` / that branch before starting IL work.)
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,7 +22,7 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (106 tests passing), both binaries built, both headless PTY scripts passing.
+  (122 tests passing), both binaries built, both headless PTY scripts passing.
 
 ## User working preferences / standing instructions
 
@@ -52,7 +54,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock                  # only if package.blood deps/grants changed; run sequentially
 blood check
 blood lint                      # currently 0 findings
-blood test                      # currently 106 passing
+blood test                      # currently 122 passing
 python3 scripts/check_secrets.py # tracked-file secret scan (must print ok)
 mkdir -p dist
 blood build blure.mcp.main -o dist/blure-mcp
@@ -71,6 +73,9 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 ## Commits landed (newest feature first)
 
+- `ec6e5a0` WS-2.4 — ELF note/build-id parsing module (`elf_notes.blood`).
+- `c7247ad` WS-2.6 — x86-64 indirect call resolution via GOT/relocations (`resolve.blood`).
+- `91ae12b` WS-2.7 — TUI Types pane (`9`, `:type <C decl>`) + tests.
 - `51a9dea` WS-2.9 — MCP `search_signature` tool + tests.
 - `f9e1e66` WS-2.9 — signature matching module (`sign.blood`: parse/match/search/image).
 - `63d279b` WS-2.8/2.9 — MCP `demangle`/`inquiry`/`diff_file` tools + tests.
@@ -106,19 +111,21 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 | Package | Status |
 |---|---|
-| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). |
+| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). ELF notes (`elf_notes.blood`: `parse_elf_notes`, `elf_build_id[_hex]`). Indirect call resolution (`resolve.blood`: x86-64 RIP-relative GOT/PLT calls). |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
 | `packages/blure.mcp` | 33 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
-| `packages/blure.tui` | 8 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`); search command filters Strings; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
+| `packages/blure.tui` | 9 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`), Types (`9`); search filters Strings; `:type <C decl>` parses types into Types pane; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `type`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
 
 ## Known limitations / Wave 2 debt (intentional partial slices)
 
 - **WS-2.7 types**: C parser subset (no function pointers, bitfields, anonymous/nested structs,
-  forward typedefs, full C11 grammar); `apply_type` MCP address associations done but TUI
-  types pane not started; session types/applied associations not persisted in projects.
+  forward typedefs, full C11 grammar); `apply_type` MCP and TUI Types pane (`9`, `:type`) done;
+  session/TUI types and applied associations are not persisted in projects.
 - **WS-2.15 projects/config**: project file only path + seek; no annotations/flags/comments;
   no TUI project commands; config is session-local MCP defaults only (no persisted config,
   theme/keymap/layout settings).
+- **WS-2.4**: little-endian ELF32 loader and ELF notes/build-id parsing done; versioned
+  symbols, DWARF, big-endian and loader/MCP integration remain.
 - **WS-2.5 formats**: PE detail missing (resources/relocs/PDB/export detail); Mach-O detail
   missing (rebases/chained fixups); ELF64/ELF32 detail missing (versioned symbols/notes/DWARF/
   big-endian); no raw/firmware/BIOS/archive loaders; DEX/WASM/Dalvik/WASM decoders missing
@@ -127,9 +134,10 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
   forms, 32-bit x86; AArch64 lacks full opcode map, post/pre-index single loads, FP/SIMD,
   atomics; ARM lacks full Thumb-2/media/VFP/IT/NEON; MIPS lacks BE/COP/DSP/MMI/MIPS16;
   PPC lacks BE/rotates/bitfields/indexed/Altivec/VSX; RISC-V lacks RVC/FP/vector/crypto.
-- **WS-2.6 analysis**: no indirect call/jump resolution (PLT/GOT), switch tables, variables,
-  types/calling-convention inference, noreturn detection; no ADRP+ADD/RISC-V AUIPC data xref
-  fusion.
+- **WS-2.6 analysis**: x86-64 indirect call resolution via GOT/relocations done
+  (`resolve.blood`); indirect jump/register calls, switch tables, variables, types/
+  calling-convention inference, noreturn detection, non-x86 indirect forms and ADRP+ADD/RISC-V
+  AUIPC data xref fusion remain.
 - **WS-2.8**: Itanium demangler and MCP `demangle` tool done, but classes/RTTI/vtable detection
   and TUI demangle integration remain.
 - **WS-2.9**: file magic/inquiry, bounded binary diff, MCP `inquiry`/`diff_file` tools, and
