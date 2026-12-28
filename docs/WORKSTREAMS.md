@@ -97,7 +97,10 @@ Parallel after Wave 1 integration; briefs to be written:
   AArch64 and RISC-V in addition to x86-64 (`packages/engine/anal.blood`); indirect targets,
   switch tables, variables/types and noreturn remain. Brief:
   `WS-2.6-analysis-arch-blocks.md`.
-- WS-2.7 C type parser + types pane/tools.
+- WS-2.7 C type parser + types pane/tools. **PARTIAL DONE**: pure-Blood C type parser
+  (`packages/engine/ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64
+  layout + malformed input errors); MCP types tools and TUI types pane remain. Brief:
+  `WS-2.7-c-type-parser.md`.
 - WS-2.8 Classes/RTTI/vtables + demangling.
 - WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
 - WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
