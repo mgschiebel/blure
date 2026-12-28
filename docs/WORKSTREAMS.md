@@ -99,9 +99,10 @@ Parallel after Wave 1 integration; briefs to be written:
   `WS-2.6-analysis-arch-blocks.md`.
 - WS-2.7 C type parser + types pane/tools. **PARTIAL DONE**: pure-Blood C type parser
   (`packages/engine/ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64
-  layout + malformed input errors), MCP `parse_type`/`list_types` session type store and
-  `apply_type` address associations; TUI types pane and richer C grammar remain. Briefs:
-  `WS-2.7-c-type-parser.md`, `WS-2.7-mcp-types-tools.md`, `WS-2.7-apply-type.md`.
+  layout + malformed input errors), MCP `parse_type`/`list_types` session type store,
+  `apply_type` address associations, and TUI Types pane (`9`, `:type <decl>`); richer C
+  grammar and type persistence remain. Briefs: `WS-2.7-c-type-parser.md`,
+  `WS-2.7-mcp-types-tools.md`, `WS-2.7-apply-type.md`, `WS-2.7-tui-types-pane.md`.
 - WS-2.8 Classes/RTTI/vtables + demangling. **PARTIAL DONE**: pure-Blood Itanium C++
   demangler (`packages/engine/demangle.blood`, `engine.demangle`) and MCP `demangle` tool;
   classes/RTTI/vtables and TUI integration remain. Briefs: `WS-2.8-itanium-demangler.md`,
