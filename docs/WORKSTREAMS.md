@@ -66,8 +66,9 @@ Interface freezes for Wave 1:
 Parallel after Wave 1 integration; briefs to be written:
 
 - WS-2.1 x86-64 disassembler completeness — **PARTIAL DONE**: string/flag/system/I/O/moffs/
-  segment/loop forms and a common SSE subset in `packages/engine/arch.blood`; AVX/VEX, x87 and
-  remaining SSE/SSE2 groups remain. Brief: `WS-2.1-x86-64-completeness.md`.
+  segment/loop forms, common SSE/SSE2 subset, bit-scan/count (`bsf`/`bsr`/`tzcnt`/`lzcnt`/
+  `popcnt`), double-shifts and conversions/shuffles in `packages/engine/arch.blood`; AVX/VEX,
+  x87 and remaining SSE2/SSSE3/group forms remain. Brief: `WS-2.1-x86-64-completeness.md`.
 - WS-2.2 AArch64 disassembler — **PARTIAL DONE**: common integer/branch/memory/system forms,
   STP/LDP, CSEL*, literal loads, sized/signed loads/stores, generic dispatch and analysis
   blocks/xrefs including ADR/ADRP data refs; full opcode map, post/pre-index single loads and
