@@ -102,7 +102,9 @@ Parallel after Wave 1 integration; briefs to be written:
   layout + malformed input errors), MCP `parse_type`/`list_types` session type store and
   `apply_type` address associations; TUI types pane and richer C grammar remain. Briefs:
   `WS-2.7-c-type-parser.md`, `WS-2.7-mcp-types-tools.md`, `WS-2.7-apply-type.md`.
-- WS-2.8 Classes/RTTI/vtables + demangling.
+- WS-2.8 Classes/RTTI/vtables + demangling. **PARTIAL DONE**: pure-Blood Itanium C++
+  demangler (`packages/engine/demangle.blood`, `engine.demangle`); classes/RTTI/vtables and
+  MCP/TUI integration remain. Brief: `WS-2.8-itanium-demangler.md`.
 - WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
 - WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
 - WS-2.11 `packages/protocol`: backend-neutral DTOs + dispatcher shared by MCP/daemon/TUI.
