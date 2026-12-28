@@ -105,7 +105,11 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.8 Classes/RTTI/vtables + demangling. **PARTIAL DONE**: pure-Blood Itanium C++
   demangler (`packages/engine/demangle.blood`, `engine.demangle`); classes/RTTI/vtables and
   MCP/TUI integration remain. Brief: `WS-2.8-itanium-demangler.md`.
-- WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
+- WS-2.9 FLIRT/signatures, magic/inquiry, diffing. **PARTIAL DONE**: pure-Blood file
+  magic/inquiry (`packages/engine/magic.blood`: ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/
+  docs/scripts + Mach-O endian fix) and bounded binary diff (`packages/engine/diff.blood`);
+  FLIRT/signatures and MCP/TUI integration remain. Briefs: `WS-2.9-magic-inquiry.md`,
+  `WS-2.9-binary-diff.md`.
 - WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
 - WS-2.11 `packages/protocol`: backend-neutral DTOs + dispatcher shared by MCP/daemon/TUI.
   **DONE** (`packages/protocol`, snapshot conversion, JSON roundtrip tests).
