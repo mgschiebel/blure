@@ -53,6 +53,7 @@ blood pkg lock                  # only if package.blood deps/grants changed; run
 blood check
 blood lint                      # currently 0 findings
 blood test                      # currently 75 passing
+python3 scripts/check_secrets.py # tracked-file secret scan (must print ok)
 mkdir -p dist
 blood build blure.mcp.main -o dist/blure-mcp
 blood build blure.tui.main -o dist/blure-tui

@@ -39,7 +39,8 @@ blood build blure.tui.main -o dist/blure-tui
 - **Treat binaries and MCP input as untrusted.** Bounds-check every read; use
   `v.text_untrusted` for file-derived strings in TUI; never trust JSON field values.
 - **Never weaken or delete existing tests** to make a build pass. Never commit binaries in
-  `dist/`.
+  `dist/`. Never commit secrets, tokens, keys, certificates or credentials anywhere (including
+  Markdown docs/handoff); run `python3 scripts/check_secrets.py` before pushing.
 - **Finish gate:** `blood check`, `blood test`, and build both binaries before reporting done.
   Report what you did not test and any risks.
 
