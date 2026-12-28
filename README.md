@@ -13,7 +13,7 @@ for the full scope, phases, and workstreams.
 
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
 > currently ships ELF64/PE/Mach-O loaders, an x86-64 disassembler and static analysis core, an
-> MCP stdio server with 19 structured tools, and a multi-pane TUI shell. The rest is planned in
+> MCP stdio/remote server with 22 structured tools, and a multi-pane TUI shell. The rest is planned in
 > `docs/`.
 
 ## What works today
@@ -23,10 +23,11 @@ for the full scope, phases, and workstreams.
   exports, strings) and Mach-O 64 (thin + fat: segments, sections, symbols, dylibs) loaders built
   on Blood's `binfmt`; x86-64 instruction decoder; static analysis (function discovery, basic
   blocks, xrefs); byte search, hexdump and formatting helpers.
-- `packages/cutter.mcp` — MCP server over stdio with structured tools: `open`, `info`,
-  `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`,
-  `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`,
-  `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`.
+- `packages/cutter.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
+  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
+  `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`,
+  `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`,
+  `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/cutter-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional

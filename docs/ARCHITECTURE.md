@@ -116,10 +116,10 @@ conflict-free.
 | Domain | Tools (status) |
 |---|---|
 | Session | `open`, `info`, `seek` (done); `close`, `state`, `io_maps` (planned) |
-| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings` (done); `list_entries`, `list_relocs`, `list_classes`, `list_vtables`, `list_resources`, `list_headers` (planned) |
-| Data | `hexdump`, `search_bytes`, `search_strings` (done); `read_bytes`, `search_rop`, `patch_bytes` (planned) |
+| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs` (done); `list_entries`, `list_relocs`, `list_classes`, `list_vtables`, `list_resources`, `list_headers` (planned) |
+| Data | `hexdump`, `search_bytes`, `search_strings`, `read_bytes` (done); `search_rop`, `patch_bytes` (planned) |
 | Disassembly | `disassemble`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
-| Analysis | `analyze`, `xrefs_to`, `xrefs_from` (done); `call_graph`, `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
+| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph` (done); `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
 | Types | `parse_type`, `list_types`, `apply_type` (planned) |
 | Config | `get_config`, `set_config` (planned) |
 | Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
