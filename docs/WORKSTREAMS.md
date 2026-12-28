@@ -99,9 +99,9 @@ Parallel after Wave 1 integration; briefs to be written:
   `WS-2.6-analysis-arch-blocks.md`.
 - WS-2.7 C type parser + types pane/tools. **PARTIAL DONE**: pure-Blood C type parser
   (`packages/engine/ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64
-  layout + malformed input errors) and MCP `parse_type`/`list_types` session type store;
-  `apply_type`, TUI types pane and richer C grammar remain. Briefs: `WS-2.7-c-type-parser.md`,
-  `WS-2.7-mcp-types-tools.md`.
+  layout + malformed input errors), MCP `parse_type`/`list_types` session type store and
+  `apply_type` address associations; TUI types pane and richer C grammar remain. Briefs:
+  `WS-2.7-c-type-parser.md`, `WS-2.7-mcp-types-tools.md`, `WS-2.7-apply-type.md`.
 - WS-2.8 Classes/RTTI/vtables + demangling.
 - WS-2.9 FLIRT/signatures, magic/inquiry, diffing.
 - WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.

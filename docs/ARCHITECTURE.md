@@ -121,7 +121,7 @@ conflict-free.
 | Data | `hexdump`, `search_bytes`, `search_strings`, `read_bytes` (done); `search_rop`, `patch_bytes` (planned) |
 | Disassembly | `disassemble`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
 | Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph` (done); `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
-| Types | `parse_type`, `list_types` (done; engine C parser subset); `apply_type` (planned) |
+| Types | `parse_type`, `list_types`, `apply_type` (done; engine C parser subset, session type store/address associations) |
 | Config | `get_config`, `set_config` (done; session default sizes/counts) |
 | Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
 | Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
