@@ -1,0 +1,819 @@
+/// RISC-V → ESIL lifter: turns one decoded `Instruction` from `riscv.blood` /
+/// `riscv_c.blood` into a comma-separated expression that `engine.eval_esil` (il.blood) can
+/// run. Pure and deterministic: the same instruction and address always give the same string.
+/// Unsupported mnemonics/operands return `.None`; malformed or oversized operand text is
+/// rejected before any unbounded scan.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `lui rd, imm20` → `rd = sext32(imm20 << 12)`; `auipc rd, imm20` → `rd = addr + that`.
+///   (The decoder prints the raw 20-bit field, so the lift applies the shift itself.)
+/// - immediate ALU: `addi`, `slti`, `sltiu`, `xori`, `ori`, `andi`; shifts `slli`, `srli`,
+///   `srai` (amount 0..63); RV64 word forms `addiw`, `slliw`, `srliw`, `sraiw`.
+/// - register ALU: `add`, `sub`, `sll`, `srl`, `sra`, `slt`, `sltu`, `xor`, `or`, `and`;
+///   RV64 word forms `addw`, `subw`, `sllw`, `srlw`, `sraw`.
+/// - loads `lb`/`lbu`/`lh`/`lhu`/`lw`/`lwu`/`ld` and stores `sb`/`sh`/`sw`/`sd` with an
+///   `off(base)` memory operand; sub-word loads sign/zero-extend exactly.
+/// - compressed forms: `c.nop`, `c.addi`, `c.addi16sp`, `c.addi4spn`, `c.li`, `c.mv`,
+///   `c.add`, `c.sub`, `c.xor`, `c.or`, `c.and`, `c.addiw`, `c.addw`, `c.subw`, `c.andi`,
+///   `c.slli`, `c.srli`, `c.srai`, `c.lw`, `c.sw`, `c.ld`, `c.sd`, `c.lwsp`, `c.swsp`,
+///   `c.ldsp`, `c.sdsp` — all reuse the shared helpers above.
+/// - Control flow (`beq`..`bgeu`, `jal`, `jalr`, `ret`, `c.j`.., `ecall`, `ebreak`, `fence`)
+///   is the caller's job, so those return `.None`. `c.lui` returns `.None`: the decoder prints
+///   its unshifted 6-bit field, so lifting it would produce a wrong constant. The M extension
+///   (`mul`..`remu`), CSRs and floating-point/vector forms are also `.None`.
+///
+/// Width policy: the lifter has no XLEN (an `Instruction` does not carry it), so registers are
+/// treated as 64-bit values (RV64 policy). RV32 callers must keep register values masked or
+/// sign-extended at 32 bits in `IlState`; `add`/`sub`/`sll`/... are not masked to 32 bits, and
+/// shift amounts are masked to 6 bits, here. RV64 word (`*w`/`*iw`) results are computed on the
+/// low 32 bits and sign-extended to 64 with the VM's wrapping arithmetic. `lw` sign-extends
+/// 32 → 64 bits like RV64. Immediates are lifted as their 64-bit two's-complement value.
+///
+/// The `zero` register (x0) reads as literal `0x0` and a write to it is dropped with `pop`.
+///
+/// Signed comparisons (`slt`, `slti`) flip bit 63 of both sides so the VM's unsigned `<` gives
+/// a signed result.
+///
+/// Memory is byte-addressed little-endian: a 1/2/4/8-byte access is assembled from il.blood byte
+/// cells in ascending address order. Scratch registers `__tmp0` (effective address) and
+/// `__tmp1` (loaded/stored value) are written by memory and signed-load lifts and stay in the
+/// resulting `IlState.regs`.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const RL_MAX_OPERANDS: u64 = 96
+/// Longest single immediate accepted (decimal `u64::MAX` is 20 characters).
+priv const RL_MAX_IMM: u64 = 24
+/// Largest memory displacement accepted (the decoder only produces 12-bit signed offsets).
+priv const RL_MAX_DISP: u64 = 0x7fffffff
+
+priv const RL_REG: [str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
+    "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+]
+
+@derive(Copy, Eq)
+priv enum RLOpKind {
+    Reg
+    Imm
+    Mem
+}
+
+/// One parsed operand: a register, an immediate, or an `off(base)` memory reference.
+priv struct RLOperand {
+    kind: RLOpKind
+    /// Register name for `.Reg`, base register name for `.Mem`.
+    name: str
+    /// True for `zero`, which reads as 0 and cannot be assigned.
+    zero: bool
+    /// Two's-complement 64-bit value for `.Imm`.
+    imm: u64
+    disp: i64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn rl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn rl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn rl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > RL_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if rl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `#`-prefixed or plain `0x`/decimal text, with an optional leading `-`.
+priv fn rl_parse_imm(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > RL_MAX_IMM {
+        return .None
+    }
+    let t = text.clone()
+    if t.byte(0) == '#' {
+        t = t[1..].trim().clone()
+    }
+    if t.is_empty() || t.len() > RL_MAX_IMM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > RL_MAX_IMM {
+            return .None
+        }
+    }
+    let maybe = if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        rl_parse_digits(t[2..], 16)
+    } else {
+        rl_parse_digits(t, 10)
+    }
+    let .Some(mag) = maybe else { return .None }
+    if mag > RL_MAX_DISP {
+        return .None
+    }
+    let m = mag.to_i64()
+    if neg {
+        return .Some(0 - m)
+    }
+    .Some(m)
+}
+
+/// Two's-complement 64-bit form of a signed value, for wrapping ESIL arithmetic.
+priv fn rl_two_comp(v: i64) -> u64 {
+    if v < 0 {
+        let mag = (0 - (v + 1)).to_u64() + 1
+        std.u64.MAX - mag + 1
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn rl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Low `bits` bits set; `bits >= 64` is the whole word.
+priv fn rl_low_mask(bits: u64) -> u64 {
+    if bits >= 64 {
+        return std.u64.MAX
+    }
+    let one: u64 = 1
+    (one << bits) - 1
+}
+
+/// Sign-extends a 32-bit bit pattern to a signed 64-bit value.
+priv fn rl_sext32_i64(v: u64) -> i64 {
+    let low = v & 0xffffffff
+    if (low & 0x80000000) != 0 {
+        return 0 - (0x100000000 - low).to_i64()
+    }
+    low.to_i64()
+}
+
+/// Maps an ABI register name to (name, is-zero); anything else is `.None`.
+priv fn rl_reg(text: str) -> Option<(str, bool)> {
+    if text.is_empty() || text.len() > 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < 32 {
+        if text == RL_REG[i] {
+            return .Some((RL_REG[i].clone(), i == 0))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Token that reads a register value; a `zero` register reads as the literal 0.
+priv fn rl_reg_tok(name: str, zero: bool) -> str {
+    if zero {
+        "0x0"
+    } else {
+        name.clone()
+    }
+}
+
+/// Splits operand text on top-level commas (parentheses group memory operands). At most 3.
+priv fn rl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > RL_MAX_OPERANDS * 2 {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 3 {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 3 {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// Parses `off(base)` (offset optional, signed) into a `.Mem` operand.
+priv fn rl_parse_mem(text: str) -> Option<RLOperand> {
+    if text.len() < 4 || text.len() > RL_MAX_OPERANDS {
+        return .None
+    }
+    let last = text.len() - 1
+    if text.byte(last) != ')' {
+        return .None
+    }
+    let open: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < last && !found {
+        if text.byte(i) == '(' {
+            open = i
+            found = true
+        } else if text.byte(i) == ')' {
+            return .None
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    let .Some(r) = rl_reg(text[open + 1..last].trim()) else { return .None }
+    let disp: i64 = 0
+    let off = text[0..open].trim().clone()
+    if !off.is_empty() {
+        let .Some(v) = rl_parse_imm(off) else { return .None }
+        disp = v
+    }
+    .Some(RLOperand { kind: .Mem, name: r.0, zero: r.1, imm: 0, disp })
+}
+
+/// Parses a single operand: memory (`...(...)`), then register, then immediate.
+priv fn rl_parse_op(text: str) -> Option<RLOperand> {
+    if text.is_empty() || text.len() > RL_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(text.len() - 1) == ')' {
+        return rl_parse_mem(text)
+    }
+    let maybe_reg = rl_reg(text)
+    if maybe_reg is .Some(_) {
+        let .Some(r) = maybe_reg else { return .None }
+        return .Some(RLOperand { kind: .Reg, name: r.0, zero: r.1, imm: 0, disp: 0 })
+    }
+    let .Some(v) = rl_parse_imm(text) else { return .None }
+    .Some(RLOperand { kind: .Imm, name: "", zero: false, imm: rl_two_comp(v), disp: 0 })
+}
+
+/// Destination register plus source register name for both the 3-operand (`rd, rs1, x`) and
+/// 2-operand compressed (`rd, x`, where rd is also the source) shapes.
+priv fn rl_rd_rs1(ops: [str]) -> Option<(RLOperand, str, bool)> {
+    if ops.len() != 3 && ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let at: u64 = if ops.len() == 3 { 1 } else { 0 }
+    let s = rl_parse_op(ops[at])?
+    if s.kind != .Reg {
+        return .None
+    }
+    .Some((d, s.name, s.zero))
+}
+
+/// Assembles `<dest>,<value>,=` (or `<value>,pop` for a `zero` destination).
+priv fn rl_assign(value: str, d: RLOperand) -> str {
+    if value.is_empty() {
+        return ""
+    }
+    if d.zero {
+        return rl_add(value, "pop")
+    }
+    let b = rl_add("", d.name)
+    b = rl_add(b, value)
+    rl_add(b, "=")
+}
+
+/// Sign-extends `value` (token text computing the low 32 bits) to 64 bits.
+priv fn rl_sext32(value: str) -> str {
+    "${value},0xffffffff,&,dup,0x1f,>>,0x100000000,*,-"
+}
+
+/// Emits `dest, base[, disp, +], =` for an effective address.
+priv fn rl_ea(out: str, dest: str, base: str, zero: bool, disp: i64) -> str {
+    let b = rl_add(out, dest)
+    b = rl_add(b, rl_reg_tok(base, zero))
+    if disp != 0 {
+        b = rl_add(b, rl_imm_tok(rl_two_comp(disp)))
+        b = rl_add(b, "+")
+    }
+    rl_add(b, "=")
+}
+
+/// Pushes the `width` (1/2/4/8) little-endian bytes at `__tmp0` onto the operand stack,
+/// one byte cell at a time.
+priv fn rl_load(out: str, width: u64) -> str {
+    let b = rl_add(out, "[__tmp0]")
+    let i: u64 = 1
+    while i < width {
+        b = rl_add(rl_add(rl_add(rl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+        b = rl_add(b, "=")
+        b = rl_add(b, "[__tmp0]")
+        b = rl_add(b, rl_imm_tok(i * 8))
+        b = rl_add(b, "<<")
+        b = rl_add(b, "|")
+        i += 1
+    }
+    b
+}
+
+/// Stores `width` (1/2/4/8) little-endian bytes of `src` at `__tmp0`, one byte cell at a time.
+priv fn rl_store(out: str, width: u64, src: str) -> str {
+    let b = rl_add(rl_add(rl_add(out, "__tmp1"), src), "=")
+    let i: u64 = 0
+    while i < width {
+        b = rl_add(rl_add(b, "__tmp1"), "=[__tmp0]")
+        if i + 1 < width {
+            b = rl_add(rl_add(rl_add(rl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+            b = rl_add(b, "=")
+            b = rl_add(rl_add(rl_add(rl_add(b, "__tmp1"), "__tmp1"), "0x8"), ">>")
+            b = rl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Sign-extends the register `reg` from bit `bits-1` in place, by subtracting `2^bits` when
+/// the sign bit is set (`reg` holds a zero-extended value of that width).
+priv fn rl_sign_extend(out: str, reg: str, bits: u64) -> str {
+    let b = rl_add(out, reg)
+    b = rl_add(b, reg)
+    b = rl_add(b, "dup")
+    b = rl_add(b, rl_imm_tok(bits - 1))
+    b = rl_add(b, ">>")
+    b = rl_add(b, rl_imm_tok(rl_low_mask(bits) + 1))
+    b = rl_add(b, "*")
+    b = rl_add(b, "-")
+    rl_add(b, "=")
+}
+
+/// `addi`-shaped immediate ALU: `rd, rs1, imm, <op>` (and the 2-operand `rd, imm` forms).
+priv fn rl_lift_alu_imm(ops: [str], esil_op: str) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(imm) = rl_parse_imm(ops[ops.len() - 1]) else { return .None }
+    let v = "${rl_reg_tok(sname, szero)},${rl_imm_tok(rl_two_comp(imm))},${esil_op}"
+    .Some(rl_assign(v, d))
+}
+
+/// `slti`: signed compare by flipping bit 63 on both sides before the unsigned `<`.
+priv fn rl_lift_slti(ops: [str]) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(imm) = rl_parse_imm(ops[ops.len() - 1]) else { return .None }
+    let imm_high = rl_two_comp(imm) ^ 0x8000000000000000
+    let v = "${rl_reg_tok(sname, szero)},0x8000000000000000,^,${rl_imm_tok(imm_high)},<"
+    .Some(rl_assign(v, d))
+}
+
+/// `slt`/`sltu` register compare.
+priv fn rl_lift_slt(ops: [str], unsigned: bool) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(o) = rl_parse_op(ops[ops.len() - 1]) else { return .None }
+    if o.kind != .Reg {
+        return .None
+    }
+    let a = rl_reg_tok(sname, szero)
+    let b = rl_reg_tok(o.name, o.zero)
+    let v = if unsigned {
+        "${a},${b},<"
+    } else {
+        "${a},0x8000000000000000,^,${b},0x8000000000000000,^,<"
+    }
+    .Some(rl_assign(v, d))
+}
+
+/// Register ALU `add`/`sub`/`xor`/`or`/`and` and the 2-operand compressed forms.
+priv fn rl_lift_alu_reg(ops: [str], esil_op: str) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(o) = rl_parse_op(ops[ops.len() - 1]) else { return .None }
+    if o.kind != .Reg {
+        return .None
+    }
+    let v = "${rl_reg_tok(sname, szero)},${rl_reg_tok(o.name, o.zero)},${esil_op}"
+    .Some(rl_assign(v, d))
+}
+
+/// Shift by an immediate amount: `kind` 1 = `<<`, 2 = `>>`, 3 = arithmetic `>>`.
+priv fn rl_lift_shift_imm(ops: [str], kind: u64) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(sh) = rl_parse_imm(ops[ops.len() - 1]) else { return .None }
+    if sh < 0 || sh > 63 {
+        return .None
+    }
+    let shamt = sh.to_u64()
+    let s = rl_reg_tok(sname, szero)
+    let v = if kind == 1 {
+        "${s},${rl_imm_tok(shamt)},<<"
+    } else if kind == 2 {
+        "${s},${rl_imm_tok(shamt)},>>"
+    } else {
+        "${s},${rl_imm_tok(shamt)},>>,${s},0x3f,>>,${rl_imm_tok(std.u64.MAX - rl_low_mask(shamt))},*,|"
+    }
+    .Some(rl_assign(v, d))
+}
+
+/// Shift by a register amount (masked to 6 bits): `kind` 1 = `<<`, 2 = `>>`, 3 = arithmetic `>>`.
+priv fn rl_lift_shift_reg(ops: [str], kind: u64) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(o) = rl_parse_op(ops[ops.len() - 1]) else { return .None }
+    if o.kind != .Reg {
+        return .None
+    }
+    let s = rl_reg_tok(sname, szero)
+    let n = "${rl_reg_tok(o.name, o.zero)},0x3f,&"
+    let v = if kind == 1 {
+        "${s},${n},<<"
+    } else if kind == 2 {
+        "${s},${n},>>"
+    } else {
+        "${s},${n},>>,${s},0x3f,>>,0xffffffffffffffff,64,${n},-,<<,*,|"
+    }
+    .Some(rl_assign(v, d))
+}
+
+/// `addiw`/`c.addiw`: low 32 bits of `rs1 + imm`, sign-extended to 64.
+priv fn rl_lift_addiw(ops: [str]) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(imm) = rl_parse_imm(ops[ops.len() - 1]) else { return .None }
+    let v = rl_sext32("${rl_reg_tok(sname, szero)},${rl_imm_tok(rl_two_comp(imm))},+")
+    .Some(rl_assign(v, d))
+}
+
+/// `addw`/`subw` (`addw`-shaped 32-bit register arithmetic, sign-extended to 64).
+priv fn rl_lift_word_alu(ops: [str], esil_op: str) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(o) = rl_parse_op(ops[ops.len() - 1]) else { return .None }
+    if o.kind != .Reg {
+        return .None
+    }
+    let v = rl_sext32(
+        "${rl_reg_tok(sname, szero)},${rl_reg_tok(o.name, o.zero)},${esil_op}",
+    )
+    .Some(rl_assign(v, d))
+}
+
+/// Word immediate shifts (`slliw`/`srliw`/`sraiw`): `kind` 1 = `<<`, 2 = `>>`, 3 = arithmetic.
+priv fn rl_lift_word_shift_imm(ops: [str], kind: u64) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(sh) = rl_parse_imm(ops[ops.len() - 1]) else { return .None }
+    if sh < 0 || sh > 31 {
+        return .None
+    }
+    let s = rl_reg_tok(sname, szero)
+    rl_lift_word_shift(rl_sext32(s), s, rl_imm_tok(sh.to_u64()), kind, d)
+}
+
+/// Word register shifts (`sllw`/`srlw`/`sraw`): `kind` 1 = `<<`, 2 = `>>`, 3 = arithmetic.
+priv fn rl_lift_word_shift_reg(ops: [str], kind: u64) -> Option<str> {
+    let (d, sname, szero) = rl_rd_rs1(ops)?
+    let .Some(o) = rl_parse_op(ops[ops.len() - 1]) else { return .None }
+    if o.kind != .Reg {
+        return .None
+    }
+    let s = rl_reg_tok(sname, szero)
+    rl_lift_word_shift(
+        rl_sext32(s),
+        s,
+        "${rl_reg_tok(o.name, o.zero)},0x1f,&",
+        kind,
+        d,
+    )
+}
+
+/// Shared word-shift body: `sext32(s)` as the RV64 source value and `n` (0..31) as the amount.
+priv fn rl_lift_word_shift(
+    sign_extended: str,
+    s: str,
+    n: str,
+    kind: u64,
+    d: RLOperand,
+) -> Option<str> {
+    let v = if kind == 1 {
+        rl_sext32("${s},${n},<<")
+    } else if kind == 2 {
+        rl_sext32("${s},0xffffffff,&,${n},>>")
+    } else {
+        // An arithmetic shift of the sign-extended 64-bit source is already sign-extended.
+        "__tmp1,${sign_extended},=,__tmp1,${n},>>,__tmp1,0x3f,>>,0xffffffffffffffff,64,${n},-,<<,*,|"
+    }
+    .Some(rl_assign(v, d))
+}
+
+/// `lui`: the raw 20-bit field shifted into place and sign-extended from bit 31.
+priv fn rl_lift_lui(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let .Some(imm20) = rl_parse_imm(ops[1]) else { return .None }
+    if imm20 < 0 || imm20 > 0xfffff {
+        return .None
+    }
+    let value = rl_two_comp(rl_sext32_i64(imm20.to_u64() << 12))
+    .Some(rl_assign(rl_imm_tok(value), d))
+}
+
+/// `auipc`: PC-relative upper immediate; the constant is resolved at lift time.
+priv fn rl_lift_auipc(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let .Some(imm20) = rl_parse_imm(ops[1]) else { return .None }
+    if imm20 < 0 || imm20 > 0xfffff {
+        return .None
+    }
+    let target = insn.addr.to_i64() + rl_sext32_i64(imm20.to_u64() << 12)
+    if target < 0 {
+        return .None
+    }
+    .Some(rl_assign(rl_imm_tok(target.to_u64()), d))
+}
+
+/// `c.li`: `rd = imm` (immediate already sign-extended by the decoder).
+priv fn rl_lift_li(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let .Some(imm) = rl_parse_imm(ops[1]) else { return .None }
+    .Some(rl_assign(rl_imm_tok(rl_two_comp(imm)), d))
+}
+
+/// `c.mv`: `rd = rs2`.
+priv fn rl_lift_mv(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    let s = rl_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind != .Reg {
+        return .None
+    }
+    .Some(rl_assign(rl_reg_tok(s.name, s.zero), d))
+}
+
+/// `c.addi4spn`: `rd = sp + imm`.
+priv fn rl_lift_addi4spn(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let .Some(imm) = rl_parse_imm(ops[1]) else { return .None }
+    .Some(rl_assign(
+        "sp,${rl_imm_tok(rl_two_comp(imm))},+",
+        d,
+    ))
+}
+
+/// `ld`-family load: `rd, off(base)` with sign/zero extension of sub-word widths.
+priv fn rl_lift_load(ops: [str], width: u64, signed: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = rl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let m = rl_parse_op(ops[1])?
+    if m.kind != .Mem {
+        return .None
+    }
+    let b = rl_load(rl_ea("", "__tmp0", m.name, m.zero, m.disp), width)
+    // Park the loaded value in __tmp1 (the stack has the value; `__tmp1,swap,=` stores it).
+    let b = rl_add(rl_add(rl_add(b, "__tmp1"), "swap"), "=")
+    let b = if signed && width < 8 {
+        rl_sign_extend(b, "__tmp1", width * 8)
+    } else {
+        b
+    }
+    .Some(rl_add(b, rl_assign("__tmp1", d)))
+}
+
+/// `sd`-family store: `rs2, off(base)`.
+priv fn rl_lift_store(ops: [str], width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let s = rl_parse_op(ops[0])?
+    let m = rl_parse_op(ops[1])?
+    if s.kind != .Reg || m.kind != .Mem {
+        return .None
+    }
+    .Some(rl_store(
+        rl_ea("", "__tmp0", m.name, m.zero, m.disp),
+        width,
+        rl_reg_tok(s.name, s.zero),
+    ))
+}
+
+/// Lifts one decoded RISC-V instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_riscv(insn: Instruction) -> Option<str> {
+    let ops = rl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "c.nop" {
+        return .Some("")
+    }
+    if m == "addi" || m == "c.addi" || m == "c.addi16sp" {
+        return rl_lift_alu_imm(ops, "+")
+    }
+    if m == "xori" {
+        return rl_lift_alu_imm(ops, "^")
+    }
+    if m == "ori" {
+        return rl_lift_alu_imm(ops, "|")
+    }
+    if m == "andi" || m == "c.andi" {
+        return rl_lift_alu_imm(ops, "&")
+    }
+    if m == "sltiu" {
+        return rl_lift_alu_imm(ops, "<")
+    }
+    if m == "slti" {
+        return rl_lift_slti(ops)
+    }
+    if m == "slli" || m == "c.slli" {
+        return rl_lift_shift_imm(ops, 1)
+    }
+    if m == "srli" || m == "c.srli" {
+        return rl_lift_shift_imm(ops, 2)
+    }
+    if m == "srai" || m == "c.srai" {
+        return rl_lift_shift_imm(ops, 3)
+    }
+    if m == "add" || m == "c.add" {
+        return rl_lift_alu_reg(ops, "+")
+    }
+    if m == "sub" || m == "c.sub" {
+        return rl_lift_alu_reg(ops, "-")
+    }
+    if m == "xor" || m == "c.xor" {
+        return rl_lift_alu_reg(ops, "^")
+    }
+    if m == "or" || m == "c.or" {
+        return rl_lift_alu_reg(ops, "|")
+    }
+    if m == "and" || m == "c.and" {
+        return rl_lift_alu_reg(ops, "&")
+    }
+    if m == "sll" {
+        return rl_lift_shift_reg(ops, 1)
+    }
+    if m == "srl" {
+        return rl_lift_shift_reg(ops, 2)
+    }
+    if m == "sra" {
+        return rl_lift_shift_reg(ops, 3)
+    }
+    if m == "slt" {
+        return rl_lift_slt(ops, false)
+    }
+    if m == "sltu" {
+        return rl_lift_slt(ops, true)
+    }
+    if m == "lui" {
+        return rl_lift_lui(ops)
+    }
+    if m == "auipc" {
+        return rl_lift_auipc(insn, ops)
+    }
+    if m == "addiw" || m == "c.addiw" {
+        return rl_lift_addiw(ops)
+    }
+    if m == "slliw" {
+        return rl_lift_word_shift_imm(ops, 1)
+    }
+    if m == "srliw" {
+        return rl_lift_word_shift_imm(ops, 2)
+    }
+    if m == "sraiw" {
+        return rl_lift_word_shift_imm(ops, 3)
+    }
+    if m == "addw" || m == "c.addw" {
+        return rl_lift_word_alu(ops, "+")
+    }
+    if m == "subw" || m == "c.subw" {
+        return rl_lift_word_alu(ops, "-")
+    }
+    if m == "sllw" {
+        return rl_lift_word_shift_reg(ops, 1)
+    }
+    if m == "srlw" {
+        return rl_lift_word_shift_reg(ops, 2)
+    }
+    if m == "sraw" {
+        return rl_lift_word_shift_reg(ops, 3)
+    }
+    if m == "c.li" {
+        return rl_lift_li(ops)
+    }
+    if m == "c.mv" {
+        return rl_lift_mv(ops)
+    }
+    if m == "c.addi4spn" {
+        return rl_lift_addi4spn(ops)
+    }
+    if m == "lb" {
+        return rl_lift_load(ops, 1, true)
+    }
+    if m == "lbu" {
+        return rl_lift_load(ops, 1, false)
+    }
+    if m == "lh" {
+        return rl_lift_load(ops, 2, true)
+    }
+    if m == "lhu" {
+        return rl_lift_load(ops, 2, false)
+    }
+    if m == "lw" || m == "c.lw" || m == "c.lwsp" {
+        return rl_lift_load(ops, 4, true)
+    }
+    if m == "lwu" {
+        return rl_lift_load(ops, 4, false)
+    }
+    if m == "ld" || m == "c.ld" || m == "c.ldsp" {
+        return rl_lift_load(ops, 8, false)
+    }
+    if m == "sb" {
+        return rl_lift_store(ops, 1)
+    }
+    if m == "sh" {
+        return rl_lift_store(ops, 2)
+    }
+    if m == "sw" || m == "c.sw" || m == "c.swsp" {
+        return rl_lift_store(ops, 4)
+    }
+    if m == "sd" || m == "c.sd" || m == "c.sdsp" {
+        return rl_lift_store(ops, 8)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable,
+/// unsupported or not a RISC-V image). Compressed instructions are dispatched inside
+/// `decode_riscv32`/`decode_riscv64`, which need up to 4 readable bytes even for a 2-byte
+/// instruction.
+pub fn lift_riscv_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let decoded: Option<Instruction> = if img.info.arch is .Riscv32 {
+        decode_riscv32(buf.view_of(), addr)
+    } else if img.info.arch is .Riscv64 {
+        decode_riscv64(buf.view_of(), addr)
+    } else {
+        .None
+    }
+    let .Some(insn) = decoded else { return .None }
+    lift_riscv(insn)
+}
