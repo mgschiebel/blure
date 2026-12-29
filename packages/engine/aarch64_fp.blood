@@ -1,0 +1,638 @@
+/// Pure-Blood AArch64 floating-point / AdvSIMD (NEON) decoder foundation.
+///
+/// All words are fixed-width 32-bit, decoded by pure bit-field matching: no table reads, no
+/// indexing that can trap. Coverage (everything else returns `.None`):
+///
+/// - Scalar FP two-source: fmul, fdiv, fadd, fsub, fmax, fmin, fmaxnm, fminnm (`s`/`d`).
+/// - Scalar FP one-source: fmov (register), fabs, fneg, fsqrt, fcvt (s<->d).
+/// - Scalar FP compare: fcmp/fcmpe with a register or `#0.0`.
+/// - Scalar FP conditional select: fcsel.
+/// - Scalar FP immediate: fmov with a VFP imm8, printed as an exact decimal (`#1.0`, `#0.5`).
+/// - Int<->FP conversion: scvtf, ucvtf, fcvtzs, fcvtzu; fmov between a GPR and an FP register.
+/// - FP/SIMD single loads/stores for b/h/s/d/q: unsigned offset, register offset, unscaled
+///   (ldur/stur), pre-index and post-index.
+/// - FP/SIMD pairs: ldp/stp (offset, pre/post-index) and ldnp/stnp for s/d/q.
+/// - AdvSIMD three-same: and/bic/orr/orn/eor, add/sub, mul, cmeq, umin/smin/umax/smax, addp.
+/// - AdvSIMD shift by immediate: shl, ushr, sshr.
+/// - AdvSIMD movement: dup (element/general), ins (element/general), umov, movi
+///   (byte/halfword/word/dword forms with a zero shift).
+///
+/// Not covered here (integer decoder in `arch.blood` is untouched, and this file is not wired
+/// into `decode_aarch64`/`disassemble` yet): SIMD three-different, widening/narrowing,
+/// scalar FP three-source (fmadd/fmsub/...), crypto, FP16/BF16, SVE, AArch32 VFP/NEON, and
+/// unallocated encodings inside the groups above.
+namespace engine
+
+priv const A64FP_2SRC: [str; 8] = ["fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm"]
+priv const A64FP_COND: [str; 16] = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"]
+
+/// Decodes one AArch64 FP/SIMD instruction word at virtual address `addr`.
+/// Returns `.None` when the word is not a supported FP/SIMD encoding.
+pub fn decode_aarch64_fp_word(word: u32, addr: u64) -> Option<Instruction> {
+    let (mnemonic, operands) = a64fp_decode_word(word)?
+    let bytes: Vec<u8> = Vec.with_capacity(4)
+    bytes.push((word & 0xFF).to_u8())
+    bytes.push(((word >> 8) & 0xFF).to_u8())
+    bytes.push(((word >> 16) & 0xFF).to_u8())
+    bytes.push(((word >> 24) & 0xFF).to_u8())
+    .Some(Instruction {
+        addr,
+        size: 4,
+        bytes,
+        mnemonic,
+        operands,
+        target: .None,
+    })
+}
+
+/// Decodes the first 4 bytes of `bytes`; `.None` when shorter than 4 or unsupported.
+pub fn decode_aarch64_fp(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w = u32_le(bytes, 0)?
+    decode_aarch64_fp_word(w, addr)
+}
+
+priv fn a64fp_bits(w: u32, lo: u32, mask: u32) -> u64 {
+    ((w >> lo) & mask).to_u64()
+}
+
+priv fn a64fp_fpreg(idx: u64, is64: bool) -> str {
+    if is64 {
+        "d${idx}"
+    } else {
+        "s${idx}"
+    }
+}
+
+priv fn a64fp_letter(size: u64) -> str {
+    if size == 0 {
+        "b"
+    } else if size == 1 {
+        "h"
+    } else if size == 2 {
+        "s"
+    } else {
+        "d"
+    }
+}
+
+priv fn a64fp_arr(q: bool, size: u64) -> str {
+    if size == 0 {
+        if q {
+            "16b"
+        } else {
+            "8b"
+        }
+    } else if size == 1 {
+        if q {
+            "8h"
+        } else {
+            "4h"
+        }
+    } else if size == 2 {
+        if q {
+            "4s"
+        } else {
+            "2s"
+        }
+    } else if q {
+        "2d"
+    } else {
+        "1d"
+    }
+}
+
+/// Returns `(type letter, is_load, address scale)` for a SIMD&FP load/store size/opc pair.
+priv fn a64fp_access(size: u64, opc: u64) -> Option<(str, bool, u64)> {
+    if size == 0 && opc == 2 {
+        return .Some(("q", false, 4))
+    }
+    if size == 0 && opc == 3 {
+        return .Some(("q", true, 4))
+    }
+    if opc > 1 {
+        return .None
+    }
+    .Some((a64fp_letter(size), opc == 1, size))
+}
+
+/// Splits an AdvSIMD copy `imm5` into `(element size, index)`.
+priv fn a64fp_imm5(imm5: u64) -> Option<(u64, u64)> {
+    if imm5 == 0 {
+        return .None
+    }
+    let size: u64 = 0
+    while size < 4 && (imm8_bit(imm5, size) == 0) {
+        size += 1
+    }
+    if size > 3 {
+        return .None
+    }
+    .Some((size, imm5 >> (size + 1)))
+}
+
+priv fn imm8_bit(v: u64, at: u64) -> u64 {
+    let one: u64 = 1
+    (v >> at) & one
+}
+
+/// Formats the value of a VFP imm8 as an exact decimal (`1.0`, `0.5`, `1.9375`).
+priv fn a64fp_fp_imm(imm8: u64) -> str {
+    let one: u64 = 1
+    let sign = (imm8 >> 7) != 0
+    let b6 = (imm8 >> 6) & 1
+    let exp_base: u64 = if b6 != 0 { 0x7C } else { 0x80 }
+    let exp8 = exp_base | ((imm8 >> 4) & 3)
+    let frac = imm8 & 15
+    let num = 16 + frac
+    let den: u64 = if exp8 >= 131 { one } else { one << (131 - exp8) }
+    let whole = num / den
+    let rem = num % den
+    let digits = ""
+    let r = rem
+    while r > 0 {
+        r *= 10
+        digits.push("${r / den}")
+        r = r % den
+    }
+    let frac_s = if digits.is_empty() { "0" } else { digits.clone() }
+    let body = "${whole}.${frac_s}"
+    if sign {
+        "-${body}"
+    } else {
+        body
+    }
+}
+
+/// Expands a MOVI `.2d` imm8: each imm8 bit becomes a 0xff or 0x00 byte, MSB first.
+priv fn a64fp_movi_2d(imm8: u64) -> str {
+    let out = ""
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        if imm8_bit(imm8, i) != 0 {
+            out.push("ff")
+        } else {
+            out.push("00")
+        }
+    }
+    out
+}
+
+priv fn a64fp_decode_word(w: u32) -> Option<(str, str)> {
+    // Scalar FP data-processing (2 source).
+    if (w & 0xFF200000) == 0x1E200000 && a64fp_bits(w, 10, 3) == 2 {
+        let op = a64fp_bits(w, 12, 15)
+        if op > 7 {
+            return .None
+        }
+        let is64 = a64fp_bits(w, 22, 1) != 0
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        let rm = a64fp_bits(w, 16, 31)
+        let name = A64FP_2SRC[op].clone()
+        let ops = "${a64fp_fpreg(rd, is64)}, ${a64fp_fpreg(rn, is64)}, ${a64fp_fpreg(rm, is64)}"
+        return .Some((name, ops))
+    }
+    // Scalar FP data-processing (1 source).
+    if (w & 0xFF200000) == 0x1E200000 && a64fp_bits(w, 10, 31) == 0b10000 {
+        let op = a64fp_bits(w, 15, 63)
+        let is64 = a64fp_bits(w, 22, 1) != 0
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        let name = if op == 0 {
+            "fmov"
+        } else if op == 1 {
+            "fabs"
+        } else if op == 2 {
+            "fneg"
+        } else if op == 3 {
+            "fsqrt"
+        } else if op == 4 && is64 {
+            "fcvt"
+        } else if op == 5 && !is64 {
+            "fcvt"
+        } else {
+            return .None
+        }
+        let dst = if op == 4 { false } else if op == 5 { true } else { is64 }
+        let src = if op == 4 { true } else if op == 5 { false } else { is64 }
+        let ops = "${a64fp_fpreg(rd, dst)}, ${a64fp_fpreg(rn, src)}"
+        return .Some((name, ops))
+    }
+    // Scalar FP compare.
+    if (w & 0xFF200000) == 0x1E200000 && a64fp_bits(w, 10, 31) == 0b01000 {
+        let opc2 = a64fp_bits(w, 0, 31)
+        if opc2 != 0 && opc2 != 8 && opc2 != 16 && opc2 != 24 {
+            return .None
+        }
+        let is64 = a64fp_bits(w, 22, 1) != 0
+        let rn = a64fp_bits(w, 5, 31)
+        let name = if (opc2 & 16) != 0 { "fcmpe" } else { "fcmp" }
+        if (opc2 & 8) != 0 {
+            return .Some((name, "${a64fp_fpreg(rn, is64)}, #0.0"))
+        }
+        let rm = a64fp_bits(w, 16, 31)
+        return .Some((name, "${a64fp_fpreg(rn, is64)}, ${a64fp_fpreg(rm, is64)}"))
+    }
+    // Scalar FP conditional select.
+    if (w & 0xFF200000) == 0x1E200000 && a64fp_bits(w, 10, 3) == 3 {
+        let is64 = a64fp_bits(w, 22, 1) != 0
+        let cond = a64fp_bits(w, 12, 15)
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        let rm = a64fp_bits(w, 16, 31)
+        let cs = A64FP_COND[cond].clone()
+        let ops = "${a64fp_fpreg(rd, is64)}, ${a64fp_fpreg(rn, is64)}, ${a64fp_fpreg(rm, is64)}, ${cs}"
+        return .Some(("fcsel", ops))
+    }
+    // Scalar FP immediate.
+    if (w & 0xFF200000) == 0x1E200000 && a64fp_bits(w, 10, 7) == 4 && a64fp_bits(w, 5, 31) == 0 {
+        let is64 = a64fp_bits(w, 22, 1) != 0
+        let imm8 = a64fp_bits(w, 13, 0xFF)
+        let rd = a64fp_bits(w, 0, 31)
+        let ops = "${a64fp_fpreg(rd, is64)}, #${a64fp_fp_imm(imm8)}"
+        return .Some(("fmov", ops))
+    }
+    // Int<->FP conversions and general-register fmov.
+    if (w & 0x7F000000) == 0x1E000000 && a64fp_bits(w, 23, 1) == 0
+        && a64fp_bits(w, 21, 1) == 1 && a64fp_bits(w, 10, 63) == 0 {
+        let sf = a64fp_bits(w, 31, 1) != 0
+        let fp64 = a64fp_bits(w, 22, 1) != 0
+        let rmode = a64fp_bits(w, 19, 3)
+        let opc = a64fp_bits(w, 16, 7)
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        if rmode == 0 && opc == 2 {
+            return .Some(("scvtf", "${a64fp_fpreg(rd, fp64)}, ${a64_reg(rn, sf, false)}"))
+        }
+        if rmode == 0 && opc == 3 {
+            return .Some(("ucvtf", "${a64fp_fpreg(rd, fp64)}, ${a64_reg(rn, sf, false)}"))
+        }
+        if rmode == 3 && opc == 0 {
+            return .Some(("fcvtzs", "${a64_reg(rd, sf, false)}, ${a64fp_fpreg(rn, fp64)}"))
+        }
+        if rmode == 3 && opc == 1 {
+            return .Some(("fcvtzu", "${a64_reg(rd, sf, false)}, ${a64fp_fpreg(rn, fp64)}"))
+        }
+        if rmode == 0 && opc == 7 && sf == fp64 {
+            return .Some(("fmov", "${a64fp_fpreg(rd, fp64)}, ${a64_reg(rn, sf, false)}"))
+        }
+        if rmode == 0 && opc == 6 && sf == fp64 {
+            return .Some(("fmov", "${a64_reg(rd, sf, false)}, ${a64fp_fpreg(rn, fp64)}"))
+        }
+        return .None
+    }
+    // SIMD&FP load/store, unsigned immediate offset.
+    if a64fp_bits(w, 24, 0x3F) == 0x3D {
+        let size = a64fp_bits(w, 30, 3)
+        let opc = a64fp_bits(w, 22, 3)
+        let .Some((letter, load, scale)) = a64fp_access(size, opc) else { return .None }
+        let base = a64_reg(a64fp_bits(w, 5, 31), true, true)
+        let rt = a64fp_bits(w, 0, 31)
+        let offset = a64fp_bits(w, 10, 0xFFF) << scale
+        let mem = if offset == 0 {
+            "[${base}]"
+        } else {
+            "[${base}, #0x${hex_u64(offset)}]"
+        }
+        let name = if load { "ldr" } else { "str" }
+        return .Some((name, "${letter}${rt}, ${mem}"))
+    }
+    // SIMD&FP load/store, register offset / unscaled / pre-post index.
+    if a64fp_bits(w, 24, 0x3F) == 0x3C {
+        let size = a64fp_bits(w, 30, 3)
+        let opc = a64fp_bits(w, 22, 3)
+        let .Some((letter, load, scale)) = a64fp_access(size, opc) else { return .None }
+        let rn = a64fp_bits(w, 5, 31)
+        let base = a64_reg(rn, true, true)
+        let rt = a64fp_bits(w, 0, 31)
+        let reg = "${letter}${rt}"
+        if a64fp_bits(w, 21, 1) == 1 {
+            if a64fp_bits(w, 10, 3) != 2 {
+                return .None
+            }
+            let rm = a64fp_bits(w, 16, 31)
+            let option = a64fp_bits(w, 13, 7)
+            let scaled = a64fp_bits(w, 12, 1) != 0
+            let mem = if option == 3 {
+                if scaled {
+                    "[${base}, ${a64_reg(rm, true, false)}, lsl #${scale}]"
+                } else {
+                    "[${base}, ${a64_reg(rm, true, false)}]"
+                }
+            } else if option == 2 || option == 6 {
+                let ext = if option == 2 { "uxtw" } else { "sxtw" }
+                if scaled {
+                    "[${base}, ${a64_reg(rm, false, false)}, ${ext} #${scale}]"
+                } else {
+                    "[${base}, ${a64_reg(rm, false, false)}, ${ext}]"
+                }
+            } else if option == 7 {
+                if scaled {
+                    "[${base}, ${a64_reg(rm, true, false)}, sxtx #${scale}]"
+                } else {
+                    "[${base}, ${a64_reg(rm, true, false)}, sxtx]"
+                }
+            } else {
+                return .None
+            }
+            let name = if load { "ldr" } else { "str" }
+            return .Some((name, "${reg}, ${mem}"))
+        }
+        let mode = a64fp_bits(w, 10, 3)
+        if mode == 2 {
+            return .None
+        }
+        let offset = a64_sext(a64fp_bits(w, 12, 0x1FF).to_u32(), 9)
+        let mem = if mode == 1 {
+            "[${base}], #${a64_imm_str(offset)}"
+        } else if mode == 3 {
+            "[${base}, #${a64_imm_str(offset)}]!"
+        } else if offset == 0 {
+            "[${base}]"
+        } else {
+            "[${base}, #${a64_imm_str(offset)}]"
+        }
+        let name = if mode == 0 {
+            if load {
+                "ldur"
+            } else {
+                "stur"
+            }
+        } else if load {
+            "ldr"
+        } else {
+            "str"
+        }
+        return .Some((name, "${reg}, ${mem}"))
+    }
+    // SIMD&FP pairs: ldp/stp (offset, pre/post) and ldnp/stnp.
+    if (w & 0x3E000000) == 0x2C000000 {
+        let size = a64fp_bits(w, 30, 3)
+        if size > 2 {
+            return .None
+        }
+        let load = a64fp_bits(w, 22, 1) != 0
+        let mode = a64fp_bits(w, 23, 3)
+        let raw = a64fp_bits(w, 15, 0x7F)
+        let one: u64 = 1
+        let imm = a64_sext(raw.to_u32(), 7) * (one << (size + 2)).to_i64()
+        let letter = if size == 0 {
+            "s"
+        } else if size == 1 {
+            "d"
+        } else {
+            "q"
+        }
+        let base = a64_reg(a64fp_bits(w, 5, 31), true, true)
+        let rt = a64fp_bits(w, 0, 31)
+        let rt2 = a64fp_bits(w, 10, 31)
+        let name = if mode == 0 {
+            if load {
+                "ldnp"
+            } else {
+                "stnp"
+            }
+        } else if load {
+            "ldp"
+        } else {
+            "stp"
+        }
+        let mem = if mode == 1 {
+            "[${base}], #${a64_imm_str(imm)}"
+        } else if mode == 3 {
+            "[${base}, #${a64_imm_str(imm)}]!"
+        } else if imm == 0 {
+            "[${base}]"
+        } else {
+            "[${base}, #${a64_imm_str(imm)}]"
+        }
+        let ops = "${letter}${rt}, ${letter}${rt2}, ${mem}"
+        return .Some((name, ops))
+    }
+    // AdvSIMD three-same.
+    if (w & 0x9F200400) == 0x0E200400 {
+        let q = a64fp_bits(w, 30, 1) != 0
+        let u = a64fp_bits(w, 29, 1) != 0
+        let size = a64fp_bits(w, 22, 3)
+        let op = a64fp_bits(w, 11, 31)
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        let rm = a64fp_bits(w, 16, 31)
+        let name = if op == 3 {
+            if u {
+                if size != 0 {
+                    return .None
+                }
+                "eor"
+            } else if size == 0 {
+                "and"
+            } else if size == 1 {
+                "bic"
+            } else if size == 2 {
+                "orr"
+            } else {
+                "orn"
+            }
+        } else if op == 16 {
+            if u {
+                "sub"
+            } else {
+                "add"
+            }
+        } else if op == 19 {
+            if u || size == 3 {
+                return .None
+            }
+            "mul"
+        } else if op == 17 {
+            if !u {
+                return .None
+            }
+            "cmeq"
+        } else if op == 13 {
+            if size == 3 {
+                return .None
+            }
+            if u {
+                "umin"
+            } else {
+                "smin"
+            }
+        } else if op == 12 {
+            if size == 3 {
+                return .None
+            }
+            if u {
+                "umax"
+            } else {
+                "smax"
+            }
+        } else if op == 23 {
+            if u || size == 3 {
+                return .None
+            }
+            "addp"
+        } else {
+            return .None
+        }
+        let a = if op == 3 { a64fp_arr(q, 0) } else { a64fp_arr(q, size) }
+        if op != 3 && size == 3 && !q {
+            return .None
+        }
+        let ops = "v${rd}.${a}, v${rn}.${a}, v${rm}.${a}"
+        return .Some((name, ops))
+    }
+    // AdvSIMD MOVI (immediate, zero shift forms).
+    if (w & 0x9FF80400) == 0x0F000400 {
+        let q = a64fp_bits(w, 30, 1) != 0
+        let u = a64fp_bits(w, 29, 1) != 0
+        let cmode = a64fp_bits(w, 12, 15)
+        let o2 = a64fp_bits(w, 11, 1)
+        let imm8 = (a64fp_bits(w, 16, 7) << 5) | a64fp_bits(w, 5, 31)
+        let rd = a64fp_bits(w, 0, 31)
+        if u && cmode == 0xE && o2 == 0 && q {
+            let ops = "v${rd}.2d, #0x${a64fp_movi_2d(imm8)}"
+            return .Some(("movi", ops))
+        }
+        if u || o2 != 0 {
+            return .None
+        }
+        let a = if cmode == 0xE {
+            a64fp_arr(q, 0)
+        } else if cmode == 0x8 {
+            a64fp_arr(q, 1)
+        } else if cmode == 0x0 {
+            a64fp_arr(q, 2)
+        } else {
+            return .None
+        }
+        let ops = "v${rd}.${a}, #0x${hex_u64(imm8)}"
+        return .Some(("movi", ops))
+    }
+    // AdvSIMD shift by immediate.
+    if (w & 0x9F800400) == 0x0F000400 {
+        let q = a64fp_bits(w, 30, 1) != 0
+        let u = a64fp_bits(w, 29, 1) != 0
+        let immh = a64fp_bits(w, 19, 0xF)
+        if immh == 0 {
+            return .None
+        }
+        let size: u64 = if immh >= 8 {
+            3
+        } else if immh >= 4 {
+            2
+        } else if immh >= 2 {
+            1
+        } else {
+            0
+        }
+        if size == 3 && !q {
+            return .None
+        }
+        let combined = (immh << 3) | a64fp_bits(w, 16, 7)
+        let one: u64 = 1
+        let esize = one << (size + 3)
+        let op = a64fp_bits(w, 11, 31)
+        let name = if op == 10 && !u {
+            "shl"
+        } else if op == 0 {
+            if u {
+                "ushr"
+            } else {
+                "sshr"
+            }
+        } else {
+            return .None
+        }
+        let shift = if op == 10 {
+            if combined < esize {
+                return .None
+            }
+            combined - esize
+        } else {
+            if combined < esize || combined >= 2 * esize {
+                return .None
+            }
+            2 * esize - combined
+        }
+        if name == "shl" {
+            if shift >= esize {
+                return .None
+            }
+        } else if shift == 0 || shift > esize {
+            return .None
+        }
+        let a = a64fp_arr(q, size)
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        let ops = "v${rd}.${a}, v${rn}.${a}, #${shift}"
+        return .Some((name, ops))
+    }
+    // AdvSIMD copy: dup / ins / umov.
+    if (w & 0x9F200400) == 0x0E000400 {
+        let q = a64fp_bits(w, 30, 1) != 0
+        let u = a64fp_bits(w, 29, 1) != 0
+        let imm5 = a64fp_bits(w, 16, 31)
+        let rd = a64fp_bits(w, 0, 31)
+        let rn = a64fp_bits(w, 5, 31)
+        let one: u64 = 1
+        let .Some((size, idx)) = a64fp_imm5(imm5) else { return .None }
+        if u {
+            // INS (element): bit15 is fixed 0, imm4 holds the source index.
+            if a64fp_bits(w, 15, 1) != 0 {
+                return .None
+            }
+            if size == 3 && !q {
+                return .None
+            }
+            let src = a64fp_bits(w, 11, 0xF) >> size
+            let el = a64fp_letter(size)
+            let ops = "v${rd}.${el}[${idx}], v${rn}.${el}[${src}]"
+            return .Some(("ins", ops))
+        }
+        let sub = a64fp_bits(w, 11, 31)
+        if sub == 0 {
+            // DUP (element).
+            if size == 3 && !q {
+                return .None
+            }
+            let a = a64fp_arr(q, size)
+            let el = a64fp_letter(size)
+            let ops = "v${rd}.${a}, v${rn}.${el}[${idx}]"
+            return .Some(("dup", ops))
+        }
+        if sub == 1 {
+            // DUP (general): imm5 must select a single element size.
+            if size == 0 || imm5 != (one << size) {
+                return .None
+            }
+            let a = a64fp_arr(q, size)
+            let ops = "v${rd}.${a}, ${a64_reg(rn, size == 3, false)}"
+            return .Some(("dup", ops))
+        }
+        if sub == 3 {
+            // INS (general).
+            if size == 0 || (size == 3 && !q) {
+                return .None
+            }
+            let el = a64fp_letter(size)
+            let ops = "v${rd}.${el}[${idx}], ${a64_reg(rn, size == 3, false)}"
+            return .Some(("ins", ops))
+        }
+        if sub == 7 {
+            // UMOV: 32-bit lanes to Wd, 64-bit lanes to Xd.
+            if !((q && size == 3) || (!q && size < 3)) {
+                return .None
+            }
+            let el = a64fp_letter(size)
+            let ops = "${a64_reg(rd, q, false)}, v${rn}.${el}[${idx}]"
+            return .Some(("umov", ops))
+        }
+        return .None
+    }
+    .None
+}
