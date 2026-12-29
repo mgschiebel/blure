@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `4b8efea`
-  `[WS 2.6] Add noreturn detection utilities` (waves 1-13 integrated, ptrace backend in).
+- Latest feature commit before this handoff update: `11cac38`
+  `[WS 2.5] Drop Copy from PeLoadConfig to clear large_copy_struct lint` (waves 1-14 integrated).
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,7 +20,7 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (824 tests passing), both binaries built, both headless PTY scripts passing.
+  (881 tests passing), both binaries built, both headless PTY scripts passing.
 - Parallel Herdr waves 1-3 integrated (15/15): `dwarf.blood`, `elf_version.blood`,
   `pe_detail.blood`, `macho_detail.blood`, `x86_lift.blood`; `x86_avx.blood`,
   `x86_x87.blood`, `aarch64_fp.blood`, `thumb2.blood`, `dalvik.blood`; extended
@@ -51,9 +51,11 @@ not release documentation; remove/trim before publishing a release site.
   save/load (`11b9751`); ptrace backend package (`packages/blure.debug`) still running. Wave 13:
   TUI applied types, `noreturn.blood`, `macho_bind.blood`, `vtable_methods.blood`, Dalvik
   analysis integration (`933efc2`); ptrace backend package `packages/blure.debug`
-  (`e992339`, Regs lint fix); ARM NEON/PPC FP dispatch + PPC lift MCP (`7aa9ea2`). Wave 14
-  is running in Herdr worktrees: `macho_rebase`, `pe_load_config`, `abi`, `emulate`,
-  `procfs` (blure.debug).
+  (`e992339`, Regs lint fix); ARM NEON/PPC FP dispatch + PPC lift MCP (`7aa9ea2`). Wave 14: `macho_rebase.blood`, `pe_load_config.blood`, `abi.blood`, `emulate.blood`,
+  `blure.debug/procfs.blood`; MCP pure debug-session tools (`debug_open`/`debug_close`/
+  `debug_status`/breakpoints/threads/registers/memory, 88 tools). Wave 15 is running in
+  Herdr worktrees: x86-32 dispatch+analysis integration, `ctype_format`, debug launch/run,
+  Mach-O lazy/weak bind, graph DOT export.
 - Project v3 persistence (`642ea16`, annotations; v2 types at `cfea0c7`) stores session C types + applied-type associations
   (v1 files still load); MCP has 62 tools including module tools (`dwarf_lines`,
   `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`,
@@ -113,6 +115,15 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 `docs/workstreams/WS-*.md`.
 
 ## Commits landed (newest feature first)
+
+- `11cac38` WS-2.5 — PeLoadConfig lint fix.
+- `7ce5dc4` WS-3.1 — `/proc` maps + thread-id parsers (`blure.debug/procfs.blood`).
+- `4fc36e8` WS-2.10 — bounded straight-line x86-64 ESIL emulator (`emulate.blood`).
+- `1c5a897` WS-2.6 — ABI/calling-convention descriptors (`abi.blood`).
+- `7fd9036` WS-2.5 — PE load config directory parser (`pe_load_config.blood`).
+- `ff4a0f7` WS-2.5 — Mach-O dyld rebase opcode parser (`macho_rebase.blood`).
+- `b48cf28` WS-3.4 — MCP pure debug-session tools (88 tools).
+- `de6cf88` WS-2.5/2.6/2.8 — MCP `list_noreturn`/`macho_binds`/`vtable_methods` (76 tools).
 
 - `4b8efea` WS-2.6 — noreturn detection (`noreturn.blood`).
 - `e992339` WS-3.1 — Linux x86-64 ptrace backend package (`packages/blure.debug`).
@@ -261,9 +272,10 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 | `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). ELF notes (`elf_notes.blood`: `parse_elf_notes`, `elf_build_id[_hex]`). Indirect call resolution (`resolve.blood`: x86-64 RIP-relative GOT/PLT calls). x86-32 decoder (`x8632.blood`). ESIL-style VM (`il.blood`). C++ classes/vtables (`classes.blood`). FLIRT `.pat` parser (`flirt.blood`). Binary patch API (`patch.blood`). WASM bytecode decoder (`wasm_code.blood`). Call graph utilities (`callgraph.blood`). Parallel-wave additions: `dwarf.blood` (line rows), `dwarf_info.blood` (units/functions), `elf_version.blood` (GNU symbol versions), `pe_detail.blood` (debug/PDB/resources/relocs), `macho_detail.blood` (exports/chained fixups), `x86_lift.blood` (x86-64→ESIL), `aarch64_fp.blood` (FP/SIMD), `x86_avx.blood` (VEX/AVX), `x86_x87.blood` (x87), `thumb2.blood`, `dalvik.blood`, `riscv_c.blood` (RVC), `switch.blood`, `annotations.blood`, `macho_detail`/`pe_detail`/`elf_version`, `mips_be.blood`, `ppc_be.blood`, `aarch64_mem.blood`, `archive.blood`, `aarch64_lift.blood`, `elf_dynamic.blood`, `rtti.blood`, `dex_try.blood`, `config.blood`, `aarch64_bitfield.blood`, `dispatch_tests.blood`, `pe_exports.blood`, `arm_vfp.blood`, `x86_sse_ext.blood`, `stackvars.blood`, `graph_layout.blood`, `mips_fp.blood`, `riscv_fp.blood`, `aarch64_simd.blood`, `dex_debug.blood`, `dwarf_aranges.blood`, `project v3 annotations`, `flirt_sig.blood`, `arm_lift.blood`, `dwarf_line_files.blood`, `cfg.blood`, `dataflow.blood`, `dwarf_expr.blood`, `riscv_lift.blood`, `mips_lift.blood`, `aarch64_system.blood`, `riscv_system.blood`, `debug_session.blood`,
   `dwarf_ranges.blood`, `elf_hash.blood`, `arm_neon.blood`, `ppc_fp.blood`,
   `reloc_apply.blood`, `ppc_lift.blood`, `pe_tls.blood`, `noreturn.blood`,
-  `macho_bind.blood`, `vtable_methods.blood`, `packages/blure.debug` (ptrace); C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
+  `macho_bind.blood`, `vtable_methods.blood`, `macho_rebase.blood`, `pe_load_config.blood`,
+  `abi.blood`, `emulate.blood`, `packages/blure.debug` (ptrace + procfs); C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
-| `packages/blure.mcp` | 73 MCP tools: `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`, `lift_instruction`,  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`, `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
+| `packages/blure.mcp` | 88 MCP tools: `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`, `lift_instruction`,  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`, `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 11 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`), Types (`9`), Graph (`0`), Annotations (`a`); search filters Strings; `:type <C decl>` parses types into Types pane; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `type`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
 
 ## Known limitations / Wave 2 debt (intentional partial slices)
