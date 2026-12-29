@@ -109,7 +109,7 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (49 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (53 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
 separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
 conflict-free.
@@ -117,11 +117,11 @@ conflict-free.
 | Domain | Tools (status) |
 |---|---|
 | Session | `open`, `info`, `seek` (done); `close`, `state`, `io_maps` (planned) |
-| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
+| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `dwarf_functions`, `elf_versions`, `elf_symbol_version`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
 | IL | `lift_instruction` (done; single x86-64 instruction to ESIL); full IL emulation tools (planned) |
 | Data | `hexdump`, `search_bytes`, `search_strings`, `search_signature`, `search_flirt`, `read_bytes`, `inquiry`, `diff_file`, `patch_bytes` (done; in-memory image only, capped at 4096 bytes); `search_rop` (planned) |
-| Disassembly | `disassemble`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
-| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `demangle` (done); `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
+| Disassembly | `disassemble`, `disassemble_dalvik`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
+| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `demangle` (done); `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
 | Types | `parse_type`, `list_types`, `apply_type` (done; engine C parser subset, session type store/address associations) |
 | Config | `get_config`, `set_config` (done; session default sizes/counts) |
 | Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
