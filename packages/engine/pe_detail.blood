@@ -1,0 +1,402 @@
+/// PE detail parsers over loaded PE images: debug directory / CodeView PDB info, the resource
+/// tree, and base relocation blocks.
+///
+/// Headers, data directories and RVA-to-file-offset mapping come from `binfmt.parse_pe` and
+/// `binfmt.rva_to_offset`. Every count, offset and length read below is re-checked against
+/// `img.data`, and malformed input yields partial or empty results instead of trapping.
+namespace engine
+
+priv const PE_DIR_RESOURCE: u64 = 2
+priv const PE_DIR_BASERELOC: u64 = 5
+priv const PE_DIR_DEBUG: u64 = 6
+
+priv const PE_DETAIL_DEBUG_ENTRY: u64 = 28
+priv const PE_DETAIL_MAX_DEBUG: u64 = 4096
+priv const PE_DETAIL_MAX_RESOURCES: u64 = 4096
+priv const PE_DETAIL_MAX_RELOCS: u64 = 4096
+priv const PE_DETAIL_MAX_DIR_ENTRIES: u64 = 4096
+priv const PE_DETAIL_MAX_NAME_UNITS: u64 = 1024
+priv const PE_DETAIL_MAX_RVA: u64 = 0xFFFF_FFFF
+
+/// One entry of the PE debug directory, with CodeView payload details when present.
+@derive(Eq, Show)
+pub struct PeDebugInfo {
+    /// `IMAGE_DEBUG_TYPE_*` value.
+    pub kind: u32
+    /// `AddressOfRawData` from the directory entry.
+    pub rva: u32
+    /// `SizeOfData` from the directory entry.
+    pub size: u32
+    /// Empty unless an `RSDS`/`NB10` payload was parsed with a NUL-terminated path.
+    pub pdb_path: str
+    /// Lowercase dashed GUID for `RSDS`, empty otherwise.
+    pub guid_hex: str
+    pub age: u32
+}
+
+/// One leaf of the PE resource directory tree (type -> name -> language -> data entry).
+@derive(Eq, Show)
+pub struct PeResource {
+    /// Integer type ID, or 0 when the type entry is a named string.
+    pub type_id: u32
+    /// Leaf name when named; else the named type; else `#<leaf id>`.
+    pub name: str
+    pub language: u32
+    pub rva: u32
+    pub size: u32
+    /// Mapped file offset of `rva`; 0 when unmappable.
+    pub file_offset: u32
+}
+
+/// One base relocation entry (a 16-bit type/offset pair inside a block).
+@derive(Copy, Eq, Show)
+pub struct PeReloc {
+    pub rva: u32
+    /// Type field: 3 HIGHLOW, 10 DIR64, and so on.
+    pub kind: u16
+}
+
+/// Returns the `(rva, size)` of data-directory `index`, or `(0, 0)` when it is absent.
+priv fn pe_detail_dir(file: binfmt.PeFile, bytes: [u8], index: u64) -> (u32, u32) {
+    if file.header.number_of_rva_and_sizes.to_u64() <= index {
+        return (0, 0)
+    }
+    let at = file.header.dirs_offset + index * 8
+    (u32_le(bytes, at) ?? 0, u32_le(bytes, at + 4) ?? 0)
+}
+
+/// Walks the base relocation directory in 8-byte `PageRVA`/`BlockSize` blocks.
+pub fn pe_base_relocs(img: Image) -> Vec<PeReloc> {
+    let out: Vec<PeReloc> = Vec.new()
+    if !(img.info.format is .Pe) {
+        return out
+    }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_pe(bytes) else {
+        return out
+    }
+    let (dir_rva, dir_size_raw) = pe_detail_dir(file, bytes, PE_DIR_BASERELOC)
+    let dir_size = dir_size_raw.to_u64()
+    if dir_rva == 0 || dir_size < 8 {
+        return out
+    }
+    let .Some(dir_off) = binfmt.rva_to_offset(file, dir_rva) else {
+        return out
+    }
+    let avail = bytes.len() - dir_off
+    let limit = if dir_size < avail { dir_size } else { avail }
+    let pos: u64 = 0
+    let blocks: u64 = 0
+    // shortcut: caps blocks at 4096; raise if real images need more.
+    while pos + 8 <= limit && blocks < PE_DETAIL_MAX_RELOCS && out.len() < PE_DETAIL_MAX_RELOCS {
+        let page_rva = u32_le(bytes, dir_off + pos) ?? 0
+        let block_size = (u32_le(bytes, dir_off + pos + 4) ?? 0).to_u64()
+        if block_size < 8 || (block_size & 1) != 0 || pos + block_size > limit {
+            break
+        }
+        let block_end = pos + block_size
+        let entry_at = pos + 8
+        while entry_at + 2 <= block_end && out.len() < PE_DETAIL_MAX_RELOCS {
+            let raw = u16_le(bytes, dir_off + entry_at) ?? 0
+            let kind = raw >> 12
+            let off = (raw & 0x0FFF).to_u64()
+            let addr = page_rva.to_u64() + off
+            if kind != 0 && addr <= PE_DETAIL_MAX_RVA {
+                out.push(PeReloc { rva: addr.to_u32(), kind })
+            }
+            entry_at += 2
+        }
+        pos = block_end
+        blocks += 1
+    }
+    out
+}
+
+/// Parses `RSDS`/`NB10` CodeView payloads at `at` into `guid`, `age` and the NUL-terminated path.
+priv fn pe_detail_codeview(bytes: [u8], at: u64, size: u64) -> (str, str, u32) {
+    let path = ""
+    let guid = ""
+    let age: u32 = 0
+    if size >= 24 && bytes[at] == 82 && bytes[at + 1] == 83 && bytes[at + 2] == 68
+        && bytes[at + 3] == 83 {
+        guid = pe_detail_guid_hex(bytes, at + 4)
+        age = u32_le(bytes, at + 20) ?? 0
+        path = pe_detail_path(bytes, at + 24, size - 24)
+    } else if size >= 16 && bytes[at] == 78 && bytes[at + 1] == 66 && bytes[at + 2] == 49
+        && bytes[at + 3] == 48 {
+        age = u32_le(bytes, at + 12) ?? 0
+        path = pe_detail_path(bytes, at + 16, size - 16)
+    }
+    (path, guid, age)
+}
+
+/// Returns the bytes up to the first NUL in `at .. at+size` as (lossy) UTF-8, else "".
+priv fn pe_detail_path(bytes: [u8], at: u64, size: u64) -> str {
+    if at > bytes.len() {
+        return ""
+    }
+    let i: u64 = 0
+    while i < size {
+        if i >= bytes.len() - at {
+            return ""
+        }
+        if bytes[at + i] == 0 {
+            return std.text.from_utf8_lossy(bytes[at..at + i])
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Formats the 16-byte GUID at `at` as lowercase `8-4-4-4-12` hex (Windows field order).
+priv fn pe_detail_guid_hex(bytes: [u8], at: u64) -> str {
+    if at + 16 > bytes.len() {
+        return ""
+    }
+    let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte(45)
+        }
+        out.push_hex(bytes[at + order[i]].to_u64(), 2, std.enc.Case.Lower)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Walks the 28-byte debug directory entries and parses each CodeView payload.
+pub fn pe_debug_info(img: Image) -> Vec<PeDebugInfo> {
+    let out: Vec<PeDebugInfo> = Vec.new()
+    if !(img.info.format is .Pe) {
+        return out
+    }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_pe(bytes) else {
+        return out
+    }
+    let (dir_rva, dir_size_raw) = pe_detail_dir(file, bytes, PE_DIR_DEBUG)
+    let dir_size = dir_size_raw.to_u64()
+    if dir_rva == 0 || dir_size < PE_DETAIL_DEBUG_ENTRY {
+        return out
+    }
+    let .Some(dir_off) = binfmt.rva_to_offset(file, dir_rva) else {
+        return out
+    }
+    let avail = bytes.len() - dir_off
+    let limit = if dir_size < avail { dir_size } else { avail }
+    let count = limit / PE_DETAIL_DEBUG_ENTRY
+    // shortcut: caps debug entries at 4096; raise if real images need more.
+    let capped = if count > PE_DETAIL_MAX_DEBUG { PE_DETAIL_MAX_DEBUG } else { count }
+    for i in 0..capped {
+        let at = dir_off + i * PE_DETAIL_DEBUG_ENTRY
+        let kind = u32_le(bytes, at + 12) ?? 0
+        let data_size = (u32_le(bytes, at + 16) ?? 0).to_u64()
+        let addr_raw = u32_le(bytes, at + 20) ?? 0
+        let ptr_raw = u32_le(bytes, at + 24) ?? 0
+        // Prefer PointerToRawData when the whole payload is inside the file, else map the RVA.
+        let ptr = ptr_raw.to_u64()
+        let payload: Option<u64> = if ptr != 0 && ptr < bytes.len() && data_size <= bytes.len() - ptr {
+            .Some(ptr)
+        } else {
+            let mapped = binfmt.rva_to_offset(file, addr_raw)
+            if mapped is .Some(off) {
+                if data_size <= bytes.len() - off { .Some(off) } else { .None }
+            } else {
+                .None
+            }
+        }
+        let path = ""
+        let guid = ""
+        let age: u32 = 0
+        if payload is .Some(p) {
+            let (pdb_path, guid_hex, codeview_age) = pe_detail_codeview(bytes, p, data_size)
+            path = pdb_path
+            guid = guid_hex
+            age = codeview_age
+        }
+        out.push(PeDebugInfo {
+            kind,
+            rva: addr_raw,
+            size: data_size.to_u32(),
+            pdb_path: path,
+            guid_hex: guid,
+            age,
+        })
+    }
+    out
+}
+
+/// Decodes a length-prefixed UTF-16LE resource name at `base + rel`, capped and bounded.
+priv fn pe_detail_res_name(bytes: [u8], base: u64, rel: u32) -> str {
+    let at = base + rel.to_u64()
+    if at + 2 > bytes.len() {
+        return ""
+    }
+    let units = (u16_le(bytes, at) ?? 0).to_u64()
+    // shortcut: names longer than 1024 UTF-16 units are refused; raise if needed.
+    let take = if units > PE_DETAIL_MAX_NAME_UNITS { PE_DETAIL_MAX_NAME_UNITS } else { units }
+    let start = at + 2
+    if take > (bytes.len() - start) / 2 {
+        return ""
+    }
+    pe_detail_utf16(bytes[start..start + take * 2])
+}
+
+/// Converts UTF-16LE code units to a Blood string; lone surrogates become `?`.
+priv fn pe_detail_utf16(raw: [u8]) -> str {
+    let out = std.text.with_capacity(raw.len() / 2)
+    let n = raw.len() / 2
+    let i: u64 = 0
+    while i < n {
+        let unit = u16_le(raw, i * 2) ?? 0
+        let used: u64 = 1
+        let scalar: u32 = if unit >= 0xD800 && unit <= 0xDBFF && i + 1 < n {
+            let low = u16_le(raw, (i + 1) * 2) ?? 0
+            if low >= 0xDC00 && low <= 0xDFFF {
+                used = 2
+                0x10000 + (unit.to_u32() - 0xD800) * 1024 + (low.to_u32() - 0xDC00)
+            } else {
+                63
+            }
+        } else if unit >= 0xD800 && unit <= 0xDFFF {
+            63
+        } else {
+            unit.to_u32()
+        }
+        out.push_scalar(scalar)
+        i += used
+    }
+    out
+}
+
+/// Emits one resource leaf from its `IMAGE_RESOURCE_DATA_ENTRY` at `base + child`.
+priv fn pe_detail_res_data(
+    bytes: [u8],
+    file: binfmt.PeFile,
+    base: u64,
+    child: u64,
+    type_id: u32,
+    type_name: str,
+    leaf_id: u32,
+    leaf_name: str,
+    language: u32,
+    mut out: Vec<PeResource>,
+) {
+    let at = base + child
+    if at + 16 > bytes.len() {
+        return
+    }
+    let rva = u32_le(bytes, at) ?? 0
+    let size = u32_le(bytes, at + 4) ?? 0
+    let file_offset: u32 = 0
+    if binfmt.rva_to_offset(file, rva) is .Some(off) {
+        if off <= PE_DETAIL_MAX_RVA {
+            file_offset = off.to_u32()
+        }
+    }
+    let name = if !leaf_name.is_empty() {
+        leaf_name.clone()
+    } else if !type_name.is_empty() {
+        type_name.clone()
+    } else {
+        "#${leaf_id}"
+    }
+    out.push(PeResource {
+        type_id: if type_name.is_empty() { type_id } else { 0 },
+        name,
+        language,
+        rva,
+        size,
+        file_offset,
+    })
+}
+
+/// Recursively walks resource directory levels 1..3 (type -> name -> language).
+///
+/// All entry offsets are relative to `base` (the directory root's file offset). Deeper
+/// subdirectories are ignored, and depth plus the result cap bound any cyclic offsets.
+priv fn pe_detail_res_walk(
+    bytes: [u8],
+    file: binfmt.PeFile,
+    base: u64,
+    rel: u64,
+    depth: u32,
+    type_id: u32,
+    type_name: str,
+    leaf_id: u32,
+    leaf_name: str,
+    mut out: Vec<PeResource>,
+) {
+    if depth > 3 || out.len() >= PE_DETAIL_MAX_RESOURCES {
+        return
+    }
+    let at = base + rel
+    if at + 16 > bytes.len() {
+        return
+    }
+    let named = (u16_le(bytes, at + 12) ?? 0).to_u64()
+    let count = named + (u16_le(bytes, at + 14) ?? 0).to_u64()
+    // shortcut: caps entries per directory at 4096; raise if real images need more.
+    let capped = if count > PE_DETAIL_MAX_DIR_ENTRIES { PE_DETAIL_MAX_DIR_ENTRIES } else { count }
+    let i: u64 = 0
+    while i < capped && out.len() < PE_DETAIL_MAX_RESOURCES {
+        let ent = at + 16 + i * 8
+        if ent + 8 > bytes.len() {
+            return
+        }
+        let name_raw = u32_le(bytes, ent) ?? 0
+        let off_raw = u32_le(bytes, ent + 4) ?? 0
+        let is_named = (name_raw & 0x8000_0000) != 0
+        let id = name_raw & 0x7FFF_FFFF
+        let is_dir = (off_raw & 0x8000_0000) != 0
+        let child = (off_raw & 0x7FFF_FFFF).to_u64()
+        if depth < 3 {
+            if is_dir {
+                let child_name = if is_named { pe_detail_res_name(bytes, base, id) } else { "" }
+                if depth == 1 {
+                    pe_detail_res_walk(bytes, file, base, child, 2, id, child_name, 0, "", mut out)
+                } else {
+                    pe_detail_res_walk(bytes, file, base, child, 3, type_id, type_name, id, child_name, mut out)
+                }
+            }
+        } else if !is_dir {
+            let language = if is_named { 0 } else { id }
+            pe_detail_res_data(
+                bytes,
+                file,
+                base,
+                child,
+                type_id,
+                type_name,
+                leaf_id,
+                leaf_name,
+                language,
+                mut out,
+            )
+        }
+        i += 1
+    }
+}
+
+/// Parses the resource directory tree (type -> name -> language) into flat leaves.
+pub fn pe_resources(img: Image) -> Vec<PeResource> {
+    let out: Vec<PeResource> = Vec.new()
+    if !(img.info.format is .Pe) {
+        return out
+    }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_pe(bytes) else {
+        return out
+    }
+    let (dir_rva, dir_size) = pe_detail_dir(file, bytes, PE_DIR_RESOURCE)
+    if dir_rva == 0 || dir_size < 16 {
+        return out
+    }
+    let .Some(base) = binfmt.rva_to_offset(file, dir_rva) else {
+        return out
+    }
+    pe_detail_res_walk(bytes, file, base, 0, 1, 0, "", 0, "", mut out)
+    out
+}
