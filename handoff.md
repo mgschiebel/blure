@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `65fa7a1`
-  `[WS 2.6] Call graph analysis utilities + tests`.
+- Latest feature commit before this handoff update: `a64a311`
+  `[WS 2.5/2.6] Wire WASM disassembly into dispatch + MCP patch_bytes tool`.
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,11 +20,13 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (196 tests passing), both binaries built, both headless PTY scripts passing.
-- Session wound down cleanly at user request after the parallel-wave batch (`539faf3`,
-  `ca11d14`, `65fa7a1`, handoff `8e6a2a5`); repo clean and synced with `origin/main`, all
-  temporary Herdr worktrees/agents from this batch were removed. No blure parallel workers are
-  running. Next session starts with **build workflows** (see section below).
+  (198 tests passing), both binaries built, both headless PTY scripts passing.
+- Build-workflows batch started: WASM bytecode decoding is wired into
+  `engine.disassemble`/TUI/MCP (function-body local declarations are skipped, entry/symbols
+  point at the first instruction), and MCP `patch_bytes` is exposed (in-memory session only,
+  capped at 4096 bytes, section-bounds validated). CI (`.github/workflows/ci.yml`) already
+  runs the full gate; release/tag workflow, release checklist and standalone `tests/` corpus
+  are not built yet.
 
 ## User working preferences / standing instructions
 
@@ -75,6 +77,8 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 ## Commits landed (newest feature first)
 
+- `a64a311` WS-2.5/2.6 — WASM disassembly wired into `engine.disassemble`/TUI/MCP (skip local
+  declarations) + MCP `patch_bytes` tool (34 tools total, 198 tests).
 - `65fa7a1` WS-2.6 — call graph utilities (`callgraph.blood`: build/callers/callees/reachable/SCC).
 - `ca11d14` WS-2.5 — WASM bytecode decoder foundation (`wasm_code.blood`).
 - `539faf3` WS-2.6 — binary patching API foundation (`patch.blood`).
@@ -123,7 +127,7 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 |---|---|
 | `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). ELF notes (`elf_notes.blood`: `parse_elf_notes`, `elf_build_id[_hex]`). Indirect call resolution (`resolve.blood`: x86-64 RIP-relative GOT/PLT calls). x86-32 decoder (`x8632.blood`). ESIL-style VM (`il.blood`). C++ classes/vtables (`classes.blood`). FLIRT `.pat` parser (`flirt.blood`). Binary patch API (`patch.blood`). WASM bytecode decoder (`wasm_code.blood`). Call graph utilities (`callgraph.blood`). |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
-| `packages/blure.mcp` | 33 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
+| `packages/blure.mcp` | 34 MCP tools: `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 9 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`), Types (`9`); search filters Strings; `:type <C decl>` parses types into Types pane; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `type`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
 
 ## Known limitations / Wave 2 debt (intentional partial slices)
@@ -172,11 +176,10 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 The user asked to pick back up with **build workflows** next session. Suggested concrete start:
 
 1. **Wire new engine modules into the build/dispatch surface** (and update tests/docs/counts):
-   - WASM decoder: add `.Wasm` dispatch to `engine.disassemble`/`arch_supports_disassembly`,
-     TUI arch support, MCP disassemble tests; account for function-body local-declaration skip.
-   - Patch API: expose an MCP `patch_bytes` tool (bounds-checked, capped/destructive annotation,
-     config/write policy), update README/ARCHITECTURE/catalog and tests.
-   - Expose new engine utilities via MCP/TUI or callgraph/panes as appropriate:
+   - DONE (`a64a311`): WASM decoder dispatch/arch support (`engine.arch_supports_disassembly`,
+     `engine.disassemble`, function-body local-declaration skip) and MCP `patch_bytes`.
+   - TODO: annotate `patch_bytes` with MCP destructive hint if the catalog API is extended;
+     expose new engine utilities via MCP/TUI or callgraph/panes as appropriate:
      `resolve_indirect_calls`, `classes`/`extract_vtables` (`list_classes`, `list_vtables`),
      `elf_build_id`, `flirt` `.pat` search, `sign`/`search_signature`, IL VM, `callgraph`
      utilities; keep protocol/DTO additions documented.
