@@ -1,0 +1,394 @@
+/// WebAssembly type, import, function and export section parser: typed function signatures.
+///
+/// The parser scans a whole module by section id/length, skips every other section (including
+/// custom sections) by its declared size, and reads:
+/// - type (1): `vec(func_type)`, `func_type = 0x60 vec(valtype) vec(valtype)`;
+/// - import (2): `module`/`field`/`kind` plus kind-specific descriptor, keeping function
+///   imports only (kind 0, descriptor = type index);
+/// - function (3): `vec(typeidx)` for defined functions;
+/// - export (7): `name`/`kind`/`index`, keeping function exports only (kind 0).
+///
+/// Function index space: imported functions occupy indices `0..N-1` in import-section order
+/// (only kind-0 imports consume an index; table/memory/global/tag imports do not), then defined
+/// functions occupy `N + i` where `i` indexes `func_type_indices`. An export whose function
+/// index is in neither range keeps `type_index: .None`. Exports are resolved after the whole
+/// module is scanned, so a non-standard section order still resolves.
+///
+/// Bounds: the module must start with `\0asm` version 1; a u32 LEB128 is at most 5 bytes with
+/// no overflow; names are at most `WASM_TYPES_MAX_NAME` bytes (invalid UTF-8 decodes to "");
+/// at most `WASM_TYPES_MAX_ENTRIES` types/imported functions/defined functions/exported
+/// functions and `WASM_TYPES_MAX_VALS` params or results per type are kept. A malformed or
+/// truncated section stops that section and keeps what parsed so far; the second occurrence of
+/// a non-custom section is ignored. Nothing traps.
+namespace engine
+
+/// Largest accepted entry count per section (types, imported/defined/exported functions).
+pub const WASM_TYPES_MAX_ENTRIES: u64 = 65536
+/// Largest accepted param or result count per function type.
+pub const WASM_TYPES_MAX_VALS: u64 = 1024
+/// Largest accepted module/field/export name, in bytes.
+pub const WASM_TYPES_MAX_NAME: u64 = 4096
+/// Maximum bytes in a u32 LEB128 field.
+priv const WASM_TYPES_MAX_LEB: u64 = 5
+
+/// Function signature: parameter and result value-type names in declaration order.
+@derive(Eq, Show)
+pub struct WasmFuncType {
+    pub params: Vec<str>,
+    pub results: Vec<str>,
+}
+
+/// One imported function: `module`/`field` names and its type-section index.
+@derive(Eq, Show)
+pub struct WasmImportFunc {
+    pub module: str,
+    pub field: str,
+    pub type_index: u32,
+}
+
+/// One exported function with its resolved type-section index (absent when out of range).
+@derive(Eq, Show)
+pub struct WasmExportFunc {
+    pub name: str,
+    pub index: u32,
+    pub type_index: Option<u32>,
+}
+
+/// Typed signatures and per-function type indices recovered from a WASM module.
+@derive(Eq, Show)
+pub struct WasmTypes {
+    pub types: Vec<WasmFuncType>,
+    pub func_type_indices: Vec<u32>,
+    pub import_funcs: Vec<WasmImportFunc>,
+    pub export_funcs: Vec<WasmExportFunc>,
+}
+
+/// Working set while scanning sections; `raw_exports` holds `(name, function index)` until the
+/// function index space is known.
+priv struct WtState {
+    types: Vec<WasmFuncType>,
+    func_type_indices: Vec<u32>,
+    import_funcs: Vec<WasmImportFunc>,
+    raw_exports: Vec<(str, u32)>,
+}
+
+/// Empty type set (also the result for non-WASM or malformed input).
+pub fn WasmTypes.new() -> WasmTypes {
+    WasmTypes {
+        types: Vec.new(),
+        func_type_indices: Vec.new(),
+        import_funcs: Vec.new(),
+        export_funcs: Vec.new(),
+    }
+}
+
+priv fn WtState.new() -> WtState {
+    WtState {
+        types: Vec.new(),
+        func_type_indices: Vec.new(),
+        import_funcs: Vec.new(),
+        raw_exports: Vec.new(),
+    }
+}
+
+/// Parses type/import/function/export sections from full WASM module bytes.
+///
+/// Malformed or truncated input yields partial or empty per-section results; this never traps.
+pub fn parse_wasm_types(data: [u8]) -> WasmTypes {
+    let b = data
+    if b.len() < 8 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {
+        return WasmTypes.new()
+    }
+    if b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+        return WasmTypes.new()
+    }
+    let st = WtState.new()
+    let total = b.len()
+    let pos: u64 = 8
+    let seen_type = false
+    let seen_import = false
+    let seen_func = false
+    let seen_export = false
+    while pos < total {
+        let id = b[pos]
+        let .Some(head) = wt_uleb32(b, pos + 1, total) else { break }
+        let payload = head.1
+        if head.0 > total - payload {
+            break
+        }
+        let end = payload + head.0
+        if id == 1 {
+            if !seen_type {
+                seen_type = true
+                wt_type_section(b, payload, end, mut st)
+            }
+        } else if id == 2 {
+            if !seen_import {
+                seen_import = true
+                wt_import_section(b, payload, end, mut st)
+            }
+        } else if id == 3 {
+            if !seen_func {
+                seen_func = true
+                wt_func_section(b, payload, end, mut st)
+            }
+        } else if id == 7 {
+            if !seen_export {
+                seen_export = true
+                wt_export_section(b, payload, end, mut st)
+            }
+        }
+        pos = end
+    }
+    wt_build(move st)
+}
+
+/// Recovers typed signatures from a loaded image; empty for formats other than WASM.
+pub fn wasm_types(img: Image) -> WasmTypes {
+    if img.info.format is .Wasm {
+        let bytes = img.data.view_of()
+        return parse_wasm_types(bytes)
+    }
+    WasmTypes.new()
+}
+
+/// Resolves kept function exports against the final function index space.
+priv fn wt_build(move st: WtState) -> WasmTypes {
+    let export_funcs: Vec<WasmExportFunc> = Vec.new()
+    for i in 0..st.raw_exports.len() {
+        let name = st.raw_exports[i].0.clone()
+        let index = st.raw_exports[i].1
+        let type_index = wt_export_type(st.import_funcs, st.func_type_indices, index)
+        export_funcs.push(WasmExportFunc { name, index, type_index })
+    }
+    WasmTypes {
+        types: st.types,
+        func_type_indices: st.func_type_indices,
+        import_funcs: st.import_funcs,
+        export_funcs,
+    }
+}
+
+/// Maps a function index to its type index: imports first, then defined functions.
+priv fn wt_export_type(imports: Vec<WasmImportFunc>, defined: Vec<u32>, index: u32) -> Option<u32> {
+    let nimports = imports.len()
+    let idx = index.to_u64()
+    if idx < nimports {
+        return .Some(imports[idx].type_index)
+    }
+    let di = idx - nimports
+    if di < defined.len() {
+        return .Some(defined[di])
+    }
+    .None
+}
+
+/// Parses `vec(func_type)`; stops at the entry cap or the first malformed type.
+priv fn wt_type_section(b: [u8], at: u64, end: u64, mut st: WtState) {
+    let .Some(head) = wt_uleb32(b, at, end) else { return }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count && i < WASM_TYPES_MAX_ENTRIES {
+        let .Some(next) = wt_func_type(b, pos, end, mut st.types) else { return }
+        pos = next
+        i += 1
+    }
+}
+
+/// Reads one function type (`0x60 vec(valtype) vec(valtype)`), appending it on success.
+priv fn wt_func_type(b: [u8], at: u64, end: u64, mut out: Vec<WasmFuncType>) -> Option<u64> {
+    if at >= end || b[at] != 0x60 {
+        return .None
+    }
+    let .Some(params) = wt_valtypes(b, at + 1, end) else { return .None }
+    let .Some(results) = wt_valtypes(b, params.1, end) else { return .None }
+    out.push(WasmFuncType { params: params.0, results: results.0 })
+    .Some(results.1)
+}
+
+/// Reads `vec(valtype)` into names; fails on truncation or a count over the per-type cap.
+///
+/// Unknown valtype bytes render as `0xXX`.
+priv fn wt_valtypes(b: [u8], at: u64, end: u64) -> Option<(Vec<str>, u64)> {
+    let .Some(head) = wt_uleb32(b, at, end) else { return .None }
+    let count = head.0
+    if count > WASM_TYPES_MAX_VALS {
+        return .None
+    }
+    let pos = head.1
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < count {
+        if pos >= end {
+            return .None
+        }
+        out.push(wt_valtype_name(b[pos]))
+        pos += 1
+        i += 1
+    }
+    .Some((out, pos))
+}
+
+/// Maps a valtype byte to its type name; reference types outside the known set render as hex.
+priv fn wt_valtype_name(v: u8) -> str {
+    if v == 0x7f {
+        "i32"
+    } else if v == 0x7e {
+        "i64"
+    } else if v == 0x7d {
+        "f32"
+    } else if v == 0x7c {
+        "f64"
+    } else if v == 0x7b {
+        "v128"
+    } else if v == 0x70 {
+        "funcref"
+    } else if v == 0x6f {
+        "externref"
+    } else if v == 0x6e {
+        "anyref"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+/// Parses imports, keeping function imports and skipping table/memory/global/tag descriptors.
+priv fn wt_import_section(b: [u8], at: u64, end: u64, mut st: WtState) {
+    let .Some(head) = wt_uleb32(b, at, end) else { return }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count && i < WASM_TYPES_MAX_ENTRIES {
+        let .Some(mp) = wt_name(b, pos, end) else { return }
+        let .Some(fp) = wt_name(b, mp.1, end) else { return }
+        if fp.1 >= end {
+            return
+        }
+        let kind = b[fp.1]
+        let desc = fp.1 + 1
+        if kind == 0 {
+            let .Some(tp) = wt_uleb32(b, desc, end) else { return }
+            st.import_funcs.push(WasmImportFunc {
+                module: mp.0,
+                field: fp.0,
+                type_index: tp.0.to_u32(),
+            })
+            pos = tp.1
+        } else if kind == 1 {
+            if desc >= end {
+                return
+            }
+            let .Some(lp) = wt_limits(b, desc + 1, end) else { return }
+            pos = lp
+        } else if kind == 2 {
+            let .Some(lp) = wt_limits(b, desc, end) else { return }
+            pos = lp
+        } else if kind == 3 {
+            if desc + 2 > end {
+                return
+            }
+            pos = desc + 2
+        } else if kind == 4 {
+            if desc >= end {
+                return
+            }
+            let .Some(tp) = wt_uleb32(b, desc + 1, end) else { return }
+            pos = tp.1
+        } else {
+            return
+        }
+        i += 1
+    }
+}
+
+/// Skips a limits descriptor (`flags`, `min`, optional `max`), returning the offset past it.
+priv fn wt_limits(b: [u8], at: u64, end: u64) -> Option<u64> {
+    let .Some(head) = wt_uleb32(b, at, end) else { return .None }
+    let .Some(min) = wt_uleb32(b, head.1, end) else { return .None }
+    if (head.0 & 1) != 0 {
+        let .Some(max) = wt_uleb32(b, min.1, end) else { return .None }
+        return .Some(max.1)
+    }
+    .Some(min.1)
+}
+
+/// Parses `vec(typeidx)` for defined functions.
+priv fn wt_func_section(b: [u8], at: u64, end: u64, mut st: WtState) {
+    let .Some(head) = wt_uleb32(b, at, end) else { return }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count && i < WASM_TYPES_MAX_ENTRIES {
+        let .Some(tp) = wt_uleb32(b, pos, end) else { return }
+        st.func_type_indices.push(tp.0.to_u32())
+        pos = tp.1
+        i += 1
+    }
+}
+
+/// Parses exports, keeping function exports for later type-index resolution.
+priv fn wt_export_section(b: [u8], at: u64, end: u64, mut st: WtState) {
+    let .Some(head) = wt_uleb32(b, at, end) else { return }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count && i < WASM_TYPES_MAX_ENTRIES {
+        let .Some(np) = wt_name(b, pos, end) else { return }
+        if np.1 >= end {
+            return
+        }
+        let kind = b[np.1]
+        let .Some(ip) = wt_uleb32(b, np.1 + 1, end) else { return }
+        if kind == 0 {
+            st.raw_exports.push((np.0, ip.0.to_u32()))
+        }
+        pos = ip.1
+        i += 1
+    }
+}
+
+/// Reads a bounded u32 LEB128 field; truncated, overlong or out-of-range encodings fail.
+priv fn wt_uleb32(b: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    if at >= end || at >= b.len() {
+        return .None
+    }
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    while count < WASM_TYPES_MAX_LEB {
+        if pos >= end || pos >= b.len() {
+            return .None
+        }
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            if shift == 28 && (byte & 0x70) != 0 {
+                return .None
+            }
+            return .Some((result, pos))
+        }
+        shift += 7
+        count += 1
+    }
+    .None
+}
+
+/// Reads a length-prefixed UTF-8 name no longer than `WASM_TYPES_MAX_NAME` bytes.
+///
+/// Invalid UTF-8 decodes to the empty string; oversized or truncated names fail.
+priv fn wt_name(b: [u8], at: u64, end: u64) -> Option<(str, u64)> {
+    let .Some(head) = wt_uleb32(b, at, end) else { return .None }
+    let len = head.0
+    if len > WASM_TYPES_MAX_NAME {
+        return .None
+    }
+    let pos = head.1
+    if pos > end || pos > b.len() || len > b.len() - pos {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(b[pos..pos + len]) ?? ""
+    .Some((text, pos + len))
+}
