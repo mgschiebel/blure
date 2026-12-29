@@ -109,7 +109,7 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (73 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (76 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
 separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
 conflict-free.
@@ -117,11 +117,11 @@ conflict-free.
 | Domain | Tools (status) |
 |---|---|
 | Session | `open`, `info`, `seek` (done); `close`, `state`, `io_maps` (planned) |
-| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `dwarf_functions`, `dwarf_aranges`, `elf_versions`, `elf_symbol_version`, `elf_dynamic`, `list_rtti`, `list_resources`, `pe_debug`, `pe_exports`, `pe_imports`, `macho_exports`, `macho_fixups` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
+| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `dwarf_functions`, `dwarf_aranges`, `elf_versions`, `elf_symbol_version`, `elf_dynamic`, `list_rtti`, `list_resources`, `pe_debug`, `pe_exports`, `pe_imports`, `macho_exports`, `macho_fixups`, `macho_binds`, `vtable_methods` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
 | IL | `lift_instruction` (done; single x86-64/AArch64/ARM/Thumb instruction to ESIL); full IL emulation tools (planned) |
 | Data | `hexdump`, `search_bytes`, `search_strings`, `search_signature`, `search_flirt`, `search_flirt_sig`, `read_bytes`, `inquiry`, `diff_file`, `patch_bytes` (done; in-memory image only, capped at 4096 bytes); `search_rop` (planned) |
 | Disassembly | `disassemble`, `disassemble_dalvik`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
-| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `stack_frames`, `dataflow`, `list_loops`, `demangle` (done); `rename_function`, `set_type` (planned) |
+| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `stack_frames`, `dataflow`, `list_loops`, `list_noreturn`, `demangle` (done); `rename_function`, `set_type` (planned) |
 | Annotations | `add_comment`, `list_comments`, `remove_comment`, `add_flag`, `list_flags`, `remove_flag`, `add_bookmark`, `list_bookmarks`, `remove_bookmark` (done; session-level, works without an open binary) |
 | Types | `parse_type`, `list_types`, `apply_type` (done; engine C parser subset, session type store/address associations) |
 | Config | `get_config`, `set_config`, `save_config`, `load_config` (done; session default sizes/counts plus JSON config file persistence via `engine.Config`) |
