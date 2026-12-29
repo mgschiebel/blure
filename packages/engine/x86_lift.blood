@@ -1,0 +1,686 @@
+/// x86-64 → ESIL lifter: turns one decoded `Instruction` into a comma-separated expression that
+/// `engine.eval_esil` (il.blood) can run. Pure and deterministic: same instruction and address
+/// always give the same string. Unsupported mnemonics/operands return `.None`; malformed or
+/// oversized operand text is rejected before any unbounded scan.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop`, `endbr64` → `Some("")` (no state change; an empty expression evaluates to no-op).
+/// - `ret` / `ret imm16` → load `[rsp]` into `rip`, then `rsp += 8` (`+ imm` when given).
+///   The loaded `rip` value is data only; the caller still owns control flow (no branch taken).
+/// - `leave` → `rsp = rbp`, load `[rsp]` into `rbp`, `rsp += 8`.
+/// - `mov`: 64/32-bit reg ↔ reg, reg ← imm, reg ← [mem], [mem] ← reg, [mem] ← imm.
+/// - `add/sub/and/or/xor`: reg, reg|imm; `cmp`/`test`: reg, reg|imm (flags only).
+/// - `inc/dec/neg/not`: one reg.
+/// - `push` reg|imm (8-byte push), `pop` reg (8-byte pop).
+/// - `lea` reg, [mem] (address arithmetic only; no memory read).
+/// - `pushfq`/`popfq` are NOT lifted (`None`): the VM exposes flags as booleans, not a word.
+/// - `jmp`/`jcc`/`call` are NOT lifted (`None`): control flow is the caller's job.
+/// - 8/16-bit registers (`al`, `ax`, ...) are NOT lifted (`None`).
+///
+/// Width policy: 64-bit registers are lifted as themselves. 32-bit names (`eax`..`r15d`) map to
+/// their 64-bit register (`rax`..`r15`) and operations run on the full 64-bit value; the x86-64
+/// upper-32 zeroing after a 32-bit write is therefore only exact when the new value fits in 32
+/// bits (always true for `mov r32, imm`/loads here, not for 32-bit reg-reg arithmetic).
+/// Immediates are lifted as unsigned 64-bit literals; imm32/imm8 sign extension is not modeled.
+/// Memory loads/stores are 8 bytes (64-bit operands) or 4 bytes (32-bit operands) assembled from
+/// il.blood byte cells in little-endian order; `[mem], imm` stores are always 8 bytes.
+///
+/// Scratch registers `__tmp0` (effective address) and `__tmp1` (loaded/stored value) are written
+/// by memory, push/pop, ret and leave lifts and stay in the resulting `IlState.regs`.
+///
+/// Flags: the VM tracks `carry`/`zero`/`sign` only (no overflow/parity). Every assignment updates
+/// zero/sign, so flags are only architecturally meaningful immediately after `cmp`/`test` or an
+/// arithmetic/lift sequence ending in that operation. `inc`/`dec` set carry here where x86 does
+/// not. Segment overrides (`fs:`/`gs:`) are parsed and ignored (no segment bases in the VM).
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const LIFT_MAX_OPERANDS: u64 = 96
+/// Longest single immediate accepted (decimal `u64::MAX` is 20 characters).
+priv const LIFT_MAX_IMM: u64 = 24
+/// Largest memory displacement accepted (the decoder only produces signed 32-bit displacements).
+priv const LIFT_MAX_DISP: u64 = 0xffffffff
+
+priv const LIFT_REG64: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+priv const LIFT_REG32: [str; 16] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"]
+
+@derive(Copy, Eq)
+priv enum X86OpKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum X86Unary {
+    Inc
+    Dec
+    Neg
+    Not
+}
+
+/// One parsed operand: a register (normalized), an immediate, or a memory reference.
+priv struct X86Operand {
+    kind: X86OpKind
+    reg: str
+    /// Register width in bytes (8 for 64-bit, 4 for 32-bit); 0 for non-registers.
+    width: u64
+    imm: u64
+    base: str
+    index: str
+    scale: u64
+    disp: i64
+    rip_rel: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn xl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn xl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn xl_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn xl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > LIFT_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if xl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; `.None` on empty, bad digits or overflow.
+priv fn xl_parse_imm(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > LIFT_MAX_IMM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return xl_parse_digits(text[2..], 16)
+    }
+    xl_parse_digits(text, 10)
+}
+
+priv fn xl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Maps `rax`..`r15`/`eax`..`r15d` to the 64-bit register name and its width in bytes.
+priv fn xl_reg(text: str) -> Option<(str, u64)> {
+    let i: u64 = 0
+    while i < 16 {
+        if text == LIFT_REG64[i] {
+            return .Some((LIFT_REG64[i].clone(), 8))
+        }
+        if text == LIFT_REG32[i] {
+            return .Some((LIFT_REG64[i].clone(), 4))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits operand text on top-level commas (brackets group memory operands). At most 3 operands.
+priv fn xl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > LIFT_MAX_OPERANDS * 2 {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 3 {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 3 {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// Parses `[base][ + index*scale][ + disp]`, `[rip + disp]` and absolute `[0x...]` memory text.
+/// Rejects unbalanced/oversized text, more than one base or index, odd scales, and unknown terms.
+priv fn xl_parse_mem(text: str) -> Option<X86Operand> {
+    if text.len() < 2 || text.len() > LIFT_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) != '[' || text.byte(text.len() - 1) != ']' {
+        return .None
+    }
+    let inner = text[1..text.len() - 1].trim().clone()
+    // Drop a segment override (`fs:`/`gs:`/`cs:` ...): the VM has no segment bases.
+    let body = inner.clone()
+    let c: u64 = 0
+    let saw_colon = false
+    while c < inner.len() && !saw_colon {
+        if inner.byte(c) == ':' {
+            body = inner[c + 1..].trim().clone()
+            saw_colon = true
+        }
+        c += 1
+    }
+    let base = ""
+    let index = ""
+    let scale: u64 = 1
+    let disp: i64 = 0
+    let rip_rel = false
+    let start: u64 = 0
+    let sign: i64 = 1
+    let i: u64 = 0
+    let done = false
+    while !done {
+        let at_end = i >= body.len()
+        if at_end || body.byte(i) == '+' || body.byte(i) == '-' {
+            let term = body[start..i].trim().clone()
+            if term.is_empty() {
+                if at_end || start != 0 {
+                    return .None
+                }
+                sign = if body.byte(i) == '-' { -1 } else { 1 }
+                i += 1
+                start = i
+            } else {
+                let star: u64 = 0
+                let has_star = false
+                while star < term.len() && !has_star {
+                    if term.byte(star) == '*' {
+                        has_star = true
+                    }
+                    star += 1
+                }
+                if has_star {
+                    let pos = star - 1
+                    if pos == 0 || pos + 1 >= term.len() || sign < 0 {
+                        return .None
+                    }
+                    let .Some(r) = xl_reg(term[0..pos].trim()) else { return .None }
+                    if r.1 != 8 || !index.is_empty() || base.is_empty() {
+                        return .None
+                    }
+                    let .Some(sc) = xl_parse_imm(term[pos + 1..].trim()) else { return .None }
+                    if sc != 1 && sc != 2 && sc != 4 && sc != 8 {
+                        return .None
+                    }
+                    index = r.0
+                    scale = sc
+                } else if term == "rip" {
+                    if !base.is_empty() || !index.is_empty() || rip_rel {
+                        return .None
+                    }
+                    rip_rel = true
+                } else {
+                    let maybe_reg = xl_reg(term)
+                    if maybe_reg is .Some(_) {
+                        let .Some(r) = maybe_reg else { return .None }
+                        if r.1 != 8 {
+                            return .None
+                        }
+                        if base.is_empty() && !rip_rel {
+                            base = r.0
+                        } else if index.is_empty() {
+                            index = r.0
+                        } else {
+                            return .None
+                        }
+                    } else {
+                        let .Some(v) = xl_parse_imm(term) else { return .None }
+                        if v > LIFT_MAX_DISP {
+                            return .None
+                        }
+                        let mag = v.to_i64()
+                        if sign < 0 {
+                            disp = disp - mag
+                        } else {
+                            disp = disp + mag
+                        }
+                    }
+                }
+                if at_end {
+                    done = true
+                } else {
+                    sign = if body.byte(i) == '-' { -1 } else { 1 }
+                    i += 1
+                    start = i
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    .Some(X86Operand {
+        kind: .Mem,
+        reg: "",
+        width: 0,
+        imm: 0,
+        base,
+        index,
+        scale,
+        disp,
+        rip_rel,
+    })
+}
+
+/// Parses a single operand: memory, then register, then immediate.
+priv fn xl_parse_op(text: str) -> Option<X86Operand> {
+    if text.is_empty() || text.len() > LIFT_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) == '[' {
+        return xl_parse_mem(text)
+    }
+    let maybe_reg = xl_reg(text)
+    if maybe_reg is .Some(_) {
+        let .Some(r) = maybe_reg else { return .None }
+        return .Some(X86Operand {
+            kind: .Reg,
+            reg: r.0,
+            width: r.1,
+            imm: 0,
+            base: "",
+            index: "",
+            scale: 1,
+            disp: 0,
+            rip_rel: false,
+        })
+    }
+    let .Some(v) = xl_parse_imm(text) else { return .None }
+    .Some(X86Operand {
+        kind: .Imm,
+        reg: "",
+        width: 0,
+        imm: v,
+        base: "",
+        index: "",
+        scale: 1,
+        disp: 0,
+        rip_rel: false,
+    })
+}
+
+priv fn xl_add_checked(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn xl_sub_checked(a: u64, b: u64) -> Option<u64> {
+    if a < b {
+        return .None
+    }
+    .Some(a - b)
+}
+
+priv fn xl_disp_mag(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Absolute address for `[rip + disp]` (relative to the end of the instruction) and `[disp]`.
+priv fn xl_abs(insn: Instruction, op: X86Operand) -> Option<u64> {
+    let base = if op.rip_rel {
+        xl_add_checked(insn.addr, insn.size)?
+    } else {
+        0
+    }
+    let mag = xl_disp_mag(op.disp)
+    if op.disp < 0 {
+        xl_sub_checked(base, mag)
+    } else {
+        xl_add_checked(base, mag)
+    }
+}
+
+/// Emits tokens computing the effective address into `dest` (a scratch or destination register).
+/// Assignments are `dst, value..., =` because the VM pops the value before the register name.
+priv fn xl_emit_ea(out: str, insn: Instruction, op: X86Operand, dest: str) -> Option<str> {
+    let b = out.clone()
+    if op.rip_rel || (op.base.is_empty() && op.index.is_empty()) {
+        let addr = xl_abs(insn, op)?
+        return .Some(xl_add(xl_add(xl_add(b, dest), xl_imm_tok(addr)), "="))
+    }
+    b = xl_add(b, dest)
+    if op.base.is_empty() {
+        b = xl_add(b, op.index)
+        if op.scale > 1 {
+            b = xl_add(xl_add(b, xl_imm_tok(op.scale)), "*")
+        }
+    } else {
+        b = xl_add(b, op.base)
+        if !op.index.is_empty() {
+            b = xl_add(b, op.index)
+            if op.scale > 1 {
+                b = xl_add(xl_add(b, xl_imm_tok(op.scale)), "*")
+            }
+            b = xl_add(b, "+")
+        }
+    }
+    if op.disp != 0 {
+        b = xl_add(b, xl_imm_tok(xl_disp_mag(op.disp)))
+        if op.disp < 0 {
+            b = xl_add(b, "-")
+        } else {
+            b = xl_add(b, "+")
+        }
+    }
+    .Some(xl_add(b, "="))
+}
+
+/// Loads `width` (4 or 8) little-endian bytes at `__tmp0` into `dst`, one byte cell at a time.
+priv fn xl_load(out: str, width: u64, dst: str) -> str {
+    let b = xl_add(xl_add(xl_add(out, "__tmp1"), "[__tmp0]"), "=")
+    let i: u64 = 1
+    while i < width {
+        b = xl_add(xl_add(xl_add(xl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+        b = xl_add(b, "=")
+        b = xl_add(xl_add(xl_add(xl_add(b, "__tmp1"), "[__tmp0]"), xl_imm_tok(i * 8)), "<<")
+        b = xl_add(xl_add(xl_add(b, "__tmp1"), "|"), "=")
+        i += 1
+    }
+    xl_add(xl_add(xl_add(b, dst), "__tmp1"), "=")
+}
+
+/// Stores `width` (4 or 8) little-endian bytes of `src` at `__tmp0`, one byte cell at a time.
+priv fn xl_store(out: str, width: u64, src: str) -> str {
+    let b = xl_add(xl_add(xl_add(out, "__tmp1"), src), "=")
+    let i: u64 = 0
+    while i < width {
+        b = xl_add(xl_add(b, "__tmp1"), "=[__tmp0]")
+        if i + 1 < width {
+            b = xl_add(xl_add(xl_add(xl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+            b = xl_add(b, "=")
+            b = xl_add(xl_add(xl_add(xl_add(b, "__tmp1"), "__tmp1"), "0x8"), ">>")
+            b = xl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+priv fn xl_lift_mov(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = xl_parse_op(ops[0])?
+    let s = xl_parse_op(ops[1])?
+    if d.kind is .Reg {
+        if s.kind is .Reg {
+            return .Some(xl_add(xl_add(xl_add("", d.reg), s.reg), "="))
+        }
+        if s.kind is .Imm {
+            return .Some(xl_add(xl_add(xl_add("", d.reg), xl_imm_tok(s.imm)), "="))
+        }
+        if s.kind is .Mem && (d.width == 8 || d.width == 4) {
+            let ea = xl_emit_ea("", insn, s, "__tmp0")?
+            return .Some(xl_load(ea, d.width, d.reg))
+        }
+        return .None
+    }
+    if d.kind is .Mem {
+        if s.kind is .Reg && (s.width == 8 || s.width == 4) {
+            let ea = xl_emit_ea("", insn, d, "__tmp0")?
+            return .Some(xl_store(ea, s.width, s.reg))
+        }
+        if s.kind is .Imm {
+            let ea = xl_emit_ea("", insn, d, "__tmp0")?
+            return .Some(xl_store(ea, 8, xl_imm_tok(s.imm)))
+        }
+    }
+    .None
+}
+
+/// `add`/`sub`/`and`/`or`/`xor` with a register destination.
+priv fn xl_lift_binop(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = xl_parse_op(ops[0])?
+    let s = xl_parse_op(ops[1])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let rhs = if s.kind is .Imm {
+        xl_imm_tok(s.imm)
+    } else if s.kind is .Reg {
+        s.reg.clone()
+    } else {
+        return .None
+    }
+    let e = xl_add(xl_add(xl_add(xl_add("", d.reg), d.reg), rhs), esil_op)
+    .Some(xl_add(e, "="))
+}
+
+/// `cmp`/`test`: compute and compare, then drop the result so only flags remain.
+priv fn xl_lift_flagsop(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = xl_parse_op(ops[0])?
+    let s = xl_parse_op(ops[1])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let rhs = if s.kind is .Imm {
+        xl_imm_tok(s.imm)
+    } else if s.kind is .Reg {
+        s.reg.clone()
+    } else {
+        return .None
+    }
+    .Some(xl_add(xl_add(xl_add(xl_add("", d.reg), rhs), esil_op), "pop"))
+}
+
+priv fn xl_lift_unary(ops: [str], op: X86Unary) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let d = xl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let e = if op is .Inc {
+        xl_add(xl_add(xl_add(xl_add("", d.reg), d.reg), "0x1"), "+")
+    } else if op is .Dec {
+        xl_add(xl_add(xl_add(xl_add("", d.reg), d.reg), "0x1"), "-")
+    } else if op is .Neg {
+        xl_add(xl_add(xl_add(xl_add("", d.reg), "0x0"), d.reg), "-")
+    } else {
+        xl_add(xl_add(xl_add(xl_add("", d.reg), d.reg), "0xffffffffffffffff"), "^")
+    }
+    .Some(xl_add(e, "="))
+}
+
+priv fn xl_lift_push(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let o = xl_parse_op(ops[0])?
+    let b = xl_add(xl_add(xl_add(xl_add("", "rsp"), "rsp"), "0x8"), "-")
+    let b = xl_add(b, "=")
+    let b = xl_add(xl_add(xl_add(b, "__tmp0"), "rsp"), "=")
+    if o.kind is .Reg {
+        if o.width != 8 {
+            return .None
+        }
+        return .Some(xl_store(b, 8, o.reg))
+    }
+    if o.kind is .Imm {
+        return .Some(xl_store(b, 8, xl_imm_tok(o.imm)))
+    }
+    .None
+}
+
+priv fn xl_lift_pop(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let o = xl_parse_op(ops[0])?
+    if o.kind != .Reg || o.width != 8 {
+        return .None
+    }
+    let b = xl_add(xl_add(xl_add("", "__tmp0"), "rsp"), "=")
+    let b = xl_load(b, 8, o.reg)
+    let b = xl_add(xl_add(xl_add(xl_add(b, "rsp"), "rsp"), "0x8"), "+")
+    .Some(xl_add(b, "="))
+}
+
+priv fn xl_lift_ret(ops: [str]) -> Option<str> {
+    if ops.len() > 1 {
+        return .None
+    }
+    let extra: u64 = 0
+    if ops.len() == 1 {
+        let .Some(v) = xl_parse_imm(ops[0]) else { return .None }
+        extra = v
+    }
+    let b = xl_add(xl_add(xl_add("", "__tmp0"), "rsp"), "=")
+    let b = xl_load(b, 8, "rip")
+    let b = xl_add(xl_add(xl_add(xl_add(b, "rsp"), "rsp"), "0x8"), "+")
+    let b = xl_add(b, "=")
+    if extra != 0 {
+        b = xl_add(xl_add(xl_add(xl_add(b, "rsp"), "rsp"), xl_imm_tok(extra)), "+")
+        b = xl_add(b, "=")
+    }
+    .Some(b)
+}
+
+priv fn xl_lift_leave(ops: [str]) -> Option<str> {
+    if ops.len() != 0 {
+        return .None
+    }
+    let b = xl_add(xl_add(xl_add("", "rsp"), "rbp"), "=")
+    let b = xl_add(xl_add(xl_add(b, "__tmp0"), "rsp"), "=")
+    let b = xl_load(b, 8, "rbp")
+    let b = xl_add(xl_add(xl_add(xl_add(b, "rsp"), "rsp"), "0x8"), "+")
+    .Some(xl_add(b, "="))
+}
+
+priv fn xl_lift_lea(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = xl_parse_op(ops[0])?
+    let s = xl_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind != .Mem {
+        return .None
+    }
+    xl_emit_ea("", insn, s, d.reg)
+}
+
+/// Lifts one decoded instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never panics).
+pub fn lift_x86_64(insn: Instruction) -> Option<str> {
+    let ops = xl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "nop" || m == "endbr64" {
+        return .Some("")
+    }
+    if m == "ret" {
+        return xl_lift_ret(ops)
+    }
+    if m == "leave" {
+        return xl_lift_leave(ops)
+    }
+    if m == "mov" {
+        return xl_lift_mov(insn, ops)
+    }
+    if m == "lea" {
+        return xl_lift_lea(insn, ops)
+    }
+    if m == "add" {
+        return xl_lift_binop(ops, "+")
+    }
+    if m == "sub" {
+        return xl_lift_binop(ops, "-")
+    }
+    if m == "and" {
+        return xl_lift_binop(ops, "&")
+    }
+    if m == "or" {
+        return xl_lift_binop(ops, "|")
+    }
+    if m == "xor" {
+        return xl_lift_binop(ops, "^")
+    }
+    if m == "cmp" {
+        return xl_lift_flagsop(ops, "-")
+    }
+    if m == "test" {
+        return xl_lift_flagsop(ops, "&")
+    }
+    if m == "inc" {
+        return xl_lift_unary(ops, .Inc)
+    }
+    if m == "dec" {
+        return xl_lift_unary(ops, .Dec)
+    }
+    if m == "neg" {
+        return xl_lift_unary(ops, .Neg)
+    }
+    if m == "not" {
+        return xl_lift_unary(ops, .Not)
+    }
+    if m == "push" {
+        return xl_lift_push(ops)
+    }
+    if m == "pop" {
+        return xl_lift_pop(ops)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable).
+pub fn lift_x86_64_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 15) else { return .None }
+    let .Some(insn) = decode_x86_64(buf.view_of(), addr) else { return .None }
+    lift_x86_64(insn)
+}
