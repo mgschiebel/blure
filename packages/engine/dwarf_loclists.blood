@@ -1,0 +1,348 @@
+/// DWARF location lists: v2-4 `.debug_loc` and v5 `.debug_loclists`.
+///
+/// A location list maps an address range to a DWARF location expression (the raw bytes are
+/// returned; `dwarf_expr.blood` evaluates them). This module only slices bytes into
+/// `DwarfLocEntry` values, matching the range parser in `dwarf_ranges.blood`.
+///
+/// `.debug_loc` (v2-4) is a sequence of `(begin, end, expr_len: u16, expr)` entries using the
+/// compilation unit's address size (4 or 8):
+///
+/// - `(begin, end) == (0, 0)` terminates the list, even when a base address is selected, so a
+///   zero-length relative entry cannot be expressed and that pair is a terminator.
+/// - `begin == max_address` (`0xffff_ffff` for 4-byte, `0xffff_ffff_ffff_ffff` for 8-byte) is a
+///   base address selection entry: `end` is the new base and there is no expression.
+/// - `begin`/`end` are relative to the current base. Entries whose `base + begin` or
+///   `base + end` overflows `u64` are skipped, and entries with `end <= start` (zero-length or
+///   reversed) are not emitted.
+/// - A list starts at an arbitrary offset, and truncated input keeps the entries decoded so far.
+///
+/// `.debug_loclists` (v5) is a sequence of units: `unit_length` (u32; the DWARF64 marker
+/// `0xffff_ffff` is rejected), `version` (u16, must be 5), `address_size` (u8, 4 or 8),
+/// `segment_selector_size` (u8, only 0 is supported) and `offset_entry_count` (u32), followed by
+/// that many u32 list offsets. Offsets are section-relative (so the input must be the whole
+/// section, as in `dwarf_ranges.blood`); a list must live between the end of the offset table and
+/// the end of its unit, and offsets outside that window are ignored.
+///
+/// Supported location list entries: `DW_LLE_end_of_list` (0x00), `DW_LLE_offset_pair` (0x04,
+/// ULEB begin/end relative to the base address), `DW_LLE_default_location` (0x05),
+/// `DW_LLE_base_address` (0x06), `DW_LLE_start_end` (0x07) and `DW_LLE_start_length` (0x08).
+/// `DW_LLE_base_addressx` (0x01), `DW_LLE_startx_endx` (0x02), `DW_LLE_startx_length` (0x03)
+/// and unknown kinds need index/string resolution that is out of scope: the list stops cleanly
+/// there and keeps the entries decoded so far. Each list starts with a base address of 0 because
+/// the compilation-unit low PC is not available here.
+///
+/// Section bytes are untrusted: every read is bounds-checked, both list and expression lengths
+/// are capped, and malformed or truncated input returns the entries decoded so far without
+/// trapping.
+namespace engine
+
+/// One location list entry: expression bytes valid for `[start, end)`, or a v5 default location.
+@derive(Eq, Show)
+pub struct DwarfLocEntry {
+    /// First address covered by the entry (`base + begin` for relative forms).
+    pub start: u64
+    /// End address, exclusive (`start + length` for `*_length` forms). 0 for a default location.
+    pub end: u64
+    /// Raw expression bytes (a bounded copy, at most `DL_MAX_EXPR` bytes).
+    pub expr: Vec<u8>
+    /// True for a v5 `DW_LLE_default_location`, which applies wherever no other entry does.
+    pub is_default: bool
+}
+
+// shortcut: fixed caps keep a hostile section from allocating without bound; raise them if a
+// real binary gets truncated by them.
+priv const DL_MAX_ENTRIES: u64 = 65_536
+priv const DL_MAX_EXPR: u64 = 4_096
+priv const DL_MAX_LISTS: u64 = 65_536
+priv const DL_MAX_UNITS: u64 = 4_096
+
+/// One decoded `.debug_loc` list plus where the next list would start (the section limit when the
+/// list was truncated, so a section walk stops instead of re-reading garbage).
+priv struct DlList {
+    entries: Vec<DwarfLocEntry>
+    next: u64
+}
+
+/// One v5 `.debug_loclists` unit and its offset-table lists, in table order.
+priv struct DlUnit {
+    lists: Vec<Vec<DwarfLocEntry>>
+}
+
+/// Parses one `.debug_loc` list starting at `at` until its `(0, 0)` terminator.
+/// `address_size` must be 4 or 8 (anything else yields no entries); `base` is the initial base
+/// address, and 0 means absolute entries. Malformed or truncated input returns a partial list.
+pub fn parse_debug_loc(
+    data: [u8],
+    at: u64,
+    address_size: u64,
+    base: u64,
+    le: bool,
+) -> Vec<DwarfLocEntry> {
+    dl_loc_list(data, at, data.len(), address_size, base, le).entries
+}
+
+/// Parses every v5 `.debug_loclists` unit in `data`, flattened to one `Vec<DwarfLocEntry>` per
+/// offset-table entry (unit order, then table order). Unsupported or malformed units are skipped
+/// using their `unit_length`; malformed lists keep the entries decoded so far. A list entry that
+/// starts with an unsupported kind yields an empty list rather than being dropped.
+pub fn parse_debug_loclists(data: [u8], le: bool) -> Vec<Vec<DwarfLocEntry>> {
+    let out: Vec<Vec<DwarfLocEntry>> = Vec.new()
+    let units = dl_units(data, le)
+    for i in 0..units.len() {
+        let lists = units[i].lists
+        for j in 0..lists.len() {
+            if out.len() >= DL_MAX_LISTS {
+                return out
+            }
+            out.push(lists[j].clone())
+        }
+    }
+    out
+}
+
+/// Locations from the image's `.debug_loc` (all lists, address size from the ELF class, base 0)
+/// or, when that section is absent, from the first `.debug_loclists` unit's lists. Empty for
+/// non-ELF images and for missing, empty or out-of-bounds sections.
+pub fn debug_locations_sections(img: Image) -> Vec<DwarfLocEntry> {
+    let out: Vec<DwarfLocEntry> = Vec.new()
+    if !((img.info.format is .Elf64) || (img.info.format is .Elf32)) {
+        return out
+    }
+    let le = img.info.little_endian
+    let addr_size = if img.info.bits == 32 { 4 } else { 8 }
+    let bytes = img.data.view_of()
+    let (loc_off, loc_size) = dr_section(img, ".debug_loc")
+    if loc_size != 0 {
+        let b = bytes[loc_off..loc_off + loc_size]
+        let limit = b.len()
+        let pos: u64 = 0
+        while pos < limit && out.len() < DL_MAX_ENTRIES {
+            let l = dl_loc_list(b, pos, limit, addr_size, 0, le)
+            dl_extend(mut out, l.entries.view_of())
+            if l.next <= pos {
+                break
+            }
+            pos = l.next
+        }
+        return out
+    }
+    let (ll_off, ll_size) = dr_section(img, ".debug_loclists")
+    if ll_size != 0 {
+        let units = dl_units(bytes[ll_off..ll_off + ll_size], le)
+        if units.len() > 0 {
+            let lists = units[0].lists
+            for j in 0..lists.len() {
+                if out.len() >= DL_MAX_ENTRIES {
+                    break
+                }
+                dl_extend(mut out, lists[j].view_of())
+            }
+        }
+    }
+    out
+}
+
+/// Appends copies of `from`, capped at `DL_MAX_ENTRIES`.
+priv fn dl_extend(mut out: Vec<DwarfLocEntry>, from: [DwarfLocEntry]) {
+    for i in 0..from.len() {
+        if out.len() >= DL_MAX_ENTRIES {
+            return
+        }
+        out.push(from[i].clone())
+    }
+}
+
+/// Reads one `.debug_loc` list; `next` is the section limit when it was truncated.
+priv fn dl_loc_list(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    addr_size: u64,
+    base0: u64,
+    le: bool,
+) -> DlList {
+    let out: Vec<DwarfLocEntry> = Vec.new()
+    let base = base0
+    let pos = at
+    let next = limit
+    let step = 2 * addr_size
+    while out.len() < DL_MAX_ENTRIES {
+        let .Some(begin) = dr_fixed(b, pos, limit, addr_size, le) else { break }
+        let .Some(end) = dr_fixed(b, pos + addr_size, limit, addr_size, le) else { break }
+        pos += step
+        next = pos
+        if begin == 0 && end == 0 {
+            break
+        }
+        if begin == dr_base_marker(addr_size) {
+            base = end
+            continue
+        }
+        let .Some(len) = dr_u16(b, pos, limit, le) else { next = limit; break }
+        let .Some((expr, after)) = dl_expr(b, pos + 2, limit, len.to_u64()) else {
+            // A bad expression length desyncs the entry stream; stop at the section limit.
+            next = limit
+            break
+        }
+        pos = after
+        next = pos
+        dl_emit(mut out, base, begin, end, expr)
+    }
+    DlList {
+        entries: out,
+        next,
+    }
+}
+
+/// Decodes the entries of one v5 location list; unsupported kinds and truncation stop the list.
+priv fn dl_lle_list(b: [u8], at: u64, limit: u64, addr_size: u64, le: bool) -> Vec<DwarfLocEntry> {
+    let out: Vec<DwarfLocEntry> = Vec.new()
+    let base: u64 = 0
+    let pos = at
+    while out.len() < DL_MAX_ENTRIES {
+        let .Some(op) = dr_u8(b, pos, limit) else { break }
+        if op == 0x00 {
+            break
+        } else if op == 0x04 {
+            let .Some((begin, p1)) = dr_uleb(b, pos + 1, limit) else { break }
+            let .Some((end, p2)) = dr_uleb(b, p1, limit) else { break }
+            let .Some((expr, p3)) = dl_descr(b, p2, limit) else { break }
+            pos = p3
+            dl_emit(mut out, base, begin, end, expr)
+        } else if op == 0x05 {
+            let .Some((expr, p1)) = dl_descr(b, pos + 1, limit) else { break }
+            pos = p1
+            out.push(DwarfLocEntry {
+                start: 0,
+                end: 0,
+                expr,
+                is_default: true,
+            })
+        } else if op == 0x06 {
+            let .Some(addr) = dr_fixed(b, pos + 1, limit, addr_size, le) else { break }
+            pos = pos + 1 + addr_size
+            base = addr
+        } else if op == 0x07 {
+            let .Some(start) = dr_fixed(b, pos + 1, limit, addr_size, le) else { break }
+            let .Some(end) = dr_fixed(b, pos + 1 + addr_size, limit, addr_size, le) else { break }
+            let .Some((expr, p1)) = dl_descr(b, pos + 1 + 2 * addr_size, limit) else { break }
+            pos = p1
+            dl_emit(mut out, 0, start, end, expr)
+        } else if op == 0x08 {
+            let .Some(start) = dr_fixed(b, pos + 1, limit, addr_size, le) else { break }
+            let .Some((length, p1)) = dr_uleb(b, pos + 1 + addr_size, limit) else { break }
+            let .Some((expr, p2)) = dl_descr(b, p1, limit) else { break }
+            pos = p2
+            // `start + length` can overflow, so check before adding (skip, keep the list going).
+            if length > std.u64.MAX - start {
+                continue
+            }
+            dl_emit(mut out, 0, start, start + length, expr)
+        } else {
+            // base_addressx / startx_endx / startx_length / unknown: needs index resolution.
+            break
+        }
+    }
+    out
+}
+
+/// Parses every v5 `.debug_loclists` unit in `data`.
+priv fn dl_units(data: [u8], le: bool) -> Vec<DlUnit> {
+    let out: Vec<DlUnit> = Vec.new()
+    let len = data.len()
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos + 4 <= len && units < DL_MAX_UNITS {
+        let unit_len = dr_u32(data, pos, len, le) ?? 0
+        if unit_len == 0xFFFF_FFFF {
+            break
+        }
+        let ul = unit_len.to_u64()
+        let body = pos + 4
+        if ul < 8 || ul > len - body {
+            break
+        }
+        let unit_end = body + ul
+        let version = dr_u16(data, body, unit_end, le) ?? 0
+        let addr_size = dr_u8(data, body + 2, unit_end) ?? 0
+        let seg_sel = dr_u8(data, body + 3, unit_end) ?? 0
+        let count = dr_u32(data, body + 4, unit_end, le) ?? 0
+        if version != 5 || (addr_size != 4 && addr_size != 8) {
+            break
+        }
+        units += 1
+        if seg_sel != 0 {
+            // Segment selector entries change the list layout; skip the whole unit.
+            pos = unit_end
+            continue
+        }
+        let table = body + 8
+        let entries = count.to_u64()
+        if entries > DL_MAX_LISTS {
+            pos = unit_end
+            continue
+        }
+        let table_bytes = entries * 4
+        if table_bytes > unit_end - table {
+            pos = unit_end
+            continue
+        }
+        let lists_at = table + table_bytes
+        let lists: Vec<Vec<DwarfLocEntry>> = Vec.new()
+        for i in 0..entries {
+            if lists.len() >= DL_MAX_LISTS {
+                break
+            }
+            let .Some(off) = dr_u32(data, table + i * 4, unit_end, le) else { break }
+            let list_at = off.to_u64()
+            if list_at < lists_at || list_at >= unit_end {
+                continue
+            }
+            lists.push(dl_lle_list(data, list_at, unit_end, addr_size.to_u64(), le))
+        }
+        out.push(DlUnit { lists })
+        pos = unit_end
+    }
+    out
+}
+
+/// Adds `[base + begin, base + end)` when both offsets fit and the range is non-empty.
+priv fn dl_emit(
+    mut out: Vec<DwarfLocEntry>,
+    base: u64,
+    begin: u64,
+    end: u64,
+    move expr: Vec<u8>,
+) {
+    if begin > std.u64.MAX - base || end > std.u64.MAX - base {
+        return
+    }
+    let start = base + begin
+    let stop = base + end
+    if stop > start {
+        out.push(DwarfLocEntry {
+            start,
+            end: stop,
+            expr,
+            is_default: false,
+        })
+    }
+}
+
+/// Reads a v5 location description: ULEB byte length followed by that many expression bytes.
+priv fn dl_descr(b: [u8], at: u64, limit: u64) -> Option<(Vec<u8>, u64)> {
+    let .Some((len, after_len)) = dr_uleb(b, at, limit) else { return .None }
+    dl_expr(b, after_len, limit, len)
+}
+
+/// Copies `len` expression bytes; `.None` when `len` is above the cap or past `limit`.
+priv fn dl_expr(b: [u8], at: u64, limit: u64, len: u64) -> Option<(Vec<u8>, u64)> {
+    if len > DL_MAX_EXPR || at > limit || len > limit - at {
+        return .None
+    }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..len {
+        out.push(b[at + i])
+    }
+    .Some((out, at + len))
+}
