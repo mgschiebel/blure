@@ -1,0 +1,321 @@
+/// Pure, bounded Server-Sent Events (`text/event-stream`) framing.
+///
+/// `SseParser` is a sans-I/O incremental parser: callers feed raw bytes as they arrive and get
+/// back every event completed by a blank line. `encode_sse_event`/`encode_sse_message` produce
+/// wire text for daemon notifications and future MCP HTTP streaming.
+///
+/// Contract notes:
+/// - Lines may end in LF, CRLF or lone CR. A CR at a chunk boundary is consumed immediately and
+///   a following LF is swallowed in the next chunk, so chunk splits never create phantom blank
+///   lines.
+/// - Chunks are decoded as UTF-8; a chunk that is not valid UTF-8 is ignored whole (documented
+///   limitation: a multi-byte sequence split across chunks is lost). SSE framing is ASCII.
+/// - `event` is returned raw; an empty `event` means the SSE default `message`.
+/// - `id` and `retry` are per-event (not persisted across events); a `retry` that is not plain
+///   digits or overflows `u64` is ignored. An `id` containing NUL is ignored.
+/// - A blank line dispatches only when at least one `data:` field was seen (empty `data:` yields
+///   an event with empty data); comment/unknown-field-only blocks and blank lines are silent.
+/// - Oversized lines (> `SSE_MAX_LINE`) are dropped, and event data over `SSE_MAX_DATA` sets a
+///   no-emit flag until the blank line, so already-parsed fields keep working.
+/// - `finish` discards a trailing partial line/event per the SSE spec (an event only dispatches
+///   on its terminating blank line).
+namespace blure.protocol
+
+/// Maximum characters accepted in one SSE line (field lines and blank lines).
+pub const SSE_MAX_LINE: u64 = 65536
+/// Maximum characters accumulated for one event's `data` payload.
+pub const SSE_MAX_DATA: u64 = 1048576
+
+/// One dispatched SSE event. `event == ""` means the SSE default event type (`message`).
+@derive(Eq, Show)
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+    pub id: str
+    pub retry: Option<u64>
+}
+
+/// Incremental SSE parser state. `total` counts every byte fed (including ignored input).
+pub struct SseParser {
+    pub pending: str
+    pub cur_event: str
+    pub cur_data: str
+    pub cur_id: str
+    pub cur_retry: Option<u64>
+    pub seen_field: bool
+    pub total: u64
+    skip_lf: bool
+    discarding: bool
+    cur_overflow: bool
+}
+
+/// Creates an empty parser.
+pub fn SseParser.new() -> SseParser {
+    SseParser {
+        pending: "",
+        cur_event: "",
+        cur_data: "",
+        cur_id: "",
+        cur_retry: .None,
+        seen_field: false,
+        total: 0,
+        skip_lf: false,
+        discarding: false,
+        cur_overflow: false,
+    }
+}
+
+priv fn sse_is_term(b: u8) -> bool {
+    b == 0x0a || b == 0x0d
+}
+
+priv fn sse_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Digits-only retry parser; invalid or overflowing values yield `.None`.
+priv fn sse_parse_retry(value: str) -> Option<u64> {
+    if value.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+/// Handles one non-terminated line; returns an event when the line is blank and data is pending.
+priv fn sse_handle_line(mut p: SseParser, line: str) -> Option<SseEvent> {
+    if line.is_empty() {
+        if p.cur_data.len() > 0 && !p.cur_overflow {
+            let data = p.cur_data[0..p.cur_data.len() - 1].clone()
+            let ev = SseEvent {
+                event: p.cur_event.clone(),
+                data,
+                id: p.cur_id.clone(),
+                retry: p.cur_retry,
+            }
+            p.cur_event = ""
+            p.cur_data = ""
+            p.cur_id = ""
+            p.cur_retry = .None
+            p.seen_field = false
+            p.cur_overflow = false
+            return .Some(ev)
+        }
+        p.cur_event = ""
+        p.cur_data = ""
+        p.cur_id = ""
+        p.cur_retry = .None
+        p.seen_field = false
+        p.cur_overflow = false
+        return .None
+    }
+    if line.starts_with(":") {
+        return .None
+    }
+    let colon = line.len()
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == ':' {
+            colon = i
+            break
+        }
+        i += 1
+    }
+    let field = if colon < line.len() { line[0..colon].clone() } else { line.clone() }
+    let value = if colon < line.len() { line[colon + 1..].clone() } else { "" }
+    if value.starts_with(" ") {
+        value = value[1..].clone()
+    }
+    if field == "data" {
+        p.seen_field = true
+        let add = value.len() + 1
+        if p.cur_data.len() + add > SSE_MAX_DATA {
+            p.cur_overflow = true
+        } else {
+            p.cur_data.push(value)
+            p.cur_data.push("\n")
+        }
+    } else if field == "event" {
+        p.seen_field = true
+        p.cur_event = value
+    } else if field == "id" {
+        p.seen_field = true
+        if !sse_has_nul(value) {
+            p.cur_id = value
+        }
+    } else if field == "retry" {
+        p.seen_field = true
+        let parsed = sse_parse_retry(value)
+        if parsed is .Some(r) {
+            p.cur_retry = .Some(r)
+        }
+    }
+    .None
+}
+
+/// Appends `chunk` (decoded as UTF-8) and returns events completed by blank lines, in order.
+pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<SseEvent> {
+    let events: Vec<SseEvent> = Vec.new()
+    let text = std.text.from_utf8_slice(chunk) ?? ""
+    p.total += chunk.len()
+    let start: u64 = 0
+    if p.skip_lf && !text.is_empty() {
+        if text.byte(0) == 0x0a {
+            start = 1
+        }
+        p.skip_lf = false
+    }
+    if p.discarding {
+        let i: u64 = 0
+        let term: u8 = 0
+        while i < text.len() {
+            if sse_is_term(text.byte(i)) {
+                term = text.byte(i)
+                break
+            }
+            i += 1
+        }
+        if i >= text.len() {
+            return events
+        }
+        p.discarding = false
+        p.pending = ""
+        start = i + 1
+        if term == 0x0d {
+            if start < text.len() {
+                if text.byte(start) == 0x0a {
+                    start += 1
+                }
+            } else {
+                p.skip_lf = true
+            }
+        }
+    }
+    p.pending.push(text[start..].clone())
+    let pos: u64 = 0
+    while pos < p.pending.len() {
+        let i = pos
+        let term: u8 = 0
+        while i < p.pending.len() {
+            let b = p.pending.byte(i)
+            if sse_is_term(b) {
+                term = b
+                break
+            }
+            i += 1
+        }
+        if i >= p.pending.len() {
+            break
+        }
+        let line = p.pending[pos..i].clone()
+        if line.len() <= SSE_MAX_LINE {
+            let maybe = sse_handle_line(mut p, line)
+            if maybe is .Some(ev) {
+                events.push(ev)
+            }
+        }
+        pos = i + 1
+        if term == 0x0d {
+            if pos < p.pending.len() {
+                if p.pending.byte(pos) == 0x0a {
+                    pos += 1
+                }
+            } else {
+                p.skip_lf = true
+            }
+        }
+    }
+    let rest = p.pending[pos..].clone()
+    p.pending = rest
+    if p.pending.len() > SSE_MAX_LINE {
+        p.pending = ""
+        p.discarding = true
+    }
+    events
+}
+
+/// Discards any trailing partial line/event (it never got its blank line) and returns no events.
+pub fn SseParser.finish(mut p: SseParser) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = Vec.new()
+    p.pending = ""
+    p.cur_event = ""
+    p.cur_data = ""
+    p.cur_id = ""
+    p.cur_retry = .None
+    p.seen_field = false
+    p.skip_lf = false
+    p.discarding = false
+    p.cur_overflow = false
+    out
+}
+
+/// Replaces CR/LF in `event`/`id` values so one field cannot inject extra lines.
+priv fn sse_field_text(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ")
+}
+
+/// Normalizes CRLF/CR in a data payload to LF so encoded lines round-trip.
+priv fn sse_normalize_newlines(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+/// Encodes one event: optional `event:`/`id:`/`retry:`, one `data: ` line per data line, blank
+/// line. CR/CRLF in data are normalized to LF; CR/LF in `event`/`id` become spaces; an `id`
+/// containing NUL is omitted.
+pub fn encode_sse_event(ev: SseEvent) -> str {
+    let out = ""
+    let event_text = sse_field_text(ev.event)
+    if !event_text.is_empty() {
+        out.push("event: ")
+        out.push(event_text)
+        out.push("\n")
+    }
+    if !ev.id.is_empty() && !sse_has_nul(ev.id) {
+        out.push("id: ")
+        out.push(sse_field_text(ev.id))
+        out.push("\n")
+    }
+    if ev.retry is .Some(r) {
+        out.push("retry: ")
+        std.text.push_u64(mut out, r)
+        out.push("\n")
+    }
+    let data = sse_normalize_newlines(ev.data)
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i == data.len() || data.byte(i) == 0x0a {
+            out.push("data: ")
+            out.push(data[start..i].clone())
+            out.push("\n")
+            start = i + 1
+            if i == data.len() {
+                break
+            }
+        }
+        i += 1
+    }
+    out.push("\n")
+    out
+}
+
+/// Convenience encoder for a data-only default (`message`) event.
+pub fn encode_sse_message(data: str) -> str {
+    encode_sse_event(SseEvent { event: "", data: data.clone(), id: "", retry: .None })
+}
