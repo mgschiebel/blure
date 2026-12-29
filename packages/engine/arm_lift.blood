@@ -1,0 +1,926 @@
+/// ARM32 (A32) and Thumb → ESIL lifter: turns one decoded `Instruction` into a comma-separated
+/// expression that `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same
+/// instruction always gives the same string. Unsupported mnemonics/operands return `.None`;
+/// malformed or oversized operand text is rejected before any unbounded scan.
+///
+/// ARM and Thumb share one dispatcher: `arm.blood` and `thumb2.blood` emit the same operand
+/// style (`r0`-`r12`, `sp`, `lr`, `pc`, `#0x…`, `[r0, #4]`, `{r4, lr}`), so `lift_arm` and
+/// `lift_thumb` differ only in which decoder the caller ran.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` → `Some("")` (no state change).
+/// - `mov`/`movs`, `mvn`/`mvns`: `dst, src|#imm[, shift]`.
+/// - `add`/`adds`, `sub`/`subs`, `and`/`ands`, `orr`/`orrs`, `eor`/`eors`, `bic`/`bics`:
+///   `dst, src1, src2[, shift]` plus the two-operand Thumb forms (`adds r0, #1`) where the
+///   destination is also the first source.
+/// - `rsb`/`rsbs` (`dst, src, #imm` or the Thumb `rsbs rd, rm`): `dst = imm - src`.
+/// - `lsl`/`lsls`, `lsr`/`lsrs`, `asr`/`asrs`, `ror`/`rors` by an immediate or register amount,
+///   including the two-operand Thumb register-shift form (`lsls r0, r1`).
+/// - `cmp`/`cmn`/`tst`/`teq`: flags only (the result is dropped with `pop`).
+/// - `mul`/`muls`, `mla`, `movw`, `movt`.
+/// - `ldr`/`str`, `ldrb`/`strb`, `ldrh`/`strh`, `ldrsb`/`ldrsh` with `[base]`,
+///   `[base, #disp]`, pre-index write-back `[base, #disp]!` and post-index `[base], #disp`.
+///   Signed loads sign-extend to 32 bits. Register-offset and shifted-register addressing
+///   (`[r0, r1]`, `[r0, r1, lsl #2]`) is `.None`.
+/// - `push`/`pop` register lists as 4-byte stack slots, lowest-numbered register at the
+///   lowest address.
+///
+/// The 16-bit Thumb forms decode to these mnemonics and lift through the same handlers. The
+/// 32-bit Thumb-2 forms carry `.w`-suffixed names (`ldr.w`, `adds.w`, `push.w`) and are `.None`
+/// except `movw`/`movt`, whose operand shape is identical in both decoders.
+///
+/// Width policy: every ARM register (`r0`-`r12`, `sp`, `lr`, `pc`) is a single 32-bit ESIL
+/// register and each value-producing lift masks the stored value with `0xffffffff`, so
+/// registers only ever hold 32-bit values. The `s` suffix is accepted and lifts like the plain
+/// mnemonic: the arithmetic already updates the VM's flags. The mask's `&` clears `carry`, so
+/// `carry` is only meaningful right after `cmp`/`cmn`/`tst`/`teq` (an unsigned borrow, as in
+/// `sub_wrap`); `zero` is exact and `sign` tracks bit 63 (false after a masked store) rather
+/// than ARM's N flag at bit 31.
+///
+/// Condition codes: the decoders suffix conditional forms (`addeq`, `ldrne`, ...) and no ESIL
+/// token exposes the flags the VM keeps, so conditional instructions are `.None`. Control flow,
+/// exceptions and system state are the caller's job, so `b`, `bl`, `b<cond>`, `bx`, `blx`,
+/// `svc`, `mrs` and `ldm*`/`stm*` are `.None`. `pop {…, pc}` still writes `pc` as plain data.
+///
+/// `pc` is a plain ESIL register: seed it with the PC base your decoder used (`addr + 8` for
+/// A32, `addr + 4` for Thumb) before lifting a `[pc, #disp]` load. Register-shift amounts are
+/// reduced modulo 32 for `asr`/`ror` and used raw for `lsl`/`lsr` (a shift of 32 or more yields
+/// 0, which is what a 32-bit register does for a value that fits in 32 bits).
+///
+/// Memory is byte-addressed little-endian: a 1/2/4-byte access is assembled from il.blood byte
+/// cells in ascending address order. Scratch registers `__tmp0` (working address) and `__tmp1`
+/// (loaded/stored value) are written by memory, push/pop and signed-load lifts and stay in the
+/// resulting `IlState.regs`. Lifted expressions stay inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const ARL_MAX_OPERANDS: u64 = 96
+/// Longest single immediate accepted (decimal `u64::MAX` is 20 characters).
+priv const ARL_MAX_IMM: u64 = 24
+/// Largest memory displacement accepted (A32 offsets are 12-bit, Thumb-2 12-bit).
+priv const ARL_MAX_DISP: u64 = 0xffffffff
+/// Most top-level comma-separated parts accepted (a register list holds at most 16).
+priv const ARL_MAX_PARTS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum ArlKind {
+    Reg
+    Imm
+    Mem
+}
+
+/// One parsed operand: a register, an immediate, or a `[base, #disp]` memory reference.
+priv struct ArlOperand {
+    kind: ArlKind
+    reg: str
+    imm: u64
+    disp: i64
+    /// True for a pre-index `[base, #disp]!` memory operand.
+    writeback: bool
+}
+
+/// A parsed shift: `kind` is 0 (none), 1 `lsl`, 2 `lsr`, 3 `asr`, 4 `ror`.
+priv struct ArlShift {
+    kind: u64
+    op: ArlOperand
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn arl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn arl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn arl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > ARL_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if arl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses an unsigned `#0x10` / `#16` / `0x10` immediate; negative text is `.None`.
+priv fn arl_parse_imm(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > ARL_MAX_IMM {
+        return .None
+    }
+    let t = text.clone()
+    if t.byte(0) == '#' {
+        t = t[1..].trim().clone()
+    }
+    if t.is_empty() || t.len() > ARL_MAX_IMM || t.byte(0) == '-' {
+        return .None
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return arl_parse_digits(t[2..], 16)
+    }
+    arl_parse_digits(t, 10)
+}
+
+/// Parses a signed `#0x10` / `#-0x10` / `#16` displacement.
+priv fn arl_parse_disp(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > ARL_MAX_IMM {
+        return .None
+    }
+    let t = text.clone()
+    if t.byte(0) == '#' {
+        t = t[1..].trim().clone()
+    }
+    if t.is_empty() {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > ARL_MAX_IMM {
+            return .None
+        }
+    }
+    let .Some(mag) = arl_parse_imm(t) else { return .None }
+    if mag > ARL_MAX_DISP {
+        return .None
+    }
+    let m = mag.to_i64()
+    if neg {
+        return .Some(0 - m)
+    }
+    .Some(m)
+}
+
+priv fn arl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn arl_disp_mag(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Mask of the low `bits` bits of a 32-bit register; `bits >= 32` is the whole register.
+priv fn arl_low_mask(bits: u64) -> u64 {
+    if bits >= 32 {
+        return 0xffffffff
+    }
+    let one: u64 = 1
+    (one << bits) - 1
+}
+
+/// Maps `r0`..`r12`, `sp`, `lr`, `pc` to a canonical ESIL register name.
+priv fn arl_reg(text: str) -> Option<str> {
+    if text == "sp" {
+        return .Some("sp")
+    }
+    if text == "lr" {
+        return .Some("lr")
+    }
+    if text == "pc" {
+        return .Some("pc")
+    }
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(idx) = arl_parse_digits(text[1..], 10) else { return .None }
+    if idx > 12 {
+        return .None
+    }
+    .Some("r${idx}")
+}
+
+/// Splits operand text on top-level commas (brackets and braces group their contents) into at
+/// most `ARL_MAX_PARTS` trimmed parts.
+priv fn arl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > ARL_MAX_OPERANDS * 2 {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' || b == '{' {
+            depth += 1
+        } else if b == ']' || b == '}' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= ARL_MAX_PARTS {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= ARL_MAX_PARTS {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// Parses `[base]`, `[base, #disp]` and the pre-index `[base, #disp]!`.
+priv fn arl_parse_mem(text: str) -> Option<ArlOperand> {
+    if text.len() < 3 || text.len() > ARL_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) != '[' {
+        return .None
+    }
+    let last = text.len() - 1
+    let writeback = text.byte(last) == '!'
+    let end = if writeback { last - 1 } else { last }
+    if end < 2 || text.byte(end) != ']' {
+        return .None
+    }
+    let inner = text[1..end].trim().clone()
+    let cut: u64 = inner.len()
+    let i: u64 = 0
+    while i < inner.len() && cut == inner.len() {
+        if inner.byte(i) == ',' {
+            cut = i
+        }
+        i += 1
+    }
+    let .Some(r) = arl_reg(inner[0..cut].trim()) else { return .None }
+    let disp: i64 = 0
+    if cut < inner.len() {
+        let .Some(d) = arl_parse_disp(inner[cut + 1..].trim()) else { return .None }
+        disp = d
+    }
+    .Some(ArlOperand { kind: .Mem, reg: r, imm: 0, disp, writeback })
+}
+
+/// Parses a single operand: memory, then register, then immediate.
+priv fn arl_parse_op(text: str) -> Option<ArlOperand> {
+    if text.is_empty() || text.len() > ARL_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) == '[' {
+        return arl_parse_mem(text)
+    }
+    let maybe_reg = arl_reg(text)
+    if maybe_reg is .Some(_) {
+        let .Some(r) = maybe_reg else { return .None }
+        return .Some(ArlOperand { kind: .Reg, reg: r, imm: 0, disp: 0, writeback: false })
+    }
+    let .Some(v) = arl_parse_imm(text) else { return .None }
+    .Some(ArlOperand { kind: .Imm, reg: "", imm: v, disp: 0, writeback: false })
+}
+
+/// Parses an `lsl|lsr|asr|ror #n` modifier (`kind` 1..4 in that order).
+priv fn arl_parse_shift(text: str) -> Option<ArlShift> {
+    if text.len() < 4 || text.len() > ARL_MAX_OPERANDS {
+        return .None
+    }
+    let kind: u64 = if text.starts_with("lsl") {
+        1
+    } else if text.starts_with("lsr") {
+        2
+    } else if text.starts_with("asr") {
+        3
+    } else if text.starts_with("ror") {
+        4
+    } else {
+        return .None
+    }
+    let .Some(amount) = arl_parse_imm(text[3..].trim()) else { return .None }
+    if amount > 32 {
+        return .None
+    }
+    .Some(ArlShift {
+        kind,
+        op: ArlOperand { kind: .Imm, reg: "", imm: amount, disp: 0, writeback: false },
+    })
+}
+
+/// A no-op shift, used when an instruction carries no shift modifier.
+priv fn arl_shift_none() -> ArlShift {
+    ArlShift { kind: 0, op: ArlOperand { kind: .Imm, reg: "", imm: 0, disp: 0, writeback: false } }
+}
+
+/// The token that reads an operand's value: a register name or an immediate literal.
+priv fn arl_value_tok(o: ArlOperand) -> str {
+    if o.kind is .Imm {
+        arl_imm_tok(o.imm)
+    } else {
+        o.reg.clone()
+    }
+}
+
+/// Appends the shift-amount tokens, reduced modulo 32 for a register amount.
+priv fn arl_add_amt(out: str, a: str, reg: bool) -> str {
+    let b = arl_add(out, a)
+    if reg {
+        b = arl_add(b, arl_imm_tok(31))
+        b = arl_add(b, "&")
+    }
+    b
+}
+
+/// Appends tokens pushing `v` shifted by `kind` (0 none, 1 lsl, 2 lsr, 3 asr, 4 ror) through the
+/// amount operand `amt`. 32-bit results are left to the caller's `0xffffffff` mask.
+priv fn arl_shift(out: str, v: str, kind: u64, amt: ArlOperand) -> Option<str> {
+    if kind == 0 {
+        return .Some(arl_add(out, v))
+    }
+    if amt.kind is .Mem {
+        return .None
+    }
+    let reg = amt.kind is .Reg
+    let a = if reg { amt.reg.clone() } else { arl_imm_tok(amt.imm) }
+    if !reg {
+        if amt.imm > 32 || (kind == 1 && amt.imm >= 32) {
+            return .None
+        }
+        if amt.imm == 0 {
+            return .Some(arl_add(out, v))
+        }
+    }
+    if kind == 1 {
+        let b = arl_add(arl_add(out, v), a)
+        return .Some(arl_add(b, "<<"))
+    }
+    if kind == 2 {
+        let b = arl_add(arl_add(out, v), a)
+        return .Some(arl_add(b, ">>"))
+    }
+    if kind == 3 {
+        // asr: (v >> n) | ((v >> 31) * (0xffffffff << (32 - n)))
+        let b = arl_add_amt(arl_add(out, v), a, reg)
+        b = arl_add(b, ">>")
+        b = arl_add(b, v)
+        b = arl_add(b, arl_imm_tok(31))
+        b = arl_add(b, ">>")
+        b = arl_add(b, arl_imm_tok(0xffffffff))
+        b = arl_add(b, arl_imm_tok(32))
+        b = arl_add_amt(b, a, reg)
+        b = arl_add(b, "-")
+        b = arl_add(b, "<<")
+        b = arl_add(b, "*")
+        return .Some(arl_add(b, "|"))
+    }
+    // ror: (v >> n) | (v << (32 - n))
+    let b = arl_add_amt(arl_add(out, v), a, reg)
+    b = arl_add(b, ">>")
+    b = arl_add(b, v)
+    b = arl_add(b, arl_imm_tok(32))
+    b = arl_add_amt(b, a, reg)
+    b = arl_add(b, "-")
+    b = arl_add(b, "<<")
+    .Some(arl_add(b, "|"))
+}
+
+/// Appends tokens pushing operand `o` (optionally shifted) onto the ESIL stack.
+priv fn arl_rhs(out: str, o: ArlOperand, sh: ArlShift) -> Option<str> {
+    if o.kind is .Mem {
+        return .None
+    }
+    arl_shift(out, arl_value_tok(o), sh.kind, sh.op)
+}
+
+/// Emits `dest, base [+|- disp], =` (value before name, the order the VM's `=` expects).
+priv fn arl_ea(out: str, dest: str, base: str, disp: i64) -> str {
+    let b = arl_add(out, dest)
+    b = arl_add(b, base)
+    if disp != 0 {
+        b = arl_add(b, arl_imm_tok(arl_disp_mag(disp)))
+        if disp < 0 {
+            b = arl_add(b, "-")
+        } else {
+            b = arl_add(b, "+")
+        }
+    }
+    arl_add(b, "=")
+}
+
+/// Loads `width` (1/2/4) little-endian bytes at `__tmp0` into `dst`, one byte cell at a time.
+priv fn arl_load(out: str, width: u64, dst: str) -> str {
+    let b = arl_add(arl_add(arl_add(out, "__tmp1"), "[__tmp0]"), "=")
+    let i: u64 = 1
+    while i < width {
+        b = arl_add(arl_add(arl_add(arl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+        b = arl_add(b, "=")
+        b = arl_add(arl_add(arl_add(arl_add(b, "__tmp1"), "[__tmp0]"), arl_imm_tok(i * 8)), "<<")
+        b = arl_add(arl_add(arl_add(b, "__tmp1"), "|"), "=")
+        i += 1
+    }
+    arl_add(arl_add(arl_add(b, dst), "__tmp1"), "=")
+}
+
+/// Stores `width` (1/2/4) little-endian bytes of `src` at `__tmp0`, one byte cell at a time.
+priv fn arl_store(out: str, width: u64, src: str) -> str {
+    let b = arl_add(arl_add(arl_add(out, "__tmp1"), src), "=")
+    let i: u64 = 0
+    while i < width {
+        b = arl_add(arl_add(b, "__tmp1"), "=[__tmp0]")
+        if i + 1 < width {
+            b = arl_add(arl_add(arl_add(arl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+            b = arl_add(b, "=")
+            b = arl_add(arl_add(arl_add(arl_add(b, "__tmp1"), "__tmp1"), "0x8"), ">>")
+            b = arl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Sign-extends `dst` from bit `bits-1` (8 or 16) to the full 32-bit register.
+priv fn arl_sign_extend(out: str, dst: str, bits: u64) -> str {
+    let b = arl_add(out, dst)
+    b = arl_add(b, arl_imm_tok(bits - 1))
+    b = arl_add(b, ">>")
+    b = arl_add(b, "?{")
+    b = arl_add(b, dst)
+    b = arl_add(b, dst)
+    b = arl_add(b, arl_imm_tok(0xffffffff - arl_low_mask(bits)))
+    b = arl_add(b, "|")
+    b = arl_add(b, "=")
+    arl_add(b, "}")
+}
+
+/// Ends a value-producing lift: applies the 32-bit mask with `esil_op` and assigns the top of
+/// stack to `dst` (`&` for a plain mask, `^` to complement, `|` for a sign extension).
+priv fn arl_finish(out: str, esil_op: str) -> str {
+    let b = arl_add(out, arl_imm_tok(0xffffffff))
+    b = arl_add(b, esil_op)
+    arl_add(b, "=")
+}
+
+priv fn arl_lift_mov(ops: [str], mask_op: str) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let s = arl_parse_op(ops[1])?
+    let sh = arl_shift_none()
+    if ops.len() == 3 {
+        let .Some(x) = arl_parse_shift(ops[2]) else { return .None }
+        sh = x
+    }
+    let b = arl_add("", d.reg)
+    b = arl_rhs(b, s, sh)?
+    .Some(arl_finish(b, mask_op))
+}
+
+/// Shared shape for `add`/`sub`/`and`/`orr`/`eor`: `dst[, src1], src2[, shift]`.
+priv fn arl_lift_alu(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 4 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let s1 = ""
+    let at: u64 = 2
+    if ops.len() == 2 {
+        s1 = d.reg.clone()
+        at = 1
+    } else {
+        let o = arl_parse_op(ops[1])?
+        if o.kind != .Reg {
+            return .None
+        }
+        s1 = o.reg.clone()
+    }
+    let s2 = arl_parse_op(ops[at])?
+    let sh = arl_shift_none()
+    if ops.len() == 4 {
+        let .Some(x) = arl_parse_shift(ops[3]) else { return .None }
+        sh = x
+    }
+    let b = arl_add(arl_add("", d.reg), s1)
+    b = arl_rhs(b, s2, sh)?
+    b = arl_add(b, esil_op)
+    .Some(arl_finish(b, "&"))
+}
+
+/// `bic`: `dst = src1 & ~src2`.
+priv fn arl_lift_bic(ops: [str]) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 4 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let s1 = ""
+    let at: u64 = 2
+    if ops.len() == 2 {
+        s1 = d.reg.clone()
+        at = 1
+    } else {
+        let o = arl_parse_op(ops[1])?
+        if o.kind != .Reg {
+            return .None
+        }
+        s1 = o.reg.clone()
+    }
+    let s2 = arl_parse_op(ops[at])?
+    let sh = arl_shift_none()
+    if ops.len() == 4 {
+        let .Some(x) = arl_parse_shift(ops[3]) else { return .None }
+        sh = x
+    }
+    let b = arl_add(arl_add("", d.reg), s1)
+    b = arl_rhs(b, s2, sh)?
+    b = arl_add(b, arl_imm_tok(0xffffffff))
+    b = arl_add(b, "^")
+    b = arl_add(b, "&")
+    .Some(arl_add(b, "="))
+}
+
+/// `rsb`: `dst = op2 - src`; the Thumb form carries no op2 and subtracts from 0.
+priv fn arl_lift_rsb(ops: [str]) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let src = arl_parse_op(ops[1])?
+    if src.kind != .Reg {
+        return .None
+    }
+    let b = arl_add("", d.reg)
+    if ops.len() == 3 {
+        let o = arl_parse_op(ops[2])?
+        b = arl_rhs(b, o, arl_shift_none())?
+    } else {
+        b = arl_add(b, arl_imm_tok(0))
+    }
+    b = arl_add(b, src.reg)
+    b = arl_add(b, "-")
+    .Some(arl_finish(b, "&"))
+}
+
+/// `mul` (`dst, rm, rs` or Thumb `rd, rm`) and `mla` (`dst, rm, rs, addend`).
+priv fn arl_lift_mul(ops: [str], accumulate: bool) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 4 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let b = arl_add("", d.reg)
+    if ops.len() == 2 {
+        let s = arl_parse_op(ops[1])?
+        if s.kind != .Reg {
+            return .None
+        }
+        b = arl_add(b, d.reg)
+        b = arl_add(b, s.reg)
+    } else {
+        let s1 = arl_parse_op(ops[1])?
+        let s2 = arl_parse_op(ops[2])?
+        if s1.kind != .Reg || s2.kind != .Reg {
+            return .None
+        }
+        b = arl_add(b, s1.reg)
+        b = arl_add(b, s2.reg)
+    }
+    b = arl_add(b, "*")
+    if accumulate {
+        if ops.len() != 4 {
+            return .None
+        }
+        let acc = arl_parse_op(ops[3])?
+        if acc.kind != .Reg {
+            return .None
+        }
+        b = arl_add(b, acc.reg)
+        b = arl_add(b, "+")
+    }
+    .Some(arl_finish(b, "&"))
+}
+
+/// `cmp`/`cmn`/`tst`/`teq`: compute and drop the result so only flags remain.
+priv fn arl_lift_cmp(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let s1 = arl_parse_op(ops[0])?
+    if s1.kind != .Reg {
+        return .None
+    }
+    let s2 = arl_parse_op(ops[1])?
+    let sh = arl_shift_none()
+    if ops.len() == 3 {
+        let .Some(x) = arl_parse_shift(ops[2]) else { return .None }
+        sh = x
+    }
+    let b = arl_add("", s1.reg)
+    b = arl_rhs(b, s2, sh)?
+    b = arl_add(b, esil_op)
+    .Some(arl_add(b, "pop"))
+}
+
+/// `lsl`/`lsr`/`asr`/`ror` by an immediate or register amount.
+priv fn arl_lift_shift(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let src = ""
+    let at: u64 = 2
+    if ops.len() == 2 {
+        src = d.reg.clone()
+        at = 1
+    } else {
+        let o = arl_parse_op(ops[1])?
+        if o.kind != .Reg {
+            return .None
+        }
+        src = o.reg.clone()
+    }
+    let amt = arl_parse_op(ops[at])?
+    let b = arl_add("", d.reg)
+    b = arl_shift(b, src, kind, amt)?
+    .Some(arl_finish(b, "&"))
+}
+
+/// `movw` (low halfword) and `movt` (high halfword merged into the old value).
+priv fn arl_lift_movw(ops: [str], top: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let .Some(imm) = arl_parse_imm(ops[1]) else { return .None }
+    if imm > 0xffff {
+        return .None
+    }
+    let b = arl_add("", d.reg)
+    if !top {
+        b = arl_add(b, arl_imm_tok(imm))
+        return .Some(arl_finish(b, "&"))
+    }
+    b = arl_add(b, d.reg)
+    b = arl_add(b, arl_imm_tok(0xffff))
+    b = arl_add(b, "&")
+    b = arl_add(b, arl_imm_tok(imm))
+    b = arl_add(b, arl_imm_tok(16))
+    b = arl_add(b, "<<")
+    b = arl_add(b, "|")
+    .Some(arl_finish(b, "&"))
+}
+
+/// Single-register loads/stores with `[base]`, `[base, #disp]`, `[base, #disp]!` and the
+/// post-index `[base], #disp` form.
+priv fn arl_lift_mem(ops: [str], m: str) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let r = arl_parse_op(ops[0])?
+    if r.kind != .Reg {
+        return .None
+    }
+    let width: u64 = if m == "ldrb" || m == "strb" || m == "ldrsb" {
+        1
+    } else if m == "ldrh" || m == "strh" || m == "ldrsh" {
+        2
+    } else {
+        4
+    }
+    let load = m == "ldr" || m == "ldrb" || m == "ldrh" || m == "ldrsb" || m == "ldrsh"
+    let a = arl_parse_op(ops[1])?
+    if a.kind != .Mem {
+        return .None
+    }
+    let post: i64 = 0
+    let has_post = ops.len() == 3
+    if has_post {
+        let .Some(p) = arl_parse_disp(ops[2]) else { return .None }
+        post = p
+    }
+    let b = arl_ea("", "__tmp0", a.reg, a.disp)
+    if load {
+        b = arl_load(b, width, r.reg)
+    } else {
+        b = arl_store(b, width, r.reg)
+    }
+    if load && (m == "ldrsb" || m == "ldrsh") {
+        b = arl_sign_extend(b, r.reg, width * 8)
+    }
+    // Write-back: post-index advances by its own offset, pre-index by the operand offset.
+    if has_post {
+        b = arl_ea(b, a.reg, a.reg, post)
+    } else if a.writeback {
+        b = arl_ea(b, a.reg, a.reg, a.disp)
+    }
+    .Some(b)
+}
+
+/// Parses a `{r4, lr}` register list into canonical register names.
+priv fn arl_parse_list(text: str) -> Option<Vec<str>> {
+    if text.len() < 3 || text.len() > ARL_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) != '{' || text.byte(text.len() - 1) != '}' {
+        return .None
+    }
+    let parts = arl_split_ops(text[1..text.len() - 1])?
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        let .Some(r) = arl_reg(parts[i]) else { return .None }
+        out.push(r)
+        i += 1
+    }
+    .Some(out)
+}
+
+/// `push`/`pop` register lists: 4-byte slots, lowest-numbered register at the lowest address.
+priv fn arl_lift_transfer(ops: [str], is_push: bool) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let regs = arl_parse_list(ops[0])?
+    if regs.len() == 0 || regs.len() > 16 {
+        return .None
+    }
+    let b = ""
+    if is_push {
+        // ARM push is STMFD: the lowest-numbered register ends up at the lowest address.
+        let i = regs.len()
+        while i > 0 {
+            i -= 1
+            let r = regs[i].clone()
+            b = arl_add(b, "sp")
+            b = arl_add(b, "sp")
+            b = arl_add(b, arl_imm_tok(4))
+            b = arl_add(b, "-")
+            b = arl_add(b, "=")
+            b = arl_ea(b, "__tmp0", "sp", 0)
+            b = arl_store(b, 4, r)
+        }
+        return .Some(b)
+    }
+    let i: u64 = 0
+    while i < regs.len() {
+        let r = regs[i].clone()
+        b = arl_ea(b, "__tmp0", "sp", 0)
+        b = arl_load(b, 4, r)
+        b = arl_add(b, "sp")
+        b = arl_add(b, "sp")
+        b = arl_add(b, arl_imm_tok(4))
+        b = arl_add(b, "+")
+        b = arl_add(b, "=")
+        i += 1
+    }
+    .Some(b)
+}
+
+/// One dispatcher shared by ARM and Thumb (both decoders use the same operand style).
+priv fn arl_lift(insn: Instruction) -> Option<str> {
+    let ops = arl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "nop" {
+        return .Some("")
+    }
+    if m == "mov" || m == "movs" {
+        return arl_lift_mov(ops, "&")
+    }
+    if m == "mvn" || m == "mvns" {
+        return arl_lift_mov(ops, "^")
+    }
+    if m == "add" || m == "adds" {
+        return arl_lift_alu(ops, "+")
+    }
+    if m == "sub" || m == "subs" {
+        return arl_lift_alu(ops, "-")
+    }
+    if m == "and" || m == "ands" {
+        return arl_lift_alu(ops, "&")
+    }
+    if m == "orr" || m == "orrs" {
+        return arl_lift_alu(ops, "|")
+    }
+    if m == "eor" || m == "eors" {
+        return arl_lift_alu(ops, "^")
+    }
+    if m == "bic" || m == "bics" {
+        return arl_lift_bic(ops)
+    }
+    if m == "rsb" || m == "rsbs" {
+        return arl_lift_rsb(ops)
+    }
+    if m == "mul" || m == "muls" {
+        return arl_lift_mul(ops, false)
+    }
+    if m == "mla" {
+        return arl_lift_mul(ops, true)
+    }
+    if m == "cmp" {
+        return arl_lift_cmp(ops, "-")
+    }
+    if m == "cmn" {
+        return arl_lift_cmp(ops, "+")
+    }
+    if m == "tst" {
+        return arl_lift_cmp(ops, "&")
+    }
+    if m == "teq" {
+        return arl_lift_cmp(ops, "^")
+    }
+    if m == "lsl" || m == "lsls" {
+        return arl_lift_shift(ops, 1)
+    }
+    if m == "lsr" || m == "lsrs" {
+        return arl_lift_shift(ops, 2)
+    }
+    if m == "asr" || m == "asrs" {
+        return arl_lift_shift(ops, 3)
+    }
+    if m == "ror" || m == "rors" {
+        return arl_lift_shift(ops, 4)
+    }
+    if m == "movw" {
+        return arl_lift_movw(ops, false)
+    }
+    if m == "movt" {
+        return arl_lift_movw(ops, true)
+    }
+    if m == "ldr" || m == "ldrb" || m == "ldrh" || m == "ldrsb" || m == "ldrsh" || m == "str"
+        || m == "strb" || m == "strh" {
+        return arl_lift_mem(ops, m)
+    }
+    if m == "push" {
+        return arl_lift_transfer(ops, true)
+    }
+    if m == "pop" {
+        return arl_lift_transfer(ops, false)
+    }
+    .None
+}
+
+/// Lifts one decoded ARM32 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_arm(insn: Instruction) -> Option<str> {
+    arl_lift(insn)
+}
+
+/// Lifts one decoded Thumb (16/32-bit) instruction to ESIL; `.None` when unsupported.
+pub fn lift_thumb(insn: Instruction) -> Option<str> {
+    arl_lift(insn)
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (ARM or Thumb arch dispatch).
+pub fn lift_arm_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let bytes = buf.view_of()
+    if img.info.arch is .Thumb {
+        let .Some(insn) = decode_thumb(bytes, addr) else { return .None }
+        return lift_thumb(insn)
+    }
+    if img.info.arch is .Arm {
+        let .Some(insn) = decode_arm(bytes, addr) else { return .None }
+        return lift_arm(insn)
+    }
+    .None
+}
