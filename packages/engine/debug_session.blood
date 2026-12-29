@@ -1,0 +1,399 @@
+/// Pure, bounded debugger session state model: breakpoints, watchpoints, threads, registers and
+/// a memory-cell snapshot, with step/continue bookkeeping. No FFI, no host services, no ptrace.
+/// A future backend (WS-3.1) fills and advances this model; MCP/TUI only read/query it.
+///
+/// Rules:
+/// - A new session starts detached (`attached == false`), with no threads, breakpoints, registers
+///   or memory cells. `selected_thread == 0` means "none selected"; `next_breakpoint_id` starts
+///   at 1 and ids are never reused, so an id that was removed stays unknown.
+/// - Breakpoints are stored in insertion order (outputs are stable). Duplicate `(addr, kind)` pairs
+///   are allowed; lookups pick deterministically (lowest id). `breakpoint_by_addr` matches the
+///   exact address only (no watch-range overlap): the enabled match with the lowest id wins,
+///   otherwise the lowest-id disabled match is returned, otherwise `.None`.
+/// - `Software`/`Hardware` (code) breakpoints cover one byte: `size` must be 0 or 1 and is stored
+///   as 1. `Read`/`Write`/`Access` (watch) breakpoints require `size >= 1` and `addr + size` must
+///   not overflow `u64`.
+/// - `condition` is trimmed; it may be empty (no condition) and must be
+///   `<= MAX_DEBUG_CONDITION` bytes. It is stored as text only, never evaluated here.
+/// - Caps (`MAX_DEBUG_BREAKPOINTS`, `MAX_DEBUG_THREADS`, `MAX_DEBUG_REGISTERS`,
+///   `MAX_DEBUG_MEMORY`) reject an operation that would grow the collection, without partial
+///   mutation. Replacing an existing entry never grows a collection and is always allowed.
+/// - Threads are unique by `tid`, which must be nonzero (`0` is the "none selected" sentinel).
+///   `add_thread` rejects a duplicate or zero tid. The first thread added is selected
+///   automatically; removing the selected thread selects the lowest remaining tid (or 0 when
+///   none remain).
+/// - `on_stop` updates the thread's `pc`, marks it stopped and stores the trimmed reason (up to
+///   `MAX_DEBUG_STOP_REASON` bytes; an over-long reason is stored as `""` rather than cut, so a
+///   UTF-8 sequence is never split). It consumes every enabled temporary breakpoint sitting
+///   exactly at `pc` when the reason is `"breakpoint"`, and returns the number of temporary
+///   breakpoints remaining. An unknown tid is a no-op that returns 0.
+/// - Registers are a name/value list in insertion order, unique by exact (case-sensitive) name;
+///   `set_register` trims the name and requires 1..=`MAX_DEBUG_REGISTER_NAME` bytes.
+/// - Memory is a set of `(addr, u8)` cells kept sorted by address. `write_memory` overwrites or
+///   inserts and returns the cell count; a write whose range overflows `u64` or whose new cells
+///   would exceed `MAX_DEBUG_MEMORY` is rejected unchanged. `read_memory` returns exactly `len`
+///   bytes, with 0 for every address that has no stored cell; a read longer than
+///   `MAX_DEBUG_MEMORY` or one whose range overflows `u64` returns an empty `Vec`.
+namespace engine
+
+/// What a breakpoint triggers on.
+@derive(Copy, Eq, Show)
+pub enum BreakpointKind {
+    Software
+    Hardware
+    Read
+    Write
+    Access
+}
+
+/// One breakpoint or watchpoint.
+@derive(Eq, Show)
+pub struct Breakpoint {
+    pub id: u32
+    pub addr: u64
+    pub size: u64
+    pub kind: BreakpointKind
+    pub enabled: bool
+    pub temporary: bool
+    pub condition: str
+}
+
+/// Per-thread stop state. (Not `Copy`: `stop_reason` is text, which the compiler forbids copying.)
+@derive(Eq, Show)
+pub struct ThreadState {
+    pub tid: u32
+    pub pc: u64
+    pub stopped: bool
+    pub stop_reason: str
+}
+
+/// Debugger session state for one process.
+@derive(Eq, Show)
+pub struct DebugSession {
+    pub pid: u32
+    pub attached: bool
+    pub threads: Vec<ThreadState>
+    pub selected_thread: u32
+    pub breakpoints: Vec<Breakpoint>
+    pub registers: Vec<(str, u64)>
+    pub memory: Vec<(u64, u8)>
+    pub next_breakpoint_id: u32
+}
+
+/// Largest breakpoint count.
+pub const MAX_DEBUG_BREAKPOINTS: u64 = 4096
+/// Largest thread count.
+pub const MAX_DEBUG_THREADS: u64 = 4096
+/// Largest stored memory cell count.
+pub const MAX_DEBUG_MEMORY: u64 = 1048576
+/// Longest accepted condition text, in bytes (after trimming).
+pub const MAX_DEBUG_CONDITION: u64 = 1024
+/// Largest register count.
+pub const MAX_DEBUG_REGISTERS: u64 = 1024
+/// Longest accepted register name, in bytes (after trimming).
+pub const MAX_DEBUG_REGISTER_NAME: u64 = 64
+/// Longest stored stop reason, in bytes (after trimming).
+pub const MAX_DEBUG_STOP_REASON: u64 = 64
+
+/// Empty detached session for `pid`.
+pub fn DebugSession.new(pid: u32) -> DebugSession {
+    DebugSession {
+        pid,
+        attached: false,
+        threads: Vec.new(),
+        selected_thread: 0,
+        breakpoints: Vec.new(),
+        registers: Vec.new(),
+        memory: Vec.new(),
+        next_breakpoint_id: 1,
+    }
+}
+
+/// Adds a breakpoint and returns its assigned id; rejects bad size/condition, a full table and an
+/// exhausted id space without mutating the session.
+pub fn add_breakpoint(
+    mut s: DebugSession,
+    addr: u64,
+    size: u64,
+    kind: BreakpointKind,
+    temporary: bool,
+    condition: str,
+) -> Result<u32, str> {
+    let cond = condition.trim()
+    if cond.len() > MAX_DEBUG_CONDITION {
+        return .Err("breakpoint condition must be at most 1024 bytes")
+    }
+    let is_code = (kind is .Software) || (kind is .Hardware)
+    let stored_size = if is_code {
+        if size > 1 {
+            return .Err("code breakpoint size must be 0 or 1")
+        }
+        1
+    } else {
+        if size == 0 {
+            return .Err("watchpoint size must be nonzero")
+        }
+        if size > std.u64.MAX - addr {
+            return .Err("watchpoint range overflows the address space")
+        }
+        size
+    }
+    if s.breakpoints.len() >= MAX_DEBUG_BREAKPOINTS {
+        return .Err("breakpoint cap reached")
+    }
+    if s.next_breakpoint_id == 0 {
+        return .Err("breakpoint id space exhausted")
+    }
+    let id = s.next_breakpoint_id
+    if id == std.u32.MAX {
+        s.next_breakpoint_id = 0
+    } else {
+        s.next_breakpoint_id = id + 1
+    }
+    s.breakpoints.push(Breakpoint {
+        id,
+        addr,
+        size: stored_size,
+        kind,
+        enabled: true,
+        temporary,
+        condition: cond.clone(),
+    })
+    .Ok(id)
+}
+
+/// Removes the breakpoint with `id`; returns whether one was removed.
+pub fn remove_breakpoint(mut s: DebugSession, id: u32) -> bool {
+    let .Some(i) = breakpoint_index(s, id) else { return false }
+    drop_breakpoint(mut s, i)
+}
+
+/// Sets the enabled flag of the breakpoint with `id`; returns whether it exists.
+pub fn enable_breakpoint(mut s: DebugSession, id: u32, enabled: bool) -> bool {
+    let .Some(i) = breakpoint_index(s, id) else { return false }
+    s.breakpoints[i].enabled = enabled
+    true
+}
+
+/// Exact-address lookup: the enabled match with the lowest id, else the lowest-id disabled match.
+pub fn breakpoint_by_addr(s: DebugSession, addr: u64) -> Option<Breakpoint> {
+    let best_enabled: Option<u32> = .None
+    let best_any: Option<u32> = .None
+    for i in 0..s.breakpoints.len() {
+        let bp = s.breakpoints[i]
+        if bp.addr == addr {
+            if best_any is .None || bp.id < (best_any ?? 0) {
+                best_any = .Some(bp.id)
+            }
+            if bp.enabled && (best_enabled is .None || bp.id < (best_enabled ?? 0)) {
+                best_enabled = .Some(bp.id)
+            }
+        }
+    }
+    let chosen = if best_enabled is .Some(_) { best_enabled } else { best_any }
+    let .Some(id) = chosen else { return .None }
+    let .Some(i) = breakpoint_index(s, id) else { return .None }
+    .Some(s.breakpoints[i].clone())
+}
+
+/// Removes the breakpoint with `id` when it is temporary; returns whether it was removed.
+pub fn consume_temporary_breakpoint(mut s: DebugSession, id: u32) -> bool {
+    let .Some(i) = breakpoint_index(s, id) else { return false }
+    if !s.breakpoints[i].temporary {
+        return false
+    }
+    drop_breakpoint(mut s, i)
+}
+
+/// Adds a thread and returns the thread count; rejects a zero or duplicate tid and a full table.
+pub fn add_thread(mut s: DebugSession, tid: u32, pc: u64) -> Result<u64, str> {
+    if tid == 0 {
+        return .Err("thread id must be nonzero")
+    }
+    if thread_index(s, tid) is .Some(_) {
+        return .Err("thread id already present")
+    }
+    if s.threads.len() >= MAX_DEBUG_THREADS {
+        return .Err("thread cap reached")
+    }
+    s.threads.push(ThreadState { tid, pc, stopped: false, stop_reason: "" })
+    if s.selected_thread == 0 {
+        s.selected_thread = tid
+    }
+    .Ok(s.threads.len())
+}
+
+/// Removes the thread with `tid`; returns whether one was removed.
+pub fn remove_thread(mut s: DebugSession, tid: u32) -> bool {
+    let .Some(i) = thread_index(s, tid) else { return false }
+    let keep: Vec<ThreadState> = Vec.with_capacity(s.threads.len())
+    for j in 0..s.threads.len() {
+        if j != i {
+            keep.push(s.threads[j].clone())
+        }
+    }
+    s.threads = keep
+    if s.selected_thread == tid {
+        s.selected_thread = if s.threads.len() > 0 { s.threads[0].tid } else { 0 }
+    }
+    true
+}
+
+/// Selects the thread with `tid`; returns whether it exists.
+pub fn select_thread(mut s: DebugSession, tid: u32) -> bool {
+    if thread_index(s, tid) is .None {
+        return false
+    }
+    s.selected_thread = tid
+    true
+}
+
+/// Sets or adds a register and returns the register count; rejects a bad name or a full table.
+pub fn set_register(mut s: DebugSession, name: str, value: u64) -> Result<u64, str> {
+    let n = name.trim()
+    if n.is_empty() || n.len() > MAX_DEBUG_REGISTER_NAME {
+        return .Err("register name must be 1..=64 non-blank bytes")
+    }
+    let idx = register_index(s, n)
+    if idx is .Some(i) {
+        s.registers[i] = (n.clone(), value)
+        return .Ok(s.registers.len())
+    }
+    if s.registers.len() >= MAX_DEBUG_REGISTERS {
+        return .Err("register cap reached")
+    }
+    s.registers.push((n.clone(), value))
+    .Ok(s.registers.len())
+}
+
+/// The value of the register named exactly `name`, if set.
+pub fn register_value(s: DebugSession, name: str) -> Option<u64> {
+    let .Some(i) = register_index(s, name.trim()) else { return .None }
+    .Some(s.registers[i].1)
+}
+
+/// Stores `bytes` at `addr` and returns the cell count; rejects an overflowing range and a write
+/// that would exceed `MAX_DEBUG_MEMORY` without mutating the session.
+pub fn write_memory(mut s: DebugSession, addr: u64, bytes: [u8]) -> Result<u64, str> {
+    let len = bytes.len()
+    if len == 0 {
+        return .Ok(s.memory.len())
+    }
+    if len > std.u64.MAX - addr {
+        return .Err("memory write range overflows the address space")
+    }
+    let end = addr + len
+    let keep: Vec<(u64, u8)> = Vec.new()
+    let covered: u64 = 0
+    for i in 0..s.memory.len() {
+        let cell = s.memory[i]
+        if cell.0 >= addr && cell.0 < end {
+            covered += 1
+        } else {
+            keep.push(cell)
+        }
+    }
+    let covered_eff = if covered > len { len } else { covered }
+    if keep.len() + len - covered_eff > MAX_DEBUG_MEMORY {
+        return .Err("memory cap reached")
+    }
+    let j: u64 = 0
+    while j < len {
+        keep.push((addr + j, bytes[j]))
+        j += 1
+    }
+    keep.sort_by { x, y => x.0.cmp(y.0) }
+    s.memory = keep
+    .Ok(s.memory.len())
+}
+
+/// `len` bytes from `addr`, with 0 for unstored addresses; an over-cap or overflowing read
+/// returns an empty `Vec`.
+pub fn read_memory(s: DebugSession, addr: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if len == 0 || len > MAX_DEBUG_MEMORY || len > std.u64.MAX - addr {
+        return out
+    }
+    let i: u64 = 0
+    while i < len {
+        out.push(0)
+        i += 1
+    }
+    let end = addr + len
+    for j in 0..s.memory.len() {
+        let cell = s.memory[j]
+        if cell.0 >= addr && cell.0 < end {
+            out[cell.0 - addr] = cell.1
+        }
+    }
+    out
+}
+
+/// Records a stop of thread `tid`: updates `pc`/`stopped`/`stop_reason`, consumes enabled
+/// temporary breakpoints at `pc` when `reason` is `"breakpoint"`, and returns the number of
+/// temporary breakpoints left. Unknown tids are a no-op returning 0.
+pub fn on_stop(mut s: DebugSession, tid: u32, pc: u64, reason: str) -> u64 {
+    let .Some(i) = thread_index(s, tid) else { return 0 }
+    let r = reason.trim()
+    let stored = if r.len() > MAX_DEBUG_STOP_REASON { "" } else { r }
+    s.threads[i].pc = pc
+    s.threads[i].stopped = true
+    s.threads[i].stop_reason = stored.clone()
+    if stored == "breakpoint" {
+        let keep: Vec<Breakpoint> = Vec.new()
+        for j in 0..s.breakpoints.len() {
+            let bp = s.breakpoints[j]
+            let hit = bp.temporary && bp.enabled && bp.addr == pc
+            if !hit {
+                keep.push(bp.clone())
+            }
+        }
+        s.breakpoints = keep
+    }
+    let temps = 0
+    for j in 0..s.breakpoints.len() {
+        if s.breakpoints[j].temporary {
+            temps += 1
+        }
+    }
+    temps
+}
+
+priv fn breakpoint_index(s: DebugSession, id: u32) -> Option<u64> {
+    for i in 0..s.breakpoints.len() {
+        if s.breakpoints[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn thread_index(s: DebugSession, tid: u32) -> Option<u64> {
+    for i in 0..s.threads.len() {
+        if s.threads[i].tid == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn register_index(s: DebugSession, name: str) -> Option<u64> {
+    for i in 0..s.registers.len() {
+        if s.registers[i].0 == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Vec has no remove; rebuild without the entry at `i` (bounded by the cap).
+priv fn drop_breakpoint(mut s: DebugSession, i: u64) -> bool {
+    let keep: Vec<Breakpoint> = Vec.with_capacity(s.breakpoints.len())
+    for j in 0..s.breakpoints.len() {
+        if j != i {
+            keep.push(s.breakpoints[j].clone())
+        }
+    }
+    s.breakpoints = keep
+    true
+}
