@@ -15,7 +15,7 @@ for the full scope, phases, and workstreams.
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
 > currently ships ELF64/ELF32/PE/Mach-O/COFF/DEX/WASM loaders,
 > x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
-> decoders and a static analysis core, an MCP stdio/remote server with 69 structured tools,
+> decoders and a static analysis core, an MCP stdio/remote server with 71 structured tools,
 > resources and prompts, and a multi-pane TUI shell. The rest is planned in `docs/`.
 
 ## What works today
@@ -34,7 +34,7 @@ for the full scope, phases, and workstreams.
   `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`,
   `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`,
   `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`,
-  `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`,
+  `search_flirt`, `search_flirt_sig`, `list_loops`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`,
   `set_config`, `save_config`, `load_config`, `dwarf_lines`, `dwarf_functions`, `elf_versions`, `elf_symbol_version`,
   `elf_dynamic`, `list_rtti`, `switch_tables`, `disassemble_dalvik`, `list_resources`, `pe_debug`, `macho_exports`,
   `macho_fixups`, `lift_instruction`, `add_comment`, `list_comments`, `remove_comment`,
