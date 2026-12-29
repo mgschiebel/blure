@@ -1,0 +1,268 @@
+/// Linux `/proc/<pid>` helpers for the debugger: memory-map parsing (`maps`) and thread-id
+/// listing (`task`).
+///
+/// The parsers are pure and bounded: they never trap on malformed input, skip what does not fit,
+/// and cap both the number of records and the bytes read. The host helpers swallow read failures
+/// and answer an empty result, so a dead pid, a permission error or a non-Linux host degrades to
+/// "no regions"/"no threads" instead of an error the caller must handle.
+///
+/// File formats relied on:
+/// - `/proc/<pid>/maps`: `start-end perms offset dev inode [path]`, hex addresses/offset, perms
+///   `rwxp` with `p` (private) or `s` (shared), and an optional path that may contain spaces.
+/// - `/proc/<pid>/task`: one directory per thread named by its decimal tid.
+///
+/// `/proc` reports a size of 0 in `stat`, so `read_proc_maps` reads through an open descriptor
+/// with a hard byte cap instead of trusting the file size.
+namespace blure.debug
+
+/// Most map regions kept from one `/proc/<pid>/maps` read; later lines are dropped.
+pub const MAX_REGIONS: u64 = 65536
+/// Most bytes read from `/proc/<pid>/maps`.
+pub const MAX_MAP_BYTES: u64 = 8388608
+/// Longest map line parsed; longer lines (a huge path) count as malformed.
+pub const MAX_LINE_BYTES: u64 = 8192
+/// Most thread ids kept from `/proc/<pid>/task`.
+pub const MAX_THREADS: u64 = 65536
+
+/// One `/proc/<pid>/maps` line: a mapped address range and what backs it.
+@derive(Eq, Show)
+pub struct MapRegion {
+    pub start: u64,
+    pub end: u64,
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    /// `s` (shared) rather than `p` (private).
+    pub shared: bool,
+    pub offset: u64,
+    /// Device as printed by the kernel (`major:minor`), e.g. `08:01`.
+    pub dev: str,
+    pub inode: u64,
+    /// Empty when the line has no path (anonymous mappings).
+    pub path: str,
+}
+
+/// The result of a `maps` parse: valid regions plus how many lines were skipped as malformed.
+@derive(Eq, Show)
+pub struct MapList {
+    pub regions: Vec<MapRegion>,
+    pub skipped: u64,
+}
+
+pub fn MapList.empty() -> MapList {
+    MapList { regions: Vec.new(), skipped: 0 }
+}
+
+/// Parses decimal or hexadecimal `text` into a `u64`, rejecting empty text, a digit outside the
+/// radix, and overflow. No sign, no `0x` prefix.
+priv fn parse_radix(text: str, base: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: Option<u64> = if b >= '0' && b <= '9' {
+            .Some((b - '0').to_u64())
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            .Some((b - 'a' + 10).to_u64())
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            .Some((b - 'A' + 10).to_u64())
+        } else {
+            .None
+        }
+        let .Some(d) = digit else { return .None }
+        if value > (std.u64.MAX - d) / base {
+            return .None
+        }
+        value = value * base + d
+    }
+    .Some(value)
+}
+
+/// Byte span `[start, end)` of the next space-separated field at or after `at`, or `.None` when
+/// no field is left.
+priv fn next_field(line: str, at: u64) -> Option<(u64, u64)> {
+    let i = at
+    while i < line.len() && line.byte(i) == ' ' {
+        i += 1
+    }
+    if i >= line.len() {
+        return .None
+    }
+    let start = i
+    while i < line.len() && line.byte(i) != ' ' {
+        i += 1
+    }
+    .Some((start, i))
+}
+
+/// Parses one `maps` line; `.None` on any malformed field, `start > end`, or a missing field
+/// before the optional path.
+priv fn parse_map_line(line: str) -> Option<MapRegion> {
+    let .Some((r0, r1)) = next_field(line, 0) else { return .None }
+    let .Some((p0, p1)) = next_field(line, r1) else { return .None }
+    let .Some((o0, o1)) = next_field(line, p1) else { return .None }
+    let .Some((d0, d1)) = next_field(line, o1) else { return .None }
+    let .Some((i0, i1)) = next_field(line, d1) else { return .None }
+
+    let dash: Option<u64> = for i in r0..r1 {
+        if line.byte(i) == '-' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(dash) = dash else { return .None }
+    let .Some(start) = parse_radix(line[r0..dash], 16) else { return .None }
+    let .Some(end) = parse_radix(line[dash + 1..r1], 16) else { return .None }
+    if start > end {
+        return .None
+    }
+
+    let perms = line[p0..p1]
+    if perms.len() != 4 {
+        return .None
+    }
+    let pr = perms.byte(0)
+    let pw = perms.byte(1)
+    let px = perms.byte(2)
+    let ps = perms.byte(3)
+    if (pr != 'r' && pr != '-') || (pw != 'w' && pw != '-') || (px != 'x' && px != '-') {
+        return .None
+    }
+    if ps != 'p' && ps != 's' {
+        return .None
+    }
+
+    let .Some(offset) = parse_radix(line[o0..o1], 16) else { return .None }
+
+    let colon: Option<u64> = for i in d0..d1 {
+        if line.byte(i) == ':' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(colon) = colon else { return .None }
+    let .Some(_) = parse_radix(line[d0..colon], 16) else { return .None }
+    let .Some(_) = parse_radix(line[colon + 1..d1], 16) else { return .None }
+
+    let .Some(inode) = parse_radix(line[i0..i1], 10) else { return .None }
+
+    .Some(MapRegion {
+        start,
+        end,
+        read: pr == 'r',
+        write: pw == 'w',
+        exec: px == 'x',
+        shared: ps == 's',
+        offset,
+        dev: line[d0..d1].clone(),
+        inode,
+        path: line[i1..].trim().clone(),
+    })
+}
+
+/// Parses `/proc/<pid>/maps` text. Malformed lines are counted in `skipped` and never trap;
+/// parsing stops at `MAX_REGIONS`, and lines longer than `MAX_LINE_BYTES` count as malformed.
+pub fn parse_proc_maps(text: str) -> MapList {
+    let regions = Vec.new<MapRegion>()
+    let skipped: u64 = 0
+    for line in text.lines() {
+        if regions.len() >= MAX_REGIONS {
+            break
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.len() > MAX_LINE_BYTES {
+            skipped += 1
+            continue
+        }
+        match parse_map_line(trimmed) {
+            .Some(mapped) => regions.push(mapped),
+            .None => skipped += 1,
+        }
+    }
+    MapList { regions, skipped }
+}
+
+/// Sorts `ids` ascending in place and drops duplicates, keeping at most `MAX_THREADS`.
+priv fn sorted_unique(move ids: Vec<u32>) -> Vec<u32> {
+    ids.sort()
+    let out = Vec.with_capacity<u32>(ids.len())
+    let last: u32 = 0
+    let have = false
+    for id in ids {
+        if !have || id != last {
+            out.push(id)
+        }
+        last = id
+        have = true
+    }
+    out
+}
+
+/// Parses a whitespace-separated list of positive decimal thread ids (the names in
+/// `/proc/<pid>/task`) into sorted unique `u32`s, skipping invalid, zero and out-of-range
+/// tokens and keeping at most `MAX_THREADS`.
+pub fn parse_thread_ids(text: str) -> Vec<u32> {
+    let ids = Vec.new<u32>()
+    let spaces = text.replace("\t", " ").replace("\r", " ")
+    for line in spaces.lines() {
+        for token in line.split(" ") {
+            if ids.len() >= MAX_THREADS {
+                break
+            }
+            let .Some(n) = parse_radix(token, 10) else { continue }
+            if n == 0 || n > std.u32.MAX.to_u64() {
+                continue
+            }
+            ids.push(n.to_u32())
+        }
+        if ids.len() >= MAX_THREADS {
+            break
+        }
+    }
+    sorted_unique(ids)
+}
+
+/// Reads `/proc/<pid>/maps` (at most `MAX_MAP_BYTES`) and parses it. Any open/read failure —
+/// missing pid, no permission, a non-Linux `/proc` — yields an empty `MapList`.
+pub fn read_proc_maps(pid: u32) -> MapList needs { std.sys.Fs } {
+    let path = "/proc/${pid}/maps"
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => { return MapList.empty() } }
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < MAX_MAP_BYTES {
+        let n = try { std.sys.Fs.read_at(fd, at, MAX_MAP_BYTES - at, mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 {
+            break
+        }
+        at += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let text = buf.to_str() ?? ""
+    parse_proc_maps(text)
+}
+
+/// Lists the thread ids of `pid` by reading the names in `/proc/<pid>/task`. Sorted, unique,
+/// at most `MAX_THREADS`; a missing pid or unreadable directory yields an empty list.
+pub fn read_thread_ids(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let path = "/proc/${pid}/task"
+    let ids = Vec.new<u32>()
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => { return ids } }
+    for entry in entries {
+        if ids.len() >= MAX_THREADS {
+            break
+        }
+        let .Some(n) = parse_radix(entry.name, 10) else { continue }
+        if n == 0 || n > std.u32.MAX.to_u64() {
+            continue
+        }
+        ids.push(n.to_u32())
+    }
+    sorted_unique(ids)
+}
