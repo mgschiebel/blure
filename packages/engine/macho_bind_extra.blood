@@ -1,0 +1,172 @@
+/// Mach-O 64 lazy-bind and weak-bind opcode stream helpers (`LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY`).
+///
+/// The two streams share the bind opcode set and the `MachoBind` entry; what differs is where
+/// entries end and what the ordinal means.
+///
+/// Lazy binds: dyld terminates every lazy entry with `BIND_OPCODE_DONE` and starts the next entry
+/// with a fresh state. `parse_lazy_bind_stream` keeps walking past `DONE`, resets every tracked
+/// field, and returns the entries of every group in the range. Zero padding after the last entry is
+/// just a run of `DONE` bytes, so it yields no entries; each iteration consumes one byte, so an
+/// all-zero stream ends at the range end instead of looping.
+///
+/// Weak binds: one stream, normally terminated by a single `DONE`, resolved by name across all
+/// loaded images. `parse_weak_bind_stream` reuses `parse_bind_stream`, so `MachoBind.ordinal` is
+/// passed through as the stream spells it (`SET_DYLIB_ORDINAL_*` or the sign-extended
+/// `SET_DYLIB_SPECIAL_IMM`). Callers normally ignore it for weak binds; a stream that sets no
+/// ordinal reports `0`.
+///
+/// Caps match `parse_bind_stream`: at most 65536 entries in total and at most 4096 bytes per
+/// symbol. Malformed, truncated, or unknown-opcode bytes stop the walk and return what was decoded
+/// so far; nothing here can trap. As in `macho_binds`, `segment_offset` is in-segment, not a VA.
+///
+/// Known limits:
+/// - Fat/universal outer headers return empty; their offsets are slice-relative.
+/// - The segment index is not validated against the image's segment count.
+namespace engine
+
+// `LC_DYLD_INFO(_ONLY)`, `DYLD_INFO_LEN`, `MAX_BINDS`, `push_bind`, and `read_symbol` come from
+// macho_bind.blood; the streams share one load command and one entry type.
+priv const DYLD_INFO_WEAK_BIND_OFF: u64 = 24
+priv const DYLD_INFO_WEAK_BIND_SIZE: u64 = 28
+priv const DYLD_INFO_LAZY_BIND_OFF: u64 = 32
+priv const DYLD_INFO_LAZY_BIND_SIZE: u64 = 36
+
+/// Parses a lazy bind opcode stream at `data[offset..offset+size]`, continuing past each `DONE`.
+///
+/// Malformed or truncated streams return the entries decoded before the bad byte.
+pub fn parse_lazy_bind_stream(data: [u8], offset: u64, size: u64) -> Vec<MachoBind> {
+    let out: Vec<MachoBind> = Vec.new()
+    let .Some(blob) = binfmt.span(data, offset, size) else { return out }
+    if blob.len == 0 { return out }
+    walk_lazy_bind_stream(blob, mut out)
+    out
+}
+
+/// Parses a weak bind opcode stream at `data[offset..offset+size]`; ordinal passthrough (see the
+/// module header). Malformed or truncated streams return the entries decoded before the bad byte.
+pub fn parse_weak_bind_stream(data: [u8], offset: u64, size: u64) -> Vec<MachoBind> {
+    parse_bind_stream(data, offset, size)
+}
+
+/// Lazy binds from a loaded Mach-O 64 image's `LC_DYLD_INFO(_ONLY)` lazy bind stream.
+/// Non-Mach-O, fat outer, and malformed images return an empty list.
+pub fn macho_lazy_binds(img: Image) -> Vec<MachoBind> {
+    let .Some(r) = dyld_weak_lazy_ranges(img) else { return [] }
+    parse_lazy_bind_stream(img.data.view_of(), r.lazy_off.to_u64(), r.lazy_size.to_u64())
+}
+
+/// Weak binds from a loaded Mach-O 64 image's `LC_DYLD_INFO(_ONLY)` weak bind stream.
+/// Non-Mach-O, fat outer, and malformed images return an empty list.
+pub fn macho_weak_binds(img: Image) -> Vec<MachoBind> {
+    let .Some(r) = dyld_weak_lazy_ranges(img) else { return [] }
+    parse_weak_bind_stream(img.data.view_of(), r.weak_off.to_u64(), r.weak_size.to_u64())
+}
+
+@derive(Copy)
+priv struct WeakLazyRanges {
+    weak_off: u32
+    weak_size: u32
+    lazy_off: u32
+    lazy_size: u32
+}
+
+/// Reads the weak/lazy ranges of the first `LC_DYLD_INFO(_ONLY)` command; `.None` for non-Mach-O,
+/// fat outer, malformed images, or images without that command.
+priv fn dyld_weak_lazy_ranges(img: Image) -> Option<WeakLazyRanges> {
+    if img.info.format != .MachO64 { return .None }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_macho64(bytes) else { return .None }
+    if file.slice_offset != 0 { return .None }
+    let .Some(bounds) = binfmt.load_commands(file) else { return .None }
+    let cur = bounds.cursor()
+    loop {
+        if cur.done() { return .None }
+        let .Some(cmd) = cur.next(bytes) else { return .None }
+        if cmd.cmd != LC_DYLD_INFO && cmd.cmd != LC_DYLD_INFO_ONLY { continue }
+        if cmd.size.to_u64() < binfmt.DYLD_INFO_LEN { return .None }
+        return .Some(WeakLazyRanges {
+            weak_off: binfmt.u32_le(bytes, cmd.at + DYLD_INFO_WEAK_BIND_OFF) ?? 0
+            weak_size: binfmt.u32_le(bytes, cmd.at + DYLD_INFO_WEAK_BIND_SIZE) ?? 0
+            lazy_off: binfmt.u32_le(bytes, cmd.at + DYLD_INFO_LAZY_BIND_OFF) ?? 0
+            lazy_size: binfmt.u32_le(bytes, cmd.at + DYLD_INFO_LAZY_BIND_SIZE) ?? 0
+        })
+    }
+}
+
+/// Runs the bind opcode state machine for a lazy stream. Returns at end of stream, truncation, an
+/// unknown opcode, or the entry cap. A `DONE` resets the per-entry state and keeps walking.
+/// Mirrors `walk_bind_stream` in macho_bind.blood; keep the two in step.
+priv fn walk_lazy_bind_stream(blob: [u8], mut out: Vec<MachoBind>) {
+    let cur = binfmt.SpanCursor.new(blob)
+    let segment_index: u64 = 0
+    let segment_offset: u64 = 0
+    let symbol = ""
+    let ordinal: i64 = 0
+    let bind_type: u8 = 0
+    let addend: i64 = 0
+    loop {
+        if out.len() >= MAX_BINDS || cur.at_end() { return }
+        let .Some(op) = cur.read_u8() else { return }
+        let imm = op & 0x0F
+        let code = op & 0xF0
+        if code == 0x00 {
+            // DONE ends the lazy entry; dyld's next entry starts from a fresh state.
+            segment_index = 0
+            segment_offset = 0
+            symbol = ""
+            ordinal = 0
+            bind_type = 0
+            addend = 0
+        } else if code == 0x10 {
+            ordinal = imm.to_i64()
+        } else if code == 0x20 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            if v > 0x7FFF_FFFF_FFFF_FFFF { return }
+            ordinal = v.to_i64()
+        } else if code == 0x30 {
+            // High nibble sign-extends: 0xF self, 0xE main executable, 0xD flat, 0xC weak.
+            ordinal = if imm == 0 { 0 } else { imm.to_i64() - 16 }
+        } else if code == 0x40 {
+            let .Some(name) = read_symbol(blob, mut cur) else { return }
+            symbol = name
+        } else if code == 0x50 {
+            bind_type = imm
+        } else if code == 0x60 {
+            let .Some(v) = binfmt.read_sleb128(mut cur) else { return }
+            addend = v
+        } else if code == 0x70 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            segment_index = imm.to_u64()
+            segment_offset = v
+        } else if code == 0x80 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            let .Some(next) = binfmt.checked_add(segment_offset, v) else { return }
+            segment_offset = next
+        } else if code == 0x90 {
+            push_bind(mut out, segment_index, segment_offset, symbol, ordinal, bind_type, addend)
+        } else if code == 0xA0 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            push_bind(mut out, segment_index, segment_offset, symbol, ordinal, bind_type, addend)
+            let .Some(next) = binfmt.checked_add(segment_offset, v) else { return }
+            segment_offset = next
+        } else if code == 0xB0 {
+            let delta = imm.to_u64() * 8
+            push_bind(mut out, segment_index, segment_offset, symbol, ordinal, bind_type, addend)
+            let .Some(next) = binfmt.checked_add(segment_offset, delta) else { return }
+            segment_offset = next
+        } else if code == 0xC0 {
+            let .Some(count) = binfmt.read_uleb128(mut cur) else { return }
+            let .Some(skip) = binfmt.read_uleb128(mut cur) else { return }
+            let i: u64 = 0
+            while i < count && out.len() < MAX_BINDS {
+                push_bind(mut out, segment_index, segment_offset, symbol, ordinal, bind_type, addend)
+                let .Some(next) = binfmt.checked_add(segment_offset, skip) else { return }
+                segment_offset = next
+                i += 1
+            }
+            if i < count { return }
+        } else {
+            return
+        }
+    }
+}
