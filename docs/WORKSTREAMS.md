@@ -116,7 +116,11 @@ Parallel after Wave 1 integration; briefs to be written:
   signature parsing and buffer/image matching (`packages/engine/sign.blood`); full FLIRT
   `.sig` formats and TUI integration remain. Briefs: `WS-2.9-magic-inquiry.md`, `WS-2.9-binary-diff.md`,
   `WS-2.9-signature-matching.md`, `WS-2.8-2.9-mcp-integration.md`.
-- WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls.
+- WS-2.10 IL/ESIL or RzIL VM + emulation + syscalls. **PARTIAL DONE**: pure-Blood
+  ESIL-style stack VM (`packages/engine/il.blood`: regs/memory/stack/arithmetic/bitwise/shifts/
+  comparisons/flags/conditional blocks + caps/malformed errors); per-arch lifters, alias
+  widths, syscalls, emulation integration and MCP/TUI wiring remain. Brief:
+  `WS-2.10-esil-vm.md`.
 - WS-2.11 `packages/protocol`: backend-neutral DTOs + dispatcher shared by MCP/daemon/TUI.
   **DONE** (`packages/protocol`, snapshot conversion, JSON roundtrip tests).
 - WS-2.12 Remote transports: `blure-mcp --listen` (TLS HTTP MCP `/mcp` + daemon `/rpc/*`);

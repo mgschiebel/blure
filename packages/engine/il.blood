@@ -1,0 +1,643 @@
+/// ESIL-style stack IL: a small, pure, deterministic evaluator over registers, a byte memory
+/// and an operand stack. Every read is bounds-checked and every resource has an explicit cap,
+/// so hostile expressions fail with `IlError` instead of trapping. No FFI, no host services.
+///
+/// Grammar: comma-separated tokens, evaluated left to right.
+/// - `42`, `0x10` push a number; `rax` pushes a register value (unwritten registers read 0).
+/// - `+ - * / % & | ^ << >> == != < > <= >=` pop two operands (the first pushed is the left).
+/// - `=`, `:=`, `+=`, `-=` pop a value and then a register name (`rax,42,=` sets `rax`).
+/// - `$`, `dup`, `pop`, `swap` work on the operand stack.
+/// - `[ADDR]` loads a byte; `=[ADDR]` stores the popped low byte at `ADDR` (a number or a
+///   register); unwritten memory reads 0.
+/// - `!` logical not, `??` truthiness (0/1), `?{ ... }` runs the block when the popped
+///   condition is non-zero (nesting allowed), `}` closes a block.
+namespace engine
+
+/// Machine state threaded through `eval_esil`.
+pub struct IlState {
+    pub regs: Vec<(str, u64)>
+    pub memory: Vec<(u64, u8)>
+    pub stack: Vec<u64>
+    pub carry: bool
+    pub zero: bool
+    pub sign: bool
+}
+
+/// An evaluation failure with a human-readable message and nothing else.
+@derive(Show)
+pub struct IlError {
+    pub message: str
+}
+
+/// Maximum tokens executed per `eval_esil` call.
+pub const MAX_IL_STEPS: u64 = 4096
+/// Maximum operand-stack depth.
+pub const MAX_IL_STACK: u64 = 1024
+/// Maximum memory cells kept; a store past the cap fails.
+pub const MAX_IL_MEMORY: u64 = 65536
+/// Maximum registers kept; an assignment past the cap fails.
+pub const MAX_IL_REGS: u64 = 4096
+/// Maximum length of one token, bounding every string scan.
+pub const MAX_IL_TOKEN: u64 = 64
+
+/// An empty state: no registers, no memory, no stack, all flags clear.
+pub fn IlState.new() -> IlState {
+    IlState {
+        regs: Vec.new(),
+        memory: Vec.new(),
+        stack: Vec.new(),
+        carry: false,
+        zero: false,
+        sign: false,
+    }
+}
+
+/// Reads a register, defaulting to 0 when it was never written.
+pub fn IlState.reg(state: IlState, name: str) -> u64 {
+    for i in 0..state.regs.len() {
+        if state.regs[i].0 == name {
+            return state.regs[i].1
+        }
+    }
+    0
+}
+
+/// Reads a memory byte, defaulting to 0 when the address was never written.
+pub fn IlState.mem(state: IlState, addr: u64) -> u64 {
+    for i in 0..state.memory.len() {
+        if state.memory[i].0 == addr {
+            return state.memory[i].1.to_u64()
+        }
+    }
+    0
+}
+
+/// One operand-stack entry. `name` remembers the register a value came from, so `=` can use it.
+priv struct IlItem {
+    value: u64
+    name: Option<str>
+}
+
+priv struct IlVm {
+    state: IlState
+    items: Vec<IlItem>
+    steps: u64
+    depth: u64
+}
+
+@derive(Copy, Eq)
+priv enum IlOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Gt
+    Le
+    Ge
+    Assign
+    AddAssign
+    SubAssign
+    Dup
+    Pop
+    Swap
+    Not
+    Truthy
+    Cond
+    Close
+}
+
+priv fn il_err(message: str) -> IlError {
+    IlError { message: message.clone() }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > MAX_IL_TOKEN {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; `.None` on empty digits, bad digits or overflow.
+priv fn parse_number(text: str) -> Option<u64> {
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return parse_digits(text[2..], 16)
+    }
+    parse_digits(text, 10)
+}
+
+/// Register names: `[A-Za-z_][A-Za-z0-9_.]*`, at most `MAX_IL_TOKEN` bytes. Operator keywords
+/// such as `pop` are matched as operators before this check.
+priv fn is_reg_name(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_IL_TOKEN {
+        return false
+    }
+    let first = text.byte(0)
+    if !is_alpha(first) && first != '_' {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_alpha(b) && !is_digit(b) && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn op_of(text: str) -> Option<IlOp> {
+    if text == "+" {
+        .Some(.Add)
+    } else if text == "-" {
+        .Some(.Sub)
+    } else if text == "*" {
+        .Some(.Mul)
+    } else if text == "/" {
+        .Some(.Div)
+    } else if text == "%" {
+        .Some(.Rem)
+    } else if text == "&" {
+        .Some(.And)
+    } else if text == "|" {
+        .Some(.Or)
+    } else if text == "^" {
+        .Some(.Xor)
+    } else if text == "<<" {
+        .Some(.Shl)
+    } else if text == ">>" {
+        .Some(.Shr)
+    } else if text == "==" {
+        .Some(.Eq)
+    } else if text == "!=" {
+        .Some(.Ne)
+    } else if text == "<" {
+        .Some(.Lt)
+    } else if text == ">" {
+        .Some(.Gt)
+    } else if text == "<=" {
+        .Some(.Le)
+    } else if text == ">=" {
+        .Some(.Ge)
+    } else if text == "=" || text == ":=" {
+        .Some(.Assign)
+    } else if text == "+=" {
+        .Some(.AddAssign)
+    } else if text == "-=" {
+        .Some(.SubAssign)
+    } else if text == "$" || text == "dup" {
+        .Some(.Dup)
+    } else if text == "pop" {
+        .Some(.Pop)
+    } else if text == "swap" {
+        .Some(.Swap)
+    } else if text == "!" {
+        .Some(.Not)
+    } else if text == "??" {
+        .Some(.Truthy)
+    } else if text == "?" || text == "?{" {
+        .Some(.Cond)
+    } else if text == "}" {
+        .Some(.Close)
+    } else {
+        .None
+    }
+}
+
+/// Splits on commas, trims blanks and drops empty tokens; too many or too-long tokens fail.
+priv fn split_tokens(expr: str) -> Result<Vec<str>, IlError> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i <= expr.len() {
+        let start = i
+        while i < expr.len() && expr.byte(i) != ',' {
+            i += 1
+        }
+        let tok = expr[start..i].trim()
+        if tok.len() > MAX_IL_TOKEN {
+            return .Err(il_err("il token too long"))
+        }
+        if !tok.is_empty() {
+            if out.len() >= MAX_IL_STEPS {
+                return .Err(il_err("il step limit exceeded"))
+            }
+            out.push(tok.clone())
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn IlVm.push(mut vm: IlVm, value: u64, name: Option<str>) -> Result<(), IlError> {
+    if vm.items.len() >= MAX_IL_STACK {
+        return .Err(il_err("il stack limit exceeded"))
+    }
+    vm.items.push(IlItem { value, name: name.clone() })
+    .Ok(())
+}
+
+priv fn IlVm.pop(mut vm: IlVm) -> Result<IlItem, IlError> {
+    let n = vm.items.len()
+    if n == 0 {
+        return .Err(il_err("il stack underflow"))
+    }
+    let item = vm.items[n - 1].clone()
+    let kept = vm.items.slice(0, n - 1)
+    vm.items = kept
+    .Ok(item)
+}
+
+priv fn IlVm.set_flags(mut vm: IlVm, value: u64) {
+    vm.state.zero = value == 0
+    vm.state.sign = (value >> 63) != 0
+}
+
+priv fn IlVm.set_reg(mut vm: IlVm, name: str, value: u64) -> Result<(), IlError> {
+    for i in 0..vm.state.regs.len() {
+        if vm.state.regs[i].0 == name {
+            vm.state.regs[i] = (name.clone(), value)
+            return .Ok(())
+        }
+    }
+    if vm.state.regs.len() >= MAX_IL_REGS {
+        return .Err(il_err("il register limit exceeded"))
+    }
+    vm.state.regs.push((name.clone(), value))
+    .Ok(())
+}
+
+/// Wrapping add plus the carry/overflow flag (Blood traps on `u64` overflow, so test first).
+priv fn add_wrap(a: u64, b: u64) -> (u64, bool) {
+    if a > std.u64.MAX - b {
+        (a - (std.u64.MAX - b) - 1, true)
+    } else {
+        (a + b, false)
+    }
+}
+
+/// Wrapping subtract plus a borrow flag.
+priv fn sub_wrap(a: u64, b: u64) -> (u64, bool) {
+    if a < b {
+        (std.u64.MAX - (b - a) + 1, true)
+    } else {
+        (a - b, false)
+    }
+}
+
+/// Wrapping multiply by shift-and-add (Blood 0.0.25 has no 128-bit integer type).
+priv fn mul_wrap(a: u64, b: u64) -> u64 {
+    let acc: u64 = 0
+    let x = a
+    let y = b
+    while y != 0 {
+        if y & 1 == 1 {
+            let (sum, _) = add_wrap(acc, x)
+            acc = sum
+        }
+        y = y >> 1
+        if y != 0 {
+            let (next, _) = add_wrap(x, x)
+            x = next
+        }
+    }
+    acc
+}
+
+/// Shift-left plus a flag telling whether any 1 bit left the word.
+priv fn shl_wrap(a: u64, b: u64) -> (u64, bool) {
+    if b >= 64 {
+        (0, a != 0)
+    } else if b == 0 {
+        (a, false)
+    } else {
+        (a << b, (a >> (64 - b)) != 0)
+    }
+}
+
+/// Shift-right plus a flag telling whether any 1 bit left the word.
+priv fn shr_wrap(a: u64, b: u64) -> (u64, bool) {
+    if b >= 64 {
+        (0, a != 0)
+    } else if b == 0 {
+        (a, false)
+    } else {
+        (a >> b, (a << (64 - b)) != 0)
+    }
+}
+
+/// Resolves a register or numeric token to its value (used for the `[ADDR]` forms).
+priv fn addr_of(vm: IlVm, text: str) -> Result<u64, IlError> {
+    if is_reg_name(text) {
+        return .Ok(vm.state.reg(text))
+    }
+    let .Some(n) = parse_number(text) else { return .Err(il_err("il invalid address")) }
+    .Ok(n)
+}
+
+priv fn IlVm.load_byte(mut vm: IlVm, text: str) -> Result<(), IlError> {
+    let addr = addr_of(vm, text)?
+    let value = vm.state.mem(addr)
+    vm.push(value, .None)
+}
+
+priv fn IlVm.store_byte(mut vm: IlVm, text: str) -> Result<(), IlError> {
+    let addr = addr_of(vm, text)?
+    let item = vm.pop()?
+    let byte = (item.value & 0xff).to_u8()
+    for i in 0..vm.state.memory.len() {
+        if vm.state.memory[i].0 == addr {
+            vm.state.memory[i] = (addr, byte)
+            return .Ok(())
+        }
+    }
+    if vm.state.memory.len() >= MAX_IL_MEMORY {
+        return .Err(il_err("il memory limit exceeded"))
+    }
+    vm.state.memory.push((addr, byte))
+    .Ok(())
+}
+
+priv fn is_load(tok: str) -> bool {
+    tok.len() >= 3 && tok.starts_with("[") && tok.ends_with("]")
+}
+
+priv fn is_store(tok: str) -> bool {
+    tok.len() >= 4 && tok.starts_with("=[") && tok.ends_with("]")
+}
+
+/// Strips the `[`/`=` prefix and `]` suffix, leaving the address text.
+priv fn inner_addr(tok: str, skip: u64) -> str {
+    tok[skip..tok.len() - 1].trim().clone()
+}
+
+/// Assigns the popped value to the register named by the next popped operand.
+priv fn assign(mut vm: IlVm, op: IlOp) -> Result<(), IlError> {
+    let src = vm.pop()?
+    let dst = vm.pop()?
+    let .Some(name) = dst.name else { return .Err(il_err("il assignment needs a register")) }
+    let value: u64 = if op == .AddAssign {
+        let (sum, of) = add_wrap(dst.value, src.value)
+        vm.state.carry = of
+        sum
+    } else if op == .SubAssign {
+        let (diff, borrow) = sub_wrap(dst.value, src.value)
+        vm.state.carry = borrow
+        diff
+    } else {
+        src.value
+    }
+    vm.set_reg(name, value)?
+    vm.set_flags(value)
+    .Ok(())
+}
+
+/// Pops two operands (left, right), applies `op` and pushes the result.
+priv fn binary(mut vm: IlVm, op: IlOp) -> Result<(), IlError> {
+    let rhs = vm.pop()?
+    let lhs = vm.pop()?
+    let a = lhs.value
+    let b = rhs.value
+    let compare = op == .Eq || op == .Ne || op == .Lt || op == .Gt || op == .Le || op == .Ge
+    if compare {
+        // Comparison flags mirror an unsigned `a - b`, like a CPU `cmp`.
+        let (diff, borrow) = sub_wrap(a, b)
+        vm.state.carry = borrow
+        vm.state.sign = (diff >> 63) != 0
+        vm.state.zero = a == b
+        let truth = if op == .Eq {
+            a == b
+        } else if op == .Ne {
+            a != b
+        } else if op == .Lt {
+            a < b
+        } else if op == .Gt {
+            a > b
+        } else if op == .Le {
+            a <= b
+        } else {
+            a >= b
+        }
+        let value = if truth { 1 } else { 0 }
+        vm.push(value, .None)?
+        return .Ok(())
+    }
+    let result: u64 = if op == .Add {
+        let (sum, of) = add_wrap(a, b)
+        vm.state.carry = of
+        sum
+    } else if op == .Sub {
+        let (diff, borrow) = sub_wrap(a, b)
+        vm.state.carry = borrow
+        diff
+    } else if op == .Mul {
+        vm.state.carry = false
+        mul_wrap(a, b)
+    } else if op == .Div {
+        if b == 0 {
+            return .Err(il_err("il division by zero"))
+        }
+        vm.state.carry = false
+        a / b
+    } else if op == .Rem {
+        if b == 0 {
+            return .Err(il_err("il division by zero"))
+        }
+        vm.state.carry = false
+        a % b
+    } else if op == .And {
+        vm.state.carry = false
+        a & b
+    } else if op == .Or {
+        vm.state.carry = false
+        a | b
+    } else if op == .Xor {
+        vm.state.carry = false
+        a ^ b
+    } else if op == .Shl {
+        let (value, out) = shl_wrap(a, b)
+        vm.state.carry = out
+        value
+    } else if op == .Shr {
+        let (value, out) = shr_wrap(a, b)
+        vm.state.carry = out
+        value
+    } else {
+        return .Err(il_err("il unsupported operator"))
+    }
+    vm.set_flags(result)
+    vm.push(result, .None)
+}
+
+/// Runs `tokens[at]`, returning the index of the next token to run.
+priv fn step(mut vm: IlVm, tokens: [str], at: u64) -> Result<u64, IlError> {
+    let tok = tokens[at].trim()
+    if is_store(tok) {
+        vm.store_byte(inner_addr(tok, 2))?
+        return .Ok(at + 1)
+    }
+    if is_load(tok) {
+        vm.load_byte(inner_addr(tok, 1))?
+        return .Ok(at + 1)
+    }
+    let maybe_op = op_of(tok)
+    if maybe_op is .None {
+        if is_reg_name(tok) {
+            let value = vm.state.reg(tok)
+            let name = tok.clone()
+            vm.push(value, .Some(name))?
+            return .Ok(at + 1)
+        }
+        let .Some(n) = parse_number(tok) else { return .Err(il_err("il unknown token")) }
+        vm.push(n, .None)?
+        return .Ok(at + 1)
+    }
+    let .Some(op) = maybe_op else { return .Err(il_err("il unknown token")) }
+    let next: u64 = match op {
+        .Add | .Sub | .Mul | .Div | .Rem | .And | .Or | .Xor | .Shl | .Shr | .Eq | .Ne | .Lt
+        | .Gt | .Le | .Ge => {
+            binary(mut vm, op)?
+            at + 1
+        }
+        .Assign | .AddAssign | .SubAssign => {
+            assign(mut vm, op)?
+            at + 1
+        }
+        .Dup => {
+            let n = vm.items.len()
+            if n == 0 {
+                return .Err(il_err("il stack underflow"))
+            }
+            let value = vm.items[n - 1].value
+            let name = vm.items[n - 1].name.clone()
+            vm.push(value, name)?
+            at + 1
+        }
+        .Pop => {
+            let _ = vm.pop()?
+            at + 1
+        }
+        .Swap => {
+            let second = vm.pop()?
+            let first = vm.pop()?
+            vm.push(second.value, second.name)?
+            vm.push(first.value, first.name)?
+            at + 1
+        }
+        .Not => {
+            let a = vm.pop()?
+            let value = if a.value == 0 { 1 } else { 0 }
+            vm.state.carry = false
+            vm.set_flags(value)
+            vm.push(value, .None)?
+            at + 1
+        }
+        .Truthy => {
+            let a = vm.pop()?
+            let value = if a.value != 0 { 1 } else { 0 }
+            vm.state.carry = false
+            vm.set_flags(value)
+            vm.push(value, .None)?
+            at + 1
+        }
+        .Cond => {
+            let a = vm.pop()?
+            if a.value != 0 {
+                vm.depth += 1
+                at + 1
+            } else {
+                // Skip the block: find its `}`, counting nested conditionals.
+                let open: u64 = 1
+                let j = at + 1
+                let resume: u64 = 0
+                while j < tokens.len() {
+                    let inner = op_of(tokens[j].trim())
+                    if inner == .Some(.Cond) {
+                        open += 1
+                    } else if inner == .Some(.Close) {
+                        open -= 1
+                        if open == 0 {
+                            resume = j + 1
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                if open != 0 {
+                    return .Err(il_err("il unterminated conditional"))
+                }
+                resume
+            }
+        }
+        .Close => {
+            if vm.depth == 0 {
+                return .Err(il_err("il unmatched close"))
+            }
+            vm.depth -= 1
+            at + 1
+        }
+    }
+    return .Ok(next)
+}
+
+/// Evaluates a comma-separated ESIL-style expression. The incoming stack seeds the operand
+/// stack; the returned state carries the remaining operands plus updated registers, memory and
+/// flags. Anything malformed, underflowing or over a cap returns `.Err` so the caller keeps its
+/// own state untouched; nothing traps.
+pub fn eval_esil(move state: IlState, expr: str) -> Result<IlState, IlError> {
+    let tokens = split_tokens(expr)?
+    let items: Vec<IlItem> = Vec.new()
+    for i in 0..state.stack.len() {
+        if items.len() >= MAX_IL_STACK {
+            return .Err(il_err("il stack limit exceeded"))
+        }
+        items.push(IlItem { value: state.stack[i], name: .None })
+    }
+    let vm = IlVm { state, items, steps: 0, depth: 0 }
+    let idx: u64 = 0
+    while idx < tokens.len() {
+        vm.steps += 1
+        if vm.steps > MAX_IL_STEPS {
+            return .Err(il_err("il step limit exceeded"))
+        }
+        idx = step(mut vm, tokens, idx)?
+    }
+    if vm.depth != 0 {
+        return .Err(il_err("il unterminated conditional"))
+    }
+    vm.state.stack.clear()
+    for i in 0..vm.items.len() {
+        vm.state.stack.push(vm.items[i].value)
+    }
+    .Ok(vm.state)
+}
