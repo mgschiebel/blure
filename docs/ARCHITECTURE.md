@@ -109,7 +109,7 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (109 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (111 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
 separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
 conflict-free.
@@ -117,7 +117,7 @@ conflict-free.
 | Domain | Tools (status) |
 |---|---|
 | Session | `open`, `info`, `seek` (done); `close`, `state`, `io_maps` (planned) |
-| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `dwarf_functions`, `dwarf_aranges`, `dwarf_ranges`, `dwarf_locations`, `dwarf_addr`, `elf_versions`, `elf_symbol_version`, `list_versioned_symbols`, `elf_dynamic`, `elf_gnu_properties`, `elf_relr`, `list_rtti`, `list_msvc_rtti`, `list_resources`, `pe_debug`, `pe_exports`, `pe_imports`, `pe_load_config`, `pe_tls`, `pe_delay_imports`, `pe_bound_imports`, `macho_exports`, `macho_fixups`, `macho_binds`, `macho_rebases`, `macho_lazy_binds`, `macho_weak_binds`, `vtable_methods`, `wasm_names`, `wasm_types`, `verify_dex` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
+| Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `dwarf_functions`, `dwarf_aranges`, `dwarf_ranges`, `dwarf_locations`, `dwarf_addr`, `elf_versions`, `elf_symbol_version`, `list_versioned_symbols`, `elf_dynamic`, `elf_gnu_properties`, `elf_relr`, `elf_tls`, `list_rtti`, `list_msvc_rtti`, `list_resources`, `pe_debug`, `pe_exports`, `pe_imports`, `pe_load_config`, `pe_tls`, `pe_delay_imports`, `pe_bound_imports`, `macho_exports`, `macho_fixups`, `macho_binds`, `macho_rebases`, `macho_lazy_binds`, `macho_weak_binds`, `vtable_methods`, `wasm_names`, `wasm_types`, `verify_dex`, `dex_map_list` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
 | IL | `lift_instruction` (done; single x86-64/AArch64/ARM/Thumb instruction to ESIL); full IL emulation tools (planned) |
 | Data | `hexdump`, `search_bytes`, `search_strings`, `search_signature`, `search_flirt`, `search_flirt_sig`, `read_bytes`, `inquiry`, `diff_file`, `patch_bytes`, `list_archive` (done; in-memory image only, capped at 4096 bytes); `search_rop` (planned) |
 | Disassembly | `disassemble`, `disassemble_dalvik`, `list_functions`, `function_at`, `function_info`, `pseudocode`, `x86_flags` (done); `blocks` (covered by `function_info`) |
