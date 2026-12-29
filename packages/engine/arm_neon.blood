@@ -1,0 +1,524 @@
+/// Pure-Blood ARM32 NEON (Advanced SIMD) decoder for the common A32 subset.
+///
+/// Advanced SIMD lives in the unconditional A32 space (cond == 1111):
+/// - `0xF2xxxxxx`/`0xF3xxxxxx` data processing, split on bit 23:
+///   - bit 23 == 0: three registers of the same length (bit 24 is U, bits 21:20 the element
+///     size, bits 11:8 + bit 4 the 5-bit opcode, bit 7 = N, bit 6 = Q, bit 5 = M);
+///   - bit 23 == 1: two-register miscellaneous when bit 24 is set and bits 21:20 == 11
+///     (bit 24 clear is the vector-extract space); shift by immediate when bit 4 is set and
+///     bits 21:19 are not all clear (imm6 >= 8); modified immediate when bit 4 is set, bit 7
+///     is clear and bits 21:19 are clear; otherwise three registers of different lengths
+///     (bit 4 == 0, 4-bit opcode in bits 11:8).
+/// - `0xF4xxxxxx` element/structure load/store: `vld1`/`vst1` (multiple single elements).
+///
+/// Covered families:
+/// - three same: `vadd`/`vsub`/`vmul`/`vmla`/`vmls`, `vand`/`vbic`/`vorr`/`vorn`/`veor`/
+///   `vbsl`/`vbit`/`vbif`, `vmax`/`vmin` (signed/unsigned), `vceq`/`vcgt`/`vcge`, and the
+///   `f32` forms of add/sub/mul/mla/min/max/ceq/cgt/cge;
+/// - three different lengths: `vaddl`/`vsubl`/`vmull`/`vmlal`/`vmlsl` (widening) and
+///   `vaddw`/`vsubw`;
+/// - two-register miscellaneous: `vabs`/`vneg` (`s8`-`s32`, `f32`), `vmvn`, `vcnt.8`,
+///   `vrev64`/`vrev32`/`vrev16`, `vcls`/`vclz`;
+/// - shift by immediate: `vshl` (left), `vshr` (signed/unsigned) and `vsra`;
+/// - modified immediate: `vmov`/`vmvn`/`vorr`/`vbic` with the vector immediate expanded to a
+///   plain value (`#0x...`, including the `.i64` byte-mask form);
+/// - `vld1`/`vst1` multiple single elements with 1-4 registers, optional `:64`/`:128`/`:256`
+///   alignment and `[Rn]`, `[Rn]!` or `[Rn], Rm` addressing.
+///
+/// Registers print as `q0`-`q15` or `d0`-`d31`; element types use ARM assembler suffixes
+/// (`.i8`/`.i16`/`.i32`/`.i64` for sign-agnostic integer forms, `.s*`/`.u*` for
+/// signed/unsigned forms, `.f32`, and `.8`/`.16`/`.32` for element-size-only forms such as
+/// `vcnt.8` and `vrev64.32`). Shift amounts print in decimal, immediates in hex.
+///
+/// Not covered: single-element lane load/store (`vld1.8 {d0[3]}`), `vld2`-`vld4` structure
+/// access, `vmov.f32` vector floating-point immediates, register-form shifts, long multiply
+/// accumulate by lane, `vaddhn`/`vsubhn` and the rest of the NEON table. Reserved or
+/// unsupported encodings return `.None`; all decoding is pure bitfield reads over the 32-bit
+/// word, so arbitrary input cannot trap.
+namespace engine
+
+priv fn neon_lane(size: u64) -> str {
+    if size == 0 {
+        "8"
+    } else if size == 1 {
+        "16"
+    } else if size == 2 {
+        "32"
+    } else {
+        "64"
+    }
+}
+
+// qN is d(2N): the 4-bit V field holds the low bits of the d-register number.
+priv fn neon_dreg(field: u32, high: u32) -> u64 {
+    (field & 0xF).to_u64() | ((high & 1).to_u64() << 4)
+}
+
+priv fn neon_dreg_name(field: u32, high: u32) -> str {
+    "d${neon_dreg(field, high)}"
+}
+
+priv fn neon_qreg_name(field: u32, high: u32) -> Option<str> {
+    let d = neon_dreg(field, high)
+    if (d & 1) != 0 {
+        return .None
+    }
+    .Some("q${d / 2}")
+}
+
+// Two vector operands; Q selects q-registers (which must then name even d-registers).
+priv fn neon_pair(vd: u32, d: u32, vm: u32, m: u32, q: bool) -> Option<(str, str)> {
+    if q {
+        let rd = neon_qreg_name(vd, d)?
+        let rm = neon_qreg_name(vm, m)?
+        .Some((rd, rm))
+    } else {
+        .Some((neon_dreg_name(vd, d), neon_dreg_name(vm, m)))
+    }
+}
+
+priv fn neon_triple(vd: u32, d: u32, vn: u32, n: u32, vm: u32, m: u32, q: bool) -> Option<(str, str, str)> {
+    if q {
+        let rd = neon_qreg_name(vd, d)?
+        let rn = neon_qreg_name(vn, n)?
+        let rm = neon_qreg_name(vm, m)?
+        .Some((rd, rn, rm))
+    } else {
+        .Some((neon_dreg_name(vd, d), neon_dreg_name(vn, n), neon_dreg_name(vm, m)))
+    }
+}
+
+// One imm8 bit sets one 0xff byte, little-endian (VMOV.I64).
+priv fn neon_byte_mask(imm8: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 {
+        if ((imm8 >> i) & 1) != 0 {
+            out = out | (0xFF << (i * 8))
+        }
+    }
+    out
+}
+
+/// Decodes one ARM32 NEON/AdvSIMD instruction word at virtual address `addr`.
+/// Returns `.None` for unsupported/non-NEON encodings.
+pub fn decode_arm_neon_word(word: u32, addr: u64) -> Option<Instruction> {
+    let (mnemonic, operands) = neon_decode_word(word)?
+    let bytes: Vec<u8> = Vec.with_capacity(4)
+    bytes.push((word & 0xFF).to_u8())
+    bytes.push(((word >> 8) & 0xFF).to_u8())
+    bytes.push(((word >> 16) & 0xFF).to_u8())
+    bytes.push(((word >> 24) & 0xFF).to_u8())
+    .Some(Instruction {
+        addr,
+        size: 4,
+        bytes,
+        mnemonic,
+        operands,
+        target: .None,
+    })
+}
+
+/// Decodes the first 4 little-endian bytes of `bytes`; `.None` if shorter/unsupported.
+pub fn decode_arm_neon(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w = u32_le(bytes, 0)?
+    decode_arm_neon_word(w, addr)
+}
+
+priv fn neon_decode_word(w: u32) -> Option<(str, str)> {
+    if ((w >> 28) & 0xF) != 0xF {
+        return .None
+    }
+    // Advanced SIMD data processing: bits 27:25 == 001.
+    if (w & 0x0E000000) == 0x02000000 {
+        if (w & 0x00800000) == 0 {
+            return neon_three_same(w)
+        }
+        if (w & 0x10) == 0 {
+            if ((w >> 20) & 3) == 3 {
+                // Bit 24 clear with bits 21:20 == 11 is the vector-extract space.
+                if (w & 0x01000000) == 0 {
+                    return .None
+                }
+                return neon_two_reg_misc(w)
+            }
+            return neon_three_diff(w)
+        }
+        // Modified immediate keeps bits 21:19 clear; shift by immediate uses them as part of
+        // imm6, which is >= 8 for every valid shift.
+        if ((w & 0x00380000) == 0) && ((w & 0x80) == 0) {
+            return neon_modified_imm(w)
+        }
+        return neon_shift_imm(w)
+    }
+    // Advanced SIMD element or structure load/store: bits 27:24 == 0100.
+    if (w & 0x0F000000) == 0x04000000 {
+        return neon_ldst(w)
+    }
+    .None
+}
+
+priv fn neon_three_same(w: u32) -> Option<(str, str)> {
+    let u = (w & 0x01000000) != 0
+    let size = ((w >> 20) & 3).to_u64()
+    let q = ((w >> 6) & 1) != 0
+    let op = (((w >> 8) & 0xF) << 1) | ((w >> 4) & 1)
+    let (rd, rn, rm) = neon_triple(
+        (w >> 12) & 0xF,
+        (w >> 22) & 1,
+        (w >> 16) & 0xF,
+        (w >> 7) & 1,
+        w & 0xF,
+        (w >> 5) & 1,
+        q,
+    )?
+    let lane = neon_lane(size)
+    let ops = "${rd}, ${rn}, ${rm}"
+    let ints = if u { "u" } else { "s" }
+    if op == 3 {
+        // Logic ops have no element-type suffix; bit 24 picks the group and size the member.
+        let name = if u {
+            if size == 0 {
+                "veor"
+            } else if size == 1 {
+                "vbsl"
+            } else if size == 2 {
+                "vbit"
+            } else {
+                "vbif"
+            }
+        } else if size == 0 {
+            "vand"
+        } else if size == 1 {
+            "vbic"
+        } else if size == 2 {
+            "vorr"
+        } else {
+            "vorn"
+        }
+        return .Some((name, ops))
+    }
+    if op == 6 || op == 7 {
+        if size == 3 {
+            return .None
+        }
+        let name = if op == 6 { "vcgt" } else { "vcge" }
+        return .Some(("${name}.${ints}${lane}", ops))
+    }
+    if op == 12 || op == 13 {
+        if size == 3 {
+            return .None
+        }
+        let name = if op == 12 { "vmax" } else { "vmin" }
+        return .Some(("${name}.${ints}${lane}", ops))
+    }
+    if op == 16 {
+        let name = if u { "vsub" } else { "vadd" }
+        return .Some(("${name}.i${lane}", ops))
+    }
+    if op == 17 {
+        if !u {
+            return .None
+        }
+        return .Some(("vceq.i${lane}", ops))
+    }
+    if op == 18 || op == 19 {
+        if size == 3 {
+            return .None
+        }
+        let name = if op == 18 {
+            if u {
+                "vmls"
+            } else {
+                "vmla"
+            }
+        } else if u {
+            return .None
+        } else {
+            "vmul"
+        }
+        return .Some(("${name}.i${lane}", ops))
+    }
+    // Floating point three-same repurposes the size field as the op selector (00/10).
+    if op == 26 && !u && size == 0 {
+        return .Some(("vadd.f32", ops))
+    }
+    if op == 26 && !u && size == 2 {
+        return .Some(("vsub.f32", ops))
+    }
+    if op == 27 && !u {
+        if size == 0 {
+            return .Some(("vmla.f32", ops))
+        }
+        if size == 2 {
+            return .Some(("vmls.f32", ops))
+        }
+    }
+    if op == 27 && u && size == 0 {
+        return .Some(("vmul.f32", ops))
+    }
+    if op == 28 && size == 0 {
+        if u {
+            return .Some(("vcge.f32", ops))
+        }
+        return .Some(("vceq.f32", ops))
+    }
+    if op == 28 && u && size == 2 {
+        return .Some(("vcgt.f32", ops))
+    }
+    if op == 30 && !u {
+        if size == 0 {
+            return .Some(("vmax.f32", ops))
+        }
+        if size == 2 {
+            return .Some(("vmin.f32", ops))
+        }
+    }
+    .None
+}
+
+priv fn neon_three_diff(w: u32) -> Option<(str, str)> {
+    let u = (w & 0x01000000) != 0
+    let size = ((w >> 20) & 3).to_u64()
+    // Widening/narrowing forms keep bit 6 clear; the vector-by-scalar family shares this
+    // space and sets it.
+    if size == 3 || (w & 0x40) != 0 {
+        return .None
+    }
+    let op = (w >> 8) & 0xF
+    let d = (w >> 22) & 1
+    let m = (w >> 5) & 1
+    let rd = neon_qreg_name((w >> 12) & 0xF, d)?
+    let rm = neon_dreg_name(w & 0xF, m)
+    let vn = (w >> 16) & 0xF
+    let n = (w >> 7) & 1
+    let lane = neon_lane(size)
+    let ints = if u { "u" } else { "s" }
+    // 0/2/8/a/c widen from a d-register; 1/3 add a q-register to a d-register.
+    let wide_n = op == 1 || op == 3
+    let rn = if wide_n {
+        neon_qreg_name(vn, n)?
+    } else {
+        neon_dreg_name(vn, n)
+    }
+    let name = if op == 0 {
+        "vaddl"
+    } else if op == 2 {
+        "vsubl"
+    } else if op == 1 {
+        "vaddw"
+    } else if op == 3 {
+        "vsubw"
+    } else if op == 8 {
+        "vmlal"
+    } else if op == 0xA {
+        "vmlsl"
+    } else if op == 0xC {
+        "vmull"
+    } else {
+        return .None
+    }
+    .Some(("${name}.${ints}${lane}", "${rd}, ${rn}, ${rm}"))
+}
+
+priv fn neon_two_reg_misc(w: u32) -> Option<(str, str)> {
+    let size = ((w >> 18) & 3).to_u64()
+    let opc2 = (w >> 16) & 3
+    let op = (w >> 8) & 0xF
+    let u = ((w >> 7) & 1) != 0
+    let q = ((w >> 6) & 1) != 0
+    let (rd, rm) = neon_pair((w >> 12) & 0xF, (w >> 22) & 1, w & 0xF, (w >> 5) & 1, q)?
+    let ops = "${rd}, ${rm}"
+    let lane = neon_lane(size)
+    if opc2 == 0 && op == 0 {
+        if !u {
+            if size > 2 {
+                return .None
+            }
+            return .Some(("vrev64.${lane}", ops))
+        }
+        if size > 1 {
+            return .None
+        }
+        return .Some(("vrev32.${lane}", ops))
+    }
+    if opc2 == 0 && op == 1 {
+        if u || size != 0 {
+            return .None
+        }
+        return .Some(("vrev16.8", ops))
+    }
+    if opc2 == 0 && op == 4 {
+        if size > 2 {
+            return .None
+        }
+        return .Some((if u { "vclz.i${lane}" } else { "vcls.s${lane}" }, ops))
+    }
+    if opc2 == 0 && op == 5 {
+        if size != 0 {
+            return .None
+        }
+        return .Some((if u { "vmvn" } else { "vcnt.8" }, ops))
+    }
+    if opc2 == 1 && op == 3 {
+        if size > 2 {
+            return .None
+        }
+        return .Some((if u { "vneg.s${lane}" } else { "vabs.s${lane}" }, ops))
+    }
+    if opc2 == 1 && op == 7 {
+        if size != 2 {
+            return .None
+        }
+        return .Some((if u { "vneg.f32" } else { "vabs.f32" }, ops))
+    }
+    .None
+}
+
+priv fn neon_shift_imm(w: u32) -> Option<(str, str)> {
+    // imm = bit 7 (value 64) : bits 21:16; bit 22 is D, the high bit of Vd.
+    let imm = (((w >> 16) & 0x3F).to_u64()) | (((w >> 7) & 1).to_u64() << 6)
+    if imm < 8 {
+        return .None
+    }
+    let q = ((w >> 6) & 1) != 0
+    let (rd, rm) = neon_pair((w >> 12) & 0xF, (w >> 22) & 1, w & 0xF, (w >> 5) & 1, q)?
+    let esize: u64 = if imm >= 64 {
+        64
+    } else if imm >= 32 {
+        32
+    } else if imm >= 16 {
+        16
+    } else {
+        8
+    }
+    let op = (w >> 8) & 0xF
+    let u = (w & 0x01000000) != 0
+    let lane = if esize == 64 {
+        "64"
+    } else if esize == 32 {
+        "32"
+    } else if esize == 16 {
+        "16"
+    } else {
+        "8"
+    }
+    let ops = "${rd}, ${rm}, #"
+    // Left shifts encode esize + shift, right shifts 2 * esize - shift.
+    if op == 5 && !u {
+        return .Some(("vshl.i${lane}", "${ops}${imm - esize}"))
+    }
+    if op == 0 {
+        let name = if u { "vshr.u${lane}" } else { "vshr.s${lane}" }
+        return .Some((name, "${ops}${2 * esize - imm}"))
+    }
+    if op == 1 && !u {
+        return .Some(("vsra.s${lane}", "${ops}${2 * esize - imm}"))
+    }
+    .None
+}
+
+priv fn neon_modified_imm(w: u32) -> Option<(str, str)> {
+    let imm8 = (((w >> 24) & 1) << 7) | (((w >> 16) & 7) << 4) | (w & 0xF)
+    let imm = imm8.to_u64()
+    let cmode = (w >> 8) & 0xF
+    let op = ((w >> 5) & 1) != 0
+    let q = ((w >> 6) & 1) != 0
+    let rd = if q {
+        neon_qreg_name((w >> 12) & 0xF, (w >> 22) & 1)?
+    } else {
+        neon_dreg_name((w >> 12) & 0xF, (w >> 22) & 1)
+    }
+    if cmode == 0xF {
+        return .None
+    }
+    if cmode == 0xE {
+        if op {
+            return .Some(("vmov.i64", "${rd}, #0x${hex_u64(neon_byte_mask(imm))}"))
+        }
+        return .Some(("vmov.i8", "${rd}, #0x${hex_u64(imm)}"))
+    }
+    let ty = if cmode >= 8 && cmode < 0xC { "i16" } else { "i32" }
+    let value: u64 = if cmode < 8 {
+        // 32-bit lanes, shift 8 * (cmode / 2); odd cmode selects vorr/vbic.
+        imm << ((cmode >> 1).to_u64() * 8)
+    } else if cmode < 0xC {
+        imm << (((cmode - 8) >> 1).to_u64() * 8)
+    } else if cmode == 0xC {
+        (imm << 8) | 0xFF
+    } else {
+        (imm << 16) | 0xFFFF
+    }
+    let logic = cmode < 0xC && (cmode & 1) != 0
+    let name = if logic {
+        if op {
+            "vbic"
+        } else {
+            "vorr"
+        }
+    } else if op {
+        "vmvn"
+    } else {
+        "vmov"
+    }
+    .Some(("${name}.${ty}", "${rd}, #0x${hex_u64(value)}"))
+}
+priv fn neon_ldst(w: u32) -> Option<(str, str)> {
+    // Bit 23 selects the single-element lane forms and bit 20 is reserved; neither is covered.
+    if (w & 0x00900000) != 0 {
+        return .None
+    }
+    let load = (w & 0x00200000) != 0
+    let rn = ((w >> 16) & 0xF).to_u64()
+    let itype = (w >> 8) & 0xF
+    let size = ((w >> 6) & 3).to_u64()
+    let align = ((w >> 4) & 3).to_u64()
+    let rm = (w & 0xF).to_u64()
+    let count: u64 = if itype == 7 {
+        1
+    } else if itype == 0xA {
+        2
+    } else if itype == 6 {
+        3
+    } else if itype == 2 {
+        4
+    } else {
+        return .None
+    }
+    let first = neon_dreg((w >> 12) & 0xF, (w >> 22) & 1)
+    if rn == 15 || first + count > 32 {
+        return .None
+    }
+    // Alignment encodings are per register count: 1/3 allow only :64, 2 also allows :128.
+    if align >= 2 && (count == 1 || count == 3) {
+        return .None
+    }
+    if align == 3 && count == 2 {
+        return .None
+    }
+    let list = if count == 1 {
+        "d${first}"
+    } else {
+        "d${first}-d${first + count - 1}"
+    }
+    let align_sfx = if align == 0 {
+        ""
+    } else if align == 1 {
+        ":64"
+    } else if align == 2 {
+        ":128"
+    } else {
+        ":256"
+    }
+    let mem = if rm == 15 {
+        "[${arm_reg(rn)}${align_sfx}]"
+    } else if rm == 13 {
+        "[${arm_reg(rn)}${align_sfx}]!"
+    } else {
+        "[${arm_reg(rn)}${align_sfx}], ${arm_reg(rm)}"
+    }
+    let name = if load { "vld1" } else { "vst1" }
+    .Some(("${name}.${neon_lane(size)}", "{${list}}, ${mem}"))
+}
