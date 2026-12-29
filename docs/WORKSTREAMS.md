@@ -92,16 +92,18 @@ Parallel after Wave 1 integration; briefs to be written:
   (`packages/engine/wasm.blood`: sections, imports/exports, code offsets, start entry, strings),
   COFF object loader (`packages/engine/coff.blood`: sections/symbols/imports/relocs/strings) and
   DEX loader (`packages/engine/dex.blood`: string/type/method/class tables, method code symbols)
-  and WASM bytecode decoder foundation (`packages/engine/wasm_code.blood`); generic dispatch/
-  TUI wiring, Dalvik decoder and PE/Mach-O detail remain. Briefs: `WS-2.5-wasm-loader.md`,
+  and WASM bytecode decoder (`packages/engine/wasm_code.blood`, wired into `engine.disassemble`
+  / TUI / MCP with function-body local-declaration skipping); Dalvik decoder and PE/Mach-O
+  detail remain. Briefs: `WS-2.5-wasm-loader.md`,
   `WS-2.5-wasm-decoder.md`, `WS-2.5-coff-loader.md`, `WS-2.5-dex-loader.md`.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
   **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs work for
   x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V (`packages/engine/anal.blood`), plus x86-64
   RIP-relative GOT/PLT indirect call resolution (`packages/engine/resolve.blood`); switch
   tables, variables/types, calling conventions/noreturn and non-x86 indirect forms remain.
-  Also landed: binary patching API foundation (`packages/engine/patch.blood`: section-bounds-validated
-  in-memory byte/u16/u32/u64 patches + `patched_copy`) and call-graph utilities
+  Also landed: binary patching API (`packages/engine/patch.blood`: section-bounds-validated
+  in-memory byte/u16/u32/u64 patches + `patched_copy`) with MCP `patch_bytes` (in-memory
+  session only, capped at 4096 bytes) and call-graph utilities
   (`packages/engine/callgraph.blood`: build/callers/callees/reachable/SCC cycles). Briefs:
   `WS-2.6-analysis-arch-blocks.md`, `WS-2.6-indirect-call-resolution.md`,
   `WS-2.6-patch-api.md`, `WS-2.6-callgraph-utils.md`.
