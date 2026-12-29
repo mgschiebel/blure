@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `9b8cb14`
-  `[WS 2.5] PE delay-load imports parser` (waves 1-16 integrated).
+- Latest feature commit before this handoff update: `bfb5016`
+  `[WS 2.1] x86-32 dispatch falls back to x87/SSE4 register forms` (waves 1-17 integrated).
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,7 +20,7 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (973 tests passing), both binaries built, both headless PTY scripts passing.
+  (1038 tests passing), both binaries built, both headless PTY scripts passing.
 - Parallel Herdr waves 1-3 integrated (15/15): `dwarf.blood`, `elf_version.blood`,
   `pe_detail.blood`, `macho_detail.blood`, `x86_lift.blood`; `x86_avx.blood`,
   `x86_x87.blood`, `aarch64_fp.blood`, `thumb2.blood`, `dalvik.blood`; extended
@@ -57,9 +57,12 @@ not release documentation; remove/trim before publishing a release site.
   x86-32 dispatch+analysis integration, `ctype_format.blood`, `blure.debug/launch.blood`,
   `macho_bind_extra.blood`, `graph_export.blood`. Wave 16:
   `msvc_rtti.blood`, `emulate_multi.blood`, TUI `exportdot`/`exportcfg` console commands,
-  `elf_gnu_property.blood`, `pe_delay_imports.blood`. Wave 17 is running in Herdr worktrees:
-  protocol SSE framing, `elf_relr`, `dwarf_loclists`, `pe_bound_imports`, x86-32 x87/SSE4
-  dispatch fallback.
+  `elf_gnu_property.blood`, `pe_delay_imports.blood`. Wave 17:
+  protocol SSE framing (`packages/protocol/sse.blood`), `elf_relr.blood`,
+  `dwarf_loclists.blood`, `pe_bound_imports.blood`, x86-32 x87/SSE4 register-form
+  fallback (legacy x8632 tests updated). Wave 18 is running in Herdr worktrees:
+  12 MCP tools for recent parsers, `dwarf_lookup`, `pseudocode`, `x86_flags`, TUI Types
+  pane using `ctype_format`.
 - Project v3 persistence (`642ea16`, annotations; v2 types at `cfea0c7`) stores session C types + applied-type associations
   (v1 files still load); MCP has 62 tools including module tools (`dwarf_lines`,
   `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`,
@@ -119,6 +122,12 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 `docs/workstreams/WS-*.md`.
 
 ## Commits landed (newest feature first)
+
+- `bfb5016` WS-2.1 — x86-32 x87/SSE4 register-form fallback + legacy test update.
+- `1e26028` WS-2.5 — PE bound-import directory parser (`pe_bound_imports.blood`).
+- `4ef4be2` WS-2.4 — DWARF `.debug_loc`/`.debug_loclists` parser (`dwarf_loclists.blood`).
+- `bfae6e8` WS-2.4 — ELF RELR parser/apply (`elf_relr.blood`).
+- `d07a16a` WS-2.12 — bounded SSE framing parser/encoders (`protocol/sse.blood`).
 
 - `9b8cb14` WS-2.5 — PE delay-load imports parser (`pe_delay_imports.blood`).
 - `3bf418e` WS-2.4 — ELF `.note.gnu.property` parser (`elf_gnu_property.blood`).
@@ -291,7 +300,8 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
   `macho_bind.blood`, `vtable_methods.blood`, `macho_rebase.blood`, `pe_load_config.blood`,
   `abi.blood`, `emulate.blood`, `ctype_format.blood`, `graph_export.blood`,
   `macho_bind_extra.blood`, `msvc_rtti.blood`, `emulate_multi.blood`, `elf_gnu_property.blood`,
-  `pe_delay_imports.blood`, `packages/blure.debug` (ptrace + procfs + launch); C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
+  `pe_delay_imports.blood`, `pe_bound_imports.blood`, `elf_relr.blood`, `dwarf_loclists.blood`,
+  `packages/protocol/sse.blood`, `packages/blure.debug` (ptrace + procfs + launch); C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
 | `packages/blure.mcp` | 88 MCP tools: `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`, `lift_instruction`,  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`, `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 11 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`), Types (`9`), Graph (`0`), Annotations (`a`); search filters Strings; `:type <C decl>` parses types into Types pane; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `type`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
