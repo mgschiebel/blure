@@ -1,0 +1,395 @@
+/// Mach-O 64 detail parsers: dyld export tries and chained fixups.
+///
+/// These parsers sit above the loader (`binfmt` / `macho.blood`) and never mutate it. Both
+/// read a bounded range of `img.data` and stop cleanly on malformed input, returning whatever
+/// prefixes were decoded.
+///
+/// `MachoExport.addr` is the trie's encoded address value, plus `base` **only when the caller
+/// passes a non-zero base**. `macho_exports` passes `img.info.image_base`, so images loaded with
+/// a non-zero `__TEXT` vmaddr report image-relative-turned-absolute addresses; callers that want
+/// the raw trie value pass `0`.
+///
+/// `MachoFixup.addr` from `parse_chained_fixups` is the chain offset into `data`
+/// (`segment_offset + in-segment offset`). `parse_chained_fixups` reads chain words at
+/// `data[segment_offset + offset]`, i.e. `segment_offset` is treated as a file offset; that holds
+/// when a segment's file offset equals its vm offset (typical thin Mach-O files, and the
+/// synthetic images in the tests). `macho_fixups` adds `img.info.image_base` to `addr` when it is
+/// non-zero, matching the export semantics.
+///
+/// Known limits (documented rather than worked around):
+/// - Fat/universal outer headers return empty: the loader keeps the universal bytes in
+///   `img.data`, and these offsets are slice-relative.
+/// - Compressed (`symbols_format != 0`) import symbol blobs are not decompressed; the whole blob
+///   is refused.
+/// - Pages with the `DYLD_CHAINED_PTR_START_MULTI` bit are skipped rather than decoded.
+/// - Export tries stored only in a `__TEXT,__export_trie` section (no `LC_DYLD_INFO*` or
+///   `LC_DYLD_EXPORTS_TRIE`) are not scanned.
+namespace engine
+
+priv const EXPORT_FLAGS_REEXPORT: u64 = 0x08
+priv const EXPORT_FLAGS_STUB_AND_RESOLVER: u64 = 0x10
+
+priv const MAX_EXPORTS: u64 = 65536
+priv const MAX_NAME_BYTES: u64 = 4096
+priv const MAX_FIXUPS: u64 = 200000
+priv const MAX_CHAIN_STEPS: u64 = 65536
+priv const MAX_IMPORT_NAME: u64 = 4096
+
+priv const FIXUPS_HEADER_LEN: u64 = 28
+priv const FIXUP_SEGMENT_HEADER: u64 = 22
+priv const PAGE_START_NONE: u16 = 0xFFFF
+priv const PAGE_START_MULTI: u16 = 0x8000
+
+/// One dyld export-trie terminal.
+@derive(Eq, Show)
+pub struct MachoExport {
+    pub name: str
+    /// Raw `EXPORT_SYMBOL_FLAGS_*` value.
+    pub flags: u64
+    /// Trie address value, plus the caller-supplied base when it is non-zero.
+    pub addr: u64
+}
+
+/// One decoded chained-fixup entry.
+@derive(Copy, Eq, Show)
+pub struct MachoFixup {
+    /// Chain offset (`segment_offset + offset`), plus `image_base` from `macho_fixups`.
+    pub addr: u64
+    /// Import ordinal for bind chains, rebase target for rebase chains.
+    pub target: u64
+    pub bind: bool
+    /// Import ordinal for bind chains, `0` for rebases.
+    pub ordinal: u32
+    pub segment: u32
+    /// In-segment offset of the fixup.
+    pub offset: u64
+}
+
+/// Parses a dyld export trie at `data[offset..offset+size]`.
+///
+/// Malformed nodes stop cleanly and return the exports decoded so far. Cycles and shared nodes
+/// are detected with a visited set. Re-export terminals carry no address and report `addr == 0`.
+pub fn parse_export_trie(data: [u8], offset: u64, size: u64, base: u64) -> Vec<MachoExport> {
+    let out: Vec<MachoExport> = Vec.new()
+    let .Some(trie) = binfmt.span(data, offset, size) else { return out }
+    if trie.len == 0 { return out }
+    walk_export_trie(trie, base, mut out)
+    out
+}
+
+/// Parses a chained-fixups blob at `data[offset..offset+size]`.
+///
+/// Reads `dyld_chained_fixups_header`, imports (formats 1/2/3), symbol strings, the image and
+/// per-segment starts, and enumerates chain entries for `DYLD_CHAINED_PTR_64` (`2`),
+/// `DYLD_CHAINED_PTR_64_OFFSET` (`6`), and the arm64e formats `1`/`7` (plain rebase/bind bit
+/// extraction only). Chain words are read from `data` at `segment_offset + offset`.
+pub fn parse_chained_fixups(data: [u8], offset: u64, size: u64) -> Vec<MachoFixup> {
+    let out: Vec<MachoFixup> = Vec.new()
+    let .Some(blob) = binfmt.span(data, offset, size) else { return out }
+    if blob.len < FIXUPS_HEADER_LEN { return out }
+    let starts_offset = u32_at(blob, 4).to_u64()
+    let imports_offset = u32_at(blob, 8).to_u64()
+    let symbols_offset = u32_at(blob, 12).to_u64()
+    let imports_count = u32_at(blob, 16).to_u64()
+    let imports_format = u32_at(blob, 20)
+    let symbols_format = u32_at(blob, 24)
+    // shortcut: zlib-compressed import symbols are not decompressed; refuse the blob.
+    if symbols_format != 0 { return out }
+    if !valid_imports(blob, imports_offset, symbols_offset, imports_count, imports_format) {
+        return out
+    }
+    if starts_offset > blob.len { return out }
+    let .Some(starts) = binfmt.span(blob, starts_offset, blob.len - starts_offset) else {
+        return out
+    }
+    if starts.len < 4 { return out }
+    let seg_count = u32_at(starts, 0).to_u64()
+    if seg_count > 4096 { return out }
+    if seg_count > (starts.len - 4) / 4 { return out }
+    for i in 0..seg_count {
+        let seg_off = u32_at(starts, 4 + i * 4).to_u64()
+        if seg_off == 0 { continue }
+        parse_fixup_segment(starts, i.to_u32(), seg_off, imports_count, data, mut out)
+    }
+    out
+}
+
+/// Exports from a loaded Mach-O 64 image (`LC_DYLD_INFO*` / `LC_DYLD_EXPORTS_TRIE`).
+/// Non-Mach-O, fat outer, and malformed images return an empty list.
+pub fn macho_exports(img: Image) -> Vec<MachoExport> {
+    let out: Vec<MachoExport> = Vec.new()
+    if img.info.format != .MachO64 { return out }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_macho64(bytes) else { return out }
+    // Fat bytes are not sliced by the loader; offsets below are slice-relative.
+    if file.slice_offset != 0 { return out }
+    let .Some(range) = file.export_trie else { return out }
+    parse_export_trie(bytes, range.0.to_u64(), range.1.to_u64(), img.info.image_base)
+}
+
+/// Chained fixups from a loaded Mach-O 64 image (`LC_DYLD_CHAINED_FIXUPS`).
+/// Non-Mach-O, fat outer, and malformed images return an empty list.
+pub fn macho_fixups(img: Image) -> Vec<MachoFixup> {
+    let out: Vec<MachoFixup> = Vec.new()
+    if img.info.format != .MachO64 { return out }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_macho64(bytes) else { return out }
+    if file.slice_offset != 0 { return out }
+    let .Some(cf) = file.chained_fixups else { return out }
+    let parsed = parse_chained_fixups(bytes, cf.dataoff.to_u64(), cf.datasize.to_u64())
+    if img.info.image_base == 0 { return parsed }
+    let relocated: Vec<MachoFixup> = Vec.with_capacity<MachoFixup>(parsed.len())
+    for i in 0..parsed.len() {
+        let f = parsed[i]
+        relocated.push(MachoFixup {
+            addr: binfmt.checked_add(img.info.image_base, f.addr) ?? f.addr
+            target: f.target
+            bind: f.bind
+            ordinal: f.ordinal
+            segment: f.segment
+            offset: f.offset
+        })
+    }
+    relocated
+}
+
+@derive(Copy)
+priv struct ExportFrame {
+    cursor: u64
+    remaining: u8
+    saved_prefix: u64
+}
+
+priv fn walk_export_trie(trie: [u8], base: u64, mut out: Vec<MachoExport>) {
+    // A valid trie is a strict prefix tree, so refusing a second visit to an offset rejects both
+    // cycles and shared DAG nodes while keeping total work linear in the trie size.
+    let seen = Set.new<u64>()
+    let prefix = std.bytes.Bytes.with_capacity(256)
+    let stack: Vec<ExportFrame> = Vec.new()
+    let next_off: u64 = 0
+    loop {
+        if next_off >= trie.len || out.len() >= MAX_EXPORTS { break }
+        if seen.contains(next_off) { break }
+        let _ = seen.insert(next_off)
+        let cur = binfmt.SpanCursor.new(trie)
+        if !cur.seek(next_off) { break }
+        let .Some(terminal_size) = binfmt.read_uleb128(mut cur) else { break }
+        if terminal_size > 0 {
+            let .Some(term) = binfmt.span(trie, cur.offset(), terminal_size) else { break }
+            let .Some(info) = export_terminal(term) else { break }
+            if prefix.len() > MAX_NAME_BYTES { break }
+            let name_bytes = std.bytes.Bytes.from_vec(std.slice.to_vec(prefix.view_of()))
+            let name = std.bytes.Bytes.into_str_lossy(move name_bytes)
+            out.push(MachoExport {
+                name
+                flags: info.0
+                // Re-exports carry no address; keep their zero instead of adding the base.
+                addr: if (info.0 & EXPORT_FLAGS_REEXPORT) != 0 {
+                    0
+                } else {
+                    apply_base(base, info.1)
+                }
+            })
+            if !cur.skip(terminal_size) { break }
+        }
+        let .Some(child_count) = cur.read_u8() else { break }
+        if child_count > 0 {
+            stack.push(ExportFrame {
+                cursor: cur.offset()
+                remaining: child_count
+                saved_prefix: prefix.len()
+            })
+        }
+        if stack.is_empty() { break }
+        let last = stack.len() - 1
+        let frame = stack[last]
+        // Copy the frame's fields before truncating; a borrow of the stack must not outlive it.
+        let edge_at = frame.cursor
+        let remaining = frame.remaining
+        let saved = frame.saved_prefix
+        prefix.truncate(saved)
+        let edge_end = std.bytes.find_byte(trie, edge_at, trie.len, 0)
+        if edge_end >= trie.len { break }
+        let edge_len = edge_end - edge_at
+        if edge_len > MAX_NAME_BYTES || saved > MAX_NAME_BYTES - edge_len {
+            break
+        }
+        if !cur.seek(edge_end + 1) { break }
+        let .Some(child_off) = binfmt.read_uleb128(mut cur) else { break }
+        let resume_at = cur.offset()
+        if remaining == 1 {
+            stack.truncate(last)
+        } else {
+            stack[last] = ExportFrame {
+                cursor: resume_at
+                remaining: remaining - 1
+                saved_prefix: saved
+            }
+        }
+        prefix.push_bytes(trie[edge_at..edge_end])
+        next_off = child_off
+    }
+}
+
+/// Reads one terminal: `(flags, address)`. Re-exports have no address; the ordinal and import
+/// name are read only to validate the terminal's bounds.
+priv fn export_terminal(term: [u8]) -> Option<(u64, u64)> {
+    let cur = binfmt.SpanCursor.new(term)
+    let flags = binfmt.read_uleb128(mut cur)?
+    if (flags & EXPORT_FLAGS_REEXPORT) != 0 {
+        let _ordinal = binfmt.read_uleb128(mut cur)?
+        return .Some((flags, 0))
+    }
+    let addr = binfmt.read_uleb128(mut cur)?
+    if (flags & EXPORT_FLAGS_STUB_AND_RESOLVER) != 0 {
+        let _resolver = binfmt.read_uleb128(mut cur)?
+    }
+    .Some((flags, addr))
+}
+
+priv fn apply_base(base: u64, addr: u64) -> u64 {
+    if base == 0 { return addr }
+    binfmt.checked_add(base, addr) ?? addr
+}
+
+priv fn valid_imports(
+    blob: [u8],
+    imports_offset: u64,
+    symbols_offset: u64,
+    count: u64,
+    format: u32,
+) -> bool {
+    let entry: u64 = if format == 1 {
+        4
+    } else if format == 2 {
+        8
+    } else if format == 3 {
+        16
+    } else {
+        return false
+    }
+    if imports_offset > blob.len || count > (blob.len - imports_offset) / entry {
+        return false
+    }
+    if symbols_offset > blob.len { return false }
+    let symbols = blob[symbols_offset..blob.len]
+    for i in 0..count {
+        let at = imports_offset + i * entry
+        let name_off: u64 = if format == 3 {
+            u64_at(blob, at) >> 32
+        } else {
+            ((u32_at(blob, at) >> 9) & 0x7F_FFFF).to_u64()
+        }
+        if name_off >= symbols.len { return false }
+        // Import names are not surfaced by `MachoFixup`; reading them keeps the offsets
+        // NUL-bounded like the rest of the blob.
+        let _ = binfmt.cstr(symbols, name_off, MAX_IMPORT_NAME)
+    }
+    true
+}
+
+priv fn parse_fixup_segment(
+    starts: [u8],
+    seg_index: u32,
+    seg_off: u64,
+    imports_count: u64,
+    data: [u8],
+    mut out: Vec<MachoFixup>,
+) {
+    if seg_off > starts.len || starts.len - seg_off < FIXUP_SEGMENT_HEADER { return }
+    let size = u32_at(starts, seg_off)
+    if size.to_u64() < FIXUP_SEGMENT_HEADER { return }
+    let page_size = binfmt.u16_le(starts, seg_off + 4) ?? 0
+    let ptr_format = binfmt.u16_le(starts, seg_off + 6) ?? 0
+    let segment_offset = binfmt.u64_le(starts, seg_off + 8) ?? 0
+    let page_count = binfmt.u16_le(starts, seg_off + 20) ?? 0
+    if page_size == 0 || !fixup_format_supported(ptr_format) { return }
+    let pages_at = seg_off + FIXUP_SEGMENT_HEADER
+    if pages_at > starts.len || page_count.to_u64() > (starts.len - pages_at) / 2 {
+        return
+    }
+    for p in 0..page_count.to_u64() {
+        let page_start = binfmt.u16_le(starts, pages_at + p * 2) ?? 0
+        if page_start == PAGE_START_NONE { continue }
+        // shortcut: multi-start pages list overflow starts elsewhere; skip rather than guess.
+        if (page_start & PAGE_START_MULTI) != 0 { continue }
+        let off = page_start.to_u64() * 4
+        let steps: u64 = 0
+        loop {
+            if steps >= MAX_CHAIN_STEPS || out.len() >= MAX_FIXUPS { break }
+            let .Some(abs) = binfmt.checked_add(segment_offset, off) else { break }
+            let .Some(word) = binfmt.u64_le(data, abs) else { break }
+            let bind = fixup_bind(ptr_format, word)
+            let ordinal = if bind { fixup_ordinal(ptr_format, word) } else { 0 }
+            if bind && ordinal.to_u64() >= imports_count { break }
+            out.push(MachoFixup {
+                addr: abs
+                target: if bind { ordinal.to_u64() } else { fixup_rebase(ptr_format, word) }
+                bind
+                ordinal
+                segment: seg_index
+                offset: off
+            })
+            let next = fixup_next(ptr_format, word)
+            if next == 0 { break }
+            off += next * 4
+            steps += 1
+        }
+    }
+}
+
+priv fn fixup_format_supported(fmt: u16) -> bool {
+    fmt == 1 || fmt == 2 || fmt == 6 || fmt == 7
+}
+
+priv fn fixup_arm64e(fmt: u16) -> bool {
+    fmt == 1 || fmt == 7
+}
+
+priv fn fixup_bind(fmt: u16, word: u64) -> bool {
+    if fixup_arm64e(fmt) {
+        ((word >> 62) & 1) != 0
+    } else {
+        ((word >> 63) & 1) != 0
+    }
+}
+
+priv fn fixup_next(fmt: u16, word: u64) -> u64 {
+    if fixup_arm64e(fmt) {
+        (word >> 51) & 0x7FF
+    } else {
+        (word >> 51) & 0xFFF
+    }
+}
+
+priv fn fixup_ordinal(fmt: u16, word: u64) -> u32 {
+    if fixup_arm64e(fmt) {
+        (word & 0xFFFF).to_u32()
+    } else {
+        (word & 0xFF_FFFF).to_u32()
+    }
+}
+
+priv fn fixup_rebase(fmt: u16, word: u64) -> u64 {
+    if fixup_arm64e(fmt) {
+        if ((word >> 63) & 1) != 0 {
+            // Authenticated arm64e rebase: 32-bit target; auth bits are not decoded further.
+            word & 0xFFFF_FFFF
+        } else {
+            (word & 0x7FF_FFFF_FFFF) | (((word >> 43) & 0xFF) << 56)
+        }
+    } else if fmt == 2 {
+        (word & 0xF_FFFF_FFFF) | (((word >> 36) & 0xFF) << 56)
+    } else {
+        // DYLD_CHAINED_PTR_64_OFFSET: target is already image-base-relative.
+        word & 0xF_FFFF_FFFF
+    }
+}
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 {
+    binfmt.u32_le(bytes, at) ?? 0
+}
+
+priv fn u64_at(bytes: [u8], at: u64) -> u64 {
+    binfmt.u64_le(bytes, at) ?? 0
+}
