@@ -1,0 +1,450 @@
+/// x86-64 register def/use and basic-block liveness analysis.
+///
+/// For every analyzed x86-64 function this decodes the instructions of each basic block in
+/// address order and summarizes the registers it reads before writing (`uses`) and writes
+/// (`defs`), then runs a bounded backward liveness fixpoint over the function's block graph.
+/// Other architectures, empty input and functions without blocks yield empty results.
+///
+/// Rules (kept deliberately simple; see `docs/workstreams/WS-2.6-dataflow.md`):
+/// - All GPR aliases (64/32/16/8-bit, including `r8d`..`r15b`, `sil`/`dil`/`spl`/`bpl` and the
+///   legacy high bytes `ah`..`bh`) canonicalize to the 64-bit name, so liveness is
+///   register-level. `rip` canonicalizes to itself but is ignored in uses/defs.
+/// - Only registers that appear explicitly in an operand count. Implicit effects are not
+///   synthesized: `push`/`pop`/`call`/`ret` do not read or write `rsp`, `mul`/`div` do not
+///   touch `rax`/`rdx`, and `leave`/`enter`/flag-only instructions contribute nothing.
+/// - `mov`/`movzx`/`movsx`/`movsxd`/`lea`/`pop`/`setcc` and the count/scan family write their
+///   destination and read later operands (a memory destination instead reads its address
+///   registers). `add`/`sub`/`and`/`or`/`xor`/`imul`/shifts/`inc`/`dec`/`neg`/`not`/`bswap`/
+///   `shld`/`shrd` and `cmovcc` read and write their destination. `xchg`/`xadd`/`cmpxchg`
+///   read and write every register operand. Everything else (including `cmp`/`test`/`push`/
+///   branches and unknown mnemonics) reads its register operands and writes nothing.
+/// - A `call` marks the block `has_call` and treats every register mentioned in its operand as
+///   both read and written. Calls do not add implicit SysV caller-saved clobbers; a block is
+///   not a liveness barrier. `ret`/`retf`/`iretq` mark `has_ret`.
+/// - `uses` contains registers read before the first write in the same block; a register read
+///   after being written is not a block use. `defs` contains every register written.
+/// - `uses_memory` is true when a non-`lea` instruction has a memory operand (`lea` computes an
+///   address and performs no access).
+/// - Successors are the fallthrough block when the block does not end in an unconditional
+///   `jmp`/`ret`/`retf`/`iretq`/`hlt`/`ud2`/`int3`, plus `Jump`/`CondJump` xref targets that
+///   resolve to a block of the same function. `Call` xrefs are not intra-function edges.
+/// - Liveness is the standard `live_out = ∪ live_in(succ)`,
+///   `live_in = uses ∪ (live_out − defs)`, iterated backwards until stable (at most
+///   `blocks * 16` rounds). All register lists are sorted and deduplicated.
+///
+/// shortcut: at most `DF_MAX_INSNS` decoded instructions per block; upgrade if blocks larger
+/// than that need full coverage.
+namespace engine
+
+priv const DF_MAX_INSNS: u64 = 4096
+
+priv const DF_REG64: [str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+priv const DF_REG32: [str; 16] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"]
+priv const DF_REG16: [str; 16] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"]
+priv const DF_REG8: [str; 16] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"]
+
+priv const DF_WRITE_ONLY: [str; 13] = ["mov", "movabs", "movzx", "movsx", "movsxd", "lea", "pop", "in", "popcnt", "bsf", "bsr", "tzcnt", "lzcnt"]
+priv const DF_RMW: [str; 25] = ["add", "adc", "sub", "sbb", "and", "or", "xor", "imul", "shl", "shr", "sar", "rol", "ror", "rcl", "rcr", "inc", "dec", "neg", "not", "bts", "btr", "btc", "bswap", "shld", "shrd"]
+priv const DF_ALL_RW: [str; 3] = ["xchg", "xadd", "cmpxchg"]
+
+/// Per-block register facts before the liveness fixpoint.
+priv struct DFBlock {
+    addr: u64
+    uses: Vec<str>
+    defs: Vec<str>
+    memory: bool = false
+    call: bool = false
+    ret: bool = false
+    terminal: bool = false
+}
+
+/// Register def/use and liveness summary of one basic block.
+@derive(Eq, Show)
+pub struct BlockRegInfo {
+    pub block_addr: u64
+    /// Sorted unique registers read before being written in the block.
+    pub uses: Vec<str>
+    /// Sorted unique registers written in the block.
+    pub defs: Vec<str>
+    /// Sorted unique live-in registers after the liveness fixpoint.
+    pub live_in: Vec<str>
+    /// Sorted unique live-out registers after the liveness fixpoint.
+    pub live_out: Vec<str>
+    pub uses_memory: bool
+    pub has_call: bool
+    pub has_ret: bool
+}
+
+/// Register dataflow summary of one analyzed function.
+@derive(Eq, Show)
+pub struct FunctionDataflow {
+    pub func_addr: u64
+    pub func_name: str
+    /// One entry per `Function.blocks` element, in the same order.
+    pub blocks: Vec<BlockRegInfo>
+}
+
+/// Returns the canonical 64-bit register name for an x86-64 GPR alias (`eax` -> `rax`,
+/// `al` -> `rax`, `r8d` -> `r8`, ...). `rip` maps to itself; non-register and segment/XMM/flag
+/// names return `.None`.
+pub fn canonical_x86_reg(name: str) -> Option<str> {
+    if name == "rip" {
+        return .Some("rip")
+    }
+    for i in 0..16 {
+        if (name == DF_REG64[i]) || (name == DF_REG32[i]) || (name == DF_REG16[i]) || (name == DF_REG8[i]) {
+            return .Some(DF_REG64[i].clone())
+        }
+    }
+    if name == "ah" {
+        .Some("rax")
+    } else if name == "ch" {
+        .Some("rcx")
+    } else if name == "dh" {
+        .Some("rdx")
+    } else if name == "bh" {
+        .Some("rbx")
+    } else {
+        .None
+    }
+}
+
+/// Computes per-block def/use, flags and backward liveness for every analyzed x86-64 function.
+pub fn analyze_dataflow(img: Image, analysis: Analysis) -> Vec<FunctionDataflow> {
+    let out: Vec<FunctionDataflow> = Vec.new()
+    if !(img.info.arch is .X86_64) {
+        return out
+    }
+    for i in 0..analysis.functions.len() {
+        out.push(df_function(img, analysis, i))
+    }
+    out
+}
+
+priv fn df_function(img: Image, analysis: Analysis, fi: u64) -> FunctionDataflow {
+    let f = analysis.functions[fi]
+    let n = f.blocks.len()
+    let facts: Vec<DFBlock> = Vec.new()
+    for b in 0..n {
+        facts.push(df_scan_block(img, f.blocks[b]))
+    }
+
+    let live_in: Vec<Vec<str>> = Vec.new()
+    let live_out: Vec<Vec<str>> = Vec.new()
+    for i in 0..n {
+        live_in.push(Vec.new())
+        live_out.push(Vec.new())
+    }
+
+    let addr_to_idx = Map.new<u64, u64>()
+    for i in 0..n {
+        addr_to_idx.insert(f.blocks[i].addr, i)
+    }
+    let succs: Vec<Vec<u64>> = Vec.new()
+    for i in 0..n {
+        succs.push(df_succs(f.blocks[i], facts[i].terminal, analysis, addr_to_idx))
+    }
+
+    // Backwards iteration makes straight chains converge in a couple of rounds; the bound is
+    // only a safety net for pathological graphs.
+    let changed = true
+    let rounds: u64 = 0
+    let max_rounds = n * 16
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        for r in 0..n {
+            let i = n - 1 - r
+            let lo: Vec<str> = Vec.new()
+            for k in 0..succs[i].len() {
+                df_add_all(mut lo, live_in[succs[i][k]].clone())
+            }
+            df_sort(mut lo)
+            let li: Vec<str> = Vec.new()
+            df_add_all(mut li, facts[i].uses.clone())
+            df_add_all(mut li, df_minus(lo, facts[i].defs.clone()))
+            df_sort(mut li)
+            if !df_same(li, live_in[i]) {
+                live_in[i] = li
+                changed = true
+            }
+            if !df_same(lo, live_out[i]) {
+                live_out[i] = lo
+                changed = true
+            }
+        }
+    }
+
+    let blocks: Vec<BlockRegInfo> = Vec.new()
+    for i in 0..n {
+        blocks.push(BlockRegInfo {
+            block_addr: facts[i].addr,
+            uses: facts[i].uses.clone(),
+            defs: facts[i].defs.clone(),
+            live_in: live_in[i].clone(),
+            live_out: live_out[i].clone(),
+            uses_memory: facts[i].memory,
+            has_call: facts[i].call,
+            has_ret: facts[i].ret,
+        })
+    }
+    FunctionDataflow { func_addr: f.addr, func_name: f.name.clone(), blocks }
+}
+
+/// Decodes one block and collects its uses, defs and instruction flags.
+priv fn df_scan_block(img: Image, blk: BasicBlock) -> DFBlock {
+    let b = DFBlock { addr: blk.addr, uses: Vec.new(), defs: Vec.new() }
+    let .Some(end) = df_range_end(blk.addr, blk.size) else { return b }
+    let written = Set.new<str>()
+    let cur = blk.addr
+    let count: u64 = 0
+    while cur < end && count < DF_MAX_INSNS {
+        let .Some(buf) = img.read_upto(cur, 15) else { break }
+        let .Some(insn) = decode_x86_64(buf.view_of(), cur) else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        count += 1
+        if !(insn.mnemonic == "lea") && insn.operands.contains("[") {
+            b.memory = true
+        }
+        if insn.mnemonic == "call" {
+            b.call = true
+        }
+        if df_is_ret(insn.mnemonic) {
+            b.ret = true
+        }
+        b.terminal = df_is_terminal(insn.mnemonic)
+        let ops = df_split_ops(insn.operands)
+        let (iu, id) = df_insn_rw(insn.mnemonic, ops)
+        for u in 0..iu.len() {
+            if !written.contains(iu[u]) && !b.uses.contains(iu[u]) {
+                b.uses.push(iu[u].clone())
+            }
+        }
+        for d in 0..id.len() {
+            if !b.defs.contains(id[d]) {
+                b.defs.push(id[d].clone())
+            }
+            written.insert(id[d].clone())
+        }
+        cur += insn.size
+        if b.terminal {
+            break
+        }
+    }
+    df_sort(mut b.uses)
+    df_sort(mut b.defs)
+    b
+}
+
+/// Successor block indices: fallthrough plus intra-function `Jump`/`CondJump` xref targets.
+priv fn df_succs(blk: BasicBlock, terminal: bool, analysis: Analysis, idx: Map<u64, u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if !terminal && blk.size > 0 {
+        if blk.addr <= std.u64.MAX - blk.size {
+            if idx.lookup(blk.addr + blk.size) is .Some(j) {
+                df_push_idx(mut out, j)
+            }
+        }
+    }
+    for k in 0..analysis.xrefs.len() {
+        let x = analysis.xrefs[k]
+        if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+            continue
+        }
+        if x.from < blk.addr || x.from - blk.addr >= blk.size {
+            continue
+        }
+        if idx.lookup(x.to) is .Some(j) {
+            df_push_idx(mut out, j)
+        }
+    }
+    out
+}
+
+/// Splits formatted operands on top-level commas (inside brackets, commas are not emitted by the
+/// decoder, but depth tracking keeps this safe for hand-built text).
+priv fn df_split_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(t[start..].trim().clone())
+    out
+}
+
+/// Classifies one instruction into (uses, defs) following the documented operand rules.
+priv fn df_insn_rw(mnemonic: str, ops: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    if mnemonic == "call" {
+        for k in 0..ops.len() {
+            df_collect_regs(ops[k], mut uses)
+            df_collect_regs(ops[k], mut defs)
+        }
+        return (uses, defs)
+    }
+    if df_in(mnemonic, DF_WRITE_ONLY) || mnemonic.starts_with("set") {
+        if ops.len() > 0 {
+            if df_reg_of(ops[0]) is .Some(r) {
+                df_add_reg(mut defs, r)
+            } else {
+                df_collect_regs(ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            df_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if df_in(mnemonic, DF_RMW) || mnemonic.starts_with("cmov") {
+        if ops.len() > 0 {
+            if df_reg_of(ops[0]) is .Some(r) {
+                df_add_reg(mut uses, r)
+                df_add_reg(mut defs, r)
+            } else {
+                df_collect_regs(ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            df_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if df_in(mnemonic, DF_ALL_RW) {
+        for k in 0..ops.len() {
+            if df_reg_of(ops[k]) is .Some(r) {
+                df_add_reg(mut uses, r)
+                df_add_reg(mut defs, r)
+            } else {
+                df_collect_regs(ops[k], mut uses)
+            }
+        }
+        return (uses, defs)
+    }
+    // `cmp`/`test`/`push`/branches and unknown mnemonics: all mentioned registers are reads.
+    for k in 0..ops.len() {
+        df_collect_regs(ops[k], mut uses)
+    }
+    (uses, defs)
+}
+
+/// Canonical register named by a whole operand, or `.None` for memory/immediate operands.
+priv fn df_reg_of(op: str) -> Option<str> {
+    let t = op.trim()
+    if t.contains("[") {
+        return .None
+    }
+    canonical_x86_reg(t)
+}
+
+/// Adds every canonical GPR token found in operand text (memory base/index registers included).
+priv fn df_collect_regs(text: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !df_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && df_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if canonical_x86_reg(text[start..i]) is .Some(r) {
+                df_add_reg(mut out, r)
+            }
+        }
+    }
+}
+
+priv fn df_add_reg(mut out: Vec<str>, r: str) {
+    if r != "rip" && !out.contains(r) {
+        out.push(r.clone())
+    }
+}
+
+priv fn df_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn df_is_ret(m: str) -> bool {
+    m == "ret" || m == "retf" || m == "iretq"
+}
+
+priv fn df_is_terminal(m: str) -> bool {
+    df_is_ret(m) || m == "jmp" || m == "hlt" || m == "ud2" || m == "int3"
+}
+
+priv fn df_in(s: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if s == list[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn df_sort(mut v: Vec<str>) {
+    v.sort_by { a, b => a.cmp(b) }
+}
+
+priv fn df_add_all(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+priv fn df_minus(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..a.len() {
+        if !b.contains(a[i]) {
+            out.push(a[i].clone())
+        }
+    }
+    out
+}
+
+priv fn df_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn df_push_idx(mut out: Vec<u64>, j: u64) {
+    if !out.contains(j) {
+        out.push(j)
+    }
+}
+
+priv fn df_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
