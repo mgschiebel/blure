@@ -109,7 +109,7 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (53 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (62 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
 separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
 conflict-free.
@@ -121,7 +121,8 @@ conflict-free.
 | IL | `lift_instruction` (done; single x86-64 instruction to ESIL); full IL emulation tools (planned) |
 | Data | `hexdump`, `search_bytes`, `search_strings`, `search_signature`, `search_flirt`, `read_bytes`, `inquiry`, `diff_file`, `patch_bytes` (done; in-memory image only, capped at 4096 bytes); `search_rop` (planned) |
 | Disassembly | `disassemble`, `disassemble_dalvik`, `list_functions`, `function_at`, `function_info` (done); `blocks` (covered by `function_info`) |
-| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `demangle` (done); `rename_function`, `add_comment`, `add_flag`, `set_type` (planned) |
+| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `demangle` (done); `rename_function`, `set_type` (planned) |
+| Annotations | `add_comment`, `list_comments`, `remove_comment`, `add_flag`, `list_flags`, `remove_flag`, `add_bookmark`, `list_bookmarks`, `remove_bookmark` (done; session-level, works without an open binary) |
 | Types | `parse_type`, `list_types`, `apply_type` (done; engine C parser subset, session type store/address associations) |
 | Config | `get_config`, `set_config` (done; session default sizes/counts) |
 | Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
