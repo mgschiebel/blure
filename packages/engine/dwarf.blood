@@ -1,0 +1,535 @@
+/// DWARF v2-v4 line-number program parsing (`.debug_line`).
+///
+/// Row addresses, file indexes and line numbers only: the file-name table is consumed but not
+/// resolved (that is a later workstream). Section bytes are untrusted, so every read is
+/// bounds-checked and the parser stops at the first malformed unit, returning the rows decoded
+/// so far. Program bytes are read with the target's endianness when they come from an `Image`;
+/// `parse_debug_line` assumes little-endian, which covers the common x86-64/aarch64 images.
+namespace engine
+
+/// One address -> source location row from the line-number program.
+@derive(Copy, Eq, Show)
+pub struct DwarfLine {
+    pub addr: u64
+    pub file: u32
+    pub line: u32
+}
+
+// shortcut: fixed caps keep a hostile section from allocating unboundedly; raise them if a real
+// binary is truncated by them.
+priv const MAX_UNITS: u64 = 4096
+priv const MAX_STEPS: u64 = 1_048_576
+priv const MAX_ROWS: u64 = 262_144
+priv const MAX_STRING: u64 = 4096
+
+/// Parses one or more concatenated DWARF v2-4 line-number units from raw `.debug_line` bytes.
+/// `base_addr` is added to unit-relative addresses when a unit has no `DW_LNE_set_address`.
+/// Malformed/truncated units stop parsing and return rows decoded so far.
+pub fn parse_debug_line(section: [u8], base_addr: u64) -> Vec<DwarfLine> {
+    parse_line_section(section, base_addr, 8, true)
+}
+
+/// Maps the image's `.debug_line` section through `parse_debug_line`; empty when absent.
+/// Uses the containing section address (or `img.info.image_base` when 0) as `base_addr`.
+pub fn debug_lines(img: Image) -> Vec<DwarfLine> {
+    let total = img.data.len()
+    let bytes = img.data.view_of()
+    for i in 0..img.sections.len() {
+        let sec = img.sections[i]
+        if sec.name != ".debug_line" && sec.name != ".zdebug_line" {
+            continue
+        }
+        if sec.size == 0 || sec.offset > total || sec.size > total - sec.offset {
+            continue
+        }
+        let raw = bytes[sec.offset..sec.offset + sec.size]
+        if sec.name == ".zdebug_line" && starts_with_zlib(raw) {
+            continue
+        }
+        let base = if sec.addr != 0 { sec.addr } else { img.info.image_base }
+        let addr_size: u64 = if img.info.bits == 32 { 4 } else { 8 }
+        return parse_line_section(raw, base, addr_size, img.info.little_endian)
+    }
+    let out: Vec<DwarfLine> = Vec.new()
+    out
+}
+
+/// Signed delta kept as sign + magnitude so no `i64` arithmetic can overflow.
+@derive(Copy)
+priv struct SDelta {
+    neg: bool
+    mag: u64
+}
+
+priv fn parse_line_section(b: [u8], base_addr: u64, addr_size: u64, le: bool) -> Vec<DwarfLine> {
+    let out: Vec<DwarfLine> = Vec.new()
+    let len = b.len()
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos < len && units < MAX_UNITS && out.len() < MAX_ROWS {
+        let .Some(unit_len_v) = read_u32(b, pos, le) else { break }
+        if unit_len_v == 0xFFFF_FFFF {
+            break
+        }
+        let unit_len = unit_len_v.to_u64()
+        let body = pos + 4
+        if unit_len < 6 || unit_len > len - body {
+            break
+        }
+        let unit_end = body + unit_len
+        let .Some(_ok) = parse_unit(b, body, unit_end, base_addr, addr_size, le, mut out) else {
+            break
+        }
+        pos = unit_end
+        units += 1
+    }
+    out
+}
+
+/// Parses one unit header and runs its line-number program; rows go into `out`.
+priv fn parse_unit(
+    b: [u8],
+    body: u64,
+    unit_end: u64,
+    base_addr: u64,
+    addr_size: u64,
+    le: bool,
+    mut out: Vec<DwarfLine>,
+) -> Option<bool> {
+    let pos = body
+    if pos + 2 > unit_end {
+        return .None
+    }
+    let version = read_u16(b, pos, le)?
+    pos += 2
+    if version < 2 || version > 4 {
+        return .None
+    }
+    if pos + 4 > unit_end {
+        return .None
+    }
+    let header_len = read_u32(b, pos, le)?.to_u64()
+    pos += 4
+    if header_len > unit_end - pos {
+        return .None
+    }
+    let prog_start = pos + header_len
+
+    // Fixed header fields (v4 adds maximum_operations_per_instruction).
+    if pos + 1 > prog_start {
+        return .None
+    }
+    let min_inst = read_u8(b, pos)?.to_u64()
+    pos += 1
+    if min_inst == 0 {
+        return .None
+    }
+    let max_ops: u64 = if version >= 4 {
+        if pos + 1 > prog_start {
+            return .None
+        }
+        let v = read_u8(b, pos)?.to_u64()
+        pos += 1
+        v
+    } else {
+        1
+    }
+    if max_ops == 0 {
+        return .None
+    }
+    if pos + 3 > prog_start {
+        return .None
+    }
+    let _default_is_stmt = read_u8(b, pos)?
+    pos += 1
+    let line_base = signed8(read_u8(b, pos)?)
+    pos += 1
+    let line_range = read_u8(b, pos)?.to_u64()
+    pos += 1
+    if line_range == 0 {
+        return .None
+    }
+    let opcode_base = read_u8(b, pos)?.to_u64()
+    pos += 1
+    if opcode_base == 0 {
+        return .None
+    }
+
+    // Standard opcode length table: one byte per opcode 1..opcode_base.
+    let std_count = opcode_base - 1
+    if std_count > prog_start - pos {
+        return .None
+    }
+    let std_lens_at = pos
+    pos += std_count
+
+    // Include directories and file names: consumed only, both terminated by an empty string.
+    let .Some(after_dirs) = skip_dir_table(b, pos, prog_start) else { return .None }
+    let .Some(_after_files) = skip_file_table(b, after_dirs, prog_start) else { return .None }
+
+    pos = prog_start
+    let address: u64 = 0
+    let op_index: u64 = 0
+    let file: u64 = 1
+    let line: u64 = 1
+    let has_addr = false
+    let steps: u64 = 0
+    while pos < unit_end && steps < MAX_STEPS && out.len() < MAX_ROWS {
+        steps += 1
+        let op = read_u8(b, pos)?.to_u64()
+        pos += 1
+        if op == 0 {
+            // Extended opcode: length-prefixed sub-opcode.
+            let .Some(len_pair) = uleb(b, pos, unit_end) else { return .None }
+            let ext_len = len_pair.0
+            pos = len_pair.1
+            if ext_len == 0 || ext_len > unit_end - pos {
+                return .None
+            }
+            let ext_end = pos + ext_len
+            let sub = read_u8(b, pos)?
+            pos += 1
+            if sub == 1 {
+                // DW_LNE_end_sequence: emit the closing row, then reset the state machine.
+                push_row(mut out, address, file, line, has_addr, base_addr)
+                address = 0
+                op_index = 0
+                file = 1
+                line = 1
+                has_addr = false
+            } else if sub == 2 {
+                // DW_LNE_set_address: width from the unit's address size.
+                if ext_len < 1 + addr_size {
+                    return .None
+                }
+                let .Some(v) = read_fixed(b, pos, addr_size, le) else { return .None }
+                address = v
+                op_index = 0
+                has_addr = true
+            }
+            // DW_LNE_define_file and unknown extended opcodes: operands skipped.
+            pos = ext_end
+        } else if op < opcode_base {
+            if op == 1 {
+                // DW_LNS_copy
+                push_row(mut out, address, file, line, has_addr, base_addr)
+            } else if op == 2 {
+                // DW_LNS_advance_pc
+                let .Some(pair) = uleb(b, pos, unit_end) else { return .None }
+                pos = pair.1
+                let (a, oi) = advance_address(address, op_index, pair.0, min_inst, max_ops)
+                address = a
+                op_index = oi
+            } else if op == 3 {
+                // DW_LNS_advance_line
+                let .Some(pair) = sleb(b, pos, unit_end) else { return .None }
+                pos = pair.1
+                line = add_delta(line, pair.0, 0xFFFF_FFFF)
+            } else if op == 4 {
+                // DW_LNS_set_file
+                let .Some(pair) = uleb(b, pos, unit_end) else { return .None }
+                pos = pair.1
+                file = pair.0
+            } else if op == 5 {
+                // DW_LNS_set_column: column is not reported.
+                let .Some(pair) = uleb(b, pos, unit_end) else { return .None }
+                pos = pair.1
+            } else if op == 6 || op == 7 {
+                // DW_LNS_negate_stmt / set_basic_block: no row state we report.
+            } else if op == 8 {
+                // DW_LNS_const_add_pc: operation advance of special opcode 255.
+                let (a, oi) = advance_address(
+                    address,
+                    op_index,
+                    (255 - opcode_base) / line_range,
+                    min_inst,
+                    max_ops,
+                )
+                address = a
+                op_index = oi
+            } else if op == 9 {
+                // DW_LNS_fixed_advance_pc: 16-bit direct address advance.
+                if pos + 2 > unit_end {
+                    return .None
+                }
+                let v = read_u16(b, pos, le)?.to_u64()
+                pos += 2
+                address = if address > std.u64.MAX - v { std.u64.MAX } else { address + v }
+            } else {
+                // Unknown standard opcode: skip the operands the length table promises.
+                let count = read_u8(b, std_lens_at + op - 1)?
+                let mut_left = count.to_u64()
+                while mut_left > 0 {
+                    let .Some(pair) = uleb(b, pos, unit_end) else { return .None }
+                    pos = pair.1
+                    mut_left -= 1
+                }
+            }
+        } else {
+            // Special opcode: line and address advance in one byte.
+            let adjusted = op - opcode_base
+            let line_delta = add_sdelta(line_base, SDelta {
+                neg: false,
+                mag: adjusted % line_range,
+            })
+            line = add_delta(line, line_delta, 0xFFFF_FFFF)
+            let (a, oi) = advance_address(address, op_index, adjusted / line_range, min_inst, max_ops)
+            address = a
+            op_index = oi
+            push_row(mut out, address, file, line, has_addr, base_addr)
+        }
+    }
+    .Some(true)
+}
+
+/// Appends one row, skipping zero addresses and clamping file/line to `u32`.
+priv fn push_row(
+    mut out: Vec<DwarfLine>,
+    address: u64,
+    file: u64,
+    line: u64,
+    has_addr: bool,
+    base_addr: u64,
+) {
+    let addr = if has_addr {
+        address
+    } else if address > std.u64.MAX - base_addr {
+        std.u64.MAX
+    } else {
+        address + base_addr
+    }
+    if addr == 0 {
+        return
+    }
+    out.push(DwarfLine {
+        addr,
+        file: clamp_u32(file),
+        line: clamp_u32(line),
+    })
+}
+
+priv fn clamp_u32(v: u64) -> u32 {
+    let max: u64 = 0xFFFF_FFFF
+    if v > max { max.to_u32() } else { v.to_u32() }
+}
+
+/// Advances the row address by `op_adv` operations of `min_inst` bytes, tracking `op_index`.
+priv fn advance_address(
+    address: u64,
+    op_index: u64,
+    op_adv: u64,
+    min_inst: u64,
+    max_ops: u64,
+) -> (u64, u64) {
+    let total = if op_index > std.u64.MAX - op_adv {
+        std.u64.MAX
+    } else {
+        op_index + op_adv
+    }
+    let inc_ops = total / max_ops
+    let new_index = total % max_ops
+    let inc = if inc_ops > std.u64.MAX / min_inst {
+        std.u64.MAX
+    } else {
+        inc_ops * min_inst
+    }
+    let new_addr = if address > std.u64.MAX - inc {
+        std.u64.MAX
+    } else {
+        address + inc
+    }
+    (new_addr, new_index)
+}
+
+/// `v + d`, saturating at 0 and `max` instead of overflowing.
+priv fn add_delta(v: u64, d: SDelta, max: u64) -> u64 {
+    if d.neg {
+        if v > d.mag { v - d.mag } else { 0 }
+    } else if d.mag > max - v {
+        max
+    } else {
+        v + d.mag
+    }
+}
+
+priv fn add_sdelta(a: SDelta, b: SDelta) -> SDelta {
+    if a.neg == b.neg {
+        SDelta {
+            neg: a.neg,
+            mag: a.mag + b.mag,
+        }
+    } else if a.mag >= b.mag {
+        SDelta {
+            neg: a.neg,
+            mag: a.mag - b.mag,
+        }
+    } else {
+        SDelta {
+            neg: b.neg,
+            mag: b.mag - a.mag,
+        }
+    }
+}
+
+priv fn signed8(v: u8) -> SDelta {
+    if v >= 0x80 {
+        SDelta {
+            neg: true,
+            mag: 0x100 - v.to_u64(),
+        }
+    } else {
+        SDelta {
+            neg: false,
+            mag: v.to_u64(),
+        }
+    }
+}
+
+priv fn starts_with_zlib(b: [u8]) -> bool {
+    b.len() >= 4 && b[0] == 'Z' && b[1] == 'L' && b[2] == 'I' && b[3] == 'B'
+}
+
+/// Skips a NUL-terminated string list; the empty string ends it.
+priv fn skip_dir_table(b: [u8], at: u64, limit: u64) -> Option<u64> {
+    let pos = at
+    let done = false
+    while pos < limit && !done {
+        let .Some(pair) = scan_cstr(b, pos, limit) else { return .None }
+        pos = pair.0
+        if pair.1 {
+            done = true
+        }
+    }
+    if done { .Some(pos) } else { .None }
+}
+
+/// Skips `name \0 dir time size` file-name entries; the empty name ends the table.
+priv fn skip_file_table(b: [u8], at: u64, limit: u64) -> Option<u64> {
+    let pos = at
+    let done = false
+    while pos < limit && !done {
+        let .Some(pair) = scan_cstr(b, pos, limit) else { return .None }
+        pos = pair.0
+        if pair.1 {
+            done = true
+        } else {
+            let .Some(p1) = uleb(b, pos, limit) else { return .None }
+            let .Some(p2) = uleb(b, p1.1, limit) else { return .None }
+            let .Some(p3) = uleb(b, p2.1, limit) else { return .None }
+            pos = p3.1
+        }
+    }
+    if done { .Some(pos) } else { .None }
+}
+
+/// Scans one NUL-terminated string; returns the position after the NUL and whether it was empty.
+priv fn scan_cstr(b: [u8], at: u64, limit: u64) -> Option<(u64, bool)> {
+    let pos = at
+    while pos < limit && pos - at < MAX_STRING {
+        if b[pos] == 0 {
+            return .Some((pos + 1, pos == at))
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn read_u8(b: [u8], at: u64) -> Option<u8> {
+    if at >= b.len() { .None } else { .Some(b[at]) }
+}
+
+priv fn read_u16(b: [u8], at: u64, le: bool) -> Option<u16> {
+    if at + 2 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+    } else {
+        .Some((b[at].to_u16() << 8) | b[at + 1].to_u16())
+    }
+}
+
+priv fn read_u32(b: [u8], at: u64, le: bool) -> Option<u32> {
+    if at + 4 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+/// Reads a 4- or 8-byte address (DW_LNE_set_address operand).
+priv fn read_fixed(b: [u8], at: u64, width: u64, le: bool) -> Option<u64> {
+    if width == 4 {
+        .Some(read_u32(b, at, le)?.to_u64())
+    } else if width == 8 {
+        if at + 8 > b.len() {
+            return .None
+        }
+        let w0 = read_u32(b, at, le)?.to_u64()
+        let w1 = read_u32(b, at + 4, le)?.to_u64()
+        if le { .Some((w1 << 32) | w0) } else { .Some((w0 << 32) | w1) }
+    } else {
+        .None
+    }
+}
+
+priv fn uleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            return .Some((result, pos))
+        }
+        shift += 7
+    }
+    .None
+}
+
+priv fn sleb(b: [u8], at: u64, limit: u64) -> Option<(SDelta, u64)> {
+    let pos = at
+    let raw: u64 = 0
+    let shift: u64 = 0
+    let last: u8 = 0
+    let done = false
+    while shift < 64 && !done && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        raw = raw | ((byte & 0x7f).to_u64() << shift)
+        last = byte
+        if (byte & 0x80) == 0 {
+            done = true
+        } else {
+            shift += 7
+        }
+    }
+    if !done {
+        return .None
+    }
+    let neg = (last & 0x40) != 0
+    if neg && shift + 7 < 64 {
+        raw = raw | (std.u64.MAX << (shift + 7))
+    }
+    if neg {
+        let mag = if raw == 0 { 0 } else { (raw ^ std.u64.MAX) + 1 }
+        .Some((SDelta { neg: true, mag }, pos))
+    } else {
+        .Some((SDelta { neg: false, mag: raw }, pos))
+    }
+}
