@@ -1,0 +1,214 @@
+/// ELF RELR (packed relative relocation) decoding.
+///
+/// A RELR table is a stream of words whose width is the ELF class (32 or 64 bits). An even
+/// word (LSB 0) is an explicit relocation address `a`; the decoder then remembers
+/// `where = a + wordsize`. An odd word (LSB 1) is a bitmap: bit `i` (`i >= 1`) marks the
+/// address `where + (i - 1) * wordsize`, and after the bitmap `where` advances by
+/// `(wordbits - 1) * wordsize` so the next bitmap continues the run. This is the glibc/lld
+/// rule.
+///
+/// `base` is added to every decoded address (use 0 for the link-time virtual addresses stored
+/// in `.relr.dyn`, or a load bias for base-relative callers). Address math is overflow-checked:
+/// a word that would carry `where` past `u64` stops affecting following bitmaps until the next
+/// explicit address, and addresses that overflow with `base` are skipped. Output is capped at
+/// `MAX_RELR_ENTRIES`. Unknown word widths, truncated trailing bytes and non-ELF images yield
+/// an empty or partial result and never trap.
+namespace engine
+
+/// Upper bound on decoded addresses (one pass over a hostile table cannot grow unbounded).
+priv const MAX_RELR_ENTRIES: u64 = 1000000
+
+/// Decodes RELR words into sorted addresses (explicit addresses plus bitmap-expanded ones).
+///
+/// `bits` is 32 or 64 (anything else yields an empty vector); `le` selects endianness. A
+/// trailing partial word is ignored. Output is sorted and capped at `MAX_RELR_ENTRIES`.
+pub fn parse_relr(data: [u8], base: u64, bits: u16, le: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if bits != 32 && bits != 64 {
+        return out
+    }
+    let ws = (bits / 8).to_u64()
+    let bitmap_bits = bits.to_u64() - 1
+    let len = data.len()
+    let pos: u64 = 0
+    let where: u64 = 0
+    let valid = false
+    while len >= ws && pos <= len - ws && out.len() < MAX_RELR_ENTRIES {
+        let word = relr_word(data, pos, bits, le)
+        pos += ws
+        if (word & 1) == 0 {
+            where = word
+            valid = true
+            relr_push(mut out, word, base)
+            if where > std.u64.MAX - ws {
+                valid = false
+            } else {
+                where += ws
+            }
+        } else if valid {
+            let i: u64 = 0
+            while i < bitmap_bits && out.len() < MAX_RELR_ENTRIES {
+                if (word & (1 << (i + 1))) != 0 {
+                    let off = i * ws
+                    if where <= std.u64.MAX - off {
+                        relr_push(mut out, where + off, base)
+                    }
+                }
+                i += 1
+            }
+            let step = bitmap_bits * ws
+            if where > std.u64.MAX - step {
+                valid = false
+            } else {
+                where += step
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Reads `.relr.dyn` from `img` (ELF32/ELF64) and decodes it with base 0.
+///
+/// Empty for non-ELF images, when the section is missing, or when its file range is outside
+/// `img.data`. Section entries are link-time addresses, so no load bias is applied.
+pub fn elf_relr_addresses(img: Image) -> Vec<u64> {
+    if img.info.format is .Elf64 || img.info.format is .Elf32 {
+        let total = img.data.len()
+        let bytes = img.data.view_of()
+        for i in 0..img.sections.len() {
+            let s = img.sections[i]
+            if s.name != ".relr.dyn" {
+                continue
+            }
+            if s.offset > total || s.size > total - s.offset {
+                return Vec.new()
+            }
+            return parse_relr(
+                bytes[s.offset..s.offset + s.size],
+                0,
+                img.info.bits,
+                img.info.little_endian,
+            )
+        }
+    }
+    Vec.new()
+}
+
+/// Applies a load bias `delta` to every value at a `.relr.dyn` address in a copy of `img`.
+///
+/// For each decoded address the pointer-sized word (image class and endianness) is read,
+/// `delta` is added with overflow checks, and the word is written back through the patch API.
+/// Slots that are unmapped, NOBITS, would overflow, or fail validation are skipped. Returns the
+/// patched copy and the number of slots written; the original image is untouched. Non-ELF
+/// images (or an unknown class) come back unpatched with a count of 0.
+pub fn apply_relr_delta(img: Image, delta: i64) -> (Image, u64) {
+    let bits = img.info.bits
+    if (img.info.format is .Elf64 || img.info.format is .Elf32) && (bits == 32 || bits == 64) {
+        let ws = (bits / 8).to_u64()
+        let le = img.info.little_endian
+        let addrs = elf_relr_addresses(img)
+        let out = img.clone()
+        let applied: u64 = 0
+        for i in 0..addrs.len() {
+            let addr = addrs[i]
+            let .Some(raw) = out.read_at(addr, ws) else { continue }
+            let old = relr_word(raw.view_of(), 0, bits, le)
+            let .Some(value) = relr_add_i64(old, delta) else { continue }
+            if bits == 32 && value > 0xffffffff {
+                continue
+            }
+            let bytes = relr_word_bytes(value, bits, le)
+            if patch_bytes(mut out, addr, bytes.view_of()).is_ok() {
+                applied += 1
+            }
+        }
+        return (out, applied)
+    }
+    (img.clone(), 0)
+}
+
+/// Appends `addr + base` when it does not overflow.
+priv fn relr_push(mut out: Vec<u64>, addr: u64, base: u64) {
+    if addr <= std.u64.MAX - base {
+        out.push(addr + base)
+    }
+}
+
+/// One word of the table; callers guarantee `at + width <= b.len()`.
+priv fn relr_word(b: [u8], at: u64, bits: u16, le: bool) -> u64 {
+    if bits == 32 {
+        return (relr_u32(b, at, le) ?? 0).to_u64()
+    }
+    let first = (relr_u32(b, at, le) ?? 0).to_u64()
+    let second = (relr_u32(b, at + 4, le) ?? 0).to_u64()
+    if le {
+        first | (second << 32)
+    } else {
+        (first << 32) | second
+    }
+}
+
+/// Little/big-endian 32-bit read, bounds-checked.
+priv fn relr_u32(b: [u8], at: u64, le: bool) -> Option<u32> {
+    if at + 4 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+/// The word's image bytes (image class and endianness).
+priv fn relr_word_bytes(value: u64, bits: u16, le: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n = (bits / 8).to_u64()
+    if le {
+        for i in 0..n {
+            out.push(((value >> (i * 8)) & 0xff).to_u8())
+        }
+    } else {
+        let shift = n
+        while shift > 0 {
+            shift -= 1
+            out.push(((value >> (shift * 8)) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// `base + delta` as u64; `.None` when it would go below 0 or above `u64.MAX`.
+priv fn relr_add_i64(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0 {
+        let d = delta.to_u64()
+        if base > std.u64.MAX - d {
+            return .None
+        }
+        return .Some(base + d)
+    }
+    let magnitude = relr_neg_u64(delta.to_u64())
+    if base < magnitude {
+        return .None
+    }
+    .Some(base - magnitude)
+}
+
+/// Two's-complement negation without overflowing at 0 or 2^63.
+priv fn relr_neg_u64(v: u64) -> u64 {
+    if v == 0 {
+        return 0
+    }
+    std.u64.MAX - v + 1
+}
