@@ -1,0 +1,369 @@
+/// x86-64 stack frame / local variable access summary.
+///
+/// For every analyzed x86-64 function the instruction stream (its basic blocks, or its address
+/// range when it has no blocks) is linearly decoded and each stack memory operand becomes a
+/// `StackVar`. Non-x86-64 images and empty input yield an empty list.
+///
+/// Rules (kept deliberately simple; see the brief in `docs/workstreams/WS-2.6-stackvars.md`):
+/// - Only `[rbp ...]` / `[rsp ...]` operands with a plain constant displacement are tracked.
+///   Indexed operands (`[rbp + rcx*4]`), RIP-relative and absolute operands are ignored, and
+///   decoding stops at the first undecodable instruction instead of trapping.
+/// - The key is the decoded displacement: `[rbp - 0x8]` is offset -8, `[rsp + 0x10]` is 16,
+///   and `[rbp + 0x10]` (an incoming stack argument) is 16 as well.
+/// - A function uses a frame pointer when it does `push rbp` or `mov rbp, rsp`. In that case
+///   rsp-relative accesses are ignored: after the prologue locals are addressed through rbp and
+///   the remaining rsp accesses are call scratch/alignment. Without a frame pointer, rsp-relative
+///   accesses are recorded.
+/// - `lea` computes an address and performs no memory access, so its operand is not recorded.
+/// - Operand 0 is the destination: `mov`/`movsxd`/`movzx`/`movsx`/`pop` write it,
+///   `cmp`/`test`/`push`/`call` read it, and every other mnemonic is treated as
+///   read-modify-write (read + write). Later operands are sources and read.
+/// - Width comes from the other operand's register (`al`=1, `ax`=2, `eax`=4, `rax`=8); the
+///   largest width seen for a slot wins. A memory operand with no register counterpart
+///   (`mov [rbp - 0x10], 0x5`) is widened to 8 because the operand text carries no size prefix.
+/// - `frame_size` is the largest `sub rsp, imm` immediate, plus 8 when `push rbp` was seen (the
+///   saved frame pointer); it is 0 when neither appears. `add rsp`/`leave` are epilogue and do
+///   not shrink the frame.
+///
+/// shortcut: at most `SV_MAX_INSNS` instructions per function and `SV_MAX_VARS` distinct slots
+/// per function are recorded, and a function with no stack access still yields a `StackFrame`
+/// with an empty `vars` list; upgrade if deep functions or large frames need full coverage.
+namespace engine
+
+priv const SV_MAX_INSNS: u64 = 4096
+priv const SV_MAX_VARS: u64 = 256
+priv const SV_READ_ONLY: [str; 4] = ["cmp", "test", "push", "call"]
+priv const SV_WRITE_ONLY: [str; 5] = ["mov", "movsxd", "movzx", "movsx", "pop"]
+
+/// One recovered stack slot of a function.
+@derive(Copy, Eq, Show)
+pub struct StackVar {
+    /// Negative when rbp-relative (`[rbp - 0x8]` is -8), positive for rsp-relative slots.
+    pub offset: i64
+    /// Access width in bytes (1/2/4/8); the largest width seen when mixed.
+    pub size: u64
+    pub reads: u64
+    pub writes: u64
+}
+
+/// Stack frame summary of one analyzed function.
+@derive(Eq, Show)
+pub struct StackFrame {
+    pub func_addr: u64
+    pub func_name: str
+    /// Bytes of locals: largest `sub rsp, imm` plus the saved frame pointer when pushed.
+    pub frame_size: u64
+    pub uses_frame_pointer: bool
+    pub vars: Vec<StackVar>
+}
+
+/// One stack access found in an instruction, before slots are merged.
+@derive(Copy)
+priv struct SVAccess {
+    offset: i64
+    /// True for `[rbp ...]`, false for `[rsp ...]` (filtered out when a frame pointer is used).
+    rbp: bool
+    size: u64
+    reads: u64
+    writes: u64
+}
+
+/// Parsed `[base ...]` operand text from the x86-64 decoder.
+priv struct SVMem {
+    base: str = ""
+    disp: i64 = 0
+    has_index: bool = false
+}
+
+/// Per-function scan carry-over: frame facts and the instruction budget.
+@derive(Copy)
+priv struct SVScan {
+    uses_fp: bool = false
+    pushed_fp: bool = false
+    frame: u64 = 0
+    budget: u64 = SV_MAX_INSNS
+}
+
+/// Summarizes stack frames and local variable accesses of the analyzed x86-64 functions.
+///
+/// Returns one `StackFrame` per analysis function, in analysis order. Bounded and never
+/// trapping: malformed or truncated bytes end the scan of the current function.
+pub fn summarize_stack_frames(img: Image, analysis: Analysis) -> Vec<StackFrame> {
+    let out: Vec<StackFrame> = Vec.new()
+    if !(img.info.arch is .X86_64) {
+        return out
+    }
+    for i in 0..analysis.functions.len() {
+        out.push(sv_function(img, analysis.functions[i]))
+    }
+    out
+}
+
+/// Summarizes one function: scans its ranges, merges accesses into slots and frame facts.
+priv fn sv_function(img: Image, f: Function) -> StackFrame {
+    let ranges: Vec<BasicBlock> = Vec.new()
+    if f.blocks.len() > 0 {
+        for b in 0..f.blocks.len() {
+            ranges.push(f.blocks[b])
+        }
+    } else if f.size > 0 {
+        ranges.push(BasicBlock { addr: f.addr, size: f.size })
+    }
+
+    let st = SVScan {}
+    let accesses: Vec<SVAccess> = Vec.new()
+    for r in 0..ranges.len() {
+        let blk = ranges[r]
+        let .Some(end) = sv_range_end(blk.addr, blk.size) else { continue }
+        st = sv_scan(img, blk.addr, end, st, mut accesses)
+    }
+
+    let vars: Vec<StackVar> = Vec.new()
+    for a in 0..accesses.len() {
+        let acc = accesses[a]
+        if st.uses_fp && !acc.rbp {
+            continue
+        }
+        sv_merge(mut vars, acc)
+    }
+    vars.sort_by_key { v => v.offset }
+
+    let frame_size = if st.pushed_fp {
+        st.frame + 8
+    } else {
+        st.frame
+    }
+    StackFrame {
+        func_addr: f.addr,
+        func_name: f.name.clone(),
+        frame_size,
+        uses_frame_pointer: st.uses_fp,
+        vars,
+    }
+}
+
+/// Decodes one range, updating frame facts and recording stack accesses.
+priv fn sv_scan(img: Image, start: u64, end: u64, s: SVScan, mut accesses: Vec<SVAccess>) -> SVScan {
+    let st = s
+    let cur = start
+    while cur < end && st.budget > 0 {
+        let .Some(buf) = img.read_upto(cur, 15) else { break }
+        let .Some(insn) = decode_x86_64(buf.view_of(), cur) else { break }
+        if insn.size == 0 {
+            break
+        }
+        st.budget -= 1
+        st = sv_prologue(insn, st)
+        sv_access(insn, mut accesses)
+        cur += insn.size
+    }
+    st
+}
+
+/// Updates frame-pointer/frame-size facts from a prologue-style instruction.
+priv fn sv_prologue(insn: Instruction, s: SVScan) -> SVScan {
+    let st = s
+    if insn.mnemonic == "push" && insn.operands == "rbp" {
+        st.uses_fp = true
+        st.pushed_fp = true
+        return st
+    }
+    let ops = insn.operands.split(", ")
+    if ops.len() != 2 {
+        return st
+    }
+    if insn.mnemonic == "mov" && ops[0] == "rbp" && ops[1] == "rsp" {
+        st.uses_fp = true
+    } else if insn.mnemonic == "sub" && ops[0] == "rsp" {
+        if sv_parse_hex(ops[1]) is .Some(imm) {
+            if imm > st.frame {
+                st.frame = imm
+            }
+        }
+    }
+    st
+}
+
+/// Records the stack memory operand of one instruction, if any.
+priv fn sv_access(insn: Instruction, mut accesses: Vec<SVAccess>) {
+    if insn.mnemonic == "lea" {
+        return
+    }
+    let ops = insn.operands.split(", ")
+    let found: Option<SVMem> = .None
+    let idx: u64 = 0
+    for k in 0..ops.len() {
+        if sv_stack_mem(ops[k]) is .Some(m) {
+            found = .Some(m)
+            idx = k
+        }
+    }
+    let .Some(mem) = found else { return }
+    let (reads, writes) = sv_rw(insn.mnemonic, idx)
+    accesses.push(SVAccess {
+        offset: mem.disp,
+        rbp: mem.base == "rbp",
+        size: sv_width(ops, idx),
+        reads,
+        writes,
+    })
+}
+
+/// Access width in bytes: the register width of a non-memory operand, else 8 (no size text).
+priv fn sv_width(ops: Vec<str>, mem_idx: u64) -> u64 {
+    for k in 0..ops.len() {
+        if k == mem_idx {
+            continue
+        }
+        if sv_reg_width(ops[k]) is .Some(w) {
+            return w
+        }
+    }
+    8
+}
+
+/// `(reads, writes)` for a stack operand at operand index `idx`.
+priv fn sv_rw(mnemonic: str, idx: u64) -> (u64, u64) {
+    if idx > 0 || sv_in(mnemonic, SV_READ_ONLY) {
+        return (1, 0)
+    }
+    if sv_in(mnemonic, SV_WRITE_ONLY) {
+        return (0, 1)
+    }
+    (1, 1)
+}
+
+priv fn sv_in(s: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if s == list[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a `[rbp ...]`/`[rsp ...]` operand with a plain constant displacement.
+priv fn sv_stack_mem(op: str) -> Option<SVMem> {
+    let lb = op.find("[") ?? 9999
+    if lb >= op.len() {
+        return .None
+    }
+    let rb = op.find("]") ?? 9999
+    if rb <= lb || rb > op.len() {
+        return .None
+    }
+    let inside = op[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let m = SVMem {}
+    let neg = false
+    let toks = inside.split(" ")
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if t.is_empty() {
+            continue
+        }
+        if t == "+" {
+            neg = false
+        } else if t == "-" {
+            neg = true
+        } else if t.starts_with("0x") {
+            let .Some(v) = sv_parse_hex(t) else { return .None }
+            let mag = v.to_i64()
+            m.disp = if neg { 0 - mag } else { mag }
+        } else if m.base.is_empty() {
+            m.base = t.clone()
+        } else {
+            m.has_index = true
+        }
+    }
+    if m.has_index || (m.base != "rbp" && m.base != "rsp") {
+        return .None
+    }
+    .Some(m)
+}
+
+/// Register width in bytes from an operand name; `.None` for immediates and other text.
+priv fn sv_reg_width(r: str) -> Option<u64> {
+    let n = r.len()
+    if n == 0 {
+        return .None
+    }
+    let c0 = r.byte(0)
+    let last = r.byte(n - 1)
+    if n >= 3 && c0 == 'r' && r.byte(1) >= '0' && r.byte(1) <= '9' {
+        if last == 'b' {
+            return .Some(1)
+        }
+        if last == 'w' {
+            return .Some(2)
+        }
+        if last == 'd' {
+            return .Some(4)
+        }
+        return .Some(8)
+    }
+    if n == 2 {
+        if last == 'l' || last == 'h' {
+            return .Some(1)
+        }
+        if last == 'x' || last == 'i' || last == 'p' {
+            return .Some(2)
+        }
+        return .None
+    }
+    if n == 3 {
+        if c0 == 'e' {
+            return .Some(4)
+        }
+        if c0 == 'r' {
+            return .Some(8)
+        }
+        if last == 'l' {
+            return .Some(1)
+        }
+    }
+    .None
+}
+
+/// Merges one access into the slot list, summing counts, keeping the max width and the cap.
+priv fn sv_merge(mut vars: Vec<StackVar>, a: SVAccess) {
+    for i in 0..vars.len() {
+        let v = vars[i]
+        if v.offset == a.offset {
+            vars[i] = StackVar {
+                offset: v.offset,
+                size: if a.size > v.size { a.size } else { v.size },
+                reads: v.reads + a.reads,
+                writes: v.writes + a.writes,
+            }
+            return
+        }
+    }
+    if vars.len() >= SV_MAX_VARS {
+        return
+    }
+    vars.push(StackVar { offset: a.offset, size: a.size, reads: a.reads, writes: a.writes })
+}
+
+/// Computes `start + size`, or `.None` on overflow.
+priv fn sv_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
+
+/// Parses `0x...` (at most 16 hex digits) without trapping on junk.
+priv fn sv_parse_hex(s: str) -> Option<u64> {
+    if !s.starts_with("0x") || s.len() < 3 || s.len() > 18 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 2..s.len() {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        val = val * 16 + n.to_u64()
+    }
+    .Some(val)
+}
