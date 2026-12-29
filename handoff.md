@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `8295544`
-  `[WS 2.4] add concrete bounded DWARF expression executor` (waves 1-20 integrated).
+- Latest feature commit before this handoff update: `e9363ec`
+  `[WS 2.15] TUI Graph pane CFG mode via :graph command` (waves 1-21 integrated).
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,7 +20,7 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1132 tests passing), both binaries built, both headless PTY scripts passing.
+  (1152 tests passing), both binaries built, both headless PTY scripts passing.
 - Parallel Herdr waves 1-3 integrated (15/15): `dwarf.blood`, `elf_version.blood`,
   `pe_detail.blood`, `macho_detail.blood`, `x86_lift.blood`; `x86_avx.blood`,
   `x86_x87.blood`, `aarch64_fp.blood`, `thumb2.blood`, `dalvik.blood`; extended
@@ -66,8 +66,11 @@ not release documentation; remove/trim before publishing a release site.
   TUI Pseudocode pane (`30c1536`), MCP `pseudocode`/`dwarf_addr`/`format_type`/`x86_flags`
   (104 tools, `a2fe26c`), `dex_code_info.blood`, `dwarf_str.blood`. Wave 20:
   `thumb2_lift.blood`, `wasm_names.blood`, `dex_values.blood`, `dwarf_expr_run.blood`.
-  Wave 21 is running in Herdr worktrees: `dalvik_lift`, Thumb-2 lift dispatch wiring,
-  WASM names + archive MCP tools, TUI CFG graph mode.
+  Wave 21:
+  `dalvik_lift.blood`, Thumb-2 lift dispatch (`arm_lift_dispatch_tests`), MCP `wasm_names`/
+  `list_archive` (106 tools, `3ca789a`), TUI Graph CFG mode (`e9363ec`). Wave 22 is running
+  in Herdr worktrees: versioned ELF symbols, DEX annotations directory, WASM types,
+  DEX header checksum/SHA-1 verification.
 - Project v3 persistence (`642ea16`, annotations; v2 types at `cfea0c7`) stores session C types + applied-type associations
   (v1 files still load); MCP has 62 tools including module tools (`dwarf_lines`,
   `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`,
@@ -127,6 +130,11 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 `docs/workstreams/WS-*.md`.
 
 ## Commits landed (newest feature first)
+
+- `e9363ec` WS-2.15 — TUI Graph pane CFG mode + `:graph` command.
+- `3ca789a` WS-2.15 — MCP `wasm_names` + `list_archive` tools (106 tools).
+- `5484394` WS-2.10 — Thumb-2 lift fallback in `lift_arm_at`.
+- `f257d46` WS-2.10 — Dalvik → ESIL lifter (`dalvik_lift.blood`).
 
 - `8295544` WS-2.4 — concrete DWARF expression executor (`dwarf_expr_run.blood`).
 - `7f6c744` WS-2.5 — DEX encoded values/annotations (`dex_values.blood`).
@@ -322,10 +330,10 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
   `abi.blood`, `emulate.blood`, `ctype_format.blood`, `graph_export.blood`,
   `macho_bind_extra.blood`, `msvc_rtti.blood`, `emulate_multi.blood`, `elf_gnu_property.blood`,
   `pe_delay_imports.blood`, `pe_bound_imports.blood`, `elf_relr.blood`, `dwarf_loclists.blood`, `dwarf_lookup.blood`,
-  `pseudocode.blood`, `x86_flags.blood`, `dex_code_info.blood`, `dwarf_str.blood`, `thumb2_lift.blood`, `wasm_names.blood`, `dex_values.blood`, `dwarf_expr_run.blood`,
+  `pseudocode.blood`, `x86_flags.blood`, `dex_code_info.blood`, `dwarf_str.blood`, `thumb2_lift.blood`, `wasm_names.blood`, `dex_values.blood`, `dwarf_expr_run.blood`, `dalvik_lift.blood`,
   `packages/protocol/sse.blood`, `packages/blure.debug` (ptrace + procfs + launch); C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
-| `packages/blure.mcp` | 104 MCP tools: `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`, `lift_instruction`,  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`, `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
+| `packages/blure.mcp` | 106 MCP tools: `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`, `lift_instruction`,  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`, `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 11 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`), Types (`9`), Graph (`0`), Annotations (`a`); search filters Strings; `:type <C decl>` parses types into Types pane; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `type`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
 
 ## Known limitations / Wave 2 debt (intentional partial slices)
