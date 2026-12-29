@@ -1,0 +1,375 @@
+/// Launch/attach lifecycle and bounded run-to-breakpoint helpers on top of `ptrace.blood`.
+///
+/// All functions work on the current process's traced debuggee and return `Result<_, Failure>`.
+/// A spawned child runs only raw libc calls (`ptrace`, `execv`, `_exit`) after `fork`; the parent
+/// prepares the NUL-terminated path/argv in a local `Arena` before forking. Poll loops use
+/// `WNOHANG` plus 1 ms sleeps and a caller-supplied poll budget, so a stuck tracee cannot hang a
+/// caller forever. A process that is already stopped at a breakpoint is stepped over before the
+/// run loop resumes, which also makes repeated `run_until_breakpoint` calls advance past the
+/// reported hit.
+namespace blure.debug
+
+/// A traced process at its initial stop (exec entry for spawn, attach stop for attach).
+@derive(Copy, Eq, Show)
+pub struct Launched {
+    pub pid: i32
+    pub stopped: bool
+    pub signal: i32
+}
+
+/// Result of `run_until_breakpoint`.
+///
+/// `stopped` is true only when a known software breakpoint was hit; `hit_addr` is then the
+/// breakpoint address and the debuggee's RIP is rewound to it while the int3 byte stays in place.
+/// `stopped` is false for an exit, a signal death, an untracked stop, or a poll budget timeout
+/// (though a timeout is returned as a `Failure`, not a `RunResult`).
+@derive(Copy, Eq, Show)
+pub struct RunResult {
+    pub stopped: bool
+    pub hit_addr: u64
+    pub signal: i32
+    pub exit_code: i32
+    pub polls: u64
+}
+
+/// The extra Linux calls launch needs. `kill` is bound with errno so cleanup can report why it
+/// failed; `execv` takes the prebuilt pointer table of NUL-terminated argv strings.
+extern service LaunchSys {
+    /// `int execv(const char *path, char *const argv[])`; no `fails` so the child simply exits
+    /// when exec refuses the path instead of running Blood error handling after `fork`.
+    fn execv(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 = "execv"
+    /// `int kill(pid_t, int)` with the kernel errno on failure.
+    fn kill_checked(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+}
+
+priv const SIGKILL: i32 = 9
+priv const TRACEME_REQUEST: i32 = 0
+priv const TRACEME_FAILED_EXIT: i32 = 9
+priv const EXEC_FAILED_EXIT: i32 = 127
+/// Default bounded wait used when a helper has no caller-supplied poll count (2 s at 1 ms/poll).
+priv const CLEANUP_POLLS: u64 = 2000
+priv const POLL_SLEEP_US: u32 = 1000
+
+/// Spawns `path` with `argv` traced by this process, stopping at exec entry.
+///
+/// `argv` is passed through as the child's argv table; when it is empty, `path` is used as
+/// argv[0]. A child that cannot call `PTRACE_TRACEME` exits with code 9 and one whose `execv`
+/// fails exits with code 127; the parent reports either as `Failure.Attach` (errno 0, with the
+/// child already reaped). An initial wait failure kills and reaps the child before returning.
+pub fn spawn_traced(path: str, argv: Vec<str>) -> Result<Launched, Failure> needs { LinuxSys, LaunchSys } {
+    if path.is_empty() {
+        return .Err(launch_rejected(.Range, "path must be non-empty"))
+    }
+    provide { std.mem.Arena } {
+        let path_c = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => { return .Err(launch_rejected(.Range, "path contains a NUL byte")) } }
+        let count = if argv.len() == 0 { 1 } else { argv.len() }
+        let ptrs = std.slice.new<u64>(count + 1, 0)
+        if argv.len() == 0 {
+            ptrs[0] = std.ffi.CStr.as_ptr(path_c)
+        } else {
+            for i in 0..argv.len() {
+                let arg_c = try { std.ffi.CStr.from_str(argv[i])? } catch { std.Malformed { .. } => { return .Err(launch_rejected(.Range, "argv contains a NUL byte")) } }
+                ptrs[i] = std.ffi.CStr.as_ptr(arg_c)
+            }
+        }
+        ptrs[count] = 0
+        let pid = try { LinuxSys.fork()? } catch { e => { return .Err(launch_failure(.Attach, e)) } }
+        if pid == 0 {
+            let rc = LinuxSys.ptrace(TRACEME_REQUEST, 0, 0, 0) ?? -1
+            if rc != 0 {
+                LinuxSys._exit(TRACEME_FAILED_EXIT)
+            }
+            let _ = LaunchSys.execv(path_c, ptrs)
+            LinuxSys._exit(EXEC_FAILED_EXIT)
+        }
+        let d = Debuggee.new(pid)
+        let st = match wait_tracee(d, true) {
+            .Ok(s) => s,
+            .Err(e) => {
+                launch_reap_quiet(pid)
+                return .Err(e)
+            }
+        }
+        if st.exited {
+            let msg = if st.exit_code == EXEC_FAILED_EXIT {
+                "exec failed in traced child"
+            } else if st.exit_code == TRACEME_FAILED_EXIT {
+                "PTRACE_TRACEME failed in child (ptrace denied?)"
+            } else {
+                "traced child exited before its initial stop"
+            }
+            return .Err(launch_rejected(.Attach, msg))
+        }
+        if !st.stopped {
+            launch_reap_quiet(pid)
+            return .Err(launch_rejected(.Attach, "traced child was signaled before its initial stop"))
+        }
+        .Ok(Launched { pid, stopped: true, signal: st.signal })
+    }
+}
+
+/// Attaches to `pid` and waits for its initial stop (normally `SIGSTOP`).
+pub fn attach_pid(pid: i32) -> Result<Launched, Failure> needs { LinuxSys } {
+    if pid <= 0 {
+        return .Err(launch_rejected(.Attach, "pid must be positive"))
+    }
+    let d = ptrace_attach(pid)?
+    let st = match wait_stop_or_exit(d, true, 1) {
+        .Ok(s) => s,
+        .Err(e) => {
+            launch_detach_quiet(d)
+            return .Err(e)
+        }
+    }
+    if st.pid == 0 {
+        launch_detach_quiet(d)
+        return .Err(launch_rejected(.Attach, "attach did not produce a wait status"))
+    }
+    if !st.stopped {
+        launch_detach_quiet(d)
+        return .Err(launch_rejected(.Attach, "tracee did not stop after attach"))
+    }
+    .Ok(Launched { pid, stopped: true, signal: st.signal })
+}
+
+/// Restores every saved breakpoint byte and detaches without delivering a signal.
+pub fn detach_clean(d: Debuggee) -> Result<bool, Failure> needs { LinuxSys } {
+    let copy = launch_copy(d)
+    ptrace_detach(mut copy)
+}
+
+/// Sends `SIGKILL` to the debuggee and reaps it with bounded non-blocking waits.
+///
+/// A positive pid that is already gone fails with `Failure.kind == .Detach` and the kernel errno;
+/// a non-positive pid is rejected before any syscall with errno 0. If the kernel reports `ECHILD`
+/// during reaping (the process was not our child) the kill is still reported as successful.
+pub fn kill_debuggee(d: Debuggee) -> Result<bool, Failure> needs { LinuxSys, LaunchSys } {
+    if d.pid <= 0 {
+        return .Err(launch_rejected(.Range, "pid must be positive"))
+    }
+    let _ = try { LaunchSys.kill_checked(d.pid, SIGKILL)? } catch { e => {
+        return .Err(launch_failure(.Detach, e))
+    } }
+    reap_after_kill(d.pid)
+}
+
+/// Waits for the next stop or exit. With `block`, performs one blocking `waitpid`; otherwise
+/// polls up to `max_polls` times at 1 ms intervals and returns a status with `pid == 0` when the
+/// budget is exhausted.
+pub fn wait_stop_or_exit(d: Debuggee, block: bool, max_polls: u64) -> Result<WaitStatus, Failure> needs { LinuxSys } {
+    if block {
+        return wait_tracee(d, true)
+    }
+    let i: u64 = 0
+    while i < max_polls {
+        let st = wait_tracee(d, false)?
+        if st.pid != 0 {
+            return .Ok(st)
+        }
+        let _ = LinuxSys.usleep(POLL_SLEEP_US)
+        i += 1
+    }
+    .Ok(launch_idle())
+}
+
+/// Runs until a known software breakpoint is hit or the debuggee exits/signals.
+///
+/// If the stopped PC is already sitting at a breakpoint (either on the int3 address itself, like
+/// an exec-entry stop with a breakpoint there, or one byte past it after an earlier trap), that
+/// breakpoint is temporarily restored, single-stepped, reinserted, and the run continues; at most
+/// `max_steps` such steps are taken. The whole wait across stepping and resuming shares a single
+/// `max_polls` budget (each poll is one `waitpid(WNOHANG)` plus a 1 ms sleep). A real hit rewinds
+/// RIP to the breakpoint address and leaves the int3 byte installed so the next call steps over
+/// it. Exhausting either budget is a `Failure` with `kind == .Range`/`.Wait` and errno 0.
+pub fn run_until_breakpoint(d: Debuggee, max_polls: u64, max_steps: u64) -> Result<RunResult, Failure> needs { LinuxSys } {
+    if max_polls == 0 {
+        return .Err(launch_rejected(.Range, "max_polls must be positive"))
+    }
+    let polls: u64 = 0
+    let steps: u64 = 0
+
+    // Advance past any breakpoint currently under the stopped PC before resuming.
+    loop {
+        let regs = get_regs(d)?
+        let at: u64 = 0
+        let have = false
+        if launch_breakpoint_original(d, regs.rip) is .Some(_) {
+            at = regs.rip
+            have = true
+        } else if regs.rip > 0 && launch_breakpoint_original(d, regs.rip - 1) is .Some(_) {
+            at = regs.rip - 1
+            have = true
+        }
+        if !have {
+            break
+        }
+        if steps >= max_steps {
+            return .Err(launch_rejected(.Range, "step budget exhausted"))
+        }
+        let .Some(original) = launch_breakpoint_original(d, at) else {
+            return .Err(launch_rejected(.Range, "breakpoint lookup vanished"))
+        }
+        if regs.rip != at {
+            regs.rip = at
+            let _ = set_regs(d, regs)?
+        }
+        let _ = write_memory(d, at, [original])?
+        let _ = single_step(d, 0)?
+        let stepped: Option<WaitStatus> = .None
+        while polls < max_polls {
+            let st = wait_tracee(d, false)?
+            polls += 1
+            if st.pid != 0 {
+                stepped = .Some(st)
+                break
+            }
+            let _ = LinuxSys.usleep(POLL_SLEEP_US)
+        }
+        let .Some(sst) = stepped else {
+            let _ = match write_memory(d, at, b"\xcc") {
+                .Ok(n) => n,
+                .Err(err) => 0
+            }
+            return .Err(launch_rejected(.Wait, "step poll budget exhausted"))
+        }
+        if !sst.stopped {
+            return .Ok(launch_run_exit(sst, polls))
+        }
+        let _ = write_memory(d, at, b"\xcc")?
+        steps += 1
+        if sst.signal != SIGTRAP {
+            return .Ok(RunResult { stopped: false, hit_addr: 0, signal: sst.signal, exit_code: 0, polls })
+        }
+    }
+
+    let _ = resume(d, 0)?
+    while polls < max_polls {
+        let st = wait_tracee(d, false)?
+        polls += 1
+        if st.pid == 0 {
+            let _ = LinuxSys.usleep(POLL_SLEEP_US)
+            continue
+        }
+        if !st.stopped {
+            return .Ok(launch_run_exit(st, polls))
+        }
+        if st.signal != SIGTRAP {
+            return .Ok(RunResult { stopped: false, hit_addr: 0, signal: st.signal, exit_code: 0, polls })
+        }
+        let regs = get_regs(d)?
+        if regs.rip > 0 && launch_breakpoint_original(d, regs.rip - 1) is .Some(_) {
+            let hit = regs.rip - 1
+            regs.rip = hit
+            let _ = set_regs(d, regs)?
+            return .Ok(RunResult { stopped: true, hit_addr: hit, signal: st.signal, exit_code: 0, polls })
+        }
+        if launch_breakpoint_original(d, regs.rip) is .Some(_) {
+            return .Ok(RunResult { stopped: true, hit_addr: regs.rip, signal: st.signal, exit_code: 0, polls })
+        }
+        return .Ok(RunResult { stopped: false, hit_addr: 0, signal: st.signal, exit_code: 0, polls })
+    }
+    .Err(launch_rejected(.Wait, "wait poll budget exhausted"))
+}
+
+/// Kill and reap a child we just forked when the parent side gives up on it.
+priv fn launch_reap_quiet(pid: i32) needs { LinuxSys } {
+    let _ = LinuxSys.kill(pid, SIGKILL)
+    let d = Debuggee.new(pid)
+    let i: u64 = 0
+    while i < CLEANUP_POLLS {
+        let done = match wait_tracee(d, false) {
+            .Ok(st) => {
+                if st.pid == 0 {
+                    false
+                } else if st.stopped {
+                    // SIGKILL can arrive as a signal-delivery-stop while traced; release it.
+                    let _ = match resume(d, SIGKILL) {
+                        .Ok(b) => b,
+                        .Err(err) => false
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+            .Err(err) => true
+        }
+        if done {
+            break
+        }
+        let _ = LinuxSys.usleep(POLL_SLEEP_US)
+        i += 1
+    }
+}
+
+/// Reap a debuggee after `SIGKILL`; `ECHILD` means there is no child status for us to collect.
+priv fn reap_after_kill(pid: i32) -> Result<bool, Failure> needs { LinuxSys } {
+    let d = Debuggee.new(pid)
+    let i: u64 = 0
+    while i < CLEANUP_POLLS {
+        let st = match wait_tracee(d, false) {
+            .Ok(s) => s,
+            .Err(e) => {
+                if e.errno == 10 {
+                    return .Ok(true)
+                }
+                return .Err(e)
+            }
+        }
+        if st.pid != 0 {
+            if !st.stopped {
+                return .Ok(true)
+            }
+            // SIGKILL can arrive as a signal-delivery-stop while traced; release it.
+            let _ = match resume(d, SIGKILL) {
+                .Ok(b) => b,
+                .Err(err) => false
+            }
+        }
+        let _ = LinuxSys.usleep(POLL_SLEEP_US)
+        i += 1
+    }
+    .Err(launch_rejected(.Wait, "reap poll budget exhausted"))
+}
+
+priv fn launch_detach_quiet(d: Debuggee) needs { LinuxSys } {
+    let copy = launch_copy(d)
+    let _ = match ptrace_detach(mut copy) {
+        .Ok(b) => b,
+        .Err(err) => false
+    }
+}
+
+priv fn launch_copy(d: Debuggee) -> Debuggee {
+    let bps: Vec<(u64, u8)> = Vec.with_capacity(d.breakpoints.len())
+    for i in 0..d.breakpoints.len() {
+        let entry = d.breakpoints[i]
+        bps.push((entry.0, entry.1))
+    }
+    Debuggee { pid: d.pid, breakpoints: bps }
+}
+
+priv fn launch_breakpoint_original(d: Debuggee, addr: u64) -> Option<u8> {
+    for i in 0..d.breakpoints.len() {
+        if d.breakpoints[i].0 == addr {
+            return .Some(d.breakpoints[i].1)
+        }
+    }
+    .None
+}
+
+priv fn launch_idle() -> WaitStatus {
+    WaitStatus { pid: 0, stopped: false, exited: false, signal: 0, exit_code: 0 }
+}
+
+priv fn launch_run_exit(st: WaitStatus, polls: u64) -> RunResult {
+    RunResult { stopped: false, hit_addr: 0, signal: st.signal, exit_code: st.exit_code, polls }
+}
+
+priv fn launch_failure(kind: Error, e: std.os.Errno) -> Failure {
+    Failure { kind, errno: e.code, message: std.os.Errno.message(e) }
+}
+
+priv fn launch_rejected(kind: Error, message: str) -> Failure {
+    Failure { kind, errno: 0, message: message.clone() }
+}
