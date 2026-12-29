@@ -1,0 +1,921 @@
+/// AArch64 → ESIL lifter: turns one decoded `Instruction` into a comma-separated expression that
+/// `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same instruction and
+/// address always give the same string. Unsupported mnemonics/operands return `.None`; malformed
+/// or oversized operand text is rejected before any unbounded scan.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` → `Some("")` (no state change).
+/// - `mov` reg ← reg|imm, `movz`/`movn`/`movk` reg ← imm[, lsl #16|32|48] (`movk` merges the
+///   halfword into the old value).
+/// - `add`/`sub`/`adds`/`subs`: dst, src, src|#imm[, lsl|lsr|asr|ror #n].
+/// - `and`/`orr`/`eor`/`ands`: same operand shape.
+/// - `cmp`/`cmn`/`tst`: flags only (dst is dropped with `pop`).
+/// - `neg`/`mvn` with an optional shift modifier.
+/// - `lsl`/`lsr`/`asr`/`ror` (immediate or `*v` register amount) when present as mnemonics.
+/// - `adr`/`adrp`: constant address into the destination (negative addresses are `.None`).
+/// - `ldr`/`str`/`ldrb`/`strb`/`ldrh`/`strh`/`ldrsb`/`ldrsh`/`ldrsw`: `[base]`,
+///   `[base, #disp]`, and literal `ldr x0, 0xADDR` forms; signed loads sign-extend.
+///   Register-offset addressing (`[base, xN]`) is `.None`: the decoder never emits it.
+/// - `ldp`/`stp`: `[base]`, `[base, #disp]`, `[base], #disp` (post-index) and
+///   `[base, #disp]!` (pre-index, with base write-back).
+/// - Control flow is the caller's job, so `b`, `bl`, `b.<cond>`, `cbz`, `cbnz`, `tbz`, `tbnz`,
+///   `br`, `blr`, `ret`, `svc`, `brk` are `.None`.
+/// - `csel`/`csinc`/`csinv`/`csneg` are `.None`: the VM keeps flags as booleans that no ESIL
+///   token exposes, so a conditional move cannot read them.
+///
+/// Width policy: `x0`..`x30` and `w0`..`w30` are separate ESIL registers, so a write to `w0`
+/// does not update `x0`. Arithmetic/logical results assigned to a `w` register are masked with
+/// `0xffffffff` (the mask's `&` clears `carry` and sets zero/sign from the masked value, so
+/// `sign` is always false after a `w`-destination operation). `xzr`/`wzr` read as constant 0,
+/// and a zero-register destination drops the result with `pop` instead of assigning. `sp` is
+/// the ESIL register `sp`. Immediates are lifted as unsigned 64-bit literals.
+///
+/// Flags: the VM tracks `carry`/`zero`/`sign` only. `subs`/`cmp` set `carry` on unsigned borrow
+/// (a CPU `subs` sets carry-out instead), and assignments only refresh zero/sign, so flags are
+/// meaningful right after `cmp`/`cmn`/`tst` or `subs` against a zero register, not after an
+/// ordinary `adds`/`ands`.
+///
+/// Memory is byte-addressed little-endian: a 1/2/4/8-byte access is assembled from il.blood
+/// byte cells in ascending address order. Scratch registers `__tmp0` (working address),
+/// `__tmp1` (loaded/stored value) and `__tmp2` (pair base address) are written by memory,
+/// signed-load and pair lifts and stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const A64_LIFT_MAX_OPERANDS: u64 = 96
+/// Longest single immediate accepted (decimal `u64::MAX` is 20 characters).
+priv const A64_LIFT_MAX_IMM: u64 = 24
+/// Largest memory displacement accepted (the decoder only produces small signed offsets).
+priv const A64_LIFT_MAX_DISP: u64 = 0x7fffffff
+
+@derive(Copy, Eq)
+priv enum A64OpKind {
+    Reg
+    Imm
+    Mem
+}
+
+/// One parsed operand: a register, an immediate, or a `[base, #disp]` memory reference.
+priv struct A64Operand {
+    kind: A64OpKind
+    /// Register name (`x0`..`x30`, `w0`..`w30`, `sp`, `xzr`, `wzr`).
+    reg: str
+    /// Register width in bytes (8 for `x`/`sp`, 4 for `w`); 0 for non-registers.
+    width: u64
+    /// True for `xzr`/`wzr`, which read as 0 and cannot be assigned.
+    zero: bool
+    imm: u64
+    disp: i64
+    /// True for a pre-index `[base, #disp]!` operand.
+    writeback: bool
+}
+
+/// A parsed `lsl|lsr|asr|ror #n` modifier. `kind` is 1..4 in that order.
+@derive(Copy)
+priv struct A64ShiftSpec {
+    kind: u64
+    amount: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn al_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn al_add_tokens(out: str, toks: Vec<str>) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < toks.len() {
+        b = al_add(b, toks[i].clone())
+        i += 1
+    }
+    b
+}
+
+priv fn al_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn al_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > A64_LIFT_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if al_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses an unsigned `#0x10` / `#16` / `0x10` immediate; negative text is `.None`.
+priv fn al_parse_imm(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > A64_LIFT_MAX_IMM {
+        return .None
+    }
+    let t = text.clone()
+    if t.byte(0) == '#' {
+        t = t[1..].trim().clone()
+    }
+    if t.is_empty() || t.len() > A64_LIFT_MAX_IMM || t.byte(0) == '-' {
+        return .None
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return al_parse_digits(t[2..], 16)
+    }
+    al_parse_digits(t, 10)
+}
+
+/// Parses a signed `#0x10` / `#-0x10` / `#16` memory displacement.
+priv fn al_parse_disp(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > A64_LIFT_MAX_IMM {
+        return .None
+    }
+    let t = text.clone()
+    if t.byte(0) == '#' {
+        t = t[1..].trim().clone()
+    }
+    if t.is_empty() {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > A64_LIFT_MAX_IMM {
+            return .None
+        }
+    }
+    let .Some(mag) = al_parse_imm(t) else { return .None }
+    if mag > A64_LIFT_MAX_DISP {
+        return .None
+    }
+    let m = mag.to_i64()
+    if neg {
+        return .Some(0 - m)
+    }
+    .Some(m)
+}
+
+priv fn al_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn al_disp_mag(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Maps `x0`..`x30`, `w0`..`w30`, `sp`, `xzr`, `wzr` to (name, width in bytes, is-zero).
+priv fn al_reg(text: str) -> Option<(str, u64, bool)> {
+    if text == "sp" {
+        return .Some(("sp", 8, false))
+    }
+    if text == "xzr" {
+        return .Some(("xzr", 8, true))
+    }
+    if text == "wzr" {
+        return .Some(("wzr", 4, true))
+    }
+    if text.len() < 2 || text.len() > 3 {
+        return .None
+    }
+    let c = text.byte(0)
+    if c != 'x' && c != 'w' {
+        return .None
+    }
+    let .Some(idx) = al_parse_digits(text[1..], 10) else { return .None }
+    if idx > 30 {
+        return .None
+    }
+    let width: u64 = if c == 'x' { 8 } else { 4 }
+    .Some((text.clone(), width, false))
+}
+
+/// Splits operand text on top-level commas (brackets group memory operands). At most 4 operands.
+priv fn al_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > A64_LIFT_MAX_OPERANDS * 2 {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 4 {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// Parses `[base]`, `[base, #disp]` and the pre-index `[base, #disp]!`.
+priv fn al_parse_mem(text: str) -> Option<A64Operand> {
+    if text.len() < 3 || text.len() > A64_LIFT_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) != '[' {
+        return .None
+    }
+    let last = text.len() - 1
+    let writeback = text.byte(last) == '!'
+    let end = if writeback { last - 1 } else { last }
+    if end < 2 || text.byte(end) != ']' {
+        return .None
+    }
+    let inner = text[1..end].trim().clone()
+    let cut: u64 = inner.len()
+    let i: u64 = 0
+    while i < inner.len() && cut == inner.len() {
+        if inner.byte(i) == ',' {
+            cut = i
+        }
+        i += 1
+    }
+    let .Some(r) = al_reg(inner[0..cut].trim()) else { return .None }
+    if r.2 {
+        return .None
+    }
+    let disp: i64 = 0
+    if cut < inner.len() {
+        let .Some(d) = al_parse_disp(inner[cut + 1..].trim()) else { return .None }
+        disp = d
+    }
+    .Some(A64Operand {
+        kind: .Mem,
+        reg: r.0,
+        width: 0,
+        zero: false,
+        imm: 0,
+        disp,
+        writeback,
+    })
+}
+
+/// Parses a single operand: memory, then register, then immediate.
+priv fn al_parse_op(text: str) -> Option<A64Operand> {
+    if text.is_empty() || text.len() > A64_LIFT_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(0) == '[' {
+        return al_parse_mem(text)
+    }
+    let maybe_reg = al_reg(text)
+    if maybe_reg is .Some(_) {
+        let .Some(r) = maybe_reg else { return .None }
+        return .Some(A64Operand {
+            kind: .Reg,
+            reg: r.0,
+            width: r.1,
+            zero: r.2,
+            imm: 0,
+            disp: 0,
+            writeback: false,
+        })
+    }
+    let .Some(v) = al_parse_imm(text) else { return .None }
+    .Some(A64Operand {
+        kind: .Imm,
+        reg: "",
+        width: 0,
+        zero: false,
+        imm: v,
+        disp: 0,
+        writeback: false,
+    })
+}
+
+/// Parses an `lsl #2`-style modifier (`lsl`/`lsr`/`asr`/`ror`), amount 0..63.
+priv fn al_parse_shift(text: str) -> Option<A64ShiftSpec> {
+    if text.len() < 4 || text.len() > A64_LIFT_MAX_OPERANDS {
+        return .None
+    }
+    let kind: u64 = if text.starts_with("lsl") {
+        1
+    } else if text.starts_with("lsr") {
+        2
+    } else if text.starts_with("asr") {
+        3
+    } else if text.starts_with("ror") {
+        4
+    } else {
+        return .None
+    }
+    let .Some(amount) = al_parse_imm(text[3..].trim()) else { return .None }
+    if amount > 63 {
+        return .None
+    }
+    .Some(A64ShiftSpec { kind, amount })
+}
+
+priv fn al_width_mask(width: u64) -> u64 {
+    if width == 8 {
+        std.u64.MAX
+    } else {
+        0xffffffff
+    }
+}
+
+/// Mask of the low `bits` bits; `bits >= 64` is the whole word.
+priv fn al_low_mask(bits: u64) -> u64 {
+    if bits >= 64 {
+        return std.u64.MAX
+    }
+    let one: u64 = 1
+    (one << bits) - 1
+}
+
+/// Mask of the bits at or above `low_bits` within a register of `width` bytes.
+priv fn al_upper_mask(width: u64, low_bits: u64) -> u64 {
+    if low_bits >= width * 8 {
+        return 0
+    }
+    al_width_mask(width) - al_low_mask(low_bits)
+}
+
+/// The token that reads an operand's value: 0 for zero registers, its name otherwise.
+priv fn al_value_tok(o: A64Operand) -> str {
+    if o.kind is .Imm {
+        return al_imm_tok(o.imm)
+    }
+    if o.zero {
+        return "0x0"
+    }
+    o.reg.clone()
+}
+
+/// Token sequence pushing the operand (optionally shifted) onto the ESIL stack.
+/// Immediate shifts are folded at lift time; register shifts emit little-endian-free arithmetic
+/// (`asr` is `(v >> n) | ((v >> bits-1) * high_mask)`, `ror` is `(v >> n) | (v << bits-n)`).
+priv fn al_rhs(o: A64Operand, kind: u64, amount: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if o.kind is .Mem {
+        return .None
+    }
+    let bits = if o.kind is .Reg { o.width * 8 } else { 64 }
+    if kind == 0 || amount == 0 {
+        out.push(al_value_tok(o))
+        return .Some(out)
+    }
+    if amount >= bits {
+        return .None
+    }
+    if o.kind is .Imm {
+        let v = if kind == 1 {
+            o.imm << amount
+        } else if kind == 2 || kind == 3 {
+            o.imm >> amount
+        } else {
+            (o.imm >> amount) | (o.imm << (bits - amount))
+        }
+        out.push(al_imm_tok(if bits == 32 { v & 0xffffffff } else { v }))
+        return .Some(out)
+    }
+    let v = al_value_tok(o)
+    out.push(v.clone())
+    out.push(al_imm_tok(amount))
+    if kind == 1 {
+        out.push("<<")
+    } else if kind == 2 {
+        out.push(">>")
+    } else if kind == 3 {
+        out.push(">>")
+        out.push(v.clone())
+        out.push(al_imm_tok(bits - 1))
+        out.push(">>")
+        out.push(al_imm_tok(al_upper_mask(o.width, bits - amount)))
+        out.push("*")
+        out.push("|")
+    } else {
+        out.push(">>")
+        out.push(v.clone())
+        out.push(al_imm_tok(bits - amount))
+        out.push("<<")
+        out.push("|")
+    }
+    .Some(out)
+}
+
+/// Emits `dest, base, [disp], +|-, =` (the assignment form the VM expects: value then name).
+priv fn al_ea(out: str, dest: str, base: str, disp: i64) -> str {
+    let b = al_add(out, dest)
+    b = al_add(b, base)
+    if disp != 0 {
+        b = al_add(b, al_imm_tok(al_disp_mag(disp)))
+        if disp < 0 {
+            b = al_add(b, "-")
+        } else {
+            b = al_add(b, "+")
+        }
+    }
+    al_add(b, "=")
+}
+
+/// Loads `width` (1/2/4/8) little-endian bytes at `__tmp0` into `dst`, one byte cell at a time.
+priv fn al_load(out: str, width: u64, dst: str) -> str {
+    let b = al_add(al_add(al_add(out, "__tmp1"), "[__tmp0]"), "=")
+    let i: u64 = 1
+    while i < width {
+        b = al_add(al_add(al_add(al_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+        b = al_add(b, "=")
+        b = al_add(al_add(al_add(al_add(b, "__tmp1"), "[__tmp0]"), al_imm_tok(i * 8)), "<<")
+        b = al_add(al_add(al_add(b, "__tmp1"), "|"), "=")
+        i += 1
+    }
+    al_add(al_add(al_add(b, dst), "__tmp1"), "=")
+}
+
+/// Stores `width` (1/2/4/8) little-endian bytes of `src` at `__tmp0`, one byte cell at a time.
+priv fn al_store(out: str, width: u64, src: str) -> str {
+    let b = al_add(al_add(al_add(out, "__tmp1"), src), "=")
+    let i: u64 = 0
+    while i < width {
+        b = al_add(al_add(b, "__tmp1"), "=[__tmp0]")
+        if i + 1 < width {
+            b = al_add(al_add(al_add(al_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+            b = al_add(b, "=")
+            b = al_add(al_add(al_add(al_add(b, "__tmp1"), "__tmp1"), "0x8"), ">>")
+            b = al_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Sign-extends `dst` from bit `bits-1` within a register of `width` bytes.
+priv fn al_sign_extend(out: str, dst: str, bits: u64, width: u64) -> str {
+    let b = al_add(out, dst)
+    b = al_add(b, al_imm_tok(bits - 1))
+    b = al_add(b, ">>")
+    b = al_add(b, "?{")
+    b = al_add(b, dst)
+    b = al_add(b, dst)
+    b = al_add(b, al_imm_tok(al_upper_mask(width, bits)))
+    b = al_add(b, "|")
+    b = al_add(b, "=")
+    al_add(b, "}")
+}
+
+/// Masks a `w` register destination to 32 bits (no-op for `x`/`sp`/zero destinations).
+priv fn al_mask_w(out: str, d: A64Operand) -> str {
+    if d.width != 4 || d.zero {
+        return out.clone()
+    }
+    let b = al_add(out, d.reg)
+    b = al_add(b, d.reg)
+    b = al_add(b, al_imm_tok(0xffffffff))
+    b = al_add(b, "&")
+    al_add(b, "=")
+}
+
+/// Ends a value-producing lift: assigns the top of stack to `d`, or drops it for a zero register.
+priv fn al_finish(out: str, d: A64Operand) -> Option<str> {
+    if d.zero {
+        return .Some(al_add(out, "pop"))
+    }
+    .Some(al_mask_w(al_add(out, "="), d))
+}
+
+/// Shared shape for `add`/`sub`/`and`/`orr`/`eor`: `dst, src1, src2[, shift]`.
+priv fn al_lift_alu(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() < 3 || ops.len() > 4 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    let s1 = al_parse_op(ops[1])?
+    let s2 = al_parse_op(ops[2])?
+    if d.kind != .Reg || s1.kind != .Reg {
+        return .None
+    }
+    let kind: u64 = 0
+    let amount: u64 = 0
+    if ops.len() == 4 {
+        let .Some(sh) = al_parse_shift(ops[3]) else { return .None }
+        kind = sh.kind
+        amount = sh.amount
+    }
+    let rhs = al_rhs(s2, kind, amount)?
+    let b = al_add(al_add("", d.reg), al_value_tok(s1))
+    b = al_add_tokens(b, rhs)
+    b = al_add(b, esil_op)
+    al_finish(b, d)
+}
+
+/// `cmp`/`cmn`/`tst`: compute and drop the result so only flags remain.
+priv fn al_lift_cmp(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let s1 = al_parse_op(ops[0])?
+    let s2 = al_parse_op(ops[1])?
+    if s1.kind != .Reg {
+        return .None
+    }
+    let kind: u64 = 0
+    let amount: u64 = 0
+    if ops.len() == 3 {
+        let .Some(sh) = al_parse_shift(ops[2]) else { return .None }
+        kind = sh.kind
+        amount = sh.amount
+    }
+    let rhs = al_rhs(s2, kind, amount)?
+    let b = al_add_tokens(al_add("", al_value_tok(s1)), rhs)
+    b = al_add(b, esil_op)
+    .Some(al_add(b, "pop"))
+}
+
+priv fn al_lift_mov(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    let s = al_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind is .Mem {
+        return .None
+    }
+    al_finish(al_add(al_add("", d.reg), al_value_tok(s)), d)
+}
+
+/// `movz`/`movn`/`movk` with an optional `lsl #16|32|48` halfword shift.
+priv fn al_lift_movw(m: str, ops: [str]) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let .Some(imm) = al_parse_imm(ops[1]) else { return .None }
+    if imm > 0xffff {
+        return .None
+    }
+    let amount: u64 = 0
+    if ops.len() == 3 {
+        let .Some(sh) = al_parse_shift(ops[2]) else { return .None }
+        if sh.kind != 1 {
+            return .None
+        }
+        amount = sh.amount
+    }
+    if amount >= d.width * 8 || amount % 16 != 0 {
+        return .None
+    }
+    let wm = al_width_mask(d.width)
+    let sh = imm << amount
+    let b = al_add("", d.reg)
+    if m == "movz" {
+        return al_finish(al_add(b, al_imm_tok(sh)), d)
+    }
+    if m == "movn" {
+        return al_finish(al_add(b, al_imm_tok(wm - sh)), d)
+    }
+    // movk: keep the other halfwords of the old value.
+    b = al_add(b, d.reg)
+    b = al_add(b, al_imm_tok(wm - (0xffff << amount)))
+    b = al_add(b, "&")
+    b = al_add(b, al_imm_tok(sh))
+    b = al_add(b, "|")
+    al_finish(b, d)
+}
+
+priv fn al_lift_neg(ops: [str]) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    let s = al_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind is .Mem {
+        return .None
+    }
+    let kind: u64 = 0
+    let amount: u64 = 0
+    if ops.len() == 3 {
+        let .Some(sh) = al_parse_shift(ops[2]) else { return .None }
+        kind = sh.kind
+        amount = sh.amount
+    }
+    let rhs = al_rhs(s, kind, amount)?
+    let b = al_add(al_add("", d.reg), al_imm_tok(0))
+    b = al_add_tokens(b, rhs)
+    b = al_add(b, "-")
+    al_finish(b, d)
+}
+
+priv fn al_lift_mvn(ops: [str]) -> Option<str> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    let s = al_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind is .Mem {
+        return .None
+    }
+    let kind: u64 = 0
+    let amount: u64 = 0
+    if ops.len() == 3 {
+        let .Some(sh) = al_parse_shift(ops[2]) else { return .None }
+        kind = sh.kind
+        amount = sh.amount
+    }
+    let rhs = al_rhs(s, kind, amount)?
+    let b = al_add_tokens(al_add("", d.reg), rhs)
+    b = al_add(b, al_imm_tok(al_width_mask(d.width)))
+    b = al_add(b, "^")
+    al_finish(b, d)
+}
+
+/// `lsl`/`lsr`/`asr`/`ror` by an immediate or a register amount.
+priv fn al_lift_shift(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    let s = al_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind is .Mem {
+        return .None
+    }
+    let b = al_add("", d.reg)
+    let maybe_imm = al_parse_imm(ops[2])
+    if maybe_imm is .Some(_) {
+        let .Some(amount) = maybe_imm else { return .None }
+        if amount == 0 {
+            return al_finish(al_add(b, al_value_tok(s)), d)
+        }
+        let rhs = al_rhs(s, kind, amount)?
+        return al_finish(al_add_tokens(b, rhs), d)
+    }
+    let c = al_parse_op(ops[2])?
+    if c.kind != .Reg || s.kind != .Reg || c.zero {
+        return .None
+    }
+    let bits = d.width * 8
+    let b = al_add(b, al_value_tok(s))
+    if kind == 1 {
+        return al_finish(al_add(al_add(b, al_value_tok(c)), "<<"), d)
+    }
+    if kind == 2 {
+        return al_finish(al_add(al_add(b, al_value_tok(c)), ">>"), d)
+    }
+    let b = al_add(al_add(b, al_value_tok(c)), ">>")
+    if kind == 3 {
+        // (v >> n) | ((v >> bits-1) * (wm << (bits - (n & bits-1))))
+        b = al_add(b, al_value_tok(s))
+        b = al_add(b, al_imm_tok(bits - 1))
+        b = al_add(b, ">>")
+        b = al_add(b, al_imm_tok(al_width_mask(d.width)))
+        b = al_add(b, al_imm_tok(bits))
+        b = al_add(b, al_value_tok(c))
+        b = al_add(b, al_imm_tok(bits - 1))
+        b = al_add(b, "&")
+        b = al_add(b, "-")
+        b = al_add(b, "<<")
+        b = al_add(b, "*")
+        return al_finish(al_add(b, "|"), d)
+    }
+    // ror: (v >> n) | (v << (bits - (n & bits-1)))
+    b = al_add(b, al_value_tok(s))
+    b = al_add(b, al_imm_tok(bits))
+    b = al_add(b, al_value_tok(c))
+    b = al_add(b, al_imm_tok(bits - 1))
+    b = al_add(b, "&")
+    b = al_add(b, "-")
+    b = al_add(b, "<<")
+    al_finish(al_add(b, "|"), d)
+}
+
+/// `adr`/`adrp`: the decoder already resolved the target address into the operand.
+priv fn al_lift_adr(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = al_parse_op(ops[0])?
+    if d.kind != .Reg || d.zero {
+        return .None
+    }
+    let .Some(target) = al_parse_imm(ops[1]) else { return .None }
+    al_finish(al_add(al_add("", d.reg), al_imm_tok(target)), d)
+}
+
+/// Single-register loads/stores, including the literal `ldr x0, 0xADDR` form.
+priv fn al_lift_mem(ops: [str], m: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let r = al_parse_op(ops[0])?
+    if r.kind != .Reg {
+        return .None
+    }
+    let width: u64 = if m == "ldrb" || m == "strb" || m == "ldrsb" {
+        1
+    } else if m == "ldrh" || m == "strh" || m == "ldrsh" {
+        2
+    } else if m == "ldrsw" {
+        4
+    } else if r.width == 8 {
+        8
+    } else {
+        4
+    }
+    let signed = m == "ldrsb" || m == "ldrsh" || m == "ldrsw"
+    let b = if ops[1].byte(0) == '[' {
+        let a = al_parse_op(ops[1])?
+        if a.kind != .Mem || a.writeback {
+            return .None
+        }
+        al_ea("", "__tmp0", a.reg, a.disp)
+    } else {
+        let .Some(addr) = al_parse_imm(ops[1]) else { return .None }
+        al_add(al_add(al_add("", "__tmp0"), al_imm_tok(addr)), "=")
+    }
+    if m.starts_with("ldr") {
+        if r.zero {
+            return .None
+        }
+        let b = al_load(b, width, r.reg)
+        let b = if signed {
+            al_sign_extend(b, r.reg, width * 8, r.width)
+        } else {
+            b
+        }
+        return .Some(al_mask_w(b, r))
+    }
+    .Some(al_store(b, width, al_value_tok(r)))
+}
+
+/// `ldp`/`stp`: signed offset, pre-index (write-back) and post-index forms.
+priv fn al_lift_pair(ops: [str], is_load: bool) -> Option<str> {
+    if ops.len() < 3 || ops.len() > 4 {
+        return .None
+    }
+    let a = al_parse_op(ops[0])?
+    let c = al_parse_op(ops[1])?
+    if a.kind != .Reg || c.kind != .Reg || a.zero || c.zero || a.width != c.width {
+        return .None
+    }
+    let m = al_parse_op(ops[2])?
+    if m.kind != .Mem {
+        return .None
+    }
+    let post = ops.len() == 4
+    let disp: i64 = if post {
+        let .Some(v) = al_parse_imm(ops[3]) else { return .None }
+        if v > A64_LIFT_MAX_DISP {
+            return .None
+        }
+        v.to_i64()
+    } else {
+        m.disp
+    }
+    // Post-index reads/writes at the old base and then advances it.
+    let access: i64 = if post { 0 } else { disp }
+    let base = m.reg
+    // __tmp2 holds the pair base; __tmp0 is the per-element working address.
+    let b = al_ea("", "__tmp2", base, access)
+    b = al_add(al_add(al_add(b, "__tmp0"), "__tmp2"), "=")
+    if is_load {
+        b = al_load(b, a.width, a.reg)
+    } else {
+        b = al_store(b, a.width, al_value_tok(a))
+    }
+    b = al_add(al_add(al_add(b, "__tmp0"), "__tmp2"), al_imm_tok(a.width))
+    b = al_add(b, "+")
+    b = al_add(b, "=")
+    if is_load {
+        b = al_load(b, a.width, c.reg)
+    } else {
+        b = al_store(b, a.width, al_value_tok(c))
+    }
+    if post {
+        b = al_ea(b, base, base, disp)
+    } else if m.writeback {
+        b = al_add(al_add(al_add(b, base), "__tmp2"), "=")
+    }
+    b = al_mask_w(b, a)
+    .Some(al_mask_w(b, c))
+}
+
+/// Lifts one decoded instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_aarch64(insn: Instruction) -> Option<str> {
+    let ops = al_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "nop" {
+        return .Some("")
+    }
+    if m == "mov" {
+        return al_lift_mov(ops)
+    }
+    if m == "movz" || m == "movn" || m == "movk" {
+        return al_lift_movw(m, ops)
+    }
+    if m == "add" {
+        return al_lift_alu(ops, "+")
+    }
+    if m == "sub" {
+        return al_lift_alu(ops, "-")
+    }
+    if m == "adds" {
+        return al_lift_alu(ops, "+")
+    }
+    if m == "subs" {
+        return al_lift_alu(ops, "-")
+    }
+    if m == "and" || m == "ands" {
+        return al_lift_alu(ops, "&")
+    }
+    if m == "orr" {
+        return al_lift_alu(ops, "|")
+    }
+    if m == "eor" {
+        return al_lift_alu(ops, "^")
+    }
+    if m == "cmp" {
+        return al_lift_cmp(ops, "-")
+    }
+    if m == "cmn" {
+        return al_lift_cmp(ops, "+")
+    }
+    if m == "tst" {
+        return al_lift_cmp(ops, "&")
+    }
+    if m == "neg" {
+        return al_lift_neg(ops)
+    }
+    if m == "mvn" {
+        return al_lift_mvn(ops)
+    }
+    if m == "lsl" || m == "lslv" {
+        return al_lift_shift(ops, 1)
+    }
+    if m == "lsr" || m == "lsrv" {
+        return al_lift_shift(ops, 2)
+    }
+    if m == "asr" || m == "asrv" {
+        return al_lift_shift(ops, 3)
+    }
+    if m == "ror" || m == "rorv" {
+        return al_lift_shift(ops, 4)
+    }
+    if m == "adr" || m == "adrp" {
+        return al_lift_adr(ops)
+    }
+    if m == "ldp" {
+        return al_lift_pair(ops, true)
+    }
+    if m == "stp" {
+        return al_lift_pair(ops, false)
+    }
+    if m == "ldr" || m == "ldrb" || m == "ldrh" || m == "ldrsb" || m == "ldrsh" || m == "ldrsw"
+        || m == "str" || m == "strb" || m == "strh" {
+        return al_lift_mem(ops, m)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable).
+pub fn lift_aarch64_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_aarch64(buf.view_of(), addr) else { return .None }
+    lift_aarch64(insn)
+}
