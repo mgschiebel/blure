@@ -1,0 +1,486 @@
+/// Linux x86-64 `ptrace(2)` debugger primitives: attach/detach, wait, continue, single-step,
+/// register access, memory access and software (`int3`) breakpoints.
+///
+/// The package binds Linux libc directly through `ffi: Ffi { symbols: [...] }`; there is no C
+/// and no Cutter/rizin FFI. Every public function takes `needs { LinuxSys }` and returns
+/// `Result<_, Failure>`, so a caller wires the host service once at its root:
+/// `provide { blure.debug.LinuxSys } { ... }` (tests do the same).
+///
+/// Rules the surface relies on:
+/// - `ptrace(PTRACE_PEEKDATA/POKEDATA)` moves a **64-bit** word on x86-64 (Linux's
+///   `generic_ptrace_peekdata/pokedata` copy `sizeof(unsigned long)`), so poking a 32-bit value
+///   raw would zero the four bytes above `addr`. `poke_word` and `write_memory` therefore
+///   read-modify-write the 8-byte window that holds the byte(s); `peek_word` returns the low four
+///   bytes of that window.
+/// - A peeked word with bit 63 set arrives as a negative `long`; `peek_qword` tells data from a
+///   real failure (always exactly `-1`) by re-reading raw. A genuine `-1` word with a stale
+///   errno, and the top 4095 values that glibc itself maps to errors, stay ambiguous and are
+///   reported as `Peek` failures (gdb has the same `PTRACE_PEEKDATA` caveat).
+/// - `PTRACE_GETREGS`/`SETREGS` pass a `@repr(C)` copy of the kernel's `user_regs_struct` as the
+///   fourth `ptrace` argument, which the x86-64 SysV ABI hands over in `rcx` exactly like C's
+///   variadic `long ptrace(enum, pid_t, void *, void *)`.
+/// - Breakpoints save the original byte at the patched address; `clear_breakpoint` and
+///   `ptrace_detach` restore it, so the debuggee never runs with a stale `int3`.
+/// - `Failure.errno` is the kernel errno. It is **0** when this package rejects the call
+///   itself (bad pid, bad signal, size cap or address overflow) and the kernel never ran.
+/// - The error types are `Error`/`Failure` (not `DebugError`/`DebugFailure`): the package is
+///   already named `blure.debug`, and repeating it trips `blood lint`'s lexicon rule. Callers read
+///   `blure.debug.Error` and `blure.debug.Failure`.
+namespace blure.debug
+
+/// What a ptrace operation was doing when it failed.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Attach
+    Detach
+    Wait
+    Cont
+    Step
+    GetRegs
+    SetRegs
+    Peek
+    Poke
+    /// A caller-side bound was violated: size cap, address overflow, or an unusable pid/signal.
+    Range
+}
+
+/// A failed ptrace operation: which operation, the kernel errno, and a readable message.
+@derive(Eq, Show)
+pub struct Failure {
+    pub kind: Error
+    pub errno: i32
+    pub message: str
+}
+
+/// The x86-64 kernel `struct user_regs_struct`, in kernel field order (27 little-endian words).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Regs {
+    pub r15: u64
+    pub r14: u64
+    pub r13: u64
+    pub r12: u64
+    pub rbp: u64
+    pub rbx: u64
+    pub r11: u64
+    pub r10: u64
+    pub r9: u64
+    pub r8: u64
+    pub rax: u64
+    pub rcx: u64
+    pub rdx: u64
+    pub rsi: u64
+    pub rdi: u64
+    pub orig_rax: u64
+    pub rip: u64
+    pub cs: u64
+    pub eflags: u64
+    pub rsp: u64
+    pub ss: u64
+    pub fs_base: u64
+    pub gs_base: u64
+    pub ds: u64
+    pub es: u64
+    pub fs: u64
+    pub gs: u64
+}
+
+/// One decoded `waitpid` status. `pid == 0` means "no state change" (a non-blocking wait).
+/// `stopped` covers ptrace stops and signal stops; `exited` covers a normal exit; a signalled
+/// death has both false and keeps the signal in `signal`.
+@derive(Copy, Eq, Show)
+pub struct WaitStatus {
+    pub pid: i32
+    pub stopped: bool
+    pub exited: bool
+    pub signal: i32
+    pub exit_code: i32
+}
+
+/// A traced process plus the original byte of every patched breakpoint, in insertion order.
+pub struct Debuggee {
+    pub pid: i32
+    pub breakpoints: Vec<(u64, u8)>
+}
+
+/// Largest byte count one `read_memory`/`write_memory` call accepts.
+pub const MAX_MEMORY_BYTES: u64 = 1048576
+
+/// `waitpid` option: report only an already-changed child (never block).
+pub const WNOHANG: i32 = 1
+
+/// SIGTRAP: the signal an `int3` breakpoint raises.
+pub const SIGTRAP: i32 = 5
+
+priv const PTRACE_TRACEME: i32 = 0
+priv const PTRACE_PEEKDATA: i32 = 2
+priv const PTRACE_POKEDATA: i32 = 5
+priv const PTRACE_CONT: i32 = 7
+priv const PTRACE_SINGLESTEP: i32 = 9
+priv const PTRACE_GETREGS: i32 = 12
+priv const PTRACE_SETREGS: i32 = 13
+priv const PTRACE_ATTACH: i32 = 16
+priv const PTRACE_DETACH: i32 = 17
+priv const INT3: u64 = 0xcc
+
+/// Child exit status when `PTRACE_TRACEME` is refused (a sandbox that denies ptrace).
+priv const CHILD_TRACEME_FAILED: i32 = 9
+
+/// The Linux calls this package needs. Declared here so the symbol set is exact and local.
+extern service LinuxSys {
+    /// `long ptrace(enum __ptrace_request, pid_t, void *, void *)`; `-1` raises the errno.
+    fn ptrace(request: i32, pid: i32, addr: u64, data: u64) -> i64 fails { std.os.Errno } = "ptrace"
+    /// The same call with the raw word returned, so a peeked value with bit 63 set stays data.
+    fn ptrace_raw(request: i32, pid: i32, addr: u64, data: u64) -> u64 = "ptrace"
+    /// Same symbol with the data pointer as the fourth argument; the boundary copy is `Regs *`.
+    fn ptrace_regs(request: i32, pid: i32, addr: u64, mut r: Regs) -> i64 fails { std.os.Errno } = "ptrace"
+    /// `pid_t fork(void)`; the child returns 0 and the parent the new pid.
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    /// `pid_t waitpid(pid_t, int *status, int options)`; 0 means "changed, but not reported".
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    /// `int kill(pid_t, int)`; the result is checked by the caller that needs it.
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    /// `int raise(int)`; sends a signal to the calling thread.
+    fn raise(sig: i32) -> i32 = "raise"
+    /// `int usleep(useconds_t)`; bounded sleeps for wait loops.
+    fn usleep(usec: u32) -> i32 = "usleep"
+    /// `void _exit(int)`: end the forked child without running Blood's exit path.
+    fn _exit(status: i32) = "_exit"
+}
+
+/// An empty `Debuggee` for `pid`; `ptrace_attach` or `spawn_stopped` normally make one.
+pub fn Debuggee.new(pid: i32) -> Debuggee {
+    Debuggee { pid, breakpoints: Vec.new() }
+}
+
+/// A zeroed register set (the value `get_regs` overwrites).
+pub fn Regs.zero() -> Regs {
+    Regs {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        rbp: 0,
+        rbx: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rax: 0,
+        rcx: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: 0,
+        orig_rax: 0,
+        rip: 0,
+        cs: 0,
+        eflags: 0,
+        rsp: 0,
+        ss: 0,
+        fs_base: 0,
+        gs_base: 0,
+        ds: 0,
+        es: 0,
+        fs: 0,
+        gs: 0,
+    }
+}
+
+/// Decode a raw `waitpid` status: `stopped` for a signal/ptrace stop, `exited` for a normal exit,
+/// and neither for a signalled death (its signal stays in `signal`).
+pub fn decode_wait_status(pid: i32, raw: i32) -> WaitStatus {
+    let low = raw & 0x7f
+    if low == 0 {
+        WaitStatus { pid, stopped: false, exited: true, signal: 0, exit_code: (raw >> 8) & 0xff }
+    } else if low == 0x7f {
+        WaitStatus { pid, stopped: true, exited: false, signal: (raw >> 8) & 0xff, exit_code: 0 }
+    } else {
+        WaitStatus { pid, stopped: false, exited: false, signal: low, exit_code: 0 }
+    }
+}
+
+/// `PTRACE_ATTACH` to `pid`; the caller then waits for the stop (`wait_tracee`).
+pub fn ptrace_attach(pid: i32) -> Result<Debuggee, Failure> needs { LinuxSys } {
+    if pid <= 0 {
+        return .Err(rejected(.Attach, "pid must be positive"))
+    }
+    let _ = try { LinuxSys.ptrace(PTRACE_ATTACH, pid, 0, 0)? } catch { e => { return .Err(failure(.Attach, e)) } }
+    .Ok(Debuggee.new(pid))
+}
+
+/// Restore every saved breakpoint byte, then `PTRACE_DETACH` (no signal, so the debuggee stays
+/// stopped if it was stopped). A restore or detach failure is returned as `Detach`; a debuggee
+/// that already exited fails with `ESRCH`.
+pub fn ptrace_detach(mut d: Debuggee) -> Result<bool, Failure> needs { LinuxSys } {
+    while d.breakpoints.len() > 0 {
+        let addr: u64 = d.breakpoints[0].0
+        let _ = clear_breakpoint(mut d, addr)?
+    }
+    let _ = try { LinuxSys.ptrace(PTRACE_DETACH, d.pid, 0, 0)? } catch { e => { return .Err(failure(.Detach, e)) } }
+    .Ok(true)
+}
+
+/// `waitpid` on the debuggee: blocking, or `WNOHANG` when `block` is false. A non-blocking wait
+/// with nothing to report returns a status with `pid == 0`.
+pub fn wait_tracee(d: Debuggee, block: bool) -> Result<WaitStatus, Failure> needs { LinuxSys } {
+    let st = [0i32; 1]
+    let options = if block { 0 } else { WNOHANG }
+    let rc = try { LinuxSys.waitpid(d.pid, mut st, options)? } catch { e => { return .Err(failure(.Wait, e)) } }
+    if rc == 0 {
+        return .Ok(idle())
+    }
+    .Ok(decode_wait_status(rc, st[0]))
+}
+
+/// `PTRACE_CONT`, delivering `sig` (0 for none) to the debuggee.
+pub fn resume(d: Debuggee, sig: i32) -> Result<bool, Failure> needs { LinuxSys } {
+    cont_like(d, sig, PTRACE_CONT, .Cont)
+}
+
+/// `PTRACE_SINGLESTEP`, delivering `sig` (0 for none).
+pub fn single_step(d: Debuggee, sig: i32) -> Result<bool, Failure> needs { LinuxSys } {
+    cont_like(d, sig, PTRACE_SINGLESTEP, .Step)
+}
+
+/// `PTRACE_GETREGS` into a fresh `Regs`.
+pub fn get_regs(d: Debuggee) -> Result<Regs, Failure> needs { LinuxSys } {
+    let r = Regs.zero()
+    let _ = try { LinuxSys.ptrace_regs(PTRACE_GETREGS, d.pid, 0, mut r)? } catch { e => { return .Err(failure(.GetRegs, e)) } }
+    .Ok(r)
+}
+
+/// `PTRACE_SETREGS` from `r`.
+pub fn set_regs(d: Debuggee, r: Regs) -> Result<bool, Failure> needs { LinuxSys } {
+    let copy = r
+    let _ = try { LinuxSys.ptrace_regs(PTRACE_SETREGS, d.pid, 0, mut copy)? } catch { e => { return .Err(failure(.SetRegs, e)) } }
+    .Ok(true)
+}
+
+/// The low four bytes of the 8-byte word at `addr` (`PTRACE_PEEKDATA`).
+pub fn peek_word(d: Debuggee, addr: u64) -> Result<u32, Failure> needs { LinuxSys } {
+    let q = peek_qword(d, addr)?
+    .Ok((q & 0xffffffff).to_u32())
+}
+
+/// Write exactly four bytes at `addr` by read-modify-writing the 8-byte window that holds them.
+pub fn poke_word(d: Debuggee, addr: u64, value: u32) -> Result<bool, Failure> needs { LinuxSys } {
+    let old = peek_qword(d, addr)?
+    let keep = old & 0xffffffff00000000
+    poke_qword(d, addr, keep | value.to_u64())
+}
+
+/// `len` bytes from `addr`. Whole 8-byte windows are peeked directly; a tail is taken from the
+/// window that ends at `addr + len` (or the window at `addr` when `len < 8`, which reads up to
+/// seven bytes past the request), so a read of a window or more does not extend past its range.
+/// `len == 0` returns an empty `Vec`; more than `MAX_MEMORY_BYTES` or a range that overflows `u64`
+/// is a `Range` failure.
+pub fn read_memory(d: Debuggee, addr: u64, len: u64) -> Result<Vec<u8>, Failure> needs { LinuxSys } {
+    let out: Vec<u8> = Vec.new()
+    if len == 0 {
+        return .Ok(out)
+    }
+    if len > MAX_MEMORY_BYTES {
+        return .Err(rejected(.Range, "read is longer than the 1 MiB cap"))
+    }
+    if len > std.u64.MAX - addr {
+        return .Err(rejected(.Range, "read range overflows the address space"))
+    }
+    let full = len - (len % 8)
+    let i: u64 = 0
+    while i < full {
+        push_qword(mut out, peek_qword(d, addr + i)?)
+        i += 8
+    }
+    let rem = len - full
+    if rem > 0 {
+        let base = if len >= 8 { addr + len - 8 } else { addr }
+        let skip = if len >= 8 { 8 - rem } else { 0 }
+        let q = peek_qword(d, base)?
+        let j: u64 = 0
+        while j < rem {
+            out.push(((q >> ((skip + j) * 8)) & 0xff).to_u8())
+            j += 1
+        }
+    }
+    .Ok(out)
+}
+
+/// Write `bytes` at `addr` and return the byte count. Whole windows are poked from the input. A
+/// tail at least one window in is poked from the input too (it lies inside the request); a write
+/// shorter than one window is merged into the window at `addr` so no neighbour byte is clobbered.
+/// Empty input writes nothing; the same cap and overflow rules as `read_memory` apply.
+pub fn write_memory(d: Debuggee, addr: u64, bytes: [u8]) -> Result<u64, Failure> needs { LinuxSys } {
+    let len = bytes.len()
+    if len == 0 {
+        return .Ok(0)
+    }
+    if len > MAX_MEMORY_BYTES {
+        return .Err(rejected(.Range, "write is longer than the 1 MiB cap"))
+    }
+    if len > std.u64.MAX - addr {
+        return .Err(rejected(.Range, "write range overflows the address space"))
+    }
+    let full = len - (len % 8)
+    let i: u64 = 0
+    while i < full {
+        poke_qword(d, addr + i, qword_at(bytes, i))?
+        i += 8
+    }
+    let rem = len - full
+    if rem > 0 {
+        if len >= 8 {
+            // The tail window ends at `addr + len` and lies inside the request, so it comes
+            // straight from `bytes` -- peeking it would undo the window just written.
+            poke_qword(d, addr + len - 8, qword_at(bytes, len - 8))?
+        } else {
+            // A write shorter than one window must keep the bytes above it, which the kernel
+            // would zero if the 32-bit value were poked raw.
+            let old = peek_qword(d, addr)?
+            let merged: u64 = 0
+            let j: u64 = 0
+            while j < 8 {
+                let byte: u64 = if j < rem { bytes[j].to_u64() } else { (old >> (j * 8)) & 0xff }
+                merged = merged | (byte << (j * 8))
+                j += 1
+            }
+            poke_qword(d, addr, merged)?
+        }
+    }
+    .Ok(len)
+}
+
+/// Patch an `int3` (0xcc) at `addr`, saving the byte it replaces. A second `set_breakpoint` at the
+/// same address is a no-op returning false, so the saved byte is never overwritten by a patch.
+pub fn set_breakpoint(mut d: Debuggee, addr: u64) -> Result<bool, Failure> needs { LinuxSys } {
+    if breakpoint_index(d, addr) is .Some(_) {
+        return .Ok(false)
+    }
+    let q = peek_qword(d, addr)?
+    let original = (q & 0xff).to_u8()
+    poke_qword(d, addr, (q & 0xffffffffffffff00) | INT3)?
+    d.breakpoints.push((addr, original))
+    .Ok(true)
+}
+
+/// Restore the byte saved by `set_breakpoint` at `addr`; false when `addr` has no breakpoint (no
+/// kernel call is made then).
+pub fn clear_breakpoint(mut d: Debuggee, addr: u64) -> Result<bool, Failure> needs { LinuxSys } {
+    let .Some(i) = breakpoint_index(d, addr) else { return .Ok(false) }
+    let original: u8 = d.breakpoints[i].1
+    let q = peek_qword(d, addr)?
+    poke_qword(d, addr, (q & 0xffffffffffffff00) | original.to_u64())?
+    drop_breakpoint(mut d, i)
+    .Ok(true)
+}
+
+/// Fork a child that calls `PTRACE_TRACEME` and stops itself with `SIGSTOP`, and return it as a
+/// debuggee; the caller `wait_tracee`s for the stop. The child never execs, so this is a test and
+/// backend primer, not a program launcher. The child runs only raw FFI calls before `_exit`, safe
+/// with the Blood runtime it inherits; a sandbox that refuses ptrace exits with
+/// `CHILD_TRACEME_FAILED` instead of stopping. A `fork` failure is reported as `Error.Attach`
+/// (getting a traced process is the closest operation).
+pub fn spawn_stopped() -> Result<Debuggee, Failure> needs { LinuxSys } {
+    let pid = try { LinuxSys.fork()? } catch { e => { return .Err(failure(.Attach, e)) } }
+    if pid == 0 {
+        let rc = LinuxSys.ptrace(PTRACE_TRACEME, 0, 0, 0) ?? -1
+        if rc != 0 {
+            LinuxSys._exit(CHILD_TRACEME_FAILED)
+        }
+        let _ = LinuxSys.raise(19)
+        // Reached when the tracer suppresses SIGSTOP (a normal ptrace session).
+        LinuxSys._exit(0)
+    }
+    .Ok(Debuggee.new(pid))
+}
+
+/// A status for a non-blocking wait that found nothing to report.
+priv fn idle() -> WaitStatus {
+    WaitStatus { pid: 0, stopped: false, exited: false, signal: 0, exit_code: 0 }
+}
+
+/// `PTRACE_CONT`/`PTRACE_SINGLESTEP` share their shape; `kind` labels a failure.
+priv fn cont_like(d: Debuggee, sig: i32, request: i32, kind: Error) -> Result<bool, Failure> needs { LinuxSys } {
+    if sig < 0 || sig > 64 {
+        return .Err(rejected(kind, "signal must be 0..=64"))
+    }
+    let _ = try { LinuxSys.ptrace(request, d.pid, 0, sig.to_u64())? } catch { e => { return .Err(failure(kind, e)) } }
+    .Ok(true)
+}
+
+/// One 8-byte `PTRACE_PEEKDATA`.
+priv fn peek_qword(d: Debuggee, addr: u64) -> Result<u64, Failure> needs { LinuxSys } {
+    let v = try { LinuxSys.ptrace(PTRACE_PEEKDATA, d.pid, addr, 0)? } catch { e => { return peek_negative(d, addr, e) } }
+    .Ok(v.to_u64())
+}
+
+/// A peeked word with bit 63 set reads as a negative `long`, which the `fails` binding reports as
+/// an error. A real ptrace failure is exactly `-1`, so any other negative value is data and is
+/// re-read raw. `-1` itself stays ambiguous: a nonzero errno means the kernel refused (which is
+/// also how the top 4095 values fail), errno 0 means the word really is `0xffffffffffffffff`.
+priv fn peek_negative(d: Debuggee, addr: u64, e: std.os.Errno) -> Result<u64, Failure> needs { LinuxSys } {
+    let raw = LinuxSys.ptrace_raw(PTRACE_PEEKDATA, d.pid, addr, 0)
+    if raw == std.u64.MAX && e.code != 0 {
+        return .Err(failure(.Peek, e))
+    }
+    .Ok(raw)
+}
+
+/// One 8-byte `PTRACE_POKEDATA`; the width is the kernel's, not the caller's.
+priv fn poke_qword(d: Debuggee, addr: u64, value: u64) -> Result<bool, Failure> needs { LinuxSys } {
+    let _ = try { LinuxSys.ptrace(PTRACE_POKEDATA, d.pid, addr, value)? } catch { e => { return .Err(failure(.Poke, e)) } }
+    .Ok(true)
+}
+
+/// Append `q` as eight little-endian bytes.
+priv fn push_qword(mut out: Vec<u8>, q: u64) {
+    let k: u64 = 0
+    while k < 8 {
+        out.push(((q >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+/// Eight little-endian bytes of `bytes` starting at `at`.
+priv fn qword_at(bytes: [u8], at: u64) -> u64 {
+    let q: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        q = q | (bytes[at + k].to_u64() << (k * 8))
+        k += 1
+    }
+    q
+}
+
+priv fn breakpoint_index(d: Debuggee, addr: u64) -> Option<u64> {
+    for i in 0..d.breakpoints.len() {
+        if d.breakpoints[i].0 == addr {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `Vec` has no remove; rebuild without entry `i` (bounded by the breakpoint count).
+priv fn drop_breakpoint(mut d: Debuggee, i: u64) -> bool {
+    let keep: Vec<(u64, u8)> = Vec.with_capacity(d.breakpoints.len())
+    for j in 0..d.breakpoints.len() {
+        if j != i {
+            let entry = d.breakpoints[j]
+            keep.push((entry.0, entry.1))
+        }
+    }
+    d.breakpoints = keep
+    true
+}
+
+/// A kernel failure with its errno and the libc message.
+priv fn failure(kind: Error, e: std.os.Errno) -> Failure {
+    // `Errno.code` is not `pub` in Blood 0.0.25 but reads across packages; the tests assert the
+    // values, so a future compiler change that closes it fails loudly instead of silently.
+    Failure { kind, errno: e.code, message: std.os.Errno.message(e) }
+}
+
+/// A failure this package raised before calling the kernel.
+priv fn rejected(kind: Error, message: str) -> Failure {
+    Failure { kind, errno: 0, message: message.clone() }
+}

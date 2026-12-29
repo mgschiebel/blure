@@ -1,0 +1,319 @@
+/// Tests for the ptrace backend: pure helpers, kernel error paths, and live children. Every live
+/// child is forked, traced or killed, and reaped through bounded `WNOHANG` polls (1 ms x 2000 =
+/// 2 s), so a broken stop can never hang the suite. An environment that denies ptrace (EPERM from
+/// the probe, or a child that exits with `CHILD_TRACEME_FAILED` instead of stopping) skips only
+/// the live assertions, and the probe's error shape is asserted first.
+namespace blure.debug
+
+/// `Errno` numbers asserted below: EPERM = 1, ESRCH = 3, ECHILD = 10, EACCES = 13.
+priv fn missing_failure() -> Failure {
+    Failure { kind: .Range, errno: -1, message: "expected a failure, got Ok" }
+}
+
+/// The failure inside `r`, or a sentinel whose kind/errno keeps an unexpected `Ok` failing.
+priv fn failure_of<T>(move r: Result<T, Failure>) -> Option<Failure> {
+    match r {
+        .Ok(_) => .None
+        .Err(f) => .Some(f)
+    }
+}
+
+/// True when the kernel refuses ptrace to this process (a sandbox), which the live tests tolerate.
+priv fn ptrace_denied() -> bool needs { LinuxSys } {
+    let found = failure_of(ptrace_attach(999999))
+    let .Some(f) = found else { return false }
+    assert f.kind == .Attach
+    f.errno == 1 || f.errno == 13
+}
+
+/// Wait for the next stop/exit, polling with `WNOHANG` for at most 2 s.
+priv fn wait_stop(d: Debuggee) -> Result<WaitStatus, Failure> needs { LinuxSys } {
+    loop (i: u64 = 0) {
+        if i >= 2000 {
+            return .Ok(idle())
+        }
+        let st = wait_tracee(d, false)?
+        if st.pid != 0 {
+            return .Ok(st)
+        }
+        let _ = LinuxSys.usleep(1000)
+        continue(i + 1)
+    }
+}
+
+/// Kill and reap `pid`; safe when it already exited, and bounded so it cannot hang.
+priv fn reap(pid: i32) needs { LinuxSys } {
+    let _ = LinuxSys.kill(pid, 9)
+    let st = [0i32; 1]
+    loop (i: u64 = 0) {
+        if i >= 2000 {
+            break
+        }
+        let rc = LinuxSys.waitpid(pid, mut st, WNOHANG) ?? -1
+        if rc != 0 {
+            break
+        }
+        let _ = LinuxSys.usleep(1000)
+        continue(i + 1)
+    }
+}
+
+/// Fork a child that is not traced and only sleeps, so `PTRACE_ATTACH` has a live target.
+priv fn spawn_sleeping() -> Result<i32, Failure> needs { LinuxSys } {
+    let pid = try { LinuxSys.fork()? } catch { e => { return .Err(failure(.Attach, e)) } }
+    if pid == 0 {
+        // 50 s of sleep; the parent attaches, detaches and then kills this child.
+        let _ = LinuxSys.usleep(50000000)
+        LinuxSys._exit(0)
+    }
+    .Ok(pid)
+}
+
+/// Breakpoint at the current instruction, hit it, restore the byte, run to the child's exit.
+priv fn live_breakpoint_and_exit() -> Result<bool, Failure> needs { LinuxSys } {
+    let d = spawn_stopped()?
+    defer reap(d.pid)
+    let st = wait_stop(d)?
+    if st.exited {
+        assert st.exit_code == CHILD_TRACEME_FAILED
+        return .Ok(true)
+    }
+    assert st.stopped && st.signal == 19
+
+    let r = get_regs(d)?
+    assert r.rip != 0 && r.rsp != 0
+    assert r.cs == 51 && r.ss == 43
+
+    // Stack word roundtrip, restored before anything else runs.
+    let at = r.rsp - 64
+    let before = peek_word(d, at)?
+    let _ = poke_word(d, at, 0x11223344)?
+    let after = peek_word(d, at)?
+    assert after == 0x11223344
+    let _ = poke_word(d, at, before)?
+
+    // Byte-level write/read through the 8-byte read-modify-write window. A known pattern goes in
+    // first, then a short write must keep the bytes above it (a raw POKEDATA would zero them) and
+    // a long write must keep the byte past its tail window.
+    let original_window = read_memory(d, at, 12)?
+    let filled = write_memory(d, at, b"\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab")?
+    assert filled == 12
+    let wrote = write_memory(d, at, b"\x01\x02\x03")?
+    assert wrote == 3
+    let got = read_memory(d, at, 12)?
+    assert got[0] == 1 && got[1] == 2 && got[2] == 3
+    assert got[3] == 0xa3 && got[7] == 0xa7 && got[11] == 0xab
+    let wide = write_memory(d, at, b"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19")?
+    assert wide == 10
+    let after = read_memory(d, at, 12)?
+    assert after[0] == 0x10 && after[9] == 0x19
+    assert after[10] == 0xaa && after[11] == 0xab
+    // The stack below rsp is red-zone space; put it back before the child runs again.
+    let _ = write_memory(d, at, original_window)?
+
+    // A hostile address is refused by the kernel, not silently read.
+    let unmapped = failure_of(peek_word(d, 0x10)) ?? missing_failure()
+    assert unmapped.kind == .Peek && (unmapped.errno == 5 || unmapped.errno == 14)
+
+    // int3 at a real instruction boundary (the child's current rip, inside libc).
+    let hit = r.rip
+    let original = read_memory(d, hit, 1)?
+    assert set_breakpoint(mut d, hit)?
+    assert d.breakpoints.len() == 1
+    let patched = read_memory(d, hit, 1)?
+    assert patched[0] == 0xcc
+    let duplicate = set_breakpoint(mut d, hit)?
+    assert !duplicate && d.breakpoints.len() == 1
+    let _ = resume(d, 0)?
+    let trap = wait_stop(d)?
+    assert trap.stopped && trap.signal == SIGTRAP
+    let r2 = get_regs(d)?
+    assert r2.rip == hit + 1
+    assert clear_breakpoint(mut d, hit)?
+    let restored = read_memory(d, hit, 1)?
+    assert restored[0] == original[0]
+    let cleared = clear_breakpoint(mut d, hit)?
+    assert !cleared
+
+    // Re-enter the skipped instruction and let the child reach its own _exit(0).
+    r2.rip = hit
+    assert set_regs(d, r2)?
+    let _ = resume(d, 0)?
+    let done = wait_stop(d)?
+    assert done.exited && done.exit_code == 0
+    .Ok(true)
+}
+
+/// One `PTRACE_SINGLESTEP` from the stop, then kill the child.
+priv fn live_single_step() -> Result<bool, Failure> needs { LinuxSys } {
+    let d = spawn_stopped()?
+    defer reap(d.pid)
+    let st = wait_stop(d)?
+    if st.exited {
+        assert st.exit_code == CHILD_TRACEME_FAILED
+        return .Ok(true)
+    }
+    assert st.stopped
+    let r = get_regs(d)?
+    assert single_step(d, 0)?
+    let stepped = wait_stop(d)?
+    assert stepped.stopped && stepped.signal == SIGTRAP
+    let r2 = get_regs(d)?
+    assert r2.rip != r.rip
+    .Ok(true)
+}
+
+/// Attach to a running child, patch a byte, detach (which restores it), and re-attach to verify.
+priv fn live_attach_detach() -> Result<bool, Failure> needs { LinuxSys } {
+    let pid = spawn_sleeping()?
+    defer reap(pid)
+    let d = ptrace_attach(pid)?
+    let st = wait_stop(d)?
+    assert st.stopped
+
+    let r = get_regs(d)?
+    assert r.rip != 0
+    let at = r.rip
+    let original = read_memory(d, at, 1)?
+    assert set_breakpoint(mut d, at)?
+    let patched = read_memory(d, at, 1)?
+    assert patched[0] == 0xcc
+    assert ptrace_detach(mut d)?
+
+    // The detach restored the patched byte; the child is still asleep, so re-attach and read it.
+    let d2 = ptrace_attach(pid)?
+    let st2 = wait_stop(d2)?
+    assert st2.stopped
+    let restored = read_memory(d2, at, 1)?
+    assert restored[0] == original[0]
+    assert ptrace_detach(mut d2)?
+    .Ok(true)
+}
+
+test "regs matches the x86-64 user_regs_struct layout" {
+    assert std.mem.size_of<Regs>() == 216
+    assert std.mem.align_of<Regs>() == 8
+    let z = Regs.zero()
+    assert z.rip == 0 && z.rsp == 0 && z.orig_rax == 0 && z.gs == 0
+}
+
+test "a new debuggee has no breakpoints" {
+    let d = Debuggee.new(4242)
+    assert d.pid == 4242
+    assert d.breakpoints.is_empty()
+}
+
+test "wait status decodes exit, stop and signalled death" {
+    let exited = decode_wait_status(7, 0x0100)
+    assert exited.pid == 7 && exited.exited && !exited.stopped
+    assert exited.exit_code == 1 && exited.signal == 0
+    let stopped = decode_wait_status(8, 0x137f)
+    assert stopped.stopped && !stopped.exited
+    assert stopped.signal == 19 && stopped.exit_code == 0
+    let killed = decode_wait_status(9, 9)
+    assert !killed.stopped && !killed.exited
+    assert killed.signal == 9 && killed.exit_code == 0
+}
+
+test "qword helpers are little-endian both ways" {
+    let bytes = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+    let q = qword_at(bytes, 0)
+    assert q == 0x0807060504030201
+    let out: Vec<u8> = Vec.new()
+    push_qword(mut out, q)
+    assert out.len() == 8 && out[0] == 1 && out[7] == 8
+}
+
+test "bounds are rejected before the kernel is called" {
+    provide { LinuxSys } {
+        let d = Debuggee.new(999999)
+        let zero = read_memory(d, 0, 0)?
+        assert zero.is_empty()
+        let nothing: Vec<u8> = Vec.new()
+        assert write_memory(d, 0, nothing)? == 0
+
+        let cap = failure_of(read_memory(d, 0, MAX_MEMORY_BYTES + 1)) ?? missing_failure()
+        assert cap.kind == .Range && cap.errno == 0
+        let wrapped = failure_of(read_memory(d, std.u64.MAX - 7, 8)) ?? missing_failure()
+        assert wrapped.kind == .Range && wrapped.errno == 0
+        let write_wrapped = failure_of(write_memory(d, std.u64.MAX - 3, b"\x01\x02\x03\x04\x05")) ?? missing_failure()
+        assert write_wrapped.kind == .Range && write_wrapped.errno == 0
+
+        // The cap is inclusive: one byte over fails with Range, exactly at the cap the kernel runs.
+        let at_cap = failure_of(read_memory(d, 0, MAX_MEMORY_BYTES)) ?? missing_failure()
+        assert at_cap.kind == .Peek
+
+        let bad_pid = failure_of(ptrace_attach(0)) ?? missing_failure()
+        assert bad_pid.kind == .Attach && bad_pid.errno == 0
+        let bad_sig = failure_of(resume(d, 65)) ?? missing_failure()
+        assert bad_sig.kind == .Cont && bad_sig.errno == 0
+        let bad_step = failure_of(single_step(d, -1)) ?? missing_failure()
+        assert bad_step.kind == .Step && bad_step.errno == 0
+
+        let unpatched = clear_breakpoint(mut d, 0x1000)?
+        assert !unpatched && d.breakpoints.is_empty()
+    }
+}
+
+test "kernel failures keep their errno and leave state untouched" {
+    provide { LinuxSys } {
+        let gone = 999999
+        let d = Debuggee.new(gone)
+
+        let attach = failure_of(ptrace_attach(gone)) ?? missing_failure()
+        assert attach.kind == .Attach
+        assert attach.errno == 3 || attach.errno == 1 || attach.errno == 13
+
+        // waitpid on a pid that is not our child is ECHILD.
+        let wait = failure_of(wait_tracee(d, true)) ?? missing_failure()
+        assert wait.kind == .Wait && wait.errno == 10
+
+        let regs = failure_of(get_regs(d)) ?? missing_failure()
+        assert regs.kind == .GetRegs && (regs.errno == 3 || regs.errno == 1)
+        let set = failure_of(set_regs(d, Regs.zero())) ?? missing_failure()
+        assert set.kind == .SetRegs && (set.errno == 3 || set.errno == 1)
+
+        let peek = failure_of(peek_word(d, 0x1000)) ?? missing_failure()
+        assert peek.kind == .Peek && (peek.errno == 3 || peek.errno == 1)
+        // poke_word reads its window first, so a vanished debuggee fails as Peek.
+        let poke = failure_of(poke_word(d, 0x1000, 1)) ?? missing_failure()
+        assert poke.kind == .Peek
+        // A whole 8-byte write pokes directly.
+        let write = failure_of(write_memory(d, 0x1000, b"\x01\x02\x03\x04\x05\x06\x07\x08")) ?? missing_failure()
+        assert write.kind == .Poke
+
+        let breakpoint = failure_of(set_breakpoint(mut d, 0x1000)) ?? missing_failure()
+        assert breakpoint.kind == .Peek
+        assert d.breakpoints.is_empty()
+
+        let detach = failure_of(ptrace_detach(mut d)) ?? missing_failure()
+        assert detach.kind == .Detach
+    }
+}
+
+test "live: breakpoint, memory and registers on a traced child" {
+    provide { LinuxSys } {
+        if !ptrace_denied() {
+            let ok = live_breakpoint_and_exit()?
+            assert ok
+        }
+    }
+}
+
+test "live: single step stops with SIGTRAP" {
+    provide { LinuxSys } {
+        if !ptrace_denied() {
+            let ok = live_single_step()?
+            assert ok
+        }
+    }
+}
+
+test "live: attach, detach restores breakpoints, re-attach" {
+    provide { LinuxSys } {
+        if !ptrace_denied() {
+            let ok = live_attach_detach()?
+            assert ok
+        }
+    }
+}
