@@ -1,0 +1,373 @@
+/// DWARF non-contiguous address range lists: v2-4 `.debug_ranges` and v5 `.debug_rnglists`.
+///
+/// `.debug_ranges` (v2-4) is a flat list of address-size `(begin, end)` pairs. Both values are
+/// added to the applicable base address (`base` initially, or `0` for absolute entries):
+///
+/// - A pair `(max_address, new_base)` is a base address selection entry; `max_address` is
+///   `0xffff_ffff` for 4-byte addresses and `0xffff_ffff_ffff_ffff` for 8-byte addresses.
+/// - A pair `(0, 0)` always terminates the list, even when a base address is selected. So a
+///   base-relative entry `(0, 0)` (a zero-length range) cannot be expressed; per the DWARF spec
+///   that pair is a terminator.
+/// - Pairs whose `base + begin` / `base + end` would overflow `u64` are skipped; ranges with
+///   `end <= start` are not emitted.
+///
+/// `.debug_rnglists` (v5) is a sequence of units. Each unit is `unit_length` (u32, the DWARF64
+/// marker `0xffff_ffff` is rejected), `version` (u16, must be 5), `address_size` (u8, 4 or 8),
+/// `segment_selector_size` (u8, only 0 is supported) and `offset_entry_count` (u32), followed by
+/// that many u32 list offsets. Offsets are section-relative per the spec, so they also work for
+/// a unit that does not start at 0; each list must live between the end of the offset table and
+/// the end of its unit, and offsets outside that window are ignored.
+///
+/// Supported list entries: `DW_RLE_end_of_list` (0x00), `DW_RLE_offset_pair` (0x04, ULEB
+/// begin/end relative to the base address), `DW_RLE_base_address` (0x05), `DW_RLE_start_end`
+/// (0x06) and `DW_RLE_start_length` (0x07). `DW_RLE_base_addressx` (0x01), `DW_RLE_startx_*`
+/// (0x02, 0x03), and unknown kinds need index resolution that is out of scope: the list stops
+/// cleanly there and keeps the ranges decoded so far. List base addresses start at 0 because
+/// the compilation-unit low PC is not available here.
+///
+/// Section bytes are untrusted: every read is bounds-checked, offsets are validated and capped,
+/// and malformed or truncated input returns the ranges decoded so far without trapping.
+namespace engine
+
+/// One half-open address range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct AddrRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// One parsed `.debug_rnglists` range list and the section offset it was read from.
+@derive(Eq, Show)
+pub struct RngListUnit {
+    pub offset: u32
+    pub addr_size: u8
+    pub ranges: Vec<AddrRange>
+}
+
+// shortcut: fixed caps keep a hostile section from allocating without bound; raise them if a
+// real binary gets truncated by them.
+priv const DR_MAX_RANGES: u64 = 65_536
+priv const DR_MAX_LISTS: u64 = 65_536
+priv const DR_MAX_UNITS: u64 = 4_096
+priv const DR_MAX_OFFSETS: u64 = 65_536
+
+/// One decoded list plus where the next list would start (the section limit when the list was
+/// truncated, so a section walk stops instead of re-reading garbage).
+priv struct DrList {
+    ranges: Vec<AddrRange>
+    next: u64
+}
+
+/// Parses one `.debug_ranges` list starting at `at`. `address_size` must be 4 or 8 (anything
+/// else yields no ranges); `base` is the initial base address, and 0 means absolute entries.
+pub fn parse_debug_ranges(
+    data: [u8],
+    at: u64,
+    address_size: u64,
+    base: u64,
+    le: bool,
+) -> Vec<AddrRange> {
+    dr_list(data, at, data.len(), address_size, base, le).ranges
+}
+
+/// Parses every v5 `.debug_rnglists` unit in `data`, one `RngListUnit` per offset-table entry.
+/// Unsupported or malformed units are skipped using their `unit_length`; malformed lists keep
+/// the ranges decoded so far.
+pub fn parse_debug_rnglists(data: [u8], le: bool) -> Vec<RngListUnit> {
+    let out: Vec<RngListUnit> = Vec.new()
+    let len = data.len()
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos + 4 <= len && units < DR_MAX_UNITS && out.len() < DR_MAX_LISTS {
+        let unit_len = dr_u32(data, pos, len, le) ?? 0
+        if unit_len == 0xFFFF_FFFF {
+            break
+        }
+        let ul = unit_len.to_u64()
+        let body = pos + 4
+        if ul < 8 || ul > len - body {
+            break
+        }
+        let unit_end = body + ul
+        let version = dr_u16(data, body, unit_end, le) ?? 0
+        let addr_size = dr_u8(data, body + 2, unit_end) ?? 0
+        let seg_sel = dr_u8(data, body + 3, unit_end) ?? 0
+        let count = dr_u32(data, body + 4, unit_end, le) ?? 0
+        if version != 5 || (addr_size != 4 && addr_size != 8) {
+            break
+        }
+        units += 1
+        if seg_sel != 0 {
+            // Segment selector entries change the list layout; skip the whole unit.
+            pos = unit_end
+            continue
+        }
+        let table = body + 8
+        let entries = count.to_u64()
+        if entries > DR_MAX_OFFSETS {
+            pos = unit_end
+            continue
+        }
+        let table_bytes = entries * 4
+        if table_bytes > unit_end - table {
+            pos = unit_end
+            continue
+        }
+        let lists_at = table + table_bytes
+        for i in 0..entries {
+            if out.len() >= DR_MAX_LISTS {
+                break
+            }
+            let .Some(off) = dr_u32(data, table + i * 4, unit_end, le) else { break }
+            let list_at = off.to_u64()
+            if list_at < lists_at || list_at >= unit_end {
+                continue
+            }
+            out.push(RngListUnit {
+                offset: off,
+                addr_size,
+                ranges: dr_rle_list(data, list_at, unit_end, addr_size.to_u64(), le),
+            })
+        }
+        pos = unit_end
+    }
+    out
+}
+
+/// Ranges from the image's `.debug_ranges` (all lists, address size from the ELF class, base 0)
+/// or, when that section is absent, from the first list of `.debug_rnglists`. Empty for
+/// non-ELF images and for missing, empty or out-of-bounds sections.
+pub fn debug_ranges_sections(img: Image) -> Vec<AddrRange> {
+    let out: Vec<AddrRange> = Vec.new()
+    if !((img.info.format is .Elf64) || (img.info.format is .Elf32)) {
+        return out
+    }
+    let le = img.info.little_endian
+    let addr_size = if img.info.bits == 32 { 4 } else { 8 }
+    let bytes = img.data.view_of()
+    let (dr_off, dr_size) = dr_section(img, ".debug_ranges")
+    if dr_size != 0 {
+        let b = bytes[dr_off..dr_off + dr_size]
+        let limit = b.len()
+        let pos: u64 = 0
+        while pos < limit && out.len() < DR_MAX_RANGES {
+            let l = dr_list(b, pos, limit, addr_size, 0, le)
+            dr_extend(mut out, l.ranges.view_of())
+            if l.next <= pos {
+                break
+            }
+            pos = l.next
+        }
+        return out
+    }
+    let (rl_off, rl_size) = dr_section(img, ".debug_rnglists")
+    if rl_size != 0 {
+        let units = parse_debug_rnglists(bytes[rl_off..rl_off + rl_size], le)
+        if units.len() > 0 {
+            let u = units[0]
+            dr_extend(mut out, u.ranges.view_of())
+        }
+    }
+    out
+}
+
+/// Whether any range covers `addr` (`start <= addr < end`), overflow-free.
+pub fn range_contains(ranges: [AddrRange], addr: u64) -> bool {
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        if r.end > r.start {
+            // Subtraction keeps the coverage test overflow-free for huge start/end.
+            if addr >= r.start && addr - r.start < r.end - r.start {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Appends copies of `from`, capped at `DR_MAX_RANGES`.
+priv fn dr_extend(mut out: Vec<AddrRange>, from: [AddrRange]) {
+    for i in 0..from.len() {
+        if out.len() >= DR_MAX_RANGES {
+            return
+        }
+        out.push(AddrRange {
+            start: from[i].start,
+            end: from[i].end,
+        })
+    }
+}
+
+/// Reads one `.debug_ranges` list; `next` is the section limit when it was truncated.
+priv fn dr_list(b: [u8], at: u64, limit: u64, addr_size: u64, base0: u64, le: bool) -> DrList {
+    let out: Vec<AddrRange> = Vec.new()
+    let base = base0
+    let pos = at
+    let step = 2 * addr_size
+    let next = limit
+    while out.len() < DR_MAX_RANGES {
+        let .Some(begin) = dr_fixed(b, pos, limit, addr_size, le) else { break }
+        let .Some(end) = dr_fixed(b, pos + addr_size, limit, addr_size, le) else { break }
+        pos += step
+        next = pos
+        if begin == 0 && end == 0 {
+            break
+        }
+        if begin == dr_base_marker(addr_size) {
+            base = end
+            continue
+        }
+        dr_add_range(mut out, base, begin, end)
+    }
+    DrList {
+        ranges: out,
+        next: next,
+    }
+}
+
+/// Decodes the entries of one v5 range list; unsupported kinds and truncation stop the list.
+priv fn dr_rle_list(b: [u8], at: u64, limit: u64, addr_size: u64, le: bool) -> Vec<AddrRange> {
+    let out: Vec<AddrRange> = Vec.new()
+    let base: u64 = 0
+    let pos = at
+    while out.len() < DR_MAX_RANGES {
+        let .Some(op) = dr_u8(b, pos, limit) else { break }
+        if op == 0x00 {
+            break
+        } else if op == 0x04 {
+            let .Some((begin, p1)) = dr_uleb(b, pos + 1, limit) else { break }
+            let .Some((end, p2)) = dr_uleb(b, p1, limit) else { break }
+            pos = p2
+            dr_add_range(mut out, base, begin, end)
+        } else if op == 0x05 {
+            let .Some(addr) = dr_fixed(b, pos + 1, limit, addr_size, le) else { break }
+            pos = pos + 1 + addr_size
+            base = addr
+        } else if op == 0x06 {
+            let .Some(start) = dr_fixed(b, pos + 1, limit, addr_size, le) else { break }
+            let .Some(end) = dr_fixed(b, pos + 1 + addr_size, limit, addr_size, le) else { break }
+            pos = pos + 1 + 2 * addr_size
+            dr_add_range(mut out, 0, start, end)
+        } else if op == 0x07 {
+            let .Some(start) = dr_fixed(b, pos + 1, limit, addr_size, le) else { break }
+            let .Some((length, p1)) = dr_uleb(b, pos + 1 + addr_size, limit) else { break }
+            pos = p1
+            if length != 0 {
+                dr_add_range(mut out, 0, start, start + length)
+            }
+        } else {
+            // base_addressx / startx_endx / startx_length / unknown: needs index resolution.
+            break
+        }
+    }
+    out
+}
+
+/// Adds `[base + begin, base + end)` when both offsets fit and the range is non-empty.
+priv fn dr_add_range(mut out: Vec<AddrRange>, base: u64, begin: u64, end: u64) {
+    if begin > std.u64.MAX - base || end > std.u64.MAX - base {
+        return
+    }
+    let start = base + begin
+    let stop = base + end
+    if stop > start {
+        out.push(AddrRange {
+            start: start,
+            end: stop,
+        })
+    }
+}
+
+/// Largest address for the size: the base address selection sentinel.
+priv fn dr_base_marker(addr_size: u64) -> u64 {
+    if addr_size == 4 { 0xFFFF_FFFF } else { std.u64.MAX }
+}
+
+/// `(offset, size)` of a named section with in-bounds bytes; size 0 when missing.
+priv fn dr_section(img: Image, want: str) -> (u64, u64) {
+    let total = img.data.len()
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.name == want && s.size != 0 && s.offset <= total && s.size <= total - s.offset {
+            return (s.offset, s.size)
+        }
+    }
+    (0, 0)
+}
+
+priv fn dr_u8(b: [u8], at: u64, limit: u64) -> Option<u8> {
+    if at >= limit || at >= b.len() {
+        .None
+    } else {
+        .Some(b[at])
+    }
+}
+
+priv fn dr_u16(b: [u8], at: u64, limit: u64, le: bool) -> Option<u16> {
+    if at > limit || 2 > limit - at || at + 2 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+    } else {
+        .Some((b[at].to_u16() << 8) | b[at + 1].to_u16())
+    }
+}
+
+priv fn dr_u32(b: [u8], at: u64, limit: u64, le: bool) -> Option<u32> {
+    if at > limit || 4 > limit - at || at + 4 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+priv fn dr_u64(b: [u8], at: u64, limit: u64, le: bool) -> Option<u64> {
+    if at > limit || 8 > limit - at || at + 8 > b.len() {
+        return .None
+    }
+    let w0 = dr_u32(b, at, limit, le)?.to_u64()
+    let w1 = dr_u32(b, at + 4, limit, le)?.to_u64()
+    if le { .Some((w1 << 32) | w0) } else { .Some((w0 << 32) | w1) }
+}
+
+/// Reads a 4- or 8-byte value; other widths are malformed.
+priv fn dr_fixed(b: [u8], at: u64, limit: u64, width: u64, le: bool) -> Option<u64> {
+    if width == 4 {
+        .Some(dr_u32(b, at, limit, le)?.to_u64())
+    } else if width == 8 {
+        dr_u64(b, at, limit, le)
+    } else {
+        .None
+    }
+}
+
+/// Unsigned LEB128 value and the offset just past it.
+priv fn dr_uleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            return .Some((result, pos))
+        }
+        shift += 7
+    }
+    .None
+}
