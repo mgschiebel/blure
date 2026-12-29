@@ -15,7 +15,7 @@ for the full scope, phases, and workstreams.
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
 > currently ships ELF64/ELF32/PE/Mach-O/COFF/DEX/WASM loaders,
 > x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
-> decoders and a static analysis core, an MCP stdio/remote server with 104 structured tools,
+> decoders and a static analysis core, an MCP stdio/remote server with 106 structured tools,
 > resources and prompts, and a multi-pane TUI shell. The rest is planned in `docs/`.
 
 ## What works today
@@ -46,7 +46,8 @@ for the full scope, phases, and workstreams.
   `debug_set_register`, `debug_get_register`, `debug_read_memory`, `debug_write_memory`,
   `macho_rebases`, `macho_lazy_binds`, `macho_weak_binds`, `pe_load_config`, `pe_tls`,
   `pe_delay_imports`, `pe_bound_imports`, `elf_gnu_properties`, `elf_relr`, `dwarf_ranges`,
-  `dwarf_locations`, `list_msvc_rtti`, `pseudocode`, `dwarf_addr`, `format_type`, `x86_flags`.
+  `dwarf_locations`, `list_msvc_rtti`, `pseudocode`, `dwarf_addr`, `format_type`, `x86_flags`,
+  `wasm_names`, `list_archive`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
