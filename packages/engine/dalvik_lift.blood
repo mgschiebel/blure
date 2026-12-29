@@ -1,0 +1,367 @@
+/// Dalvik (DEX) bytecode → ESIL lifter: turns one decoded `Instruction` from `dalvik.blood`
+/// into a comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported
+/// mnemonics/operands return `.None`; malformed or oversized operand text is rejected before
+/// any unbounded scan.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` → `Some("")` (no state change).
+/// - register moves `move`, `move-object`, `move-wide` and their `/from16` and `/16`
+///   spellings: `dst, src` → `dst = src`.
+/// - constants `const/4`, `const/16`, `const`, `const/high16`, `const-wide/16`,
+///   `const-wide/32`, `const-wide`, `const-wide/high16`: `dst, lit` → `dst = lit`. The
+///   decoder already prints `/high16` as the shifted value, so the literal is used as-is.
+/// - two-register arithmetic/logic for int and long (`add`, `sub`, `mul`, `div`, `rem`,
+///   `and`, `or`, `xor`, `shl`, `shr`, `ushr`): the 23x `dst, a, b` form and the `/2addr`
+///   `dst, src` form (`dst = dst op src`).
+/// - literal arithmetic: the 22b `/lit8` and 22s `/lit16` forms (`dst, src, lit`), plus the
+///   reversed `rsub-int`/`rsub-int/lit8` forms (`dst = lit - src`).
+/// - unary `neg-int`, `neg-long`, `not-int`, `not-long`.
+///
+/// Not lifted (control flow, calls, the object/memory model, or values produced by a previous
+/// call): `return*`, `goto*`, `if-*`, `packed-switch`, `sparse-switch`, `fill-array-data`,
+/// `throw`, `move-result*`, `move-exception`, `monitor-*`, `invoke-*`, `filled-new-array*`,
+/// `const-string*`, `const-class`, `check-cast`, `new-instance`, `new-array`, `instance-of`,
+/// `array-length`, `aget*`/`aput*`, `iget*`/`iput*`, `sget*`/`sput*`, `cmp*`, the numeric
+/// conversions and every floating-point/double form.
+///
+/// Register policy: registers keep the decoder's names (`v0`, `v300`), so callers seed and
+/// read the same names in `IlState`. `v0`..`v65535` are accepted; anything else is rejected.
+/// A wide (`-wide`) value normally occupies a register pair, but the VM has one 64-bit
+/// register per name, so the wide moves copy only the first register of each pair.
+///
+/// Width policy: `IlState` arithmetic is 64-bit, so `-int` results are not truncated to 32
+/// bits (callers needing 32-bit Dalvik semantics must mask or sign-extend) and `-long` values
+/// live in one u64 register. `shr-int`/`shr-long` lift to the VM's logical `>>`; no arithmetic
+/// shift is emitted. Literals lift as their 64-bit two's-complement value (`-1` →
+/// `0xffffffffffffffff`), which is also how `eval_esil` reads them.
+///
+/// No scratch registers are used: every expression is `dst, a, b, op, =` or shorter, so the
+/// lifted tokens stay well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const DL_MAX_OPERANDS: u64 = 96
+/// Most top-level comma-separated parts accepted (destination plus two sources).
+priv const DL_MAX_PARTS: u64 = 3
+/// Longest single literal accepted (`u64::MAX` is 20 decimal digits).
+priv const DL_MAX_LIT: u64 = 24
+/// Highest Dalvik register number (`v65535`).
+priv const DL_MAX_REG: u64 = 65535
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn dl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn dl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn dl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > DL_MAX_LIT {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if dl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Maps `v<decimal>` (0..65535) to the same ESIL register name the decoder prints.
+priv fn dl_reg(text: str) -> Option<str> {
+    if text.len() < 2 || text.len() > 6 || text.byte(0) != 'v' {
+        return .None
+    }
+    let .Some(idx) = dl_parse_digits(text[1..], 10) else { return .None }
+    if idx > DL_MAX_REG {
+        return .None
+    }
+    .Some("v${idx}")
+}
+
+/// Parses the decoder's plain signed decimal literal into its 64-bit two's-complement value.
+priv fn dl_lit(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > DL_MAX_LIT {
+        return .None
+    }
+    let t = text.clone()
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > DL_MAX_LIT {
+            return .None
+        }
+    }
+    let .Some(val) = dl_parse_digits(t, 10) else { return .None }
+    if !neg || val == 0 {
+        return .Some(val)
+    }
+    // Two's complement without overflow: MAX - val + 1 == 2^64 - val for val > 0.
+    .Some(std.u64.MAX - val + 1)
+}
+
+priv fn dl_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Splits operand text on commas into at most `DL_MAX_PARTS` non-empty trimmed parts.
+priv fn dl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > DL_MAX_OPERANDS {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= DL_MAX_PARTS {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= DL_MAX_PARTS {
+        return .None
+    }
+    let part = text[start..text.len()].trim().clone()
+    if part.is_empty() {
+        return .None
+    }
+    out.push(part)
+    .Some(out)
+}
+
+/// Strips an exact `suffix` from `m`; `.None` when `m` is too short or does not end with it.
+priv fn dl_strip_suffix(m: str, suffix: str) -> Option<str> {
+    if m.len() <= suffix.len() {
+        return .None
+    }
+    if m[m.len() - suffix.len()..] == suffix {
+        return .Some(m[0..m.len() - suffix.len()].clone())
+    }
+    .None
+}
+
+/// ESIL operator for a decoded arithmetic/logic base mnemonic (`add-int`, `xor-long`, ...);
+/// `.None` for the floating-point/double forms and everything else.
+priv fn dl_binop(base: str) -> Option<str> {
+    if base == "add-int" || base == "add-long" {
+        return .Some("+")
+    }
+    if base == "sub-int" || base == "sub-long" {
+        return .Some("-")
+    }
+    if base == "mul-int" || base == "mul-long" {
+        return .Some("*")
+    }
+    if base == "div-int" || base == "div-long" {
+        return .Some("/")
+    }
+    if base == "rem-int" || base == "rem-long" {
+        return .Some("%")
+    }
+    if base == "and-int" || base == "and-long" {
+        return .Some("&")
+    }
+    if base == "or-int" || base == "or-long" {
+        return .Some("|")
+    }
+    if base == "xor-int" || base == "xor-long" {
+        return .Some("^")
+    }
+    if base == "shl-int" || base == "shl-long" {
+        return .Some("<<")
+    }
+    if base == "shr-int" || base == "shr-long" {
+        return .Some(">>")
+    }
+    if base == "ushr-int" || base == "ushr-long" {
+        return .Some(">>")
+    }
+    .None
+}
+
+priv fn dl_is_move(m: str) -> bool {
+    m == "move"
+        || m == "move-object"
+        || m == "move-wide"
+        || m == "move/from16"
+        || m == "move/16"
+        || m == "move-object/from16"
+        || m == "move-object/16"
+        || m == "move-wide/from16"
+        || m == "move-wide/16"
+}
+
+priv fn dl_is_const(m: str) -> bool {
+    m == "const/4"
+        || m == "const/16"
+        || m == "const"
+        || m == "const/high16"
+        || m == "const-wide/16"
+        || m == "const-wide/32"
+        || m == "const-wide"
+        || m == "const-wide/high16"
+}
+
+/// `dst, src` → `dst = src`.
+priv fn dl_lift_move(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = dl_reg(ops[0])?
+    let s = dl_reg(ops[1])?
+    .Some(dl_add(dl_add(dl_add("", d), s), "="))
+}
+
+/// `dst, lit` → `dst = lit` (the `/high16` forms already carry the shifted value).
+priv fn dl_lift_const(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = dl_reg(ops[0])?
+    let .Some(lit) = dl_lit(ops[1]) else { return .None }
+    .Some(dl_add(dl_add(dl_add("", d), dl_imm(lit)), "="))
+}
+
+/// 23x `dst, a, b` and `/2addr` `dst, src` (`a = dst`) for one operator.
+priv fn dl_lift_reg(ops: [str], op: str, two_addr: bool) -> Option<str> {
+    if two_addr {
+        if ops.len() != 2 {
+            return .None
+        }
+        let d = dl_reg(ops[0])?
+        let s = dl_reg(ops[1])?
+        return .Some(dl_add(dl_add(dl_add(dl_add(dl_add("", d), d), s), op), "="))
+    }
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = dl_reg(ops[0])?
+    let a = dl_reg(ops[1])?
+    let b2 = dl_reg(ops[2])?
+    .Some(dl_add(dl_add(dl_add(dl_add(dl_add("", d), a), b2), op), "="))
+}
+
+/// lit8/lit16 `dst, src, lit` → `dst = src op lit`.
+priv fn dl_lift_lit(ops: [str], op: str) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = dl_reg(ops[0])?
+    let a = dl_reg(ops[1])?
+    let .Some(lit) = dl_lit(ops[2]) else { return .None }
+    .Some(dl_add(dl_add(dl_add(dl_add(dl_add("", d), a), dl_imm(lit)), op), "="))
+}
+
+/// `rsub-int`/`rsub-int/lit8` `dst, src, lit` → `dst = lit - src`.
+priv fn dl_lift_rsub(ops: [str]) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = dl_reg(ops[0])?
+    let a = dl_reg(ops[1])?
+    let .Some(lit) = dl_lit(ops[2]) else { return .None }
+    .Some(dl_add(dl_add(dl_add(dl_add(dl_add("", d), dl_imm(lit)), a), "-"), "="))
+}
+
+/// `neg-*` (`dst = 0 - src`) and `not-*` (`dst = src ^ all-ones` at the type's width).
+priv fn dl_lift_unary(ops: [str], m: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = dl_reg(ops[0])?
+    let s = dl_reg(ops[1])?
+    if m == "neg-int" || m == "neg-long" {
+        return .Some(dl_add(dl_add(dl_add(dl_add(dl_add("", d), "0x0"), s), "-"), "="))
+    }
+    let mask = if m == "not-int" { "0xffffffff" } else { "0xffffffffffffffff" }
+    .Some(dl_add(dl_add(dl_add(dl_add(dl_add("", d), s), mask), "^"), "="))
+}
+
+priv fn dl_lift(insn: Instruction) -> Option<str> {
+    let ops = dl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "nop" {
+        return .Some("")
+    }
+    if dl_is_move(m) {
+        return dl_lift_move(ops)
+    }
+    if dl_is_const(m) {
+        return dl_lift_const(ops)
+    }
+    if m == "neg-int" || m == "neg-long" || m == "not-int" || m == "not-long" {
+        return dl_lift_unary(ops, m)
+    }
+    if m == "rsub-int" {
+        return dl_lift_rsub(ops)
+    }
+    let two = dl_strip_suffix(m, "/2addr")
+    if two is .Some(_) {
+        let .Some(base) = two else { return .None }
+        let .Some(op) = dl_binop(base) else { return .None }
+        return dl_lift_reg(ops, op, true)
+    }
+    let short = dl_strip_suffix(m, "/lit8")
+    let wide = dl_strip_suffix(m, "/lit16")
+    if (short is .Some(_)) || (wide is .Some(_)) {
+        let base = if short is .Some(_) { short } else { wide }
+        let .Some(name) = base else { return .None }
+        if name == "rsub-int" {
+            return dl_lift_rsub(ops)
+        }
+        let .Some(op) = dl_binop(name) else { return .None }
+        return dl_lift_lit(ops, op)
+    }
+    let .Some(op) = dl_binop(m) else { return .None }
+    dl_lift_reg(ops, op, false)
+}
+
+/// Lifts one decoded Dalvik instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_dalvik(insn: Instruction) -> Option<str> {
+    dl_lift(insn)
+}
+
+/// Decodes and lifts one instruction at `addr` from a DEX/Dalvik image (`.Dalvik` arch only;
+/// reads at most one 5-unit instruction, the decoder's maximum).
+pub fn lift_dalvik_at(img: Image, addr: u64) -> Option<str> {
+    if !(img.info.arch is .Dalvik) {
+        return .None
+    }
+    let .Some(buf) = img.read_upto(addr, 10) else { return .None }
+    let .Some(insn) = decode_dalvik(buf.view_of(), addr) else { return .None }
+    lift_dalvik(insn)
+}
