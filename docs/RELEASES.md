@@ -1,0 +1,32 @@
+# Release checklist
+
+Pre-1.0 releases follow `0.x.y` semver. **1.0.0 is blocked** until Blood reaches GA and its
+TLS/crypto stack is GA/audited (see `docs/DECISIONS.md`); the release workflow rejects `v1.*`
+tags for that reason.
+
+## Before tagging
+
+1. `main` is green in CI (`blood check`, `blood lint`, `blood test`, both binary builds, MCP
+   stdio smoke, standalone fixture corpus, both headless PTY scripts).
+2. Version bumped in all four `packages/*/package.blood` manifests and MCP server identity;
+   `README.md`/`handoff.md` status counts agree with the test output.
+3. `python3 scripts/check_secrets.py` passes; no binaries in `dist/` are committed.
+4. Release notes summarize workstreams since the last tag and list known limitations/risks
+   (pre-alpha Blood 0.0.25, TLS/crypto unaudited).
+5. Tag and push: `git tag -a v0.x.y -m "blure v0.x.y" && git push origin v0.x.y`.
+
+## Automated publish
+
+`.github/workflows/release.yml` runs on `v*` tags and:
+
+1. rejects `v1.*` tags (1.0.0 gate);
+2. reruns secret scan, package fetch, check, lint, tests, and builds both binaries;
+3. runs the standalone fixture corpus check and both headless PTY scripts;
+4. packages `blure-mcp` / `blure-tui` with docs into `blure-vX.Y.Z-linux-x86_64.tar.gz`,
+   writes `SHA256SUMS`, and uploads both to the GitHub release.
+
+## Manual smoke (release host)
+
+- `./blure-mcp` initialize/tools/list/open `/bin/ls`;
+- `./blure-tui /bin/ls` renders panes and exits cleanly;
+- verify `sha256sum -c SHA256SUMS`.

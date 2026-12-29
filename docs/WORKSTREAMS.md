@@ -85,7 +85,9 @@ Parallel after Wave 1 integration; briefs to be written:
 - WS-2.4 ELF32 + relocations/versioned symbols + dynamic linking details — **PARTIAL DONE**:
   little-endian ELF32 loader (sections/segments/symbols/strings/REL+RELA/needed/soname/interp)
   in `packages/engine/elf32.blood` and ELF note/build-id parsing (`packages/engine/elf_notes.blood`);
-  versioned symbols, DWARF, big-endian and loader/MCP integration remain. Briefs:
+  DWARF v2-4 line-table parser (`packages/engine/dwarf.blood`), GNU symbol versioning parser
+  (`packages/engine/elf_version.blood`) and DWARF line/info modules are in; big-endian and
+  loader/MCP integration remain. Briefs:
   `WS-2.4-elf32-loader.md`, `WS-2.4-elf-notes.md`.
 - WS-2.5 PE detail: imports/exports/resources/relocs/PDB; Mach-O detail: symbols/rebases/chained
   fixups; DEX/COFF/WASM loaders. **PARTIAL DONE**: WASM module loader
@@ -94,7 +96,9 @@ Parallel after Wave 1 integration; briefs to be written:
   DEX loader (`packages/engine/dex.blood`: string/type/method/class tables, method code symbols)
   and WASM bytecode decoder (`packages/engine/wasm_code.blood`, wired into `engine.disassemble`
   / TUI / MCP with function-body local-declaration skipping); Dalvik decoder and PE/Mach-O
-  detail remain. Briefs: `WS-2.5-wasm-loader.md`,
+  detail remain; PE debug/PDB/resource/base-reloc parsers (`packages/engine/pe_detail.blood`) and
+  Mach-O export-trie/chained-fixups parsers (`packages/engine/macho_detail.blood`) landed in the
+  parallel wave. Briefs: `WS-2.5-wasm-loader.md`,
   `WS-2.5-wasm-decoder.md`, `WS-2.5-coff-loader.md`, `WS-2.5-dex-loader.md`.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
   **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs work for
