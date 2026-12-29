@@ -23,8 +23,10 @@ for the full scope, phases, and workstreams.
 - `packages/engine` — binary image model; ELF64 (sections, segments, symbols, imports/exports,
   strings, relocations, dynamic libraries, interpreter, soname), PE32+ (sections, imports,
   exports, strings) and Mach-O 64 (thin + fat: segments, sections, symbols, dylibs) loaders built
-  on Blood's `binfmt`; x86-64 instruction decoder; common AArch64 decoder; generic arch-aware disassembly; static analysis (function discovery, basic
-  blocks, xrefs); byte search, hexdump and formatting helpers.
+  on Blood's `binfmt`; x86-64 decoder (integer/SSE with AVX and x87 fallback); AArch64 decoder
+  (integer with FP/SIMD and memory/atomic fallback); ARM/Thumb (16-bit + Thumb-2) and RISC-V
+  (32-bit + RVC) decoders; generic arch-aware disassembly; static analysis (function discovery,
+  basic blocks, xrefs); byte search, hexdump and formatting helpers.
 - `packages/blure.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
   `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
   `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`,
