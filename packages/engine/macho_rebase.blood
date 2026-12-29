@@ -1,0 +1,160 @@
+/// Mach-O 64 dyld rebase opcode stream parser (`LC_DYLD_INFO`/`LC_DYLD_INFO_ONLY`).
+///
+/// Reads `rebase_off`/`rebase_size` from the load command (file offsets relative to the thin
+/// image) and decodes the opcode stream into bounded `MachoRebase` entries. Malformed, truncated,
+/// or unknown opcode bytes stop the walk cleanly and return the entries decoded so far; nothing
+/// here can trap. Bind, lazy, and weak streams are not consulted.
+///
+/// `MachoRebase.segment_offset` is the offset inside the rebased segment, not a virtual address:
+/// the parser only tracks `SET_SEGMENT_AND_OFFSET_ULEB`'s numeric segment index and adds the
+/// stream's own address deltas to it. Callers that need an address resolve the segment index
+/// against the image's segments and add the segment's vmaddr.
+///
+/// Caps (documented rather than configurable): at most 65536 entries. A `DO_REBASE_*` repetition
+/// count that would exceed the cap stops the stream at the cap.
+///
+/// Known limits:
+/// - Fat/universal outer headers return empty; their rebase offsets are slice-relative.
+/// - The segment index is not validated against the image's segment count.
+namespace engine
+
+// LC_DYLD_INFO(_ONLY) comes from macho_bind.blood; both streams share the command.
+priv const DYLD_INFO_REBASE_OFF: u64 = 8
+priv const DYLD_INFO_REBASE_SIZE: u64 = 12
+
+priv const MAX_REBASES: u64 = 65536
+/// Advance per rebased pointer: the Mach-O 64 pointer width.
+priv const REBASE_POINTER_SIZE: u64 = 8
+/// dyld starts a rebase stream as `REBASE_TYPE_POINTER` until `SET_TYPE_IMM` says otherwise.
+priv const REBASE_TYPE_POINTER: u8 = 1
+
+/// One dyld rebase entry. `segment_offset` is relative to the segment's start, not a VA.
+@derive(Copy, Eq, Show)
+pub struct MachoRebase {
+    pub segment_index: u64
+    pub segment_offset: u64
+    /// Rebase type immediate: 1 pointer, 2 text absolute 32, 3 text pcrel 32.
+    pub rebase_type: u8
+}
+
+/// Parses a dyld rebase opcode stream at `data[offset..offset+size]`.
+///
+/// Malformed or truncated streams return the entries decoded before the bad byte.
+pub fn parse_rebase_stream(data: [u8], offset: u64, size: u64) -> Vec<MachoRebase> {
+    let out: Vec<MachoRebase> = Vec.new()
+    let .Some(blob) = binfmt.span(data, offset, size) else { return out }
+    if blob.len == 0 { return out }
+    walk_rebase_stream(blob, mut out)
+    out
+}
+
+/// Rebases from a loaded Mach-O 64 image's `LC_DYLD_INFO(_ONLY)` rebase stream.
+/// Non-Mach-O, fat outer, and malformed images return an empty list.
+pub fn macho_rebases(img: Image) -> Vec<MachoRebase> {
+    let out: Vec<MachoRebase> = Vec.new()
+    if img.info.format != .MachO64 { return out }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_macho64(bytes) else { return out }
+    if file.slice_offset != 0 { return out }
+    let .Some(bounds) = binfmt.load_commands(file) else { return out }
+    let cur = bounds.cursor()
+    loop {
+        if cur.done() { return out }
+        let .Some(cmd) = cur.next(bytes) else { return out }
+        if cmd.cmd != LC_DYLD_INFO && cmd.cmd != LC_DYLD_INFO_ONLY { continue }
+        if cmd.size.to_u64() < binfmt.DYLD_INFO_LEN { return out }
+        let rebase_off = binfmt.u32_le(bytes, cmd.at + DYLD_INFO_REBASE_OFF) ?? 0
+        let rebase_size = binfmt.u32_le(bytes, cmd.at + DYLD_INFO_REBASE_SIZE) ?? 0
+        return parse_rebase_stream(bytes, rebase_off.to_u64(), rebase_size.to_u64())
+    }
+}
+
+/// Runs the rebase opcode state machine. Returns (with `out` filled) on DONE, end of stream,
+/// truncation, an unknown opcode, or a cap.
+priv fn walk_rebase_stream(blob: [u8], mut out: Vec<MachoRebase>) {
+    let cur = binfmt.SpanCursor.new(blob)
+    let segment_index: u64 = 0
+    let segment_offset: u64 = 0
+    let rebase_type: u8 = REBASE_TYPE_POINTER
+    loop {
+        if out.len() >= MAX_REBASES || cur.at_end() { return }
+        let .Some(op) = cur.read_u8() else { return }
+        let imm = op & 0x0F
+        let code = op & 0xF0
+        if code == 0x00 {
+            return
+        } else if code == 0x10 {
+            rebase_type = imm
+        } else if code == 0x20 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            segment_index = imm.to_u64()
+            segment_offset = v
+        } else if code == 0x30 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            let .Some(next) = binfmt.checked_add(segment_offset, v) else { return }
+            segment_offset = next
+        } else if code == 0x40 {
+            // The immediate is scaled by pointer size, as dyld does.
+            let .Some(next) = binfmt.checked_add(segment_offset, imm.to_u64() * REBASE_POINTER_SIZE) else {
+                return
+            }
+            segment_offset = next
+        } else if code == 0x50 {
+            let i: u64 = 0
+            while i < imm.to_u64() {
+                let .Some(next) = step_rebase(mut out, segment_index, segment_offset, rebase_type, REBASE_POINTER_SIZE) else {
+                    return
+                }
+                segment_offset = next
+                i += 1
+            }
+        } else if code == 0x60 {
+            let .Some(count) = binfmt.read_uleb128(mut cur) else { return }
+            // shortcut: a huge ULEB count cannot outrun MAX_REBASES because each step emits one
+            // entry; the loop ends at the cap instead of trusting the count.
+            let i: u64 = 0
+            while i < count {
+                let .Some(next) = step_rebase(mut out, segment_index, segment_offset, rebase_type, REBASE_POINTER_SIZE) else {
+                    return
+                }
+                segment_offset = next
+                i += 1
+            }
+        } else if code == 0x70 {
+            let .Some(v) = binfmt.read_uleb128(mut cur) else { return }
+            let .Some(advance) = binfmt.checked_add(REBASE_POINTER_SIZE, v) else { return }
+            let .Some(next) = step_rebase(mut out, segment_index, segment_offset, rebase_type, advance) else {
+                return
+            }
+            segment_offset = next
+        } else if code == 0x80 {
+            let .Some(count) = binfmt.read_uleb128(mut cur) else { return }
+            let .Some(skip) = binfmt.read_uleb128(mut cur) else { return }
+            let .Some(advance) = binfmt.checked_add(REBASE_POINTER_SIZE, skip) else { return }
+            let i: u64 = 0
+            while i < count {
+                let .Some(next) = step_rebase(mut out, segment_index, segment_offset, rebase_type, advance) else {
+                    return
+                }
+                segment_offset = next
+                i += 1
+            }
+        } else {
+            return
+        }
+    }
+}
+
+/// Emits one entry at the current location, then answers the advanced offset. `.None` stops the
+/// walk: the entry cap is reached, or the advance would overflow 64 bits.
+priv fn step_rebase(
+    mut out: Vec<MachoRebase>,
+    segment_index: u64,
+    segment_offset: u64,
+    rebase_type: u8,
+    advance: u64,
+) -> Option<u64> {
+    if out.len() >= MAX_REBASES { return .None }
+    out.push(MachoRebase { segment_index, segment_offset, rebase_type })
+    binfmt.checked_add(segment_offset, advance)
+}
