@@ -1,0 +1,646 @@
+/// DWARF v2-v4 `.debug_abbrev` / `.debug_info` parsing into units and subprograms.
+///
+/// Only compilation units (`DW_TAG_compile_unit`) and subprogram DIEs (`DW_TAG_subprogram`,
+/// at any nesting depth) are reported; other DIEs are skipped but still walked so sibling
+/// chains stay correct. Section bytes are untrusted: every read is bounds-checked and parsing
+/// stops cleanly at the first malformed unit, returning the units decoded so far.
+///
+/// `high_pc` is always the absolute end address. An address-form `DW_AT_high_pc` is used
+/// as-is; a constant form (`data1/2/4/8`, `udata`) is a size offset added to `low_pc` (per
+/// DWARF rules, regardless of how it compares to `low_pc`), saturating at `u64.MAX`; a DIE
+/// with no `DW_AT_high_pc` gets `high_pc == low_pc`. A DIE missing `DW_AT_name` or
+/// `DW_AT_low_pc` is still reported, with an empty name / address 0.
+///
+/// Names use `DW_FORM_string` or `DW_FORM_strp`. `parse_debug_info` has no `.debug_str`
+/// table, so `DW_FORM_strp` names come back empty there; `debug_info` resolves them from the
+/// image's `.debug_str` section.
+namespace engine
+
+/// One subprogram DIE with its address range and source location.
+@derive(Eq, Show)
+pub struct DwarfFunction {
+    pub name: str
+    pub low_pc: u64
+    /// Absolute end address (constant high_pc forms are sizes added to `low_pc`).
+    pub high_pc: u64
+    pub decl_file: u64
+    pub decl_line: u64
+    pub external: bool
+}
+
+/// One compilation unit and the subprograms found inside it.
+@derive(Eq, Show)
+pub struct DwarfUnit {
+    pub name: str
+    pub low_pc: u64
+    pub high_pc: u64
+    pub functions: Vec<DwarfFunction>
+}
+
+// shortcut: fixed caps keep a hostile section from allocating or recursing without bound;
+// raise them if a real binary gets truncated by them.
+priv const DI_MAX_UNITS: u64 = 1024
+priv const DI_MAX_DIES: u64 = 262_144
+priv const DI_MAX_ABBREVS: u64 = 256
+priv const DI_MAX_ATTRS: u64 = 64
+priv const DI_MAX_STRING: u64 = 4096
+priv const DI_MAX_DEPTH: u64 = 64
+
+priv const TAG_COMPILE_UNIT: u64 = 0x11
+priv const TAG_SUBPROGRAM: u64 = 0x2e
+
+priv const AT_NAME: u64 = 0x03
+priv const AT_LOW_PC: u64 = 0x11
+priv const AT_HIGH_PC: u64 = 0x12
+priv const AT_DECL_FILE: u64 = 0x3a
+priv const AT_DECL_LINE: u64 = 0x3b
+priv const AT_EXTERNAL: u64 = 0x3f
+
+priv const FORM_ADDR: u64 = 0x01
+priv const FORM_BLOCK2: u64 = 0x03
+priv const FORM_BLOCK4: u64 = 0x04
+priv const FORM_DATA2: u64 = 0x05
+priv const FORM_DATA4: u64 = 0x06
+priv const FORM_DATA8: u64 = 0x07
+priv const FORM_STRING: u64 = 0x08
+priv const FORM_BLOCK: u64 = 0x09
+priv const FORM_BLOCK1: u64 = 0x0a
+priv const FORM_DATA1: u64 = 0x0b
+priv const FORM_FLAG: u64 = 0x0c
+priv const FORM_SDATA: u64 = 0x0d
+priv const FORM_STRP: u64 = 0x0e
+priv const FORM_UDATA: u64 = 0x0f
+priv const FORM_REF_ADDR: u64 = 0x10
+priv const FORM_REF1: u64 = 0x11
+priv const FORM_REF2: u64 = 0x12
+priv const FORM_REF4: u64 = 0x13
+priv const FORM_REF8: u64 = 0x14
+priv const FORM_REF_UDATA: u64 = 0x15
+priv const FORM_SEC_OFFSET: u64 = 0x17
+priv const FORM_EXPRLOC: u64 = 0x18
+priv const FORM_FLAG_PRESENT: u64 = 0x19
+
+/// One `(attribute, form)` pair from an abbreviation declaration.
+@derive(Copy)
+priv struct AbbrevAttr {
+    name: u64
+    form: u64
+}
+
+/// One abbreviation declaration: DIE code -> tag, children flag and attribute forms.
+priv struct Abbrev {
+    code: u64
+    tag: u64
+    children: bool
+    attrs: Vec<AbbrevAttr>
+}
+
+/// Kind of value a form carries; only `Addr` vs `Num` matters for `DW_AT_high_pc`.
+@derive(Copy)
+priv enum ValKind {
+    Addr
+    Num
+    Str
+    Flag
+    Skip
+}
+
+/// One decoded attribute value.
+priv struct Val {
+    kind: ValKind
+    num: u64
+    text: str
+}
+
+/// Attributes collected for one DIE.
+priv struct DieInfo {
+    tag: u64
+    name: str
+    low_pc: u64
+    high_pc: u64
+    /// 0 = absent, 1 = address form, 2 = constant (size) form.
+    high_form: u8
+    decl_file: u64
+    decl_line: u64
+    external: bool
+}
+
+/// Parses `.debug_abbrev` and `.debug_info` bytes into bounded units/functions.
+/// `le` selects little/big endian. Malformed/truncated input returns partial results.
+/// `DW_FORM_strp` names are empty here because no `.debug_str` table is available.
+pub fn parse_debug_info(abbrev: [u8], info: [u8], le: bool) -> Vec<DwarfUnit> {
+    parse_info_section(abbrev, info, info[0..0], le)
+}
+
+/// Uses image sections `.debug_abbrev`, `.debug_info`, `.debug_str` (when present)
+/// to parse units/functions; empty when sections are missing/non-ELF.
+pub fn debug_info(img: Image) -> Vec<DwarfUnit> {
+    let out: Vec<DwarfUnit> = Vec.new()
+    if img.info.format is .Elf64 || img.info.format is .Elf32 {
+        let .Some(info_i) = debug_section(img, ".debug_info") else { return out }
+        let .Some(abbrev_i) = debug_section(img, ".debug_abbrev") else { return out }
+        let bytes = img.data.view_of()
+        let i = img.sections[info_i]
+        let a = img.sections[abbrev_i]
+        let dstr: [u8] = if debug_section(img, ".debug_str") is .Some(s) {
+            let sec = img.sections[s]
+            bytes[sec.offset..sec.offset + sec.size]
+        } else {
+            bytes[0..0]
+        }
+        return parse_info_section(
+            bytes[a.offset..a.offset + a.size],
+            bytes[i.offset..i.offset + i.size],
+            dstr,
+            img.info.little_endian,
+        )
+    }
+    out
+}
+
+/// Index of a non-empty, in-bounds section by name.
+priv fn debug_section(img: Image, name: str) -> Option<u64> {
+    let total = img.data.len()
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.name == name && s.size > 0 && s.offset <= total && s.size <= total - s.offset {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_info_section(abbrev: [u8], info: [u8], dstr: [u8], le: bool) -> Vec<DwarfUnit> {
+    let out: Vec<DwarfUnit> = Vec.new()
+    let len = info.len()
+    let pos: u64 = 0
+    let dies: u64 = 0
+    while pos + 4 <= len && out.len() < DI_MAX_UNITS && dies < DI_MAX_DIES {
+        let unit_len = di_u32(info, pos, len, le) ?? 0
+        if unit_len == 0xFFFF_FFFF {
+            break
+        }
+        let ul = unit_len.to_u64()
+        let body = pos + 4
+        // version (2) + abbrev_offset (4) + address_size (1) at minimum.
+        if ul < 7 || ul > len - body {
+            break
+        }
+        let unit_end = body + ul
+        let version = di_u16(info, body, unit_end, le) ?? 0
+        if version < 2 || version > 4 {
+            break
+        }
+        let abbrev_off = di_u32(info, body + 2, unit_end, le) ?? 0
+        let addr_size = di_u8(info, body + 6, unit_end) ?? 0
+        if addr_size != 4 && addr_size != 8 {
+            break
+        }
+        let table = parse_abbrev(abbrev, abbrev_off.to_u64())
+        if table.len() == 0 {
+            break
+        }
+        let at = body + 7
+        let .Some(unit) = parse_info_unit(
+            info,
+            at,
+            unit_end,
+            table.view_of(),
+            addr_size.to_u64(),
+            le,
+            dstr,
+            mut dies,
+        ) else {
+            break
+        }
+        out.push(unit)
+        pos = unit_end
+    }
+    out
+}
+
+/// Parses the abbreviation table at `at`; stops at the code-0 terminator or malformed data.
+priv fn parse_abbrev(b: [u8], at: u64) -> Vec<Abbrev> {
+    let out: Vec<Abbrev> = Vec.new()
+    let len = b.len()
+    let pos = at
+    while pos < len && out.len() < DI_MAX_ABBREVS {
+        let .Some(cp) = di_uleb(b, pos, len) else { break }
+        pos = cp.1
+        if cp.0 == 0 {
+            break
+        }
+        let .Some(tp) = di_uleb(b, pos, len) else { break }
+        pos = tp.1
+        let .Some(children) = di_u8(b, pos, len) else { break }
+        pos += 1
+        let attrs: Vec<AbbrevAttr> = Vec.new()
+        let bad = false
+        while attrs.len() < DI_MAX_ATTRS {
+            let .Some(np) = di_uleb(b, pos, len) else {
+                bad = true
+                break
+            }
+            let .Some(fp) = di_uleb(b, np.1, len) else {
+                bad = true
+                break
+            }
+            pos = fp.1
+            if np.0 == 0 && fp.0 == 0 {
+                break
+            }
+            attrs.push(AbbrevAttr {
+                name: np.0,
+                form: fp.0,
+            })
+        }
+        if bad || attrs.len() >= DI_MAX_ATTRS {
+            break
+        }
+        out.push(Abbrev {
+            code: cp.0,
+            tag: tp.0,
+            children: children != 0,
+            attrs,
+        })
+    }
+    out
+}
+
+/// Walks one unit's DIE tree, collecting the compile unit and every subprogram.
+priv fn parse_info_unit(
+    b: [u8],
+    at: u64,
+    unit_end: u64,
+    table: [Abbrev],
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+    mut dies: u64,
+) -> Option<DwarfUnit> {
+    let unit = DwarfUnit {
+        name: "",
+        low_pc: 0,
+        high_pc: 0,
+        functions: Vec.new(),
+    }
+    let pos = at
+    let depth: u64 = 0
+    while pos < unit_end && dies < DI_MAX_DIES {
+        let .Some(cp) = di_uleb(b, pos, unit_end) else { return .None }
+        pos = cp.1
+        if cp.0 == 0 {
+            // A null DIE closes a sibling chain; at depth 0 it ends the unit.
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            continue
+        }
+        dies += 1
+        let .Some(idx) = find_abbrev(table, cp.0) else { return .None }
+        let .Some(dp) = read_die(b, pos, unit_end, table, idx, addr_size, le, dstr) else {
+            return .None
+        }
+        pos = dp.1
+        let d = dp.0
+        let end = end_pc(d)
+        if d.tag == TAG_COMPILE_UNIT && depth == 0 {
+            unit.name = d.name
+            unit.low_pc = d.low_pc
+            unit.high_pc = end
+        } else if d.tag == TAG_SUBPROGRAM {
+            unit.functions.push(DwarfFunction {
+                name: d.name,
+                low_pc: d.low_pc,
+                high_pc: end,
+                decl_file: d.decl_file,
+                decl_line: d.decl_line,
+                external: d.external,
+            })
+        }
+        if table[idx].children {
+            depth += 1
+            if depth > DI_MAX_DEPTH {
+                return .None
+            }
+        }
+    }
+    .Some(unit)
+}
+
+priv fn find_abbrev(table: [Abbrev], code: u64) -> Option<u64> {
+    for i in 0..table.len() {
+        if table[i].code == code {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads one DIE's attributes; `.None` on a malformed or truncated attribute.
+priv fn read_die(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    table: [Abbrev],
+    idx: u64,
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+) -> Option<(DieInfo, u64)> {
+    let ab = table[idx]
+    let die = DieInfo {
+        tag: ab.tag,
+        name: "",
+        low_pc: 0,
+        high_pc: 0,
+        high_form: 0,
+        decl_file: 0,
+        decl_line: 0,
+        external: false,
+    }
+    let pos = at
+    for i in 0..ab.attrs.len() {
+        let attr = ab.attrs[i]
+        let .Some(vp) = read_form(b, pos, limit, attr.form, addr_size, le, dstr) else {
+            return .None
+        }
+        pos = vp.1
+        let v = vp.0
+        if attr.name == AT_NAME {
+            if v.kind is .Str {
+                die.name = v.text
+            }
+        } else if attr.name == AT_LOW_PC {
+            if v.kind is .Addr || v.kind is .Num {
+                die.low_pc = v.num
+            }
+        } else if attr.name == AT_HIGH_PC {
+            if v.kind is .Addr {
+                die.high_pc = v.num
+                die.high_form = 1
+            } else if v.kind is .Num {
+                die.high_pc = v.num
+                die.high_form = 2
+            }
+        } else if attr.name == AT_DECL_FILE {
+            if v.kind is .Num {
+                die.decl_file = v.num
+            }
+        } else if attr.name == AT_DECL_LINE {
+            if v.kind is .Num {
+                die.decl_line = v.num
+            }
+        } else if attr.name == AT_EXTERNAL {
+            die.external = v.num != 0
+        }
+    }
+    .Some((die, pos))
+}
+
+/// Absolute end address: constant high_pc forms are sizes relative to `low_pc`.
+priv fn end_pc(d: DieInfo) -> u64 {
+    if d.high_form == 0 {
+        return d.low_pc
+    }
+    if d.high_form == 2 {
+        if d.high_pc > std.u64.MAX - d.low_pc {
+            return std.u64.MAX
+        }
+        return d.low_pc + d.high_pc
+    }
+    d.high_pc
+}
+
+/// Reads one attribute value for `form`, returning the value and the next position.
+priv fn read_form(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    form: u64,
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+) -> Option<(Val, u64)> {
+    if form == FORM_ADDR {
+        let v = di_fixed(b, at, limit, addr_size, le)?
+        return .Some((num_val(.Addr, v), at + addr_size))
+    } else if form == FORM_DATA1 {
+        let v = di_u8(b, at, limit)?.to_u64()
+        return .Some((num_val(.Num, v), at + 1))
+    } else if form == FORM_DATA2 {
+        let v = di_u16(b, at, limit, le)?.to_u64()
+        return .Some((num_val(.Num, v), at + 2))
+    } else if form == FORM_DATA4 {
+        let v = di_u32(b, at, limit, le)?.to_u64()
+        return .Some((num_val(.Num, v), at + 4))
+    } else if form == FORM_DATA8 {
+        let v = di_u64(b, at, limit, le)?
+        return .Some((num_val(.Num, v), at + 8))
+    } else if form == FORM_UDATA {
+        let .Some(p) = di_uleb(b, at, limit) else { return .None }
+        return .Some((num_val(.Num, p.0), p.1))
+    } else if form == FORM_SDATA {
+        let .Some(p) = di_sleb(b, at, limit) else { return .None }
+        return .Some((num_val(.Num, p.0), p.1))
+    } else if form == FORM_FLAG {
+        let v = di_u8(b, at, limit)?.to_u64()
+        return .Some((num_val(.Flag, v), at + 1))
+    } else if form == FORM_FLAG_PRESENT {
+        return .Some((num_val(.Flag, 1), at))
+    } else if form == FORM_STRING {
+        let .Some(p) = read_cstr(b, at, limit) else { return .None }
+        return .Some((
+            Val {
+                kind: .Str,
+                num: 0,
+                text: p.0,
+            },
+            p.1,
+        ))
+    } else if form == FORM_STRP {
+        let off = di_u32(b, at, limit, le)?.to_u64()
+        let text = if dstr.len() == 0 {
+            ""
+        } else {
+            let .Some(p) = read_cstr(dstr, off, dstr.len()) else { return .None }
+            p.0
+        }
+        return .Some((
+            Val {
+                kind: .Str,
+                num: 0,
+                text,
+            },
+            at + 4,
+        ))
+    } else if form == FORM_REF1 {
+        let v = di_u8(b, at, limit)?.to_u64()
+        return .Some((num_val(.Skip, v), at + 1))
+    } else if form == FORM_REF2 {
+        let v = di_u16(b, at, limit, le)?.to_u64()
+        return .Some((num_val(.Skip, v), at + 2))
+    } else if form == FORM_REF4 || form == FORM_SEC_OFFSET {
+        let v = di_u32(b, at, limit, le)?.to_u64()
+        return .Some((num_val(.Skip, v), at + 4))
+    } else if form == FORM_REF8 {
+        let v = di_u64(b, at, limit, le)?
+        return .Some((num_val(.Skip, v), at + 8))
+    } else if form == FORM_REF_UDATA {
+        let .Some(p) = di_uleb(b, at, limit) else { return .None }
+        return .Some((num_val(.Skip, p.0), p.1))
+    } else if form == FORM_REF_ADDR {
+        let v = di_fixed(b, at, limit, addr_size, le)?
+        return .Some((num_val(.Skip, v), at + addr_size))
+    } else if form == FORM_BLOCK1 {
+        let n = di_u8(b, at, limit)?.to_u64()
+        return .Some((num_val(.Skip, 0), skip(at + 1, n, limit)?))
+    } else if form == FORM_BLOCK2 {
+        let n = di_u16(b, at, limit, le)?.to_u64()
+        return .Some((num_val(.Skip, 0), skip(at + 2, n, limit)?))
+    } else if form == FORM_BLOCK4 {
+        let n = di_u32(b, at, limit, le)?.to_u64()
+        return .Some((num_val(.Skip, 0), skip(at + 4, n, limit)?))
+    } else if form == FORM_BLOCK || form == FORM_EXPRLOC {
+        let .Some(p) = di_uleb(b, at, limit) else { return .None }
+        return .Some((num_val(.Skip, 0), skip(p.1, p.0, limit)?))
+    }
+    .None
+}
+
+priv fn num_val(kind: ValKind, num: u64) -> Val {
+    Val {
+        kind,
+        num,
+        text: "",
+    }
+}
+
+/// `at + n` when it stays within `limit`.
+priv fn skip(at: u64, n: u64, limit: u64) -> Option<u64> {
+    if at > limit || n > limit - at {
+        .None
+    } else {
+        .Some(at + n)
+    }
+}
+
+/// Reads a NUL-terminated string, capped at `DI_MAX_STRING` bytes.
+priv fn read_cstr(b: [u8], at: u64, limit: u64) -> Option<(str, u64)> {
+    let pos = at
+    while pos < limit && pos - at < DI_MAX_STRING {
+        if b[pos] == 0 {
+            let s = std.text.from_utf8_slice(b[at..pos]) ?? ""
+            return .Some((s, pos + 1))
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn di_u8(b: [u8], at: u64, limit: u64) -> Option<u8> {
+    if at >= limit || at >= b.len() {
+        .None
+    } else {
+        .Some(b[at])
+    }
+}
+
+priv fn di_u16(b: [u8], at: u64, limit: u64, le: bool) -> Option<u16> {
+    if at > limit || 2 > limit - at || at + 2 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+    } else {
+        .Some((b[at].to_u16() << 8) | b[at + 1].to_u16())
+    }
+}
+
+priv fn di_u32(b: [u8], at: u64, limit: u64, le: bool) -> Option<u32> {
+    if at > limit || 4 > limit - at || at + 4 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+priv fn di_u64(b: [u8], at: u64, limit: u64, le: bool) -> Option<u64> {
+    if at > limit || 8 > limit - at || at + 8 > b.len() {
+        return .None
+    }
+    let w0 = di_u32(b, at, limit, le)?.to_u64()
+    let w1 = di_u32(b, at + 4, limit, le)?.to_u64()
+    if le { .Some((w1 << 32) | w0) } else { .Some((w0 << 32) | w1) }
+}
+
+/// Reads a 4- or 8-byte address; other widths are malformed.
+priv fn di_fixed(b: [u8], at: u64, limit: u64, width: u64, le: bool) -> Option<u64> {
+    if width == 4 {
+        .Some(di_u32(b, at, limit, le)?.to_u64())
+    } else if width == 8 {
+        di_u64(b, at, limit, le)
+    } else {
+        .None
+    }
+}
+
+priv fn di_uleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            return .Some((result, pos))
+        }
+        shift += 7
+    }
+    .None
+}
+
+/// Signed LEB128 reduced to its magnitude; only `data*`/`sdata` values we report are unsigned.
+priv fn di_sleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let raw: u64 = 0
+    let shift: u64 = 0
+    let last: u8 = 0
+    let done = false
+    while shift < 64 && !done && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        raw = raw | ((byte & 0x7f).to_u64() << shift)
+        last = byte
+        if (byte & 0x80) == 0 {
+            done = true
+        } else {
+            shift += 7
+        }
+    }
+    if !done {
+        return .None
+    }
+    if (last & 0x40) != 0 {
+        if raw == 0 {
+            return .Some((0, pos))
+        }
+        return .Some(((raw ^ std.u64.MAX) + 1, pos))
+    }
+    .Some((raw, pos))
+}
