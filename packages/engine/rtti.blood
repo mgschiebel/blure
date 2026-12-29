@@ -1,0 +1,306 @@
+/// Itanium C++ RTTI typeinfo and base-class hierarchy recovery from ELF images.
+///
+/// `_ZTI<enc>` typeinfo objects start with a pointer to one of the `__cxxabiv1` RTTI vtables
+/// (`__class_type_info`, `__si_class_type_info`, `__vmi_class_type_info`), followed by a pointer
+/// to the `_ZTS<enc>` name string. Single-inheritance (`si`) records add one base typeinfo
+/// pointer; virtual/multiple-inheritance (`vmi`) records add a flags/base-count header and
+/// `(base typeinfo, offset_flags)` entries. This module reads those records and resolves zeroed
+/// pointer slots through the image's relocations, the same way `classes.blood` does for vtables.
+///
+/// Limitations: only the classic libstdc++/libc++ layouts are understood, so records whose RTTI
+/// vtable pointer (or relocation) names no `__cxxabiv1` typeinfo class fall back to `"class"`
+/// with no bases. `offset` is reported exactly as stored in `__offset_flags`; the runtime vtable
+/// offset of a virtual base is not applied. Mach-O/PE metadata is out of scope.
+namespace engine
+
+/// Upper bound on classes returned per image.
+priv const RTTI_MAX_CLASSES: u64 = 4096
+/// Upper bound on base entries read from one `vmi` record (hostile `base_count` guard).
+priv const RTTI_MAX_BASES: u64 = 256
+/// Length of the `typeinfo for ` prefix `demangle` renders for a `_ZTI` symbol.
+priv const RTTI_TYPEINFO_PREFIX: u64 = 13
+
+/// One direct base link from an RTTI class.
+@derive(Eq, Show)
+pub struct RttiBase {
+    /// Readable name of the derived class this link belongs to.
+    pub class_name: str
+    /// Readable name of the base class (`""` when the target has no `_ZTI` symbol).
+    pub base_name: str
+    /// Address of the derived class's `_ZTI` object.
+    pub typeinfo_addr: u64
+    /// Address of the base class's `_ZTI` object.
+    pub base_typeinfo_addr: u64
+    /// Base subobject offset from `__offset_flags`, 0 when the format carries none.
+    pub offset: i64
+    /// False when the base entry marks the base virtual or non-public; true otherwise.
+    pub public: bool
+}
+
+/// One recovered RTTI class and its direct bases.
+@derive(Eq, Show)
+pub struct RttiClass {
+    pub class_name: str
+    pub typeinfo_addr: u64
+    /// Address of the `_ZTS` name string when the name pointer resolves into the image.
+    pub name_addr: Option<u64>
+    pub bases: Vec<RttiBase>
+    /// True when any direct base entry carries the virtual-base flag.
+    pub is_virtual_base: bool
+}
+
+/// Extracts RTTI classes and direct base links from ELF images (empty for non-ELF/no `_ZTI`).
+pub fn extract_rtti(img: Image) -> Vec<RttiClass> {
+    let out: Vec<RttiClass> = Vec.new()
+    if !rtti_is_elf(img) {
+        return out
+    }
+    let psz = rtti_ptr_size(img)
+    for i in 0..img.symbols.len() {
+        if out.len() >= RTTI_MAX_CLASSES {
+            break
+        }
+        let sym = img.symbols[i]
+        if sym.import || sym.addr == 0 || !sym.name.starts_with("_ZTI") {
+            continue
+        }
+        let .Some(cls) = rtti_read_class(img, sym.addr, rtti_typeinfo_name(sym.name), psz) else {
+            continue
+        }
+        out.push(cls)
+    }
+    rtti_sort_dedup(out)
+}
+
+/// Classifies the typeinfo kind from the first pointer/named vtable symbol where possible.
+///
+/// Returns `"si"` for `__si_class_type_info`, `"vmi"` for `__vmi_class_type_info`, and `"class"`
+/// for `__class_type_info` or when the slot is unreadable/unresolvable (documented fallback).
+pub fn rtti_kind(img: Image, typeinfo_addr: u64) -> str {
+    if !rtti_is_elf(img) {
+        return "class"
+    }
+    let .Some(vtable) = rtti_slot_symbol(img, typeinfo_addr, rtti_ptr_size(img)) else {
+        return "class"
+    }
+    if vtable.contains("__si_class_type_info") {
+        "si"
+    } else if vtable.contains("__vmi_class_type_info") {
+        "vmi"
+    } else {
+        "class"
+    }
+}
+
+/// Reads one `_ZTI` record and its direct bases. Every pointer read is bounds-checked.
+priv fn rtti_read_class(img: Image, addr: u64, move class_name: str, psz: u64) -> Option<RttiClass> {
+    let .Some(_vtable) = rtti_word_at(img, addr, psz) else { return .None }
+    let kind = rtti_kind(img, addr)
+    let name_addr: Option<u64> = .None
+    if rtti_resolve_slot(img, addr + psz, psz) is .Some(np) {
+        if img.section_at(np).is_some() {
+            name_addr = .Some(np)
+        }
+    }
+    let bases: Vec<RttiBase> = Vec.new()
+    let is_virtual_base = false
+    if kind == "si" {
+        if rtti_resolve_slot(img, addr + psz * 2, psz) is .Some(base) {
+            if base != addr && img.section_at(base).is_some() {
+                bases.push(rtti_base(img, class_name, addr, base, 0, true))
+            }
+        }
+    } else if kind == "vmi" {
+        if rtti_word_at(img, addr + psz * 2 + 4, 4) is .Some(count_word) {
+            let count = if count_word > RTTI_MAX_BASES { RTTI_MAX_BASES } else { count_word }
+            let entry = addr + psz * 2 + 8
+            let b: u64 = 0
+            while b < count {
+                let at = entry + b * psz * 2
+                if img.section_at(at).is_none() {
+                    break
+                }
+                let base = rtti_resolve_slot(img, at, psz) ?? 0
+                if base != 0 && base != addr && img.section_at(base).is_some() {
+                    let off_flags = rtti_word_at(img, at + psz, psz) ?? 0
+                    let virt = (off_flags & 1) != 0
+                    let is_public = (off_flags & 2) != 0 && !virt
+                    let offset = rtti_sext(off_flags >> 8, psz * 8 - 8)
+                    bases.push(rtti_base(img, class_name, addr, base, offset, is_public))
+                    if virt {
+                        is_virtual_base = true
+                    }
+                }
+                b += 1
+            }
+        }
+    }
+    .Some(RttiClass { class_name, typeinfo_addr: addr, name_addr, bases, is_virtual_base })
+}
+
+/// Builds one base link, naming the base through its `_ZTI` symbol when present.
+priv fn rtti_base(
+    img: Image,
+    class_name: str,
+    typeinfo_addr: u64,
+    base: u64,
+    offset: i64,
+    public: bool,
+) -> RttiBase {
+    RttiBase {
+        class_name: class_name.clone(),
+        base_name: rtti_class_name_at(img, base),
+        typeinfo_addr,
+        base_typeinfo_addr: base,
+        offset,
+        public,
+    }
+}
+
+/// Pointer width in bytes for the image (ELF32 uses 4, everything else 8).
+priv fn rtti_ptr_size(img: Image) -> u64 {
+    if img.info.bits == 32 {
+        4
+    } else {
+        8
+    }
+}
+
+/// True for ELF64/ELF32 images, the only formats with Itanium RTTI here.
+priv fn rtti_is_elf(img: Image) -> bool {
+    (img.info.format is .Elf64) || (img.info.format is .Elf32)
+}
+
+/// Reads a 4- or 8-byte word at `addr` from a mapped section, honoring byte order.
+priv fn rtti_word_at(img: Image, addr: u64, len: u64) -> Option<u64> {
+    let .Some(bytes) = img.read_at(addr, len) else { return .None }
+    rtti_load_word(bytes.view_of(), 0, len, img.info.little_endian)
+}
+
+/// Decodes `len` bytes at `at` into a value, least-significant byte first when `le`.
+priv fn rtti_load_word(b: [u8], at: u64, len: u64, le: bool) -> Option<u64> {
+    if len == 0 || at + len > b.len() {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let idx = if le { at + len - 1 - i } else { at + i }
+        v = (v << 8) | b[idx].to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// Resolves one pointer slot: the raw word when it already maps, else the image's relocation
+/// for that slot (a relative addend, or the address of the named symbol it is fixed up with).
+priv fn rtti_resolve_slot(img: Image, addr: u64, len: u64) -> Option<u64> {
+    let raw = rtti_word_at(img, addr, len) ?? 0
+    if raw != 0 && img.section_at(raw).is_some() {
+        return .Some(raw)
+    }
+    for i in 0..img.relocs.len() {
+        let r = img.relocs[i]
+        if r.addr != addr {
+            continue
+        }
+        if r.symbol.is_empty() {
+            if r.addend > 0 {
+                let v = r.addend.to_u64()
+                if img.section_at(v).is_some() {
+                    return .Some(v)
+                }
+            }
+            return .None
+        }
+        for j in 0..img.symbols.len() {
+            let s = img.symbols[j]
+            if !s.import && s.addr != 0 && s.name == r.symbol {
+                return .Some(s.addr)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Returns the symbol name covering a pointer slot: the raw pointer's symbol when mapped, else
+/// the relocation's symbol name (the vtable identity of an unlinked `_ZTI` record).
+priv fn rtti_slot_symbol(img: Image, addr: u64, len: u64) -> Option<str> {
+    let raw = rtti_word_at(img, addr, len) ?? 0
+    if raw != 0 {
+        for j in 0..img.symbols.len() {
+            let s = img.symbols[j]
+            if !s.import && s.addr == raw && !s.name.is_empty() {
+                return .Some(s.name.clone())
+            }
+        }
+    }
+    for i in 0..img.relocs.len() {
+        let r = img.relocs[i]
+        if r.addr == addr && !r.symbol.is_empty() {
+            return .Some(r.symbol.clone())
+        }
+    }
+    .None
+}
+
+/// Readable class name for the `_ZTI` symbol at `addr`, or `""` when none exists.
+priv fn rtti_class_name_at(img: Image, addr: u64) -> str {
+    for j in 0..img.symbols.len() {
+        let s = img.symbols[j]
+        if !s.import && s.addr == addr && s.name.starts_with("_ZTI") {
+            return rtti_typeinfo_name(s.name)
+        }
+    }
+    ""
+}
+
+/// Derives a readable class name from a `_ZTI` symbol, reusing `demangle` and the
+/// `_ZTV`-style nested-name fallback from `classes.blood`.
+priv fn rtti_typeinfo_name(mangled: str) -> str {
+    if demangle(mangled) is .Some(text) {
+        if text.starts_with("typeinfo for ") && text.len() > RTTI_TYPEINFO_PREFIX {
+            if text.is_char_boundary(RTTI_TYPEINFO_PREFIX) {
+                return text[RTTI_TYPEINFO_PREFIX..text.len()].clone()
+            }
+        }
+    }
+    nested_name(mangled)
+}
+
+/// Sign-extends the low `bits` bits of `raw` into an `i64`.
+priv fn rtti_sext(raw: u64, bits: u64) -> i64 {
+    if bits == 0 || bits >= 64 {
+        return raw.to_i64()
+    }
+    let sign = 1 << (bits - 1)
+    if (raw & sign) != 0 {
+        let full = 1 << bits
+        let mag = (full - (raw & (full - 1))).to_i64()
+        0 - mag
+    } else {
+        (raw & (sign - 1)).to_i64()
+    }
+}
+
+/// Sorts by class name then typeinfo address and drops duplicate `(name, addr)` entries.
+priv fn rtti_sort_dedup(out: Vec<RttiClass>) -> Vec<RttiClass> {
+    let sorted: Vec<RttiClass> = std.slice.to_vec(out.view_of())
+    sorted.sort_by({ a, b => a.class_name.cmp(b.class_name).then(a.typeinfo_addr.cmp(b.typeinfo_addr)) })
+    let keep: Vec<RttiClass> = Vec.new()
+    for i in 0..sorted.len() {
+        let v = sorted[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.class_name == v.class_name && prev.typeinfo_addr == v.typeinfo_addr {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(v.clone())
+        }
+    }
+    keep
+}
