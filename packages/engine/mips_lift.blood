@@ -1,0 +1,602 @@
+/// MIPS32 (little-endian) → ESIL lifter: turns one decoded `Instruction` into a comma-separated
+/// expression that `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same
+/// instruction always gives the same string. Unsupported mnemonics/operands return `.None`;
+/// malformed or oversized operand text is rejected before any unbounded scan.
+///
+/// Operand style is the one `decode_mips` emits: register names `zero`, `at`, `v0`-`v1`,
+/// `a0`-`a3`, `t0`-`t9`, `s0`-`s7`, `k0`-`k1`, `gp`, `sp`, `fp`, `ra`; immediates as `0x…` or
+/// `-0x…`; memory as `0x4(a0)` / `-0x10(sp)` (offset, optional sign, inside no `#`).
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` → `Some("")` (no state change).
+/// - `lui rt, imm` (`rt = imm << 16`).
+/// - `addi`/`addiu`, `andi`/`ori`/`xori` (`rt = rs op imm`): signed immediates are sign-extended
+///   to 32 bits, logical immediates zero-extended.
+/// - `add`/`addu`, `sub`/`subu`, `and`, `or`, `xor`, `nor` (`rd = rs op rt`).
+/// - `slt`/`sltu`, `slti`/`sltiu`: `rd = (rs < rhs)` as 0/1; `slt*` compares signed 32-bit
+///   values (by flipping bit 31), `sltu*` unsigned.
+/// - `sll`/`srl`/`sra` by a 5-bit `shamt` (`rd = rt shifted`), and `sllv`/`srlv`/`srav` by a
+///   register amount (`rd = rt shifted by rs & 31`). `sra` replicates bit 31.
+/// - `lb`/`lbu`/`lh`/`lhu`/`lw`/`lwu` loads and `sb`/`sh`/`sw` stores with `off(base)`
+///   addressing. Signed loads sign-extend to 32 bits, unsigned loads zero-extend.
+///
+/// Width policy: every MIPS register is one 32-bit ESIL register and each value-producing lift
+/// masks the result with `0xffffffff`, so registers only ever hold 32-bit values. Seed state
+/// with 32-bit values for `slt`/`sra` to behave exactly like the hardware. The mask's `&`
+/// clears `carry`; `zero`/`sign` reflect the masked value (bit 63), not MIPS's own flags.
+///
+/// `zero` reads as the constant `0x0` (so a seeded `zero` register cannot leak in); a write to
+/// `zero` lifts to `Some("")` or is dropped, and a store of `zero` stores zeros.
+///
+/// Memory is byte-addressed little-endian: a 1/2/4-byte access is assembled from il.blood byte
+/// cells in ascending address order, and the effective address is truncated to 32 bits like a
+/// MIPS address register. Scratch registers `__tmp0` (working address) and `__tmp1`
+/// (loaded/stored value) are written by memory lifts and stay in the resulting `IlState.regs`.
+/// Lifted expressions stay inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+///
+/// Out of scope (`.None`): control flow (`j`, `jal`, `jr`, `jalr`, `beq`, `bne`, `blez`,
+/// `bgtz`, `bltz`, `bgez`, the `*l`/`*al` forms), `syscall`/`break`/`sync`, hi/lo forms
+/// (`mult`, `multu`, `div`, `divu`, `mfhi`, `mflo`, `mthi`, `mtlo`, `madd`, `mul`), conditional
+/// moves (`movz`, `movn`), 64-bit-only integer forms (`dadd`, `daddi`, `ld`, `sd`) and all
+/// COP1/FP, COP0 and unaligned access forms.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const MPL_MAX_OPERANDS: u64 = 96
+/// Longest single immediate accepted (decimal `u64::MAX` is 20 characters).
+priv const MPL_MAX_IMM: u64 = 24
+/// Most top-level comma-separated parts accepted (MIPS instructions carry at most 3).
+priv const MPL_MAX_PARTS: u64 = 4
+priv const MPL_MASK32: u64 = 0xffffffff
+priv const MPL_SIGN32: u64 = 0x80000000
+
+priv const MPL_REGS: [str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
+    "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+    "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+    "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+]
+
+/// Append one token to a comma-separated ESIL expression.
+priv fn mpl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn mpl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn mpl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > MPL_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if b >= '0' && b <= '9' {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; never negative.
+priv fn mpl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > MPL_MAX_IMM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return mpl_parse_digits(text[2..], 16)
+    }
+    mpl_parse_digits(text, 10)
+}
+
+/// Parses `-0x10` / `0x10` / `16` as `(negative, magnitude)`.
+priv fn mpl_parse_signed(text: str) -> Option<(bool, u64)> {
+    if text.is_empty() || text.len() > MPL_MAX_IMM {
+        return .None
+    }
+    if text.byte(0) == '-' {
+        let rest = text[1..].trim().clone()
+        let .Some(mag) = mpl_parse_num(rest) else { return .None }
+        return .Some((true, mag))
+    }
+    let .Some(mag) = mpl_parse_num(text) else { return .None }
+    .Some((false, mag))
+}
+
+/// A signed value as the low 32 bits a MIPS register would hold.
+priv fn mpl_imm32(neg: bool, mag: u64) -> Option<u64> {
+    if mag > MPL_MASK32 {
+        return .None
+    }
+    if !neg || mag == 0 {
+        return .Some(mag)
+    }
+    .Some(0x100000000 - mag)
+}
+
+priv fn mpl_valid_reg(text: str) -> bool {
+    if text.is_empty() || text.len() > 4 {
+        return false
+    }
+    for i in 0..32 {
+        if MPL_REGS[i] == text {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mpl_reg(text: str) -> Option<str> {
+    if !mpl_valid_reg(text) {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+/// The token that reads a register's value; `zero` is the constant 0.
+priv fn mpl_val(reg: str) -> str {
+    if reg == "zero" {
+        return "0x0"
+    }
+    reg.clone()
+}
+
+/// Splits operand text on top-level commas (parentheses group their contents) into at most
+/// `MPL_MAX_PARTS` trimmed parts.
+priv fn mpl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > MPL_MAX_OPERANDS * 2 {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= MPL_MAX_PARTS {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= MPL_MAX_PARTS {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// One parsed `off(base)` memory reference: base register, sign and magnitude of the offset.
+priv struct MplMem {
+    base: str
+    neg: bool
+    mag: u64
+}
+
+/// Parses `0x4(a0)` / `-0x10(sp)`; `.None` on missing parentheses, a bad register or a bad
+/// offset.
+priv fn mpl_parse_mem(text: str) -> Option<MplMem> {
+    if text.len() < 4 || text.len() > MPL_MAX_OPERANDS {
+        return .None
+    }
+    if text.byte(text.len() - 1) != ')' {
+        return .None
+    }
+    let open: u64 = text.len()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            if open != text.len() {
+                return .None
+            }
+            open = i
+        } else if b == ')' && i != text.len() - 1 {
+            return .None
+        }
+        i += 1
+    }
+    if open == text.len() || open == 0 {
+        return .None
+    }
+    let .Some(base) = mpl_reg(text[open + 1..text.len() - 1].trim()) else { return .None }
+    let .Some((neg, mag)) = mpl_parse_signed(text[0..open].trim()) else { return .None }
+    if mag > MPL_MASK32 {
+        return .None
+    }
+    .Some(MplMem { base, neg, mag })
+}
+
+/// Emits `__tmp0 = base +/- offset`, truncated to 32 bits like a MIPS address register.
+priv fn mpl_ea(out: str, mem: MplMem) -> str {
+    let b = mpl_add(out, "__tmp0")
+    b = mpl_add(b, mpl_val(mem.base))
+    if mem.mag != 0 {
+        b = mpl_add(b, mpl_imm_tok(mem.mag))
+        if mem.neg {
+            b = mpl_add(b, "-")
+        } else {
+            b = mpl_add(b, "+")
+        }
+    }
+    b = mpl_add(b, "=")
+    b = mpl_add(b, "__tmp0")
+    b = mpl_add(b, "__tmp0")
+    b = mpl_add(b, mpl_imm_tok(MPL_MASK32))
+    b = mpl_add(b, "&")
+    mpl_add(b, "=")
+}
+
+/// Loads `width` (1/2/4) little-endian bytes at `__tmp0` into `dst`, one byte cell at a time.
+priv fn mpl_load(out: str, width: u64, dst: str) -> str {
+    let b = mpl_add(mpl_add(mpl_add(out, "__tmp1"), "[__tmp0]"), "=")
+    let i: u64 = 1
+    while i < width {
+        b = mpl_add(mpl_add(mpl_add(mpl_add(b, "__tmp0"), "__tmp0"), mpl_imm_tok(1)), "+")
+        b = mpl_add(b, "=")
+        b = mpl_add(mpl_add(mpl_add(mpl_add(b, "__tmp1"), "[__tmp0]"), mpl_imm_tok(i * 8)), "<<")
+        b = mpl_add(mpl_add(mpl_add(b, "__tmp1"), "|"), "=")
+        i += 1
+    }
+    mpl_add(mpl_add(mpl_add(b, dst), "__tmp1"), "=")
+}
+
+/// Stores `width` (1/2/4) little-endian bytes of `src` at `__tmp0`, one byte cell at a time.
+priv fn mpl_store(out: str, width: u64, src: str) -> str {
+    let b = mpl_add(mpl_add(mpl_add(out, "__tmp1"), src), "=")
+    let i: u64 = 0
+    while i < width {
+        b = mpl_add(mpl_add(b, "__tmp1"), "=[__tmp0]")
+        if i + 1 < width {
+            b = mpl_add(mpl_add(mpl_add(mpl_add(b, "__tmp0"), "__tmp0"), mpl_imm_tok(1)), "+")
+            b = mpl_add(b, "=")
+            b = mpl_add(mpl_add(mpl_add(mpl_add(b, "__tmp1"), "__tmp1"), mpl_imm_tok(8)), ">>")
+            b = mpl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Sign-extends `dst` from bit `bits-1` (8 or 16) to the full 32-bit register.
+priv fn mpl_sign_extend(out: str, dst: str, bits: u64) -> str {
+    let low: u64 = if bits >= 32 { MPL_MASK32 } else { (1 << bits) - 1 }
+    let b = mpl_add(out, dst)
+    b = mpl_add(b, mpl_imm_tok(bits - 1))
+    b = mpl_add(b, ">>")
+    b = mpl_add(b, "?{")
+    b = mpl_add(b, dst)
+    b = mpl_add(b, dst)
+    b = mpl_add(b, mpl_imm_tok(MPL_MASK32 - low))
+    b = mpl_add(b, "|")
+    b = mpl_add(b, "=")
+    mpl_add(b, "}")
+}
+
+/// Applies the 32-bit mask and assigns the top of stack to the destination pushed first.
+priv fn mpl_mask_assign(out: str) -> str {
+    let b = mpl_add(out, mpl_imm_tok(MPL_MASK32))
+    b = mpl_add(b, "&")
+    mpl_add(b, "=")
+}
+
+/// `rd = rs op rt` for `add`/`sub`/`and`/`or`/`xor`; `complement` makes it `nor`.
+priv fn mpl_lift_alu(ops: [str], op: str, complement: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = mpl_reg(ops[0])?
+    let a = mpl_reg(ops[1])?
+    let b = mpl_reg(ops[2])?
+    if d == "zero" {
+        return .Some("")
+    }
+    let out = mpl_add(mpl_add(mpl_add("", d), mpl_val(a)), mpl_val(b))
+    let out2 = mpl_add(out, op)
+    if complement {
+        let out3 = mpl_add(out2, mpl_imm_tok(MPL_MASK32))
+        return .Some(mpl_mask_assign(mpl_add(out3, "^")))
+    }
+    .Some(mpl_mask_assign(out2))
+}
+
+/// `rt = rs op imm` for `addi`/`addiu` (signed) and `andi`/`ori`/`xori` (zero-extended).
+priv fn mpl_lift_alu_imm(ops: [str], op: str, signed: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = mpl_reg(ops[0])?
+    let s = mpl_reg(ops[1])?
+    let .Some((neg, mag)) = mpl_parse_signed(ops[2]) else { return .None }
+    let imm: u64 = if signed {
+        mpl_imm32(neg, mag)?
+    } else {
+        if neg || mag > 0xffff {
+            return .None
+        }
+        mag
+    }
+    if d == "zero" {
+        return .Some("")
+    }
+    let out = mpl_add(mpl_add(mpl_add("", d), mpl_val(s)), mpl_imm_tok(imm))
+    .Some(mpl_mask_assign(mpl_add(out, op)))
+}
+
+/// `lui rt, imm`: `rt = imm << 16`.
+priv fn mpl_lift_lui(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = mpl_reg(ops[0])?
+    let .Some((neg, mag)) = mpl_parse_signed(ops[1]) else { return .None }
+    if neg || mag > 0xffff {
+        return .None
+    }
+    if d == "zero" {
+        return .Some("")
+    }
+    let out = mpl_add(mpl_add(mpl_add("", d), mpl_imm_tok(mag)), mpl_imm_tok(16))
+    .Some(mpl_mask_assign(mpl_add(out, "<<")))
+}
+
+/// `rd = (rs < rhs)` as 0/1; signed compares bias bit 31 so the VM's unsigned compare matches.
+priv fn mpl_lift_slt(ops: [str], signed: bool, immediate: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = mpl_reg(ops[0])?
+    let a = mpl_reg(ops[1])?
+    if d == "zero" {
+        return .Some("")
+    }
+    let rhs: str = if immediate {
+        let .Some((neg, mag)) = mpl_parse_signed(ops[2]) else { return .None }
+        mpl_imm_tok(mpl_imm32(neg, mag)?)
+    } else {
+        mpl_val(mpl_reg(ops[2])?)
+    }
+    let out = mpl_add("", d)
+    let biased: str = if signed {
+        let b = mpl_add(mpl_add(mpl_add(out, mpl_val(a)), mpl_imm_tok(MPL_SIGN32)), "^")
+        let b2 = mpl_add(mpl_add(mpl_add(b, rhs), mpl_imm_tok(MPL_SIGN32)), "^")
+        b2
+    } else {
+        mpl_add(mpl_add(out, mpl_val(a)), rhs)
+    }
+    .Some(mpl_add(mpl_add(biased, "<"), "="))
+}
+
+/// `sll`/`srl`/`sra` by `shamt`: `kind` is 0 `<<`, 1 `>>`, 2 arithmetic `>>`.
+priv fn mpl_lift_shift_imm(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = mpl_reg(ops[0])?
+    let s = mpl_reg(ops[1])?
+    let .Some((neg, amt)) = mpl_parse_signed(ops[2]) else { return .None }
+    if neg || amt > 31 {
+        return .None
+    }
+    if d == "zero" {
+        return .Some("")
+    }
+    let out = mpl_add(mpl_add(mpl_add("", d), mpl_val(s)), mpl_imm_tok(amt))
+    if kind == 0 {
+        return .Some(mpl_mask_assign(mpl_add(out, "<<")))
+    }
+    if kind == 1 {
+        return .Some(mpl_mask_assign(mpl_add(out, ">>")))
+    }
+    // sra: (v >> n) | ((v >> 31) * (0xffffffff << (32 - n))); n = 0 leaves v intact once masked.
+    let b = mpl_add(out, ">>")
+    b = mpl_add(b, mpl_val(s))
+    b = mpl_add(b, mpl_imm_tok(31))
+    b = mpl_add(b, ">>")
+    b = mpl_add(b, mpl_imm_tok(MPL_MASK32))
+    b = mpl_add(b, mpl_imm_tok(32))
+    b = mpl_add(b, mpl_imm_tok(amt))
+    b = mpl_add(b, "-")
+    b = mpl_add(b, "<<")
+    b = mpl_add(b, "*")
+    .Some(mpl_mask_assign(mpl_add(b, "|")))
+}
+
+/// `sllv`/`srlv`/`srav` by `rs & 31`; the decoded operand order is `rd, rt, rs`.
+priv fn mpl_lift_shift_reg(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = mpl_reg(ops[0])?
+    let s = mpl_reg(ops[1])?
+    let amt = mpl_reg(ops[2])?
+    if d == "zero" {
+        return .Some("")
+    }
+    let b = mpl_add(mpl_add(mpl_add(mpl_add("", d), mpl_val(s)), mpl_val(amt)), mpl_imm_tok(31))
+    b = mpl_add(b, "&")
+    if kind == 0 {
+        return .Some(mpl_mask_assign(mpl_add(b, "<<")))
+    }
+    if kind == 1 {
+        return .Some(mpl_mask_assign(mpl_add(b, ">>")))
+    }
+    let c = mpl_add(b, ">>")
+    c = mpl_add(c, mpl_val(s))
+    c = mpl_add(c, mpl_imm_tok(31))
+    c = mpl_add(c, ">>")
+    c = mpl_add(c, mpl_imm_tok(MPL_MASK32))
+    c = mpl_add(c, mpl_imm_tok(32))
+    c = mpl_add(c, mpl_val(amt))
+    c = mpl_add(c, mpl_imm_tok(31))
+    c = mpl_add(c, "&")
+    c = mpl_add(c, "-")
+    c = mpl_add(c, "<<")
+    c = mpl_add(c, "*")
+    .Some(mpl_mask_assign(mpl_add(c, "|")))
+}
+
+/// Single-register loads/stores with `off(base)` addressing.
+priv fn mpl_lift_mem(ops: [str], m: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let r = mpl_reg(ops[0])?
+    let mem = mpl_parse_mem(ops[1])?
+    let width: u64 = if m == "lb" || m == "lbu" || m == "sb" {
+        1
+    } else if m == "lh" || m == "lhu" || m == "sh" {
+        2
+    } else {
+        4
+    }
+    let load = m == "lb" || m == "lbu" || m == "lh" || m == "lhu" || m == "lw" || m == "lwu"
+    let signed = m == "lb" || m == "lh"
+    if load && r == "zero" {
+        return .Some("")
+    }
+    let b = mpl_ea("", mem)
+    if load {
+        b = mpl_load(b, width, r)
+    } else {
+        b = mpl_store(b, width, mpl_val(r))
+    }
+    if load {
+        let mask: u64 = if width >= 4 { MPL_MASK32 } else { (1 << (width * 8)) - 1 }
+        b = mpl_add(b, r)
+        b = mpl_add(b, r)
+        b = mpl_add(b, mpl_imm_tok(mask))
+        b = mpl_add(b, "&")
+        b = mpl_add(b, "=")
+        if signed {
+            b = mpl_sign_extend(b, r, width * 8)
+        }
+    }
+    .Some(b)
+}
+
+/// One dispatch over the decoded mnemonic; everything unsupported is `.None`.
+priv fn mpl_lift(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m == "nop" {
+        return .Some("")
+    }
+    let ops = mpl_split_ops(insn.operands)?
+    if m == "add" || m == "addu" {
+        return mpl_lift_alu(ops, "+", false)
+    }
+    if m == "sub" || m == "subu" {
+        return mpl_lift_alu(ops, "-", false)
+    }
+    if m == "and" {
+        return mpl_lift_alu(ops, "&", false)
+    }
+    if m == "or" {
+        return mpl_lift_alu(ops, "|", false)
+    }
+    if m == "xor" {
+        return mpl_lift_alu(ops, "^", false)
+    }
+    if m == "nor" {
+        return mpl_lift_alu(ops, "|", true)
+    }
+    if m == "addi" || m == "addiu" {
+        return mpl_lift_alu_imm(ops, "+", true)
+    }
+    if m == "andi" {
+        return mpl_lift_alu_imm(ops, "&", false)
+    }
+    if m == "ori" {
+        return mpl_lift_alu_imm(ops, "|", false)
+    }
+    if m == "xori" {
+        return mpl_lift_alu_imm(ops, "^", false)
+    }
+    if m == "slt" {
+        return mpl_lift_slt(ops, true, false)
+    }
+    if m == "sltu" {
+        return mpl_lift_slt(ops, false, false)
+    }
+    if m == "slti" {
+        return mpl_lift_slt(ops, true, true)
+    }
+    if m == "sltiu" {
+        return mpl_lift_slt(ops, false, true)
+    }
+    if m == "sll" {
+        return mpl_lift_shift_imm(ops, 0)
+    }
+    if m == "srl" {
+        return mpl_lift_shift_imm(ops, 1)
+    }
+    if m == "sra" {
+        return mpl_lift_shift_imm(ops, 2)
+    }
+    if m == "sllv" {
+        return mpl_lift_shift_reg(ops, 0)
+    }
+    if m == "srlv" {
+        return mpl_lift_shift_reg(ops, 1)
+    }
+    if m == "srav" {
+        return mpl_lift_shift_reg(ops, 2)
+    }
+    if m == "lui" {
+        return mpl_lift_lui(ops)
+    }
+    if m == "lb" || m == "lbu" || m == "lh" || m == "lhu" || m == "lw" || m == "lwu"
+        || m == "sb" || m == "sh" || m == "sw" {
+        return mpl_lift_mem(ops, m)
+    }
+    .None
+}
+
+/// Lifts one decoded MIPS instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_mips(insn: Instruction) -> Option<str> {
+    mpl_lift(insn)
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (little-endian `.Mips` via
+/// `decode_mips`; other architectures and big-endian images give `.None`).
+pub fn lift_mips_at(img: Image, addr: u64) -> Option<str> {
+    if !(img.info.arch is .Mips) || !img.info.little_endian {
+        return .None
+    }
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_mips(buf.view_of(), addr) else { return .None }
+    lift_mips(insn)
+}
