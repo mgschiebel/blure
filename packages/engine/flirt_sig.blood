@@ -1,0 +1,511 @@
+/// IDA FLIRT binary `.sig` signature parsing and the FLIRT CRC16 helper.
+///
+/// Supported subset (publicly reverse-engineered layout, matching FLAIR/radare2):
+/// - Header: `IDASGN` magic and versions 5-9. The 37-byte v5 header is always read
+///   (`version`, `arch`, `file_types`, `os_types`, `app_types`, `features`,
+///   `old_n_functions`, `crc16`, `ctype[12]`, `library_name_len`, `ctypes_crc16`);
+///   v6/v7 append `n_functions` (u32) and v8/v9 append `pattern_size` (u16). Header
+///   multi-byte fields are little endian. Files with the compressed feature bit
+///   (`features & 0x10`) need an inflater and are rejected with an empty result, as are
+///   versions outside 5-9.
+/// - The library name (`library_name_len` bytes after the header) is bounds-checked and
+///   skipped; it is not used for pattern names.
+/// - Pattern tree: a `read_multiple_bytes` node count, then per node one length byte
+///   (1-64), a variant mask of at most 64 bits and one byte per non-variant position;
+///   count 0 is a leaf. All tree integers are big endian. Before v9 offsets/lengths use
+///   the 1-2 byte `read_max_2_bytes` encoding, v9 uses `read_multiple_bytes`; v8 adds
+///   explicit tail/reference counts.
+/// - Leaf modules carry `crc_length`, `crc16`, module length and public function records
+///   (offset, flags, name); only the flags and name are kept. Every public function
+///   becomes one `FlirtSig` sharing the
+///   module's pattern/crc/tail; a module with no public function yields one entry with an
+///   empty name, `flags: 0` and `public: false`. `public` is false when the function
+///   carries the FLIRT "local" flag (0x02), and `flags` is that per-function flag byte.
+/// - Tail bytes: `FlirtSig.tail` is a wildcard vector starting at the end of the primary
+///   pattern, so the `crc_length` CRC window bytes are wildcards and each tail value sits
+///   at `crc_length + offset`. The tail is dropped (`.None`) when it would exceed the
+///   pattern cap.
+/// - Referenced functions are skipped, not represented in `FlirtSig`.
+/// - `FlirtSig.crc16` is `.None` only when the module has no CRC window and a zero CRC.
+/// - Input over `MAX_FLIRT_SIG_FILE` (64 MiB) is rejected before parsing.
+///
+/// The tree is a flat prefix tree, so the format cannot encode cycles; a 32-level depth
+/// cap and a node count bounded by the file size keep hostile nesting cheap. Malformed,
+/// truncated, foreign or unsupported input returns the patterns decoded so far (often
+/// empty) and never traps.
+namespace engine
+
+/// Maximum patterns returned by `parse_flirt_sig`.
+pub const MAX_FLIRT_SIG_PATTERNS: u64 = 65536
+/// Maximum bytes in one decoded pattern (and in one tail vector).
+pub const MAX_FLIRT_SIG_PATTERN: u64 = 1024
+/// Maximum bytes read for one public function or referenced-function name.
+pub const MAX_FLIRT_SIG_NAME: u64 = 256
+/// Maximum pattern-tree depth accepted; deeper nesting stops parsing.
+pub const MAX_FLIRT_SIG_DEPTH: u64 = 32
+/// Maximum tail or referenced-function records read for one module.
+pub const MAX_FLIRT_SIG_TAILS: u64 = 64
+/// Maximum `.sig` file size accepted by `parse_flirt_sig`/`load_flirt_sig` (64 MiB).
+pub const MAX_FLIRT_SIG_FILE: u64 = 67108864
+
+/// One FLIRT signature: the module pattern, its optional tail and CRC16, and one public
+/// function of that module.
+@derive(Eq, Show)
+pub struct FlirtSig {
+    pub name: str
+    pub pattern: Vec<SigByte>
+    pub tail: Option<Vec<SigByte>>
+    pub crc16: Option<u16>
+    pub flags: u32
+    pub public: bool
+}
+
+/// One public function record inside a module.
+priv struct SigFunc {
+    flags: u32
+    name: str
+}
+
+/// One module tail byte, relative to the end of the module CRC window.
+@derive(Copy)
+priv struct SigTail {
+    offset: u64
+    value: u8
+}
+
+/// FLIRT CRC16: CRC-16/X-25 (poly 0x1021, reflected 0x8408, init 0xFFFF, refin/refout,
+/// final XOR 0xFFFF) with the two result bytes swapped. An empty input returns 0.
+pub fn flirt_crc16(bytes: [u8]) -> u16 {
+    if bytes.len() == 0 {
+        return 0
+    }
+    let crc: u32 = 0xFFFF
+    let i: u64 = 0
+    while i < bytes.len() {
+        let data: u32 = bytes[i].to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if ((crc ^ data) & 1) == 1 {
+                crc = (crc >> 1) ^ 0x8408
+            } else {
+                crc >>= 1
+            }
+            data >>= 1
+            bit += 1
+        }
+        i += 1
+    }
+    let inv = crc ^ 0xFFFF
+    let swapped = ((inv & 0xFF) << 8) | ((inv >> 8) & 0xFF)
+    swapped.to_u16()
+}
+
+/// Returns true when `crc16` matches the FLIRT CRC16 of `bytes`.
+pub fn flirt_crc16_ok(bytes: [u8], crc16: u16) -> bool {
+    flirt_crc16(bytes) == crc16
+}
+
+priv fn sig_u8(data: [u8], at: u64) -> Option<u8> {
+    if at >= data.len() {
+        return .None
+    }
+    .Some(data[at])
+}
+
+priv fn sig_u16le(data: [u8], at: u64) -> Option<u16> {
+    if at + 2 > data.len() {
+        return .None
+    }
+    .Some(data[at].to_u16() | (data[at + 1].to_u16() << 8))
+}
+
+priv fn sig_u16be(data: [u8], at: u64) -> Option<u16> {
+    if at + 2 > data.len() {
+        return .None
+    }
+    .Some((data[at].to_u16() << 8) | data[at + 1].to_u16())
+}
+
+priv fn sig_u32be(data: [u8], at: u64) -> Option<u32> {
+    if at + 4 > data.len() {
+        return .None
+    }
+    .Some(
+        (data[at].to_u32() << 24)
+            | (data[at + 1].to_u32() << 16)
+            | (data[at + 2].to_u32() << 8)
+            | data[at + 3].to_u32(),
+    )
+}
+
+/// FLIRT `read_max_2_bytes`: one byte, or `((b & 0x7f) << 8) | next` when bit 0x80 is set.
+priv fn sig_max2(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let b0 = sig_u8(data, at)?
+    if (b0 & 0x80) == 0 {
+        return .Some((b0.to_u64(), at + 1))
+    }
+    let b1 = sig_u8(data, at + 1)?
+    let hi: u8 = b0 & 0x7F
+    .Some(((hi.to_u64() << 8) | b1.to_u64(), at + 2))
+}
+
+/// FLIRT `read_multiple_bytes`: 1, 2, 3 or 4 payload bytes selected by the top bits of the
+/// first byte, all big endian.
+priv fn sig_multi(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let b0 = sig_u8(data, at)?
+    if (b0 & 0x80) != 0x80 {
+        return .Some((b0.to_u64(), at + 1))
+    }
+    let b1 = sig_u8(data, at + 1)?
+    if (b0 & 0xC0) != 0xC0 {
+        let hi: u8 = b0 & 0x7F
+        return .Some(((hi.to_u64() << 8) | b1.to_u64(), at + 2))
+    }
+    if (b0 & 0xE0) != 0xE0 {
+        let b2 = sig_u8(data, at + 2)?
+        let lo = sig_u16be(data, at + 3)?
+        let hi: u8 = b0 & 0x3F
+        return .Some(((hi.to_u64() << 24) | (b1.to_u64() << 16) | (b2.to_u64() << 8) | lo.to_u64(), at + 5))
+    }
+    let word = sig_u32be(data, at + 1)?
+    .Some((word.to_u64(), at + 5))
+}
+
+/// Reads a node's variant mask: 1-2 bytes for lengths below 16, `read_multiple_bytes` up
+/// to 32, and two `read_multiple_bytes` for longer nodes (at most 64).
+priv fn sig_variant_mask(data: [u8], at: u64, len: u64) -> Option<(u64, u64)> {
+    if len < 0x10 {
+        return sig_max2(data, at)
+    }
+    if len <= 0x20 {
+        return sig_multi(data, at)
+    }
+    if len <= 0x40 {
+        let (hi, next) = sig_multi(data, at)?
+        let (lo, next2) = sig_multi(data, next)?
+        return .Some(((hi << 32) | lo, next2))
+    }
+    .None
+}
+
+/// Returns the header end / tree start position and the format version, or `.None` for a
+/// foreign, truncated, compressed or unsupported header.
+priv fn sig_tree_start(data: [u8]) -> Option<(u64, u8)> {
+    if data.len() < 37 {
+        return .None
+    }
+    if data[0] != 'I' || data[1] != 'D' || data[2] != 'A' || data[3] != 'S' || data[4] != 'G' || data[5] != 'N' {
+        return .None
+    }
+    let version = data[6]
+    if version < 5 || version > 9 {
+        return .None
+    }
+    let features = sig_u16le(data, 16)?
+    if (features & 0x10) != 0 {
+        return .None
+    }
+    let name_len = data[34].to_u64()
+    let end: u64 = 37
+    if version >= 6 {
+        if data.len() < 41 {
+            return .None
+        }
+        end = 41
+    }
+    if version >= 8 {
+        if data.len() < 43 {
+            return .None
+        }
+        end = 43
+    }
+    if name_len > data.len() - end {
+        return .None
+    }
+    .Some((end + name_len, version))
+}
+
+/// Parses one node, appending its non-variant bytes to `prefix`; returns the extended
+/// pattern and the position after the node.
+priv fn sig_node(data: [u8], at: u64, prefix: Vec<SigByte>) -> Option<(Vec<SigByte>, u64)> {
+    let len = sig_u8(data, at)?.to_u64()
+    if len == 0 || len > 0x40 || prefix.len() + len > MAX_FLIRT_SIG_PATTERN {
+        return .None
+    }
+    let mask_pos = sig_variant_mask(data, at + 1, len)?
+    let mask = mask_pos.0
+    let pos = mask_pos.1
+    let pattern = prefix.clone()
+    let i: u64 = 0
+    while i < len {
+        let is_variant = ((mask >> (len - 1 - i)) & 1) == 1
+        if is_variant {
+            pattern.push(SigByte { value: 0, mask: 0 })
+        } else {
+            let value = sig_u8(data, pos)?
+            pos += 1
+            pattern.push(SigByte { value, mask: 0xFF })
+        }
+        i += 1
+    }
+    .Some((pattern, pos))
+}
+
+/// Reads one module's public function records; returns them with the parsing-flags byte
+/// and the following position. A name longer than `MAX_FLIRT_SIG_NAME` aborts the leaf.
+priv fn sig_module_funcs(data: [u8], at: u64, version: u8) -> Option<(Vec<SigFunc>, u32, u64)> {
+    let funcs: Vec<SigFunc> = Vec.new()
+    let pos = at
+    let offset: u64 = 0
+    let flags: u32 = 0
+    let more = true
+    while more {
+        let (delta, next) = if version >= 9 { sig_multi(data, pos)? } else { sig_max2(data, pos)? }
+        pos = next
+        offset += delta
+        let b0 = sig_u8(data, pos)?
+        pos += 1
+        let fflags: u32 = 0
+        let cur = b0
+        if b0 < 0x20 {
+            fflags = b0.to_u32()
+            cur = sig_u8(data, pos)?
+            pos += 1
+        }
+        let name_bytes: Vec<u8> = Vec.new()
+        while cur >= 0x20 {
+            if name_bytes.len() >= MAX_FLIRT_SIG_NAME {
+                return .None
+            }
+            name_bytes.push(cur)
+            cur = sig_u8(data, pos)?
+            pos += 1
+        }
+        flags = cur.to_u32()
+        let name = std.text.from_utf8_slice(name_bytes.view_of()) ?? ""
+        funcs.push(SigFunc { flags: fflags, name })
+        more = (flags & 0x01) != 0
+    }
+    .Some((funcs, flags, pos))
+}
+
+/// Reads a module's tail bytes into `tails`; returns the position after them.
+priv fn sig_tails(data: [u8], at: u64, version: u8, mut tails: Vec<SigTail>) -> Option<u64> {
+    let pos = at
+    let count: u64 = if version >= 8 {
+        let c = sig_u8(data, pos)?.to_u64()
+        pos += 1
+        c
+    } else {
+        1
+    }
+    if count > MAX_FLIRT_SIG_TAILS {
+        return .None
+    }
+    let i: u64 = 0
+    while i < count {
+        let (offset, next) = if version >= 9 { sig_multi(data, pos)? } else { sig_max2(data, pos)? }
+        pos = next
+        let value = sig_u8(data, pos)?
+        pos += 1
+        if offset > MAX_FLIRT_SIG_PATTERN {
+            return .None
+        }
+        tails.push(SigTail { offset, value })
+        i += 1
+    }
+    .Some(pos)
+}
+
+/// Skips one module's referenced-function records (offsets and names); returns the
+/// position after them.
+priv fn sig_skip_refs(data: [u8], at: u64, version: u8) -> Option<u64> {
+    let pos = at
+    let count: u64 = if version >= 8 {
+        let c = sig_u8(data, pos)?.to_u64()
+        pos += 1
+        c
+    } else {
+        1
+    }
+    if count > MAX_FLIRT_SIG_TAILS {
+        return .None
+    }
+    let i: u64 = 0
+    while i < count {
+        let (_offset, next) = if version >= 9 { sig_multi(data, pos)? } else { sig_max2(data, pos)? }
+        pos = next
+        let len = sig_u8(data, pos)?.to_u64()
+        pos += 1
+        if len == 0 {
+            let (long_len, next2) = sig_multi(data, pos)?
+            pos = next2
+            len = long_len
+        }
+        if len > MAX_FLIRT_SIG_NAME || len > data.len() - pos {
+            return .None
+        }
+        pos += len
+        i += 1
+    }
+    .Some(pos)
+}
+
+/// Emits one `FlirtSig` per public function of the module (or one unnamed entry when the
+/// module has none).
+priv fn sig_emit(
+    prefix: Vec<SigByte>,
+    crc_len: u64,
+    crc16: u16,
+    funcs: Vec<SigFunc>,
+    tails: Vec<SigTail>,
+    mut out: Vec<FlirtSig>,
+) {
+    let max_off: u64 = 0
+    for i in 0..tails.len() {
+        if tails[i].offset > max_off {
+            max_off = tails[i].offset
+        }
+    }
+    let want = crc_len + max_off + 1
+    let tail: Option<Vec<SigByte>> = .None
+    if tails.len() > 0 && prefix.len() + want <= MAX_FLIRT_SIG_PATTERN {
+        let bytes: Vec<SigByte> = Vec.new()
+        let k: u64 = 0
+        while k < want {
+            let value: u8 = 0
+            let mask: u8 = 0
+            if k >= crc_len {
+                for i in 0..tails.len() {
+                    if tails[i].offset == k - crc_len {
+                        value = tails[i].value
+                        mask = 0xFF
+                    }
+                }
+            }
+            bytes.push(SigByte { value, mask })
+            k += 1
+        }
+        tail = .Some(bytes)
+    }
+    let crc: Option<u16> = if crc_len > 0 || crc16 != 0 { .Some(crc16) } else { .None }
+    if funcs.len() == 0 {
+        out.push(FlirtSig { name: "", pattern: std.slice.to_vec(prefix.view_of()), tail: tail.clone(), crc16: crc, flags: 0, public: false })
+        return
+    }
+    for i in 0..funcs.len() {
+        let f = funcs[i]
+        out.push(FlirtSig {
+            name: f.name.clone(),
+            pattern: std.slice.to_vec(prefix.view_of()),
+            tail: tail.clone(),
+            crc16: crc,
+            flags: f.flags,
+            public: (f.flags & 0x02) == 0,
+        })
+        if out.len() >= MAX_FLIRT_SIG_PATTERNS {
+            return
+        }
+    }
+}
+
+/// Parses one leaf: modules with the same leading pattern until the "more modules" flag
+/// clears; returns the position after the leaf.
+priv fn sig_leaf(data: [u8], at: u64, version: u8, prefix: Vec<SigByte>, mut out: Vec<FlirtSig>) -> Option<u64> {
+    let pos = at
+    let more_modules = true
+    while more_modules {
+        let crc_len = sig_u8(data, pos)?.to_u64()
+        pos += 1
+        let crc16 = sig_u16be(data, pos)?
+        pos += 2
+        if crc_len > MAX_FLIRT_SIG_PATTERN {
+            return .None
+        }
+        let flags: u32 = 0
+        let more_same_crc = true
+        while more_same_crc {
+            let (mod_len, next) = if version >= 9 { sig_multi(data, pos)? } else { sig_max2(data, pos)? }
+            pos = next
+            if mod_len > 0x8000 {
+                return .None
+            }
+            let (funcs, parse_flags, next_funcs) = sig_module_funcs(data, pos, version)?
+            pos = next_funcs
+            let tails: Vec<SigTail> = Vec.new()
+            if (parse_flags & 0x02) != 0 {
+                pos = sig_tails(data, pos, version, mut tails)?
+            }
+            if (parse_flags & 0x04) != 0 {
+                pos = sig_skip_refs(data, pos, version)?
+            }
+            sig_emit(prefix, crc_len, crc16, funcs, tails, mut out)
+            flags = parse_flags
+            if out.len() >= MAX_FLIRT_SIG_PATTERNS {
+                return .Some(pos)
+            }
+            more_same_crc = (flags & 0x08) != 0
+        }
+        more_modules = (flags & 0x10) != 0
+    }
+    .Some(pos)
+}
+
+/// Parses a pattern tree (subtree when recursive); returns the position after it.
+priv fn sig_tree(
+    data: [u8],
+    at: u64,
+    version: u8,
+    prefix: Vec<SigByte>,
+    depth: u64,
+    mut out: Vec<FlirtSig>,
+) -> Option<u64> {
+    if depth > MAX_FLIRT_SIG_DEPTH {
+        return .None
+    }
+    let nodes_pos = sig_multi(data, at)?
+    let nodes = nodes_pos.0
+    let pos = nodes_pos.1
+    if nodes == 0 {
+        return sig_leaf(data, pos, version, prefix, mut out)
+    }
+    if nodes > data.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < nodes {
+        let (child_prefix, next) = sig_node(data, pos, prefix)?
+        pos = sig_tree(data, next, version, child_prefix, depth + 1, mut out)?
+        if out.len() >= MAX_FLIRT_SIG_PATTERNS {
+            return .Some(pos)
+        }
+        i += 1
+    }
+    .Some(pos)
+}
+
+/// Parses binary `.sig` bytes into patterns. Malformed, truncated or unsupported input
+/// returns the patterns decoded so far, possibly empty, and never traps.
+pub fn parse_flirt_sig(data: [u8]) -> Vec<FlirtSig> {
+    let out: Vec<FlirtSig> = Vec.new()
+    if data.len() > MAX_FLIRT_SIG_FILE {
+        return out
+    }
+    let .Some((start, version)) = sig_tree_start(data) else { return out }
+    let prefix: Vec<SigByte> = Vec.new()
+    let _ = sig_tree(data, start, version, prefix, 0, mut out)
+    out
+}
+
+/// Loads and parses a `.sig` file. A missing, unreadable or oversized (over 64 MiB) file
+/// returns no patterns.
+pub fn load_flirt_sig(path: str) -> Vec<FlirtSig> needs { std.sys.Fs } {
+    let out: Vec<FlirtSig> = Vec.new()
+    let data = try { std.sys.Fs.read_regular_bounded(path, MAX_FLIRT_SIG_FILE + 1)? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    if data.len() > MAX_FLIRT_SIG_FILE {
+        return out
+    }
+    parse_flirt_sig(data.view_of())
+}
