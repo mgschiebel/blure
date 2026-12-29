@@ -1,0 +1,413 @@
+/// Noreturn function detection over a loaded image and an existing `Analysis`.
+///
+/// Known names (`is_known_noreturn_name`): `exit`, `_exit`, `_Exit`, `abort`, `__stack_chk_fail`
+/// (and `_local`), `__assert_fail`, `__assert_perror_fail`, `__fortify_fail`, `err`, `errx`,
+/// `verr`, `verrx`, `pthread_exit`, `thrd_exit`, `quick_exit`, `_Unwind_Resume`, `__cxa_throw`,
+/// `__cxa_rethrow`, `_ZSt9terminatev`, `_ZSt4abortv`, `std::terminate`, `std::abort`.
+/// `longjmp` is deliberately absent (it returns when the jump target resumes).
+///
+/// Normalization before the comparison: everything from the first `@` is dropped (this strips
+/// `@plt` and ELF version suffixes such as `@@GLIBC_2.2.5`), a leading `__imp_` (PE import
+/// prefix) is dropped, and one optional leading `_` is also tried so Mach-O `_exit` and glibc
+/// `__exit` both match `exit`/`_exit`.
+///
+/// `detect_noreturn` reports:
+/// - `known_import` / `known_symbol`: every image symbol whose name normalizes to a known name
+///   (imports keep their loader address, usually 0).
+/// - `inferred`: analyzed functions that never leave except through a noreturn target.
+///
+/// Precise inference rule (conservative, per function):
+/// - The function's blocks are decoded with `engine.disassemble`. Only blocks reachable from the
+///   graph entry (`build_flow_graphs`) count; a terminal block is a reachable block with no CFG
+///   successor. A function with no reachable terminal block (a closed loop) is not inferred, and
+///   a function with no blocks is never inferred.
+/// - A terminal block is "noreturn" when its last decoded instruction is:
+///   - a `call` whose direct target (or a `Call` xref target) is already a known noreturn
+///     address, or
+///   - an unconditional `jmp`/branch whose direct target is already known, or
+///   - a trap: `ud2`/`hlt`/`int3` (x86), `brk`/`hlt` (AArch64), `udf`/`bkpt` (ARM),
+///     `break`/`sdbbp` (MIPS), `trap`/`tw`/`td` (PPC), `ebreak`/`unimp` (RISC-V),
+///     `unreachable` (WASM), `throw` (Dalvik).
+/// - A `ret`, any other terminal instruction, an undecodable block, or an unresolved indirect
+///   call is not noreturn.
+/// - The known set grows by a bounded fixpoint: each round that changes anything adds at least
+///   one function, so rounds are capped at `functions + 1`. Call cycles with no trap/known exit
+///   are therefore never inferred.
+/// - Architectures without a decoder in `engine` report known symbols only.
+///
+/// Caps: at most `MAX_TOTAL_INSNS` instructions are decoded for inference overall and
+/// `MAX_INSNS_PER_BLOCK` per block; undecoded remainders are conservative not-noreturn. Output
+/// is deduplicated and sorted by `(func_addr, name)`; empty/duplicate input never traps.
+namespace engine
+
+/// One noreturn finding. `reason` is `"known_import"`, `"known_symbol"` or `"inferred"`.
+@derive(Eq, Show)
+pub struct NoreturnInfo {
+    pub func_addr: u64
+    pub name: str
+    pub reason: str
+}
+
+/// Outcome of one terminal block, resolved against the known-noreturn address set.
+@derive(Copy, Eq, Show)
+priv enum ExitReq {
+    /// A return-like instruction: the function can return.
+    Return
+    /// An undecodable/unresolved terminal: conservative not-noreturn.
+    Unknown
+    /// A trap instruction: the function cannot return.
+    Trap
+    /// A direct call to `u64`; noreturn when that address is known.
+    Call(u64)
+    /// A direct unconditional branch to `u64`; noreturn when that address is known.
+    Jump(u64)
+}
+
+/// Mutable instruction budget shared by all functions of one detection pass.
+@derive(Copy)
+priv struct ScanBudget {
+    left: u64
+}
+
+priv const MAX_TOTAL_INSNS: u64 = 262144
+priv const MAX_INSNS_PER_BLOCK: u64 = 4096
+
+priv const KNOWN_NORETURN_NAMES: [str; 23] = [
+    "exit", "_exit", "_Exit", "abort", "__stack_chk_fail", "__stack_chk_fail_local",
+    "__assert_fail", "__assert_perror_fail", "__fortify_fail", "err", "errx", "verr", "verrx",
+    "pthread_exit", "thrd_exit", "quick_exit", "_Unwind_Resume", "__cxa_throw",
+    "__cxa_rethrow", "_ZSt9terminatev", "_ZSt4abortv", "std::terminate", "std::abort",
+]
+
+/// Returns true when `name` is a documented known noreturn symbol/import name.
+pub fn is_known_noreturn_name(name: str) -> bool {
+    let n = canonical_name(name)
+    if n.is_empty() {
+        return false
+    }
+    if name_in_table(n) {
+        return true
+    }
+    n.starts_with("_") && name_in_table(n[1..n.len()])
+}
+
+/// Detects known and inferred noreturn functions in `img` using `analysis`.
+///
+/// Returns a deterministic list sorted by `(func_addr, name)` and deduplicated. Empty analysis
+/// and unsupported/malformed images yield the known-symbol entries (possibly none).
+pub fn detect_noreturn(img: Image, analysis: Analysis) -> Vec<NoreturnInfo> {
+    let out: Vec<NoreturnInfo> = Vec.new()
+    let known = Set.new<u64>()
+
+    for i in 0..img.symbols.len() {
+        let sym = img.symbols[i]
+        if !is_known_noreturn_name(sym.name) {
+            continue
+        }
+        let reason = if sym.import { "known_import" } else { "known_symbol" }
+        out.push(NoreturnInfo { func_addr: sym.addr, name: sym.name.clone(), reason })
+        if !sym.import && sym.addr != 0 {
+            known.insert(sym.addr)
+        }
+    }
+
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    if fns.len() > 0 {
+        let call_targets = call_target_map(analysis)
+        let graphs = build_flow_graphs(img, analysis)
+        let budget = ScanBudget { left: MAX_TOTAL_INSNS }
+        let reqs_by_fn: Vec<Vec<ExitReq>> = Vec.new()
+        for gi in 0..graphs.len() {
+            reqs_by_fn.push(function_exit_reqs(img, graphs[gi], call_targets, mut budget))
+        }
+
+        let max_rounds = fns.len() + 1
+        let rounds: u64 = 0
+        let changed = true
+        while changed && rounds < max_rounds {
+            changed = false
+            rounds += 1
+            for i in 0..fns.len() {
+                let f = fns[i]
+                if known.contains(f.addr) {
+                    continue
+                }
+                let reqs = reqs_by_fn[i]
+                if reqs.len() == 0 {
+                    continue
+                }
+                if !exit_reqs_satisfied(reqs.view_of(), known) {
+                    continue
+                }
+                known.insert(f.addr)
+                out.push(NoreturnInfo {
+                    func_addr: f.addr,
+                    name: function_label(f),
+                    reason: "inferred",
+                })
+                changed = true
+            }
+        }
+    }
+
+    out.sort_by { x, y => x.func_addr.cmp(y.func_addr).then(x.name.cmp(y.name)) }
+    dedup_infos(out)
+}
+
+/// Drops a trailing `@...` suffix, a leading `__imp_` prefix and is otherwise unchanged.
+priv fn canonical_name(name: str) -> str {
+    let n = name
+    if n.starts_with("__imp_") {
+        n = n[6..n.len()]
+    }
+    let at = n.find("@") ?? n.len()
+    if at < n.len() {
+        n = n[0..at]
+    }
+    n.clone()
+}
+
+priv fn name_in_table(n: str) -> bool {
+    for i in 0..KNOWN_NORETURN_NAMES.len() {
+        if KNOWN_NORETURN_NAMES[i] == n {
+            return true
+        }
+    }
+    false
+}
+
+/// Map of `Call` xref source address to target, first occurrence wins.
+priv fn call_target_map(a: Analysis) -> Map<u64, u64> {
+    let m = Map.new<u64, u64>()
+    for i in 0..a.xrefs.len() {
+        let x = a.xrefs[i]
+        if x.kind is .Call && !m.contains(x.from) {
+            m.insert(x.from, x.to)
+        }
+    }
+    m
+}
+
+/// Requirements of one function's reachable terminal blocks (empty when it has none).
+priv fn function_exit_reqs(
+    img: Image,
+    g: FlowGraph,
+    call_targets: Map<u64, u64>,
+    mut budget: ScanBudget,
+) -> Vec<ExitReq> {
+    let reqs: Vec<ExitReq> = Vec.new()
+    let reach = reachable_blocks(g, g.entry)
+    if reach.len() == 0 {
+        return reqs
+    }
+    let sizes = Map.new<u64, u64>()
+    for i in 0..g.blocks.len() {
+        sizes.insert(g.blocks[i].addr, g.blocks[i].size)
+    }
+    let has_succ = Set.new<u64>()
+    for i in 0..g.edges.len() {
+        has_succ.insert(g.edges[i].0)
+    }
+    for i in 0..reach.len() {
+        let addr = reach[i]
+        if has_succ.contains(addr) {
+            continue
+        }
+        let size = sizes.lookup(addr) ?? 0
+        reqs.push(terminal_requirement(img, addr, size, call_targets, mut budget))
+    }
+    reqs
+}
+
+/// True when every terminal requirement holds for the current known-noreturn set.
+priv fn exit_reqs_satisfied(reqs: [ExitReq], known: Set<u64>) -> bool {
+    for i in 0..reqs.len() {
+        let r = reqs[i]
+        let ok = if r is .Trap {
+            true
+        } else if r is .Call(t) {
+            known.contains(t)
+        } else if r is .Jump(t) {
+            known.contains(t)
+        } else {
+            false
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Classifies the last decodable instruction of the block at `[addr, addr + size)`.
+priv fn terminal_requirement(
+    img: Image,
+    addr: u64,
+    size: u64,
+    call_targets: Map<u64, u64>,
+    mut budget: ScanBudget,
+) -> ExitReq {
+    let .Some(insn) = block_last_insn(img, addr, size, mut budget) else { return .Unknown }
+    let arch = img.info.arch
+    if is_return_insn(arch, insn.mnemonic, insn.operands) {
+        return .Return
+    }
+    if is_trap_insn(arch, insn.mnemonic) {
+        return .Trap
+    }
+    if is_call_insn(arch, insn.mnemonic, insn.operands) {
+        let target: Option<u64> = if call_targets.lookup(insn.addr) is .Some(t) { .Some(t) } else { insn.target }
+        if target is .Some(dst) {
+            return .Call(dst)
+        }
+        return .Unknown
+    }
+    if is_jump_insn(arch, insn.mnemonic, insn.operands) {
+        if insn.target is .Some(dst) {
+            return .Jump(dst)
+        }
+        return .Unknown
+    }
+    .Unknown
+}
+
+/// Last instruction decoded between `addr` and `addr + size`, bounded by the block and budget.
+priv fn block_last_insn(img: Image, addr: u64, size: u64, mut budget: ScanBudget) -> Option<Instruction> {
+    let last: Option<Instruction> = .None
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let steps: u64 = 0
+    while cur < end && steps < MAX_INSNS_PER_BLOCK && budget.left > 0 {
+        let insns = disassemble(img, cur, 1)
+        if insns.len() == 0 {
+            break
+        }
+        let insn = insns[0]
+        if insn.size == 0 {
+            break
+        }
+        last = .Some(insn.clone())
+        cur += insn.size
+        steps += 1
+        budget.left -= 1
+    }
+    last
+}
+
+priv fn is_call_insn(a: Arch, m: str, ops: str) -> bool {
+    if (a is .X86_64) || (a is .X86) {
+        m == "call"
+    } else if a is .AArch64 {
+        m == "bl" || m == "blr"
+    } else if (a is .Arm) || (a is .Thumb) {
+        m == "bl" || m == "blx"
+    } else if a is .Mips {
+        m == "jal" || m == "jalr" || m == "bal"
+    } else if a is .Ppc {
+        m == "bl" || m == "bla" || m == "bctrl" || m == "blrl"
+    } else if (a is .Riscv32) || (a is .Riscv64) {
+        m == "jal" && !ops.starts_with("zero") || m == "jalr"
+    } else if a is .Wasm {
+        m == "call" || m == "call_indirect"
+    } else if a is .Dalvik {
+        m.starts_with("invoke")
+    } else {
+        false
+    }
+}
+
+priv fn is_return_insn(a: Arch, m: str, ops: str) -> bool {
+    if (a is .X86_64) || (a is .X86) {
+        m.starts_with("ret")
+    } else if a is .AArch64 {
+        m == "ret" || m == "eret"
+    } else if (a is .Arm) || (a is .Thumb) {
+        (m == "bx" && ops == "lr") || (m.starts_with("pop") && ops.contains("pc"))
+            || (m == "mov" && ops.contains("pc, lr"))
+    } else if a is .Mips {
+        m == "jr" && ops == "ra"
+    } else if a is .Ppc {
+        m == "blr" || m == "bclr" || m == "bclrl"
+    } else if (a is .Riscv32) || (a is .Riscv64) {
+        m == "ret"
+    } else if a is .Wasm {
+        m == "return"
+    } else if a is .Dalvik {
+        m.starts_with("return")
+    } else {
+        false
+    }
+}
+
+/// Unconditional direct branch (a tail call when its target is a noreturn function).
+priv fn is_jump_insn(a: Arch, m: str, ops: str) -> bool {
+    if (a is .X86_64) || (a is .X86) {
+        m == "jmp"
+    } else if a is .AArch64 {
+        m == "b"
+    } else if (a is .Arm) || (a is .Thumb) {
+        m == "b"
+    } else if a is .Mips {
+        m == "j"
+    } else if a is .Ppc {
+        m == "b" || m == "ba"
+    } else if (a is .Riscv32) || (a is .Riscv64) {
+        m == "jal" && ops.starts_with("zero")
+    } else if a is .Wasm {
+        m == "br" || m == "br_table"
+    } else if a is .Dalvik {
+        m.starts_with("goto")
+    } else {
+        false
+    }
+}
+
+priv fn is_trap_insn(a: Arch, m: str) -> bool {
+    if (a is .X86_64) || (a is .X86) {
+        m == "ud2" || m == "hlt" || m == "int3"
+    } else if a is .AArch64 {
+        m == "brk" || m == "hlt"
+    } else if (a is .Arm) || (a is .Thumb) {
+        m == "udf" || m == "bkpt"
+    } else if a is .Mips {
+        m == "break" || m == "sdbbp"
+    } else if a is .Ppc {
+        m == "trap" || m == "tw" || m == "td"
+    } else if (a is .Riscv32) || (a is .Riscv64) {
+        m == "ebreak" || m == "unimp"
+    } else if a is .Wasm {
+        m == "unreachable"
+    } else if a is .Dalvik {
+        m == "throw"
+    } else {
+        false
+    }
+}
+
+priv fn function_label(f: Function) -> str {
+    if f.name.is_empty() {
+        "sub_${hex_u64(f.addr)}"
+    } else {
+        f.name.clone()
+    }
+}
+
+/// Drops adjacent duplicates of `(func_addr, name)` after the output sort.
+priv fn dedup_infos(move infos: Vec<NoreturnInfo>) -> Vec<NoreturnInfo> {
+    let keep: Vec<NoreturnInfo> = Vec.new()
+    for i in 0..infos.len() {
+        let cur = infos[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.func_addr == cur.func_addr && prev.name == cur.name {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(cur.clone())
+        }
+    }
+    keep
+}
