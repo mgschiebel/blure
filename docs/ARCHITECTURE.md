@@ -109,7 +109,7 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (76 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (88 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`. Group new tools by domain in
 separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
 conflict-free.
@@ -125,7 +125,7 @@ conflict-free.
 | Annotations | `add_comment`, `list_comments`, `remove_comment`, `add_flag`, `list_flags`, `remove_flag`, `add_bookmark`, `list_bookmarks`, `remove_bookmark` (done; session-level, works without an open binary) |
 | Types | `parse_type`, `list_types`, `apply_type` (done; engine C parser subset, session type store/address associations) |
 | Config | `get_config`, `set_config`, `save_config`, `load_config` (done; session default sizes/counts plus JSON config file persistence via `engine.Config`) |
-| Debug | `list_breakpoints`, `add_breakpoint`, `remove_breakpoint`, `continue`, `step`, `registers`, `memory_map`, `threads`, `backtrace` (planned) |
+| Debug | `debug_open`, `debug_close`, `debug_status`, `debug_add_breakpoint`, `debug_remove_breakpoint`, `debug_list_breakpoints`, `debug_add_thread`, `debug_select_thread`, `debug_set_register`, `debug_get_register`, `debug_read_memory`, `debug_write_memory` (done; pure debug-session model, no ptrace yet); `continue`, `step`, `memory_map`, `backtrace` (planned) |
 | Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
 
 Conventions:
