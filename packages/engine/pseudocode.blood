@@ -1,0 +1,526 @@
+/// Deterministic, bounded pseudo-C text renderer for analyzed x86-64 functions.
+///
+/// This is a display foundation, not a decompiler: it decodes each basic block from the image
+/// with `engine.decode_x86_64` and folds mnemonics into simple C-like statements. It never
+/// recovers types, simplifies expressions or structures control flow.
+///
+/// Exact output format (assuming a function named `sub_401000` at `0x401000` size `0x10`):
+///
+/// ```text
+/// // sub_401000 @ 0x401000 size=0x10
+/// sub_401000(...) {
+/// loc_401000:
+///     rax = rbx;
+///     rax += 0x5;
+/// }
+/// ```
+///
+/// - Every line ends with `\n`, including the closing `}`.
+/// - Line 1 is `// <name> @ 0x<addr> size=0x<size>` (`hex_u64`, lowercase, unpadded). A blank or
+///   missing name becomes `sub_<addr>`. Names and operands are sanitized (control bytes become
+///   `?`) and capped (name 128 bytes, mnemonic 32, operand text 96, on char boundaries).
+/// - Line 2 is `<name>(...) {`.
+/// - Blocks are sorted by address; every block (including the first) gets a `loc_<hex>:` label
+///   line at column 0, where `<hex>` is `hex_u64(block.addr)`.
+/// - Statements are indented by four spaces. Operand text is the decoder's Intel-style text;
+///   bracketed memory operands render as `mem[base + index*scale + disp]` for reads/writes and
+///   as `&[base ...]` on the right-hand side of `lea`.
+/// - Mnemonic translations: `mov`/`movzx`/`movsx`/`movsxd` -> `dst = src;`; `lea dst, [m]` ->
+///   `dst = &[m];`; `add`/`sub`/`and`/`or`/`xor` -> `dst += src;` / `-=` / `&=` / `|=` / `^=`
+///   (`xor r, r` -> `r = 0;`); `inc`/`dec` -> `dst++;` / `dst--;`; `push`/`pop` ->
+///   `push(op);` / `pop(op);`; `call <target>` -> `call 0x<hex>;`; `ret` -> `return;`;
+///   `jmp <target>` -> `goto loc_<hex>;`.
+/// - `cmp a, b` and `test a, b` emit no line of their own: they record the flags operands and
+///   the immediately following conditional jump (`jcc`) folds them into
+///   `if (<cond>) goto loc_<hex>;`. For `cmp` the condition is `a <op> b` with
+///   `== != < <= > >=` for `je/jne/jl/jle/jg/jge` and their aliases (unsigned conditions
+///   `jb/jbe/ja/jae` use the same symbols; signedness is not distinguished). For `test` only
+///   `je`/`jne` fold to `(a & b) == 0` / `(a & b) != 0`; other `jcc`s render
+///   `if (<mnemonic>(a, b)) goto loc_<hex>;`. A `jcc` with no immediately preceding `cmp`/
+///   `test` renders `if (<mnemonic>) goto loc_<hex>;`. Any other instruction between the
+///   compare and the branch discards the recorded compare.
+/// - Branch/call targets come from `Instruction.target`, falling back to a `0x...` operand
+///   (at most 16 hex digits). Indirect `jmp`/`call`/`jcc` (no direct target) and every other
+///   mnemonic (e.g. `cpuid`, `nop`, SSE, indirect calls) become
+///   `// 0x<addr>: <mnemonic> <operands>` comment lines (no trailing space when operands are
+///   empty). Undecodable bytes stop the block with `// 0x<addr>: <undecodable>`.
+/// - A function with no blocks but a non-zero size is decoded linearly as one block over
+///   `[addr, addr + size)`; a function with no blocks and size 0 yields `.None`.
+/// - Caps: at most 1024 blocks, 256 instructions per block, 4096 instructions per function and
+///   65536 bytes of output. Hitting a cap appends `    // ... (truncated: block limit)`,
+///   `    // ... (truncated: block instruction limit)` or
+///   `    // ... (truncated: instruction limit)`; exceeding the byte cap truncates the text on a
+///   character boundary and appends `\n// ... (truncated)` (which may omit the closing `}`).
+/// - Non-x86-64 images, out-of-range function indexes and empty functions return `.None`.
+///   Malformed or truncated bytes never trap.
+namespace engine
+
+priv const PC_MAX_BLOCKS: u64 = 1024
+priv const PC_MAX_BLOCK_INSNS: u64 = 256
+priv const PC_MAX_FUNC_INSNS: u64 = 4096
+priv const PC_MAX_OUTPUT: u64 = 65536
+priv const PC_MAX_NAME: u64 = 128
+priv const PC_MAX_MNEMONIC: u64 = 32
+priv const PC_MAX_OPERAND: u64 = 96
+
+/// Last `cmp`/`test` operands, consumed by the immediately following conditional jump.
+priv struct PCState {
+    has_cmp: bool
+    is_test: bool
+    lhs: str
+    rhs: str
+}
+
+/// Replaces control characters with `?`; preserves printable UTF-8, capped at `max` bytes.
+priv fn pc_sanitize(s: str, max: u64) -> str {
+    let out = ""
+    if max == 0 {
+        return out
+    }
+    for c in s.chars() {
+        if out.len() >= max {
+            break
+        }
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("?")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    if out.len() > max {
+        let end = std.text.floor_char_boundary(out, max)
+        return out[0..end].clone()
+    }
+    out
+}
+
+/// Sanitized display name, falling back to `sub_<addr>` when empty.
+priv fn pc_fn_name(name: str, addr: u64) -> str {
+    let n = pc_sanitize(name.trim().clone(), PC_MAX_NAME)
+    if n.is_empty() {
+        let out = "sub_"
+        out.push(hex_u64(addr))
+        return out
+    }
+    n
+}
+
+/// Splits `a, b` into owned trimmed operands; the right side is `""` when absent.
+priv fn pc_split2(ops: str) -> (str, str) {
+    let idx = ops.find(", ") ?? 9999
+    if idx >= ops.len() {
+        return (ops.trim().clone(), "")
+    }
+    let lhs = ops[0..idx].trim().clone()
+    let rhs = ops[idx + 2..].trim().clone()
+    (lhs, rhs)
+}
+
+/// Sanitizes one operand and turns a bracketed memory operand into `mem[...]`.
+priv fn pc_operand(op: str) -> str {
+    let s = pc_sanitize(op.trim().clone(), PC_MAX_OPERAND)
+    if s.len() >= 2 && s.byte(0) == '[' && s.byte(s.len() - 1) == ']' {
+        let out = "mem"
+        out.push(s)
+        return out
+    }
+    s
+}
+
+/// Parses a `0x`-prefixed hex operand (at most 16 digits); `.None` otherwise.
+priv fn pc_parse_hex(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 16 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..text.len() {
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = val * 16 + n.to_u64()
+    }
+    .Some(val)
+}
+
+/// Direct control-flow target from `Instruction.target`, else a `0x...` operand.
+priv fn pc_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let op = insn.operands.trim()
+    if op.len() > 2 && op.byte(0) == '0' && (op.byte(1) == 'x' || op.byte(1) == 'X') {
+        return pc_parse_hex(op[2..])
+    }
+    .None
+}
+
+/// Whether an x86-64 mnemonic is a conditional jump (not `jmp`).
+priv fn pc_is_jcc(m: str) -> bool {
+    m.starts_with("j") && m != "jmp"
+}
+
+/// Comparison operator for a condition-code mnemonic; `""` when not mapped.
+priv fn pc_cc_op(m: str) -> str {
+    if m == "je" || m == "jz" {
+        "=="
+    } else if m == "jne" || m == "jnz" {
+        "!="
+    } else if m == "jl" || m == "jnge" || m == "jb" || m == "jc" || m == "jnae" {
+        "<"
+    } else if m == "jle" || m == "jng" || m == "jbe" || m == "jna" {
+        "<="
+    } else if m == "jg" || m == "jnle" || m == "ja" || m == "jnbe" {
+        ">"
+    } else if m == "jge" || m == "jnl" || m == "jae" || m == "jnc" || m == "jnb" {
+        ">="
+    } else {
+        ""
+    }
+}
+
+/// Builds the pseudo-C condition for a `jcc` from the recorded `cmp`/`test` operands.
+priv fn pc_condition(m: str, is_test: bool, lhs: str, rhs: str) -> str {
+    let out = ""
+    if is_test {
+        if m == "je" || m == "jz" {
+            out.push("(")
+            out.push(lhs)
+            out.push(" & ")
+            out.push(rhs)
+            out.push(") == 0")
+        } else if m == "jne" || m == "jnz" {
+            out.push("(")
+            out.push(lhs)
+            out.push(" & ")
+            out.push(rhs)
+            out.push(") != 0")
+        } else {
+            out.push(m)
+            out.push("(")
+            out.push(lhs)
+            out.push(", ")
+            out.push(rhs)
+            out.push(")")
+        }
+        return out
+    }
+    let op = pc_cc_op(m)
+    if op.is_empty() {
+        out.push(m)
+        out.push("(")
+        out.push(lhs)
+        out.push(", ")
+        out.push(rhs)
+        out.push(")")
+    } else {
+        out.push(lhs)
+        out.push(" ")
+        out.push(op)
+        out.push(" ")
+        out.push(rhs)
+    }
+    out
+}
+
+/// Emits `// 0x<addr>: <mnemonic> <operands>` for an unsupported instruction.
+priv fn pc_comment_insn(mut out: str, insn: Instruction, m: str) {
+    out.push("    // 0x")
+    out.push(hex_u64(insn.addr))
+    out.push(": ")
+    out.push(m)
+    let ops = pc_sanitize(insn.operands.trim().clone(), PC_MAX_OPERAND)
+    if !ops.is_empty() {
+        out.push(" ")
+        out.push(ops)
+    }
+    out.push("\n")
+}
+
+/// Emits `    // 0x<addr>: <undecodable>` and stops the current block.
+priv fn pc_comment_undecodable(mut out: str, addr: u64) {
+    out.push("    // 0x")
+    out.push(hex_u64(addr))
+    out.push(": <undecodable>\n")
+}
+
+/// Emits one aligned two-operand assignment with `op` between the operands.
+priv fn pc_binop(mut out: str, lhs: str, op: str, rhs: str) {
+    out.push("    ")
+    out.push(pc_operand(lhs))
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(pc_operand(rhs))
+    out.push(";\n")
+}
+
+/// Translates one decoded instruction into a statement or comment line.
+priv fn pc_emit_insn(mut out: str, mut st: PCState, insn: Instruction) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), PC_MAX_MNEMONIC)
+    let is_cmp = m == "cmp" || m == "test"
+    let is_jcc = pc_is_jcc(m)
+    if !is_cmp && !is_jcc {
+        st.has_cmp = false
+    }
+    if is_cmp {
+        let (lhs_raw, rhs_raw) = pc_split2(insn.operands)
+        if lhs_raw.is_empty() || rhs_raw.is_empty() {
+            pc_comment_insn(mut out, insn, m)
+            st.has_cmp = false
+            return
+        }
+        st.has_cmp = true
+        st.is_test = m == "test"
+        st.lhs = pc_operand(lhs_raw)
+        st.rhs = pc_operand(rhs_raw)
+        return
+    }
+
+    let target = pc_target(insn)
+    if is_jcc {
+        if target is .Some(t) {
+            out.push("    if (")
+            if st.has_cmp {
+                out.push(pc_condition(m, st.is_test, st.lhs, st.rhs))
+            } else {
+                out.push(m)
+            }
+            out.push(") goto loc_")
+            out.push(hex_u64(t))
+            out.push(";\n")
+        } else {
+            pc_comment_insn(mut out, insn, m)
+        }
+        st.has_cmp = false
+        return
+    }
+
+    if m == "jmp" {
+        if target is .Some(t) {
+            out.push("    goto loc_")
+            out.push(hex_u64(t))
+            out.push(";\n")
+        } else {
+            pc_comment_insn(mut out, insn, m)
+        }
+        return
+    }
+    if m == "call" {
+        if target is .Some(t) {
+            out.push("    call 0x")
+            out.push(hex_u64(t))
+            out.push(";\n")
+        } else {
+            pc_comment_insn(mut out, insn, m)
+        }
+        return
+    }
+    if m == "ret" {
+        out.push("    return;\n")
+        return
+    }
+
+    let (lhs, rhs) = pc_split2(insn.operands)
+    if m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" {
+        if lhs.is_empty() || rhs.is_empty() {
+            pc_comment_insn(mut out, insn, m)
+            return
+        }
+        pc_binop(mut out, lhs, "=", rhs)
+        return
+    }
+    if m == "lea" {
+        if lhs.is_empty() || rhs.is_empty() {
+            pc_comment_insn(mut out, insn, m)
+            return
+        }
+        out.push("    ")
+        out.push(pc_operand(lhs))
+        out.push(" = &")
+        out.push(pc_sanitize(rhs, PC_MAX_OPERAND))
+        out.push(";\n")
+        return
+    }
+    if m == "add" || m == "sub" || m == "and" || m == "or" || m == "xor" {
+        if lhs.is_empty() || rhs.is_empty() {
+            pc_comment_insn(mut out, insn, m)
+            return
+        }
+        let dst = pc_operand(lhs)
+        let src = pc_operand(rhs)
+        if m == "xor" && dst == src {
+            out.push("    ")
+            out.push(dst)
+            out.push(" = 0;\n")
+            return
+        }
+        out.push("    ")
+        out.push(dst)
+        if m == "add" {
+            out.push(" += ")
+        } else if m == "sub" {
+            out.push(" -= ")
+        } else if m == "and" {
+            out.push(" &= ")
+        } else if m == "or" {
+            out.push(" |= ")
+        } else {
+            out.push(" ^= ")
+        }
+        out.push(src)
+        out.push(";\n")
+        return
+    }
+    if m == "inc" || m == "dec" {
+        if lhs.is_empty() {
+            pc_comment_insn(mut out, insn, m)
+            return
+        }
+        out.push("    ")
+        out.push(pc_operand(lhs))
+        if m == "inc" {
+            out.push("++;\n")
+        } else {
+            out.push("--;\n")
+        }
+        return
+    }
+    if m == "push" || m == "pop" {
+        if lhs.is_empty() {
+            pc_comment_insn(mut out, insn, m)
+            return
+        }
+        if m == "push" {
+            out.push("    push(")
+        } else {
+            out.push("    pop(")
+        }
+        out.push(pc_operand(lhs))
+        out.push(");\n")
+        return
+    }
+    pc_comment_insn(mut out, insn, m)
+}
+
+/// Truncates over-cap output on a character boundary and appends the truncation comment.
+priv fn pc_cap_output(s: str) -> str {
+    if s.len() <= PC_MAX_OUTPUT {
+        return s.clone()
+    }
+    let end = std.text.floor_char_boundary(s, PC_MAX_OUTPUT)
+    let out = s[0..end].clone()
+    out.push("\n// ... (truncated)")
+    out
+}
+
+/// Renders one x86-64 function to pseudo-C text (deterministic, bounded; never traps).
+///
+/// Returns `.None` for non-x86-64 images, `func_index >= analysis.functions.len()` and functions
+/// with no blocks and size 0. See the module header for the exact output format, statement
+/// translations and caps.
+pub fn render_x86_function(img: Image, analysis: Analysis, func_index: u64) -> Option<str> {
+    if !(img.info.arch is .X86_64) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    let blocks: Vec<BasicBlock> = Vec.new()
+    if f.blocks.len() > 0 {
+        for i in 0..f.blocks.len() {
+            blocks.push(f.blocks[i])
+        }
+    } else if f.size > 0 {
+        blocks.push(BasicBlock { addr: f.addr, size: f.size })
+    }
+    if blocks.len() == 0 {
+        return .None
+    }
+    blocks.sort_by_key { b => b.addr }
+
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+
+    let st = PCState { has_cmp: false, is_test: false, lhs: "", rhs: "" }
+    let total_insns: u64 = 0
+    let shown_blocks: u64 = 0
+    let stop_all = false
+    let bi: u64 = 0
+    while bi < blocks.len() && !stop_all {
+        if out.len() >= PC_MAX_OUTPUT {
+            break
+        }
+        if shown_blocks >= PC_MAX_BLOCKS {
+            out.push("    // ... (truncated: block limit)\n")
+            break
+        }
+        let b = blocks[bi]
+        bi += 1
+        shown_blocks += 1
+        out.push("loc_")
+        out.push(hex_u64(b.addr))
+        out.push(":\n")
+        st.has_cmp = false
+        st.is_test = false
+
+        let cur = b.addr
+        let end = if b.size > std.u64.MAX - b.addr { std.u64.MAX } else { b.addr + b.size }
+        let block_insns: u64 = 0
+        while cur < end && out.len() < PC_MAX_OUTPUT {
+            if total_insns >= PC_MAX_FUNC_INSNS {
+                out.push("    // ... (truncated: instruction limit)\n")
+                stop_all = true
+                break
+            }
+            if block_insns >= PC_MAX_BLOCK_INSNS {
+                out.push("    // ... (truncated: block instruction limit)\n")
+                break
+            }
+            let .Some(buf) = img.read_upto(cur, 15) else {
+                pc_comment_undecodable(mut out, cur)
+                break
+            }
+            let .Some(insn) = decode_x86_64(buf.view_of(), cur) else {
+                pc_comment_undecodable(mut out, cur)
+                break
+            }
+            if insn.size == 0 || insn.size > std.u64.MAX - cur {
+                pc_comment_undecodable(mut out, cur)
+                break
+            }
+            pc_emit_insn(mut out, mut st, insn)
+            total_insns += 1
+            block_insns += 1
+            cur += insn.size
+        }
+    }
+    out.push("}\n")
+    .Some(pc_cap_output(out))
+}
+
+/// Renders the function containing `addr` (or `.None` when none); convenience wrapper.
+pub fn render_x86_at(img: Image, analysis: Analysis, addr: u64) -> Option<str> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    render_x86_function(img, analysis, i)
+}
+
+/// Compact function summary used by headers: `sub_401000 @ 0x401000 size=0x20 blocks=3`.
+///
+/// The name is sanitized and capped; a blank name renders as `sub_<addr>`.
+pub fn function_summary(f: Function) -> str {
+    let out = pc_fn_name(f.name, f.addr)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push(" blocks=")
+    std.text.push_u64(mut out, f.blocks.len())
+    out
+}
