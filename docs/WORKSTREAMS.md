@@ -91,9 +91,10 @@ Parallel after Wave 1 integration; briefs to be written:
   fixups; DEX/COFF/WASM loaders. **PARTIAL DONE**: WASM module loader
   (`packages/engine/wasm.blood`: sections, imports/exports, code offsets, start entry, strings),
   COFF object loader (`packages/engine/coff.blood`: sections/symbols/imports/relocs/strings) and
-  DEX loader (`packages/engine/dex.blood`: string/type/method/class tables, method code symbols);
-  WASM/Dalvik decoders, PE/Mach-O detail remain. Briefs: `WS-2.5-wasm-loader.md`,
-  `WS-2.5-coff-loader.md`, `WS-2.5-dex-loader.md`.
+  DEX loader (`packages/engine/dex.blood`: string/type/method/class tables, method code symbols)
+  and WASM bytecode decoder foundation (`packages/engine/wasm_code.blood`); generic dispatch/
+  TUI wiring, Dalvik decoder and PE/Mach-O detail remain. Briefs: `WS-2.5-wasm-loader.md`,
+  `WS-2.5-wasm-decoder.md`, `WS-2.5-coff-loader.md`, `WS-2.5-dex-loader.md`.
 - WS-2.6 Analysis depth: variables, switch tables, calling conventions, noreturn, xref kinds.
   **PARTIAL DONE**: recursive-traversal functions/blocks/Call/Jump/CondJump xrefs work for
   x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V (`packages/engine/anal.blood`), plus x86-64
