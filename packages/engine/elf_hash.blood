@@ -1,0 +1,342 @@
+/// ELF SysV `.hash` and GNU `.gnu.hash` tables: parsing, name hashing and bounded lookup.
+///
+/// Both tables are indexed by *dynamic symbol index*, so the `symbols` slice passed to the
+/// lookup functions must be the `.dynsym` table in index order. `Image.symbols` merges
+/// `.symtab` and `.dynsym` (and skips unnamed entries), so it is not a valid argument unless the
+/// image has only a dynamic symbol table; keep this lookup pure and let the caller pass the right
+/// list. The image helpers only parse the tables.
+///
+/// Every offset and count from a section is bounds-checked against the section bytes (surrounding
+/// reads are checked against `img.data`); malformed input returns `.None` and never traps. Table
+/// sizes are capped at `MAX_HASH_ENTRIES`, so an absurd header is rejected (SysV) or its trailing
+/// chain array is truncated (GNU; a truncated chain can only hide symbols, never mislabel one).
+///
+/// Endianness: SysV headers/chains use the image's byte order; GNU tables are parsed the same way
+/// (the format is formally little-endian, but the `le` flag keeps the parser honest and testable).
+namespace engine
+
+/// Upper bound for a bucket, chain, or bloom-word count (4 MiB of u32 entries).
+/// shortcut: real `.hash` tables stay one entry per dynamic symbol and far below this; upgrade
+/// with a streaming parser if a real image ever exceeds it.
+priv const MAX_HASH_ENTRIES: u64 = 1048576
+
+/// Parsed SysV `.hash` table.
+@derive(Eq, Show)
+pub struct SysvHashInfo {
+    pub nbucket: u32
+    pub nchain: u32
+    /// `nbucket` entries exactly; the parser rejects a section that cannot hold them.
+    pub buckets: Vec<u32>
+    /// Symbol-index chain array; exactly `nchain` entries (never truncated).
+    pub chains: Vec<u32>
+}
+
+/// Parsed GNU `.gnu.hash` table.
+@derive(Eq, Show)
+pub struct GnuHashInfo {
+    pub nbuckets: u32
+    pub symoffset: u32
+    pub bloom_size: u32
+    pub bloom_shift: u32
+    /// Bloom words normalized to `u64` (ELF32 images widen their 32-bit words).
+    pub bloom: Vec<u64>
+    pub buckets: Vec<u32>
+    /// Chain array; runs to the end of the section and may be capped at `MAX_HASH_ENTRIES`.
+    pub chains: Vec<u32>
+}
+
+/// SysV ELF hash of `name` (the `h = (h << 4) + c` function used by `.hash`).
+pub fn elf_hash(name: str) -> u32 {
+    let h: u64 = 0
+    let i: u64 = 0
+    while i < name.len() {
+        h = ((h << 4) + name.byte(i).to_u64()) & 0xFFFFFFFF
+        let g = h & 0xF0000000
+        if g != 0 {
+            h = h ^ (g >> 24)
+        }
+        h = h & (0xFFFFFFFF ^ g)
+        i += 1
+    }
+    h.to_u32()
+}
+
+/// GNU hash of `name` (`h = h * 33 + c`, starting at 5381).
+pub fn elfish_gnu_hash(name: str) -> u32 {
+    let h: u64 = 5381
+    let i: u64 = 0
+    while i < name.len() {
+        h = ((h * 33) + name.byte(i).to_u64()) & 0xFFFFFFFF
+        i += 1
+    }
+    h.to_u32()
+}
+
+/// Parses a SysV `.hash` section: `nbucket`, `nchain`, `buckets[]`, `chains[]`.
+/// `.None` for a zero bucket/chain count, an oversized count, or when the declared arrays do not
+/// fit the section.
+pub fn parse_sysv_hash(section: [u8], le: bool) -> Option<SysvHashInfo> {
+    let len = section.len()
+    if len < 8 {
+        return .None
+    }
+    let nbucket = hash_u32(section, 0, le) ?? 0
+    let nchain = hash_u32(section, 4, le) ?? 0
+    if nbucket == 0 || nchain == 0 {
+        return .None
+    }
+    let nb = nbucket.to_u64()
+    let nc = nchain.to_u64()
+    if nb > MAX_HASH_ENTRIES || nc > MAX_HASH_ENTRIES {
+        return .None
+    }
+    if nb * 4 > len - 8 {
+        return .None
+    }
+    let chains_off = 8 + nb * 4
+    if nc * 4 > len - chains_off {
+        return .None
+    }
+    let buckets: Vec<u32> = Vec.new()
+    let chains: Vec<u32> = Vec.new()
+    for i in 0..nb {
+        buckets.push(hash_u32(section, 8 + i * 4, le) ?? 0)
+    }
+    for i in 0..nc {
+        chains.push(hash_u32(section, chains_off + i * 4, le) ?? 0)
+    }
+    .Some(SysvHashInfo {
+        nbucket,
+        nchain,
+        buckets,
+        chains,
+    })
+}
+
+/// Parses a GNU `.gnu.hash` section: header, bloom filter, buckets and the trailing chain array.
+/// `bits` selects the bloom word width (32 for ELF32, 64 for ELF64); other values are rejected.
+pub fn parse_gnu_hash(section: [u8], le: bool, bits: u16) -> Option<GnuHashInfo> {
+    let len = section.len()
+    if len < 16 {
+        return .None
+    }
+    let wordbits: u64 = if bits == 64 {
+        64
+    } else if bits == 32 {
+        32
+    } else {
+        return .None
+    }
+    let wordbytes = wordbits / 8
+    let nbuckets = hash_u32(section, 0, le) ?? 0
+    let symoffset = hash_u32(section, 4, le) ?? 0
+    let bloom_size = hash_u32(section, 8, le) ?? 0
+    let bloom_shift = hash_u32(section, 12, le) ?? 0
+    if nbuckets == 0 || bloom_size == 0 {
+        return .None
+    }
+    let nb = nbuckets.to_u64()
+    let bs = bloom_size.to_u64()
+    if nb > MAX_HASH_ENTRIES || bs > MAX_HASH_ENTRIES {
+        return .None
+    }
+    let bloom_bytes = bs * wordbytes
+    if bloom_bytes > len - 16 {
+        return .None
+    }
+    let bloom: Vec<u64> = Vec.new()
+    for i in 0..bs {
+        let at = 16 + i * wordbytes
+        if wordbytes == 8 {
+            bloom.push(hash_u64(section, at, le) ?? 0)
+        } else {
+            bloom.push((hash_u32(section, at, le) ?? 0).to_u64())
+        }
+    }
+    let buckets_off = 16 + bloom_bytes
+    if nb * 4 > len - buckets_off {
+        return .None
+    }
+    let buckets: Vec<u32> = Vec.new()
+    for i in 0..nb {
+        buckets.push(hash_u32(section, buckets_off + i * 4, le) ?? 0)
+    }
+    let chains_off = buckets_off + nb * 4
+    let avail = (len - chains_off) / 4
+    let count = if avail > MAX_HASH_ENTRIES {
+        MAX_HASH_ENTRIES
+    } else {
+        avail
+    }
+    let chains: Vec<u32> = Vec.new()
+    for i in 0..count {
+        chains.push(hash_u32(section, chains_off + i * 4, le) ?? 0)
+    }
+    .Some(GnuHashInfo {
+        nbuckets,
+        symoffset,
+        bloom_size,
+        bloom_shift,
+        bloom,
+        buckets,
+        chains,
+    })
+}
+
+/// Walks a SysV bucket/chain table for `name` and returns its index into `symbols`.
+/// The walk stops at the `0` chain terminator, a cycle (bounded by `nchain` steps), or the first
+/// out-of-range index.
+pub fn lookup_sysv_hash(info: SysvHashInfo, name: str, symbols: [Symbol]) -> Option<u64> {
+    if info.nbucket == 0 || info.buckets.len() < info.nbucket.to_u64() {
+        return .None
+    }
+    let nb = info.nbucket.to_u64()
+    let nc = info.nchain.to_u64()
+    let bucket_at = elf_hash(name).to_u64() % nb
+    let idx = info.buckets[bucket_at].to_u64()
+    let steps: u64 = 0
+    while steps < nc && steps <= info.chains.len() {
+        if idx == 0 || idx >= nc || idx >= info.chains.len() || idx >= symbols.len() {
+            return .None
+        }
+        if symbols[idx].name == name {
+            return .Some(idx)
+        }
+        idx = info.chains[idx].to_u64()
+        steps += 1
+    }
+    .None
+}
+
+/// Looks `name` up in a GNU hash table: bloom filter, bucket start, then a chain walk that ends at
+/// a hash with bit 0 set. Returns the symbol index (`.None` when filtered out, absent, or the
+/// chain/symbol index is out of range).
+pub fn lookup_gnu_hash(
+    info: GnuHashInfo,
+    name: str,
+    bits: u16,
+    symbols: [Symbol],
+) -> Option<u64> {
+    if info.nbuckets == 0 || info.buckets.len() < info.nbuckets.to_u64() {
+        return .None
+    }
+    let wordbits: u64 = if bits == 64 {
+        64
+    } else if bits == 32 {
+        32
+    } else {
+        return .None
+    }
+    let h = elfish_gnu_hash(name).to_u64()
+    if info.bloom.len() > 0 && info.bloom_size > 0 {
+        let bsize = info.bloom_size.to_u64()
+        let word_at = (h / wordbits) % bsize
+        if word_at >= info.bloom.len() {
+            return .None
+        }
+        let shift = info.bloom_shift.to_u64() % wordbits
+        let b1 = h % wordbits
+        let b2 = (h >> shift) % wordbits
+        let one: u64 = 1
+        let mask = (one << b1) | (one << b2)
+        if (info.bloom[word_at] & mask) != mask {
+            return .None
+        }
+    }
+    let nb = info.nbuckets.to_u64()
+    let symoff = info.symoffset.to_u64()
+    let bucket = info.buckets[h % nb].to_u64()
+    if bucket == 0 || bucket < symoff {
+        return .None
+    }
+    let cidx = bucket - symoff
+    let steps: u64 = 0
+    while steps <= info.chains.len() {
+        if cidx >= info.chains.len() {
+            return .None
+        }
+        let chain_hash = info.chains[cidx].to_u64()
+        if (chain_hash | 1) == (h | 1) {
+            let sym = symoff + cidx
+            if sym < symbols.len() && symbols[sym].name == name {
+                return .Some(sym)
+            }
+        }
+        if (chain_hash & 1) != 0 {
+            return .None
+        }
+        cidx += 1
+        steps += 1
+    }
+    .None
+}
+
+/// Parses the image's `.hash` section, or `.None` when absent, non-ELF, or malformed.
+pub fn sysv_hash(img: Image) -> Option<SysvHashInfo> {
+    let .Some(sec) = hash_section(img, ".hash") else {
+        return .None
+    }
+    parse_sysv_hash(section_bytes(img, sec), img.info.little_endian)
+}
+
+/// Parses the image's `.gnu.hash` section, or `.None` when absent, non-ELF, or malformed.
+pub fn gnu_hash(img: Image) -> Option<GnuHashInfo> {
+    let .Some(sec) = hash_section(img, ".gnu.hash") else {
+        return .None
+    }
+    parse_gnu_hash(section_bytes(img, sec), img.info.little_endian, img.info.bits)
+}
+
+/// Finds a section by name whose file range lies inside `img.data`; ELF images only.
+priv fn hash_section(img: Image, name: str) -> Option<(u64, u64)> {
+    if !(img.info.format is .Elf64) && !(img.info.format is .Elf32) {
+        return .None
+    }
+    let total = img.data.len()
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.name == name && s.size > 0 && s.offset <= total && s.size <= total - s.offset {
+            return .Some((s.offset, s.size))
+        }
+    }
+    .None
+}
+
+priv fn section_bytes(img: Image, sec: (u64, u64)) -> [u8] {
+    let bytes = img.data.view_of()
+    bytes[sec.0..sec.0 + sec.1]
+}
+
+priv fn hash_u32(b: [u8], at: u64, le: bool) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4 {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+priv fn hash_u64(b: [u8], at: u64, le: bool) -> Option<u64> {
+    if at > b.len() || b.len() - at < 8 {
+        return .None
+    }
+    let lo = hash_u32(b, at, le) ?? 0
+    let hi = hash_u32(b, at + 4, le) ?? 0
+    if le {
+        .Some(lo.to_u64() | (hi.to_u64() << 32))
+    } else {
+        .Some(hi.to_u64() | (lo.to_u64() << 32))
+    }
+}
