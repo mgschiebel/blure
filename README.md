@@ -15,7 +15,7 @@ for the full scope, phases, and workstreams.
 > **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
 > currently ships ELF64/ELF32/PE/Mach-O/COFF/DEX/WASM loaders,
 > x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
-> decoders and a static analysis core, an MCP stdio/remote server with 42 structured tools,
+> decoders and a static analysis core, an MCP stdio/remote server with 49 structured tools,
 > resources and prompts, and a multi-pane TUI shell. The rest is planned in `docs/`.
 
 ## What works today
@@ -33,7 +33,8 @@ for the full scope, phases, and workstreams.
   `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`,
   `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`,
   `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`,
-  `set_config`.
+  `set_config`, `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`,
+  `macho_fixups`, `lift_instruction`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
