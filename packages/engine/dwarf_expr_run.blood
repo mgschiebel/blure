@@ -1,0 +1,567 @@
+/// Concrete bounded DWARF v2-v4 expression executor.
+///
+/// `run_dwarf_expr` runs a location/constant expression against concrete register values and a
+/// sparse byte memory, complementing the pure classifier in `dwarf_expr.blood`: the classifier
+/// says *what kind* of location an expression denotes, this module computes the value.
+///
+/// Semantics:
+/// - Stack values are `u64`; signed ops (`div`, `mod`, `shra`, comparisons, `abs`, `neg`)
+///   reinterpret them as two's-complement `i64`, and arithmetic wraps.
+/// - `div`/`mod` are signed and truncate toward zero. Division by zero and `MIN / -1` stop the
+///   run with `ok = false` and leave both operands on the stack.
+/// - Shifts take their count from the stack top; 64 or more stops the run (operands kept).
+/// - Unknown registers read 0; unwritten memory reads 0, so a dereference of unmapped bytes
+///   yields zeros rather than failing.
+/// - `DW_OP_fbreg` and `DW_OP_call_frame_cfa` use register `fb_reg` when it is not
+///   `DWARF_NO_REG`, otherwise the absolute `frame_base`.
+///
+/// Expression bytes are untrusted: the expression is capped at `DR_MAX_BYTES`, the run at
+/// `DR_MAX_STEPS`, the stack at `DR_MAX_STACK`, and a state with more than `DR_MAX_MEMORY`
+/// cells is rejected. A jump outside the expression, truncated operand, bad ULEB/SLEB,
+/// unsupported opcode (for example `DW_OP_piece`) or stack underflow/overflow stops the run with
+/// `ok = false` and the values computed so far. Nothing traps.
+///
+/// An empty expression runs zero steps and returns `ok = true` with an empty stack. A run that
+/// ends with several values is still `ok = true`; the caller decides how many it expects.
+namespace engine
+
+/// Concrete register values, sparse memory and frame-base context for one expression run.
+@derive(Eq, Show)
+pub struct DwarfRunState {
+    /// Register index -> value. Unwritten registers read 0.
+    pub regs: Vec<(u64, u64)>
+    /// Sparse byte memory. Unwritten cells read 0.
+    pub memory: Vec<(u64, u8)>
+    /// Absolute frame base, used when `fb_reg` is `DWARF_NO_REG`.
+    pub frame_base: i64
+    /// Register holding the frame base, or `DWARF_NO_REG` for the absolute `frame_base`.
+    pub fb_reg: u64
+    /// Address width in bytes: 4 (DWARF32) or 8 (DWARF64); anything else is treated as 8.
+    pub addr_size: u64
+    /// Endianness of `DW_OP_addr` operands and memory reads.
+    pub le: bool
+}
+
+/// Final operand stack plus execution statistics.
+@derive(Eq, Show)
+pub struct DwarfRunResult {
+    /// Final stack, bottom to top (`DWARF` expressions normally leave exactly one value).
+    pub stack: Vec<u64>
+    /// Opcodes executed (including `DW_OP_nop`).
+    pub steps: u64
+    /// `false` on unsupported/truncated input or any bounded-run failure; the partial stack is
+    /// still returned.
+    pub ok: bool
+}
+
+// shortcut: fixed caps; raise them only if a real binary needs a longer/hotter expression.
+priv const DR_MAX_BYTES: u64 = 4096
+priv const DR_MAX_STEPS: u64 = 4096
+priv const DR_MAX_STACK: u64 = 256
+priv const DR_MAX_MEMORY: u64 = 65536
+
+/// Empty state: little-endian, 8-byte addresses, frame base 0 in no particular register.
+pub fn DwarfRunState.new() -> DwarfRunState {
+    DwarfRunState {
+        regs: Vec.new(),
+        memory: Vec.new(),
+        frame_base: 0,
+        fb_reg: DWARF_NO_REG,
+        addr_size: 8,
+        le: true,
+    }
+}
+
+/// Executes one DWARF expression. See the module comment for the caps and failure semantics.
+pub fn run_dwarf_expr(expr: [u8], state: DwarfRunState) -> DwarfRunResult {
+    let len = expr.len()
+    if len > DR_MAX_BYTES || state.memory.len() > DR_MAX_MEMORY {
+        return dwr_result(Vec.new(), 0, false)
+    }
+    // DWARF32/DWARF64 only; treat anything else as 8 rather than failing on configuration.
+    let asz: u64 = if state.addr_size == 4 { 4 } else { 8 }
+    let stack: Vec<u64> = Vec.new()
+    let pc: u64 = 0
+    let steps: u64 = 0
+    while pc < len {
+        if steps >= DR_MAX_STEPS {
+            return dwr_result(stack, steps, false)
+        }
+        steps += 1
+        let op = expr[pc].to_u64()
+        let at = pc + 1
+        if op == 0x03 {
+            let .Some(addr) = dwr_uint(expr, at, len, asz, state.le) else {
+                return dwr_result(stack, steps, false)
+            }
+            if !dwr_push(mut stack, addr) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at + asz
+        } else if op == 0x06 {
+            if !dwr_deref(mut stack, state, asz) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else if op >= 0x08 && op <= 0x0f {
+            let i = op - 0x08
+            let width: u64 = if i == 0 || i == 1 {
+                1
+            } else if i == 2 || i == 3 {
+                2
+            } else if i == 4 || i == 5 {
+                4
+            } else {
+                8
+            }
+            let .Some(raw) = dwr_uint(expr, at, len, width, state.le) else {
+                return dwr_result(stack, steps, false)
+            }
+            let v = if (i % 2) == 1 { dwr_sext(raw, width * 8) } else { raw }
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at + width
+        } else if op == 0x10 || op == 0x11 {
+            if op == 0x10 {
+                let .Some(p) = dwr_uleb(expr, at, len) else {
+                    return dwr_result(stack, steps, false)
+                }
+                if !dwr_push(mut stack, p.0) {
+                    return dwr_result(stack, steps, false)
+                }
+                pc = p.1
+            } else {
+                let .Some(p) = dwr_sleb(expr, at, len) else {
+                    return dwr_result(stack, steps, false)
+                }
+                if !dwr_push(mut stack, p.0.to_u64()) {
+                    return dwr_result(stack, steps, false)
+                }
+                pc = p.1
+            }
+        } else if op == 0x12 || op == 0x14 {
+            if stack.len() == 0 || (op == 0x14 && stack.len() < 2) {
+                return dwr_result(stack, steps, false)
+            }
+            let src = if op == 0x12 { stack.len() - 1 } else { stack.len() - 2 }
+            let copy = stack[src]
+            if !dwr_push(mut stack, copy) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else if op == 0x13 {
+            if !dwr_drop(mut stack) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else if op == 0x15 {
+            let .Some(n) = dwr_u8(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let idx = n.to_u64()
+            if idx >= stack.len() {
+                return dwr_result(stack, steps, false)
+            }
+            let copy = stack[stack.len() - 1 - idx]
+            if !dwr_push(mut stack, copy) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at + 1
+        } else if op == 0x16 {
+            let n = stack.len()
+            if n < 2 {
+                return dwr_result(stack, steps, false)
+            }
+            let top = stack[n - 1]
+            let second = stack[n - 2]
+            stack[n - 1] = second
+            stack[n - 2] = top
+            pc = at
+        } else if op == 0x17 {
+            // (a, b, c) bottom-to-top becomes (c, a, b).
+            let n = stack.len()
+            if n < 3 {
+                return dwr_result(stack, steps, false)
+            }
+            let a = stack[n - 3]
+            let b = stack[n - 2]
+            let c = stack[n - 1]
+            stack[n - 3] = c
+            stack[n - 2] = a
+            stack[n - 1] = b
+            pc = at
+        } else if op == 0x23 {
+            let .Some(p) = dwr_uleb(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let .Some(a) = dwr_pop(mut stack) else {
+                return dwr_result(stack, steps, false)
+            }
+            if !dwr_push(mut stack, a.wrapping_add(p.0)) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = p.1
+        } else if op == 0x28 {
+            let .Some(off) = dwr_i16(expr, at, len, state.le) else {
+                return dwr_result(stack, steps, false)
+            }
+            let .Some(cond) = dwr_pop(mut stack) else {
+                return dwr_result(stack, steps, false)
+            }
+            let next = at + 2
+            if cond != 0 {
+                let .Some(target) = dwr_target(next, off, len) else {
+                    return dwr_result(stack, steps, false)
+                }
+                pc = target
+            } else {
+                pc = next
+            }
+        } else if op == 0x2f {
+            let .Some(off) = dwr_i16(expr, at, len, state.le) else {
+                return dwr_result(stack, steps, false)
+            }
+            let next = at + 2
+            let .Some(target) = dwr_target(next, off, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            pc = target
+        } else if op >= 0x19 && op <= 0x2e {
+            if !dwr_bin(mut stack, op) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else if op >= 0x30 && op <= 0x4f {
+            if !dwr_push(mut stack, op - 0x30) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else if op >= 0x50 && op <= 0x6f {
+            let v = dwr_reg(state, op - 0x50)
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else if op >= 0x70 && op <= 0x8f {
+            let .Some(p) = dwr_sleb(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let v = dwr_reg(state, op - 0x70).wrapping_add(p.0.to_u64())
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = p.1
+        } else if op == 0x90 {
+            let .Some(p) = dwr_uleb(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let v = dwr_reg(state, p.0)
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = p.1
+        } else if op == 0x91 {
+            let .Some(p) = dwr_sleb(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let v = dwr_frame(state).wrapping_add(p.0.to_u64())
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = p.1
+        } else if op == 0x92 {
+            let .Some(r) = dwr_uleb(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let .Some(p) = dwr_sleb(expr, r.1, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let v = dwr_reg(state, r.0).wrapping_add(p.0.to_u64())
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = p.1
+        } else if op == 0x94 {
+            let .Some(n) = dwr_u8(expr, at, len) else {
+                return dwr_result(stack, steps, false)
+            }
+            let width = n.to_u64()
+            if width == 0 || width > 8 || !dwr_deref(mut stack, state, width) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at + 1
+        } else if op == 0x96 {
+            pc = at
+        } else if op == 0x9c {
+            let v = dwr_frame(state)
+            if !dwr_push(mut stack, v) {
+                return dwr_result(stack, steps, false)
+            }
+            pc = at
+        } else {
+            // DW_OP_piece, typed/v5 operations and everything else.
+            return dwr_result(stack, steps, false)
+        }
+    }
+    dwr_result(stack, steps, true)
+}
+
+/// Applies one unary (0x19 abs, 0x1f neg, 0x20 not) or binary (compare, logic, arithmetic)
+/// operator. `false` means underflow, a bad divisor/shift or an unhandled opcode; the operands
+/// are left on the stack.
+priv fn dwr_bin(mut stack: Vec<u64>, op: u64) -> bool {
+    if op == 0x19 || op == 0x1f || op == 0x20 {
+        let .Some(a) = dwr_pop(mut stack) else { return false }
+        let v = if op == 0x19 {
+            if a.to_i64() < 0 { 0i64.wrapping_sub(a.to_i64()).to_u64() } else { a }
+        } else if op == 0x1f {
+            0u64.wrapping_sub(a)
+        } else {
+            ~a
+        }
+        return dwr_push(mut stack, v)
+    }
+    let n = stack.len()
+    if n < 2 {
+        return false
+    }
+    let b = stack[n - 1]
+    let a = stack[n - 2]
+    if (op == 0x1b || op == 0x1d)
+        && (b == 0 || (a.to_i64() == std.i64.MIN && b.to_i64() == -1))
+    {
+        return false
+    }
+    if (op == 0x24 || op == 0x25 || op == 0x26) && b >= 64 {
+        return false
+    }
+    let _ = dwr_pop(mut stack)
+    let _ = dwr_pop(mut stack)
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let v: u64 = if op == 0x22 {
+        a.wrapping_add(b)
+    } else if op == 0x1c {
+        a.wrapping_sub(b)
+    } else if op == 0x1e {
+        a.wrapping_mul(b)
+    } else if op == 0x1a {
+        a & b
+    } else if op == 0x21 {
+        a | b
+    } else if op == 0x27 {
+        a ^ b
+    } else if op == 0x1b {
+        (ai / bi).to_u64()
+    } else if op == 0x1d {
+        (ai % bi).to_u64()
+    } else if op == 0x24 {
+        a << b
+    } else if op == 0x25 {
+        a >> b
+    } else if op == 0x26 {
+        (ai >> bi).to_u64()
+    } else if op == 0x29 {
+        if ai == bi { 1 } else { 0 }
+    } else if op == 0x2a {
+        if ai >= bi { 1 } else { 0 }
+    } else if op == 0x2b {
+        if ai > bi { 1 } else { 0 }
+    } else if op == 0x2c {
+        if ai <= bi { 1 } else { 0 }
+    } else if op == 0x2d {
+        if ai < bi { 1 } else { 0 }
+    } else if op == 0x2e {
+        if ai != bi { 1 } else { 0 }
+    } else {
+        return false
+    }
+    dwr_push(mut stack, v)
+}
+
+/// Pops an address and pushes the `width` bytes read there from the memory map.
+priv fn dwr_deref(mut stack: Vec<u64>, state: DwarfRunState, width: u64) -> bool {
+    let .Some(addr) = dwr_pop(mut stack) else { return false }
+    dwr_push(mut stack, dwr_read(state, addr, width))
+}
+
+/// Reads `width` (1..8) bytes at `addr`, honouring endianness; unwritten cells contribute 0.
+priv fn dwr_read(state: DwarfRunState, addr: u64, width: u64) -> u64 {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        let byte = dwr_mem(state, addr.wrapping_add(i))
+        if state.le {
+            acc = acc | (byte << (i * 8))
+        } else {
+            acc = (acc << 8) | byte
+        }
+        i += 1
+    }
+    acc
+}
+
+/// Register value, or 0 when the register was never written.
+priv fn dwr_reg(state: DwarfRunState, idx: u64) -> u64 {
+    for i in 0..state.regs.len() {
+        if state.regs[i].0 == idx {
+            return state.regs[i].1
+        }
+    }
+    0
+}
+
+/// Memory byte, or 0 when the cell was never written.
+priv fn dwr_mem(state: DwarfRunState, addr: u64) -> u64 {
+    for i in 0..state.memory.len() {
+        if state.memory[i].0 == addr {
+            return state.memory[i].1.to_u64()
+        }
+    }
+    0
+}
+
+/// Frame base: register `fb_reg` when set, otherwise the absolute `frame_base`.
+priv fn dwr_frame(state: DwarfRunState) -> u64 {
+    if state.fb_reg == DWARF_NO_REG {
+        state.frame_base.to_u64()
+    } else {
+        dwr_reg(state, state.fb_reg)
+    }
+}
+
+priv fn dwr_result(move stack: Vec<u64>, steps: u64, ok: bool) -> DwarfRunResult {
+    DwarfRunResult { stack: stack, steps: steps, ok: ok }
+}
+
+/// Pops one value; `None` on an empty stack.
+priv fn dwr_pop(mut stack: Vec<u64>) -> Option<u64> {
+    if stack.len() == 0 {
+        return .None
+    }
+    .Some(stack.pop() ?? 0)
+}
+
+/// Drops the top value; `false` on an empty stack.
+priv fn dwr_drop(mut stack: Vec<u64>) -> bool {
+    if stack.len() == 0 {
+        return false
+    }
+    let _ = dwr_pop(mut stack)
+    true
+}
+
+/// Pushes one value; `false` when the depth cap would be exceeded.
+priv fn dwr_push(mut stack: Vec<u64>, v: u64) -> bool {
+    if stack.len() >= DR_MAX_STACK {
+        return false
+    }
+    stack.push(v)
+    true
+}
+
+/// Jump target `next + off`, or `None` when it leaves the expression.
+priv fn dwr_target(next: u64, off: i64, len: u64) -> Option<u64> {
+    if off >= 0 {
+        let step = off.to_u64()
+        if step > len - next {
+            return .None
+        }
+        .Some(next + step)
+    } else {
+        let back = 0i64.wrapping_sub(off).to_u64()
+        if back > next {
+            return .None
+        }
+        .Some(next - back)
+    }
+}
+
+/// Sign-extends the low `bits` bits of `v`.
+priv fn dwr_sext(v: u64, bits: u64) -> u64 {
+    if bits >= 64 {
+        return v
+    }
+    let sign = 1u64 << (bits - 1)
+    if (v & sign) == 0 { v } else { v | (std.u64.MAX << bits) }
+}
+
+priv fn dwr_u8(b: [u8], at: u64, limit: u64) -> Option<u8> {
+    if at >= limit || at >= b.len() {
+        .None
+    } else {
+        .Some(b[at])
+    }
+}
+
+/// Reads a 1..8-byte unsigned integer; wider addresses are malformed.
+priv fn dwr_uint(b: [u8], at: u64, limit: u64, width: u64, le: bool) -> Option<u64> {
+    if width == 0 || width > 8 || at > limit || width > limit - at || at + width > b.len() {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < width {
+        let byte = b[at + i].to_u64()
+        if le {
+            acc = acc | (byte << (i * 8))
+        } else {
+            acc = (acc << 8) | byte
+        }
+        i += 1
+    }
+    .Some(acc)
+}
+
+/// Reads a 2-byte signed relative offset (the operand of `DW_OP_bra`/`DW_OP_skip`).
+priv fn dwr_i16(b: [u8], at: u64, limit: u64, le: bool) -> Option<i64> {
+    .Some(dwr_sext(dwr_uint(b, at, limit, 2, le)?, 16).to_i64())
+}
+
+/// Bounded unsigned LEB128.
+priv fn dwr_uleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    let done = false
+    while !done {
+        if pos >= limit || shift >= 64 {
+            return .None
+        }
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            done = true
+        } else {
+            shift += 7
+        }
+    }
+    .Some((result, pos))
+}
+
+/// Bounded signed LEB128.
+priv fn dwr_sleb(b: [u8], at: u64, limit: u64) -> Option<(i64, u64)> {
+    let pos = at
+    let result: i64 = 0
+    let shift: u64 = 0
+    let byte: u8 = 0
+    let done = false
+    while !done {
+        if pos >= limit || shift >= 64 {
+            return .None
+        }
+        byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_i64() << shift.to_i64())
+        shift += 7
+        if (byte & 0x80) == 0 {
+            done = true
+        }
+    }
+    if shift < 64 && (byte & 0x40) != 0 {
+        result = result | (0i64.wrapping_sub(1) << shift.to_i64())
+    }
+    .Some((result, pos))
+}
