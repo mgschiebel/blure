@@ -1,0 +1,552 @@
+/// Control-flow-graph utilities over the basic blocks produced by `analyze`.
+///
+/// Everything here is pure: functions only read the analysis/image. One `FlowGraph` is built per
+/// analyzed function, in function-address order. Blocks keep the analyzer's addresses, are sorted
+/// ascending and deduplicated by address; zero-sized blocks are dropped.
+///
+/// Edge derivation (`build_flow_graphs`):
+/// - `Jump`/`CondJump` xrefs are intra-procedural edges when the source address lies inside a block
+///   of the function and the target lies inside (or at the start of) another block of the same
+///   function. `Call` and `Data` xrefs are never CFG edges, and cross-function/unknown targets are
+///   dropped.
+/// - Fallthrough: block `b` transfers to the next block `n` (the smallest block address greater
+///   than `b.addr`) when `n.addr <= b.addr + b.size` (contiguous, or overlapping as `analyze` can
+///   produce when a branch target sits inside an already-scanned block) and the instruction that
+///   ends the transfer does not terminate control flow. Terminators are unconditional branches and
+///   returns per architecture (see `insn_terminates`). Calls are not terminators: `analyze` keeps
+///   scanning past calls, so a block that happens to end at a call still continues.
+/// - Edges are deduplicated and sorted by `(from, to)`. Self edges are kept.
+/// - `entry` is the lowest block address (the analyzer seeds every function there); a function
+///   without blocks yields a graph with no blocks and `entry = function.addr`.
+///
+/// Ordering/caps: `reachable_blocks` and `dominators`/`post_dominators` output addresses ascending;
+/// `reverse_postorder` is in RPO. All traversals are iterative and bounded by the block count, so
+/// cycles, self-loops, unreachable blocks, duplicate edges and malformed analyses never trap.
+/// `post_dominators` reports only blocks from which `exit` is reachable.
+namespace engine
+
+/// One basic block of a `FlowGraph`.
+@derive(Copy, Eq, Show)
+pub struct FlowBlock {
+    pub addr: u64
+    pub size: u64
+}
+
+/// A per-function control-flow graph.
+@derive(Eq, Show)
+pub struct FlowGraph {
+    /// Lowest block address of the function.
+    pub entry: u64
+    /// Blocks sorted ascending by address.
+    pub blocks: Vec<FlowBlock>
+    /// Deduplicated `(from, to)` edges between blocks of this graph, sorted.
+    pub edges: Vec<(u64, u64)>
+}
+
+priv const CFG_MAX_BLOCKS: u64 = 65536
+priv const CFG_MAX_SCAN: u64 = 4096
+
+/// Builds one flow graph per analyzed function.
+pub fn build_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= CFG_MAX_BLOCKS {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > sat_add(b.addr, b.size) {
+                    continue
+                }
+                if sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: cfg_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Block addresses reachable from `start` (including `start`), sorted ascending.
+///
+/// Empty when `start` is not a block of the graph. Edges to addresses that are not blocks are
+/// ignored, and the visited set bounds cycles.
+pub fn reachable_blocks(g: FlowGraph, start: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let known = block_set(g)
+    if !known.contains(start) {
+        return out
+    }
+    let adj = adjacency(g, false)
+    let seen = Set.new<u64>()
+    seen.insert(start)
+    out.push(start)
+    let qi: u64 = 0
+    while qi < out.len() {
+        let node = out[qi]
+        qi += 1
+        let kids = adj.lookup(node) ?? Vec.new()
+        for k in 0..kids.len() {
+            let child = kids[k]
+            if !seen.contains(child) {
+                seen.insert(child)
+                out.push(child)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Depth-first reverse postorder of the blocks reachable from `start`.
+///
+/// Successors are visited in ascending address order, so the result is deterministic. Empty when
+/// `start` is not a block. Iterative (explicit frame stack), so deep graphs cannot overflow.
+pub fn reverse_postorder(g: FlowGraph, start: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let known = block_set(g)
+    if !known.contains(start) {
+        return out
+    }
+    let adj = adjacency(g, false)
+    let visited = Set.new<u64>()
+    let stack: Vec<(u64, u64)> = Vec.new()
+    visited.insert(start)
+    stack.push((start, 0))
+    while stack.len() > 0 {
+        let top = stack[stack.len() - 1]
+        let kids = adj.lookup(top.0) ?? Vec.new()
+        if top.1 < kids.len() {
+            stack[stack.len() - 1] = (top.0, top.1 + 1)
+            let child = kids[top.1]
+            if !visited.contains(child) {
+                visited.insert(child)
+                stack.push((child, 0))
+            }
+        } else {
+            let _ = stack.pop() ?? top
+            out.push(top.0)
+        }
+    }
+    // `out` is the postorder; emit it backwards to get the reverse postorder.
+    let rpo: Vec<u64> = Vec.new()
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        rpo.push(out[i])
+    }
+    rpo
+}
+
+/// Immediate dominators of the blocks reachable from the entry, as `(block, idom)` pairs sorted by
+/// block address. The entry dominates itself (`(entry, entry)`). Unreachable blocks are omitted.
+///
+/// Cooper-Harvey-Kennedy fixed point over RPO. Rounds are bounded by `4 * reachable + 8` so a
+/// malformed graph cannot loop; a graph that has not converged by then reports the last state.
+pub fn dominators(g: FlowGraph) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let rpo = reverse_postorder(g, g.entry)
+    if rpo.len() == 0 {
+        return out
+    }
+    let pos = Map.new<u64, u64>()
+    for i in 0..rpo.len() {
+        pos.insert(rpo[i], i)
+    }
+    let preds = adjacency(g, true)
+    let idom = Map.new<u64, u64>()
+    idom.insert(g.entry, g.entry)
+
+    let changed = true
+    let rounds: u64 = 0
+    let max_rounds = rpo.len() * 4 + 8
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        for i in 1..rpo.len() {
+            let b = rpo[i]
+            let ps = preds.lookup(b) ?? Vec.new()
+            let new_idom: Option<u64> = .None
+            for j in 0..ps.len() {
+                let p = ps[j]
+                if !idom.contains(p) {
+                    continue
+                }
+                if new_idom is .Some(cur) {
+                    new_idom = .Some(intersect(idom, pos, p, cur, rpo.len()))
+                } else {
+                    new_idom = .Some(p)
+                }
+            }
+            let .Some(cand) = new_idom else { continue }
+            if !idom.contains(b) {
+                idom.insert(b, cand)
+                changed = true
+                continue
+            }
+            let prev = idom.lookup(b) ?? cand
+            if prev != cand {
+                idom.insert(b, cand)
+                changed = true
+            }
+        }
+    }
+
+    for i in 0..rpo.len() {
+        let b = rpo[i]
+        out.push((b, idom.lookup(b) ?? b))
+    }
+    out.sort_by { x, y => x.0.cmp(y.0) }
+    out
+}
+
+/// Immediate post-dominators relative to `exit`, as `(block, ipdom)` pairs sorted by block address.
+///
+/// Computed as dominators over the reversed graph rooted at `exit`. Only blocks that can reach
+/// `exit` are reported, and `exit` post-dominates itself. Empty when `exit` is not a block.
+pub fn post_dominators(g: FlowGraph, exit: u64) -> Vec<(u64, u64)> {
+    let blocks: Vec<FlowBlock> = std.slice.to_vec(g.blocks.view_of())
+    let edges: Vec<(u64, u64)> = Vec.new()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        edges.push((e.1, e.0))
+    }
+    dominators(FlowGraph { entry: exit, blocks, edges })
+}
+
+/// Natural loops of the entry-reachable region, one loop per header.
+///
+/// A back edge is an edge `u -> h` where `h` dominates `u` (self-loops included). The loop of `h`
+/// is `h` plus every block that reaches a back-edge source without passing through `h`; multiple
+/// back edges into the same header are merged into one loop. Members are sorted ascending and loops
+/// are ordered by header address. Cycles in unreachable code have no dominators and are not
+/// reported; irreducible (non-dominator) back edges are not loops.
+pub fn natural_loops(g: FlowGraph) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.new()
+    let dom = dominators(g)
+    if dom.len() == 0 {
+        return out
+    }
+    let idom = Map.new<u64, u64>()
+    for i in 0..dom.len() {
+        idom.insert(dom[i].0, dom[i].1)
+    }
+    let bound = dom.len()
+
+    let headers: Vec<u64> = Vec.new()
+    let seen = Set.new<u64>()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let back = e.0 == e.1 || dominates(idom, e.1, e.0, bound)
+        if back && idom.contains(e.1) && !seen.contains(e.1) {
+            seen.insert(e.1)
+            headers.push(e.1)
+        }
+    }
+    headers.sort()
+
+    let preds = adjacency(g, true)
+    for hi in 0..headers.len() {
+        let h = headers[hi]
+        let body = Set.new<u64>()
+        body.insert(h)
+        let work: Vec<u64> = Vec.new()
+        for i in 0..g.edges.len() {
+            let e = g.edges[i]
+            if e.1 == h && e.0 != h && dominates(idom, h, e.0, bound) && !body.contains(e.0) {
+                body.insert(e.0)
+                work.push(e.0)
+            }
+        }
+        let wi: u64 = 0
+        while wi < work.len() {
+            let n = work[wi]
+            wi += 1
+            let ps = preds.lookup(n) ?? Vec.new()
+            for j in 0..ps.len() {
+                let p = ps[j]
+                if p != h && !body.contains(p) {
+                    body.insert(p)
+                    work.push(p)
+                }
+            }
+        }
+        work.push(h)
+        work.sort()
+        out.push(work)
+    }
+    out
+}
+
+/// Set of block addresses of a graph.
+priv fn block_set(g: FlowGraph) -> Set<u64> {
+    let known = Set.new<u64>()
+    for i in 0..g.blocks.len() {
+        known.insert(g.blocks[i].addr)
+    }
+    known
+}
+
+/// Sorted, deduplicated block addresses.
+priv fn block_addrs(g: FlowGraph) -> Vec<u64> {
+    let addrs: Vec<u64> = Vec.new()
+    for i in 0..g.blocks.len() {
+        addrs.push(g.blocks[i].addr)
+    }
+    addrs.sort()
+    dedup_sorted(addrs)
+}
+
+/// Address -> neighbor map (successors, or predecessors when `reverse`) restricted to known blocks.
+///
+/// Each neighbor list is sorted ascending and deduplicated so traversal order is deterministic.
+priv fn adjacency(g: FlowGraph, reverse: bool) -> Map<u64, Vec<u64>> {
+    let addrs = block_addrs(g)
+    let known = Set.new<u64>()
+    for i in 0..addrs.len() {
+        known.insert(addrs[i])
+    }
+    let adj = Map.new<u64, Vec<u64>>()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !known.contains(e.0) || !known.contains(e.1) {
+            continue
+        }
+        let k = if reverse { e.1 } else { e.0 }
+        let v = if reverse { e.0 } else { e.1 }
+        let list = adj.lookup(k) ?? Vec.new()
+        list.push(v)
+        adj.insert(k, list)
+    }
+    for i in 0..addrs.len() {
+        let .Some(list) = adj.lookup(addrs[i]) else { continue }
+        list.sort()
+        adj.insert(addrs[i], dedup_sorted(list))
+    }
+    adj
+}
+
+/// Walks both idom fingers up the tree until they meet (Cooper-Harvey-Kennedy `intersect`).
+priv fn intersect(idom: Map<u64, u64>, pos: Map<u64, u64>, a: u64, b: u64, bound: u64) -> u64 {
+    let f1 = a
+    let f2 = b
+    let steps: u64 = 0
+    while f1 != f2 && steps <= bound {
+        steps += 1
+        while (pos.lookup(f1) ?? 0) > (pos.lookup(f2) ?? 0) {
+            f1 = idom.lookup(f1) ?? f1
+        }
+        while (pos.lookup(f2) ?? 0) > (pos.lookup(f1) ?? 0) {
+            f2 = idom.lookup(f2) ?? f2
+        }
+    }
+    f1
+}
+
+/// True when `h` is on the idom chain from `n` up to the entry.
+priv fn dominates(idom: Map<u64, u64>, h: u64, n: u64, bound: u64) -> bool {
+    let cur = n
+    let steps: u64 = 0
+    while steps <= bound {
+        if cur == h {
+            return true
+        }
+        let .Some(next) = idom.lookup(cur) else { return false }
+        if next == cur {
+            return false
+        }
+        cur = next
+        steps += 1
+    }
+    false
+}
+
+/// Index of the innermost block containing `addr`, for blocks sorted by address.
+///
+/// shortcut: overlapping ranges nested deeper than 64 starts fall back to "no block"; upgrade if
+/// nested/aliased block ranges ever need exact attribution.
+priv fn block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+/// First index of `xs` (sorted by `from`) whose source is at or after `addr`.
+priv fn xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// True when control can continue from `b` into the block starting at `limit`.
+///
+/// Decodes from `b.addr` to the instruction that spans `limit` and reports whether it falls
+/// through. Undecodable architectures/bytes return true so a missing decoder does not lose edges.
+priv fn sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < CFG_MAX_SCAN {
+        let insns = disassemble(img, cur, 1)
+        if insns.len() == 0 {
+            return true
+        }
+        let step = insns[0].size
+        if step == 0 {
+            return true
+        }
+        term = insn_terminates(img, insns[0])
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+/// True when `insn` never falls through to the next address (unconditional branch or return).
+///
+/// Calls are deliberately not terminators: `analyze` scans past calls, so a block ending at a call
+/// still continues at the following block.
+priv fn insn_terminates(img: Image, insn: Instruction) -> bool {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if img.info.arch is .X86_64 {
+        m == "jmp" || m == "ret" || m == "hlt" || m == "ud2" || m == "int3"
+    } else if img.info.arch is .AArch64 {
+        m == "b" || m == "br" || m == "ret" || m == "brk" || m == "hlt"
+    } else if img.info.arch is .Arm {
+        m == "b" || (m == "bx" && ops == "lr")
+    } else if img.info.arch is .Thumb {
+        m == "b" || (m == "bx" && ops == "lr") || (m.starts_with("pop") && ops.contains("pc"))
+            || (m.starts_with("mov") && ops == "pc, lr")
+    } else if img.info.arch is .Mips {
+        m == "j" || m == "jr"
+    } else if img.info.arch is .Ppc {
+        m == "b" || m == "ba" || m == "bctr" || m == "bcctr" || m == "blr" || m == "bclr"
+    } else if (img.info.arch is .Riscv32) || (img.info.arch is .Riscv64) {
+        m == "ret" || (m == "jal" && ops.starts_with("zero, "))
+    } else if img.info.arch is .Wasm {
+        m == "return" || m == "unreachable" || m == "br" || m == "br_table"
+    } else if img.info.arch is .Dalvik {
+        m.starts_with("goto") || m.starts_with("return") || m == "throw"
+    } else {
+        false
+    }
+}
+
+/// `a + b`, saturating at the maximum address.
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Sorts edges by `(from, to)` and drops adjacent duplicates.
+priv fn cfg_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Drops adjacent duplicates from an ascending `Vec<u64>`.
+priv fn dedup_sorted(move v: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..v.len() {
+        if out.len() == 0 || out[out.len() - 1] != v[i] {
+            out.push(v[i])
+        }
+    }
+    out
+}
