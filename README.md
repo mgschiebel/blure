@@ -46,8 +46,8 @@ for the full scope, phases, and workstreams.
   scrolling, selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a
   row to select it, click the selected row again to jump to it, click an instruction/hexdump
   line to seek there, wheel to scroll. `:` opens the Blood-native command console (`seek
-  <addr>`, `pane <name>`, `search [text]`, `type <C decl>`, `entry`, `help`, `quit`);
-  `Tab` cycles panes.
+  <addr>`, `pane <name>`, `search [text]`, `type <C decl>`, `save <path>`, `load <path>`,
+  `entry`, `help`, `quit`); `Tab` cycles panes.
   Headless `tui.TestApp` tests.
 
 ### Screenshots
