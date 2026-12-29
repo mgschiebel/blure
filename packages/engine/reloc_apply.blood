@@ -1,0 +1,291 @@
+/// ELF relocation application: resolve REL/RELA entries and write the values into a copy of
+/// the loaded `Image`.
+///
+/// Supported kinds (the strings the ELF loaders put in `Reloc.kind`):
+/// x86-64 `RELATIVE`, `64`, `GLOB_DAT`, `JUMP_SLOT`, `PC32`, `PLT32`, `32`, `32S`;
+/// AArch64 `RELATIVE`, `ABS64`, `GLOB_DAT`, `JUMP_SLOT`, `PREL32`, `CALL26`, `JUMP26`;
+/// ARM `RELATIVE`, `ABS32`, `GLOB_DAT`, `JUMP_SLOT`. Anything else is counted in
+/// `skipped_unsupported`.
+///
+/// Gating: only little-endian ELF64/ELF32 images are processed. Other formats (and big-endian
+/// data) come back untouched with empty statistics. The relocation kind name already encodes
+/// the machine, so a kind is applied on any gated image regardless of `info.arch`.
+///
+/// Symbol targets come from `img.symbols` by name: the first defined (non-import) symbol with
+/// that name and a non-zero address. Missing, imported or zero symbols are `skipped_unresolved`.
+///
+/// Addend rule: `Reloc` carries no REL/RELA flag and the loaders store 0 for REL entries, so a
+/// zero `Reloc.addend` means "use the existing word at the target as the addend" (read as
+/// signed). A RELA entry with an explicit zero addend over a slot that already holds data is
+/// therefore treated as REL. Instruction branches (`CALL26`/`JUMP26`) always use
+/// `Reloc.addend` literally, since their slot holds the instruction.
+///
+/// Every write goes through `engine.patch`, which validates the whole target window first, so
+/// a refused patch (unmapped, NOBITS, crossing a section, outside file data) leaves that slot
+/// unchanged. Address math is overflow-checked with wrapping-safe helpers: a value that does
+/// not fit the field (64-bit wrap, 32-bit range, branch range/alignment) is counted in
+/// `skipped_out_of_bounds` and the next reloc is tried. Malformed relocs never trap.
+namespace engine
+
+/// What one `apply_relocations` pass did with each relocation.
+@derive(Copy, Eq, Show)
+pub struct RelocStats {
+    pub applied: u64
+    pub skipped_unsupported: u64
+    pub skipped_unresolved: u64
+    pub skipped_out_of_bounds: u64
+}
+
+/// A resolved write: `width` bytes of `value` at the relocation's address.
+@derive(Copy)
+priv struct RelocWrite {
+    width: u64
+    value: u64
+}
+
+/// Why one relocation was not applied.
+@derive(Copy, Eq, Show)
+priv enum RelocSkip {
+    Unsupported
+    Unresolved
+    OutOfBounds
+}
+
+/// Applies the image's relocations to a copy of `img`; the original is left untouched.
+pub fn apply_relocations(img: Image) -> (Image, RelocStats) {
+    let s = RelocStats {
+        applied: 0,
+        skipped_unsupported: 0,
+        skipped_unresolved: 0,
+        skipped_out_of_bounds: 0,
+    }
+    if !ra_supported(img) {
+        return (img.clone(), s)
+    }
+    let out = img.clone()
+    for i in 0..img.relocs.len() {
+        let r = img.relocs[i].clone()
+        let (next, next_stats) = apply_one_relocation(move out, r, s)
+        out = next
+        s = next_stats
+    }
+    (out, s)
+}
+
+/// Applies one relocation, returning the (possibly patched) image and updated stats.
+///
+/// Exposed for tests and for callers that walk relocations themselves; `apply_relocations` is
+/// the whole-image entry point.
+pub fn apply_one_relocation(move img: Image, r: Reloc, stat: RelocStats) -> (Image, RelocStats) {
+    let s = stat
+    if !ra_supported(img) {
+        s.skipped_unsupported += 1
+        return (img, s)
+    }
+    let plan = match ra_plan(img, r) {
+        .Ok(plan) => plan,
+        .Err(.Unsupported) => {
+            s.skipped_unsupported += 1
+            return (img, s)
+        }
+        .Err(.Unresolved) => {
+            s.skipped_unresolved += 1
+            return (img, s)
+        }
+        .Err(.OutOfBounds) => {
+            s.skipped_out_of_bounds += 1
+            return (img, s)
+        }
+    }
+    let written = if plan.width == 8 {
+        patch_u64_le(mut img, r.addr, plan.value)
+    } else {
+        patch_u32_le(mut img, r.addr, plan.value.to_u32())
+    }
+    if written.is_ok() {
+        s.applied += 1
+    } else {
+        s.skipped_out_of_bounds += 1
+    }
+    (img, s)
+}
+
+/// True when relocations are applied at all: little-endian ELF64/ELF32 only.
+priv fn ra_supported(img: Image) -> bool {
+    if !img.info.little_endian {
+        return false
+    }
+    if img.info.format is .Elf64 {
+        return true
+    }
+    img.info.format is .Elf32
+}
+
+/// The write a relocation asks for, or why it cannot be applied.
+priv fn ra_plan(img: Image, r: Reloc) -> Result<RelocWrite, RelocSkip> {
+    let kind = r.kind
+    if kind == "R_X86_64_RELATIVE" || kind == "R_AARCH64_RELATIVE" {
+        let .Some(v) = ra_add_i64(img.info.image_base, ra_addend(img, r, 8)) else {
+            return .Err(.OutOfBounds)
+        }
+        return .Ok(RelocWrite { width: 8, value: v })
+    }
+    if kind == "R_ARM_RELATIVE" {
+        let .Some(v) = ra_add_i64(img.info.image_base, ra_addend(img, r, 4)) else {
+            return .Err(.OutOfBounds)
+        }
+        let .Some(v32) = ra_fits_u32(v) else { return .Err(.OutOfBounds) }
+        return .Ok(RelocWrite { width: 4, value: v32 })
+    }
+    if kind == "R_X86_64_64" || kind == "R_AARCH64_ABS64" {
+        let base = ra_symbol(img, r)?
+        let .Some(v) = ra_add_i64(base, ra_addend(img, r, 8)) else { return .Err(.OutOfBounds) }
+        return .Ok(RelocWrite { width: 8, value: v })
+    }
+    if kind == "R_ARM_ABS32" {
+        let base = ra_symbol(img, r)?
+        let .Some(v) = ra_add_i64(base, ra_addend(img, r, 4)) else { return .Err(.OutOfBounds) }
+        let .Some(v32) = ra_fits_u32(v) else { return .Err(.OutOfBounds) }
+        return .Ok(RelocWrite { width: 4, value: v32 })
+    }
+    if kind == "R_X86_64_GLOB_DAT" || kind == "R_X86_64_JUMP_SLOT" || kind == "R_AARCH64_GLOB_DAT"
+        || kind == "R_AARCH64_JUMP_SLOT"
+    {
+        return .Ok(RelocWrite { width: 8, value: ra_symbol(img, r)? })
+    }
+    if kind == "R_ARM_GLOB_DAT" || kind == "R_ARM_JUMP_SLOT" {
+        let addr = ra_symbol(img, r)?
+        let .Some(v32) = ra_fits_u32(addr) else { return .Err(.OutOfBounds) }
+        return .Ok(RelocWrite { width: 4, value: v32 })
+    }
+    if kind == "R_X86_64_PC32" || kind == "R_X86_64_PLT32" || kind == "R_AARCH64_PREL32" {
+        let base = ra_symbol(img, r)?
+        let .Some(delta) = ra_pc_delta(base, ra_addend(img, r, 4), r.addr, 0x80000000, 0x7fffffff)
+        else {
+            return .Err(.OutOfBounds)
+        }
+        return .Ok(RelocWrite { width: 4, value: delta.to_u64() & 0xffffffff })
+    }
+    if kind == "R_X86_64_32" {
+        let base = ra_symbol(img, r)?
+        let .Some(v) = ra_add_i64(base, ra_addend(img, r, 4)) else { return .Err(.OutOfBounds) }
+        let .Some(v32) = ra_fits_u32(v) else { return .Err(.OutOfBounds) }
+        return .Ok(RelocWrite { width: 4, value: v32 })
+    }
+    if kind == "R_X86_64_32S" {
+        let base = ra_symbol(img, r)?
+        let .Some(v) = ra_add_i64(base, ra_addend(img, r, 4)) else { return .Err(.OutOfBounds) }
+        if v > 0x7fffffff {
+            return .Err(.OutOfBounds)
+        }
+        return .Ok(RelocWrite { width: 4, value: v })
+    }
+    if kind == "R_AARCH64_CALL26" || kind == "R_AARCH64_JUMP26" {
+        let base = ra_symbol(img, r)?
+        let .Some(target) = ra_add_i64(base, r.addend) else { return .Err(.OutOfBounds) }
+        let .Some(word) = ra_read_word(img, r.addr, 4) else { return .Err(.OutOfBounds) }
+        let .Some(imm) = ra_branch26(target, r.addr) else { return .Err(.OutOfBounds) }
+        return .Ok(RelocWrite { width: 4, value: (word & 0xfc000000) | imm })
+    }
+    .Err(.Unsupported)
+}
+
+/// Address of the first defined symbol called `name`; imports and zero addresses do not count.
+priv fn ra_symbol(img: Image, r: Reloc) -> Result<u64, RelocSkip> {
+    if r.symbol.is_empty() {
+        return .Err(.Unresolved)
+    }
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if !s.import && s.addr != 0 && s.name == r.symbol {
+            return .Ok(s.addr)
+        }
+    }
+    .Err(.Unresolved)
+}
+
+/// `r.addend` when set, else the existing `width`-byte word at the target as a signed addend.
+priv fn ra_addend(img: Image, r: Reloc, width: u64) -> i64 {
+    if r.addend != 0 {
+        return r.addend
+    }
+    let .Some(w) = ra_read_word(img, r.addr, width) else { return 0 }
+    if width == 8 {
+        return w.to_i64()
+    }
+    (w & 0xffffffff).to_u32().to_i64()
+}
+
+/// Reads one little-endian word of `len` (1..=8) bytes at `addr`, if it is mapped.
+priv fn ra_read_word(img: Image, addr: u64, len: u64) -> Option<u64> {
+    let .Some(b) = img.read_at(addr, len) else { return .None }
+    let v: u64 = 0
+    for i in 0..b.len() {
+        v = v | (b[i].to_u64() << (i * 8))
+    }
+    .Some(v)
+}
+
+/// `base + addend - place`, accepted only when it fits `[-neg_limit, pos_limit]`.
+priv fn ra_pc_delta(base: u64, addend: i64, place: u64, neg_limit: u64, pos_limit: u64) -> Option<i64> {
+    let .Some(target) = ra_add_i64(base, addend) else { return .None }
+    if target >= place {
+        let d = target - place
+        if d > pos_limit {
+            return .None
+        }
+        .Some(d.to_i64())
+    } else {
+        let d = place - target
+        if d > neg_limit {
+            return .None
+        }
+        .Some(0 - d.to_i64())
+    }
+}
+
+/// The 26-bit immediate for `target - place`, aligned to 4 and inside +/-128 MiB.
+priv fn ra_branch26(target: u64, place: u64) -> Option<u64> {
+    let .Some(delta) = ra_pc_delta(target, 0, place, 0x8000000, 0x7fffffc) else { return .None }
+    let d = delta.to_u64()
+    if (d & 3) != 0 {
+        return .None
+    }
+    .Some((d >> 2) & 0x3ffffff)
+}
+
+/// `base + addend` as u64; `.None` when it wraps past 0 or 2^64.
+priv fn ra_add_i64(base: u64, addend: i64) -> Option<u64> {
+    if addend >= 0 {
+        return ra_add_u64(base, addend.to_u64())
+    }
+    let magnitude = ra_neg_u64(addend.to_u64())
+    if base < magnitude {
+        return .None
+    }
+    .Some(base - magnitude)
+}
+
+/// `a + b`, `.None` on u64 overflow.
+priv fn ra_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+/// Two's-complement negation without overflowing at 0 or 2^63.
+priv fn ra_neg_u64(v: u64) -> u64 {
+    if v == 0 {
+        return 0
+    }
+    std.u64.MAX - v + 1
+}
+
+/// `.Some(v)` when `v` fits an unsigned 32-bit field.
+priv fn ra_fits_u32(v: u64) -> Option<u64> {
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v)
+}
