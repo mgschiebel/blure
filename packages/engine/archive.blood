@@ -1,0 +1,271 @@
+/// Archive container metadata (Unix `ar` members, ZIP central directory).
+///
+/// Metadata only: names, offsets, sizes, method and CRC are surfaced; nothing is decompressed
+/// and payload bytes are not validated. Every offset/length read is bounds-checked, so hostile
+/// or truncated input yields `.None` or the entries parsed so far and never traps.
+namespace engine
+
+/// One archive member's metadata.
+///
+/// `offset` is the file offset of the member payload (`ar`) or of the local file header (zip).
+/// `method` is `0` for `ar`, the ZIP compression method otherwise; `crc32` is `0` for `ar`
+/// because `ar` headers carry no checksum.
+@derive(Eq, Show)
+pub struct ArchiveEntry {
+    pub name: str
+    pub offset: u64
+    pub size: u64
+    pub compressed_size: u64
+    pub method: u16
+    pub crc32: u32
+}
+
+// shortcut: fixed caps keep a hostile archive bounded; a legitimately huge archive is reported
+// partially instead. Raise these if a real sample needs more.
+priv const MAX_ARCHIVE_ENTRIES: u64 = 4096
+priv const MAX_ARCHIVE_NAME: u64 = 1024
+// shortcut: the ZIP end-of-central-directory record must start within the last 64 KiB (the
+// maximum archive comment length); ZIPs with a longer comment are not found.
+priv const MAX_ZIP_TAIL: u64 = 65535
+
+/// Parses an `ar` archive from raw bytes; `.None` when the magic is missing.
+///
+/// Malformed or truncated members stop the walk and return the entries parsed so far (possibly
+/// empty) without trapping. The `/` symbol table and `//` long-name table are consumed, not
+/// reported; GNU `/offset` and BSD `#1/<len>` member names are resolved.
+pub fn parse_ar(bytes: [u8]) -> Option<Vec<ArchiveEntry>> {
+    if bytes.len() < 8 || !magic_at(bytes, 0, b"!<arch>\n") {
+        return .None
+    }
+    let out: Vec<ArchiveEntry> = Vec.new()
+    let name_tab_start: u64 = 0
+    let name_tab_len: u64 = 0
+    let pos: u64 = 8
+    while pos + 60 <= bytes.len() {
+        if out.len() >= MAX_ARCHIVE_ENTRIES {
+            break
+        }
+        let hdr = bytes[pos..pos + 60]
+        if !magic_at(hdr, 58, b"`\n") {
+            break
+        }
+        let size_field = std.text.from_utf8_slice(hdr[48..58]) ?? ""
+        let .Some(size) = ar_decimal(size_field) else { break }
+        let data_off = pos + 60
+        if size > bytes.len() - data_off {
+            break
+        }
+        let raw = ar_trim(hdr[0..16])
+        let entry_name = ""
+        let entry_off = data_off
+        let entry_size = size
+        let keep = true
+        if raw.is_empty() || raw == "/" {
+            keep = false
+        } else if raw == "//" {
+            name_tab_start = data_off
+            name_tab_len = size
+            keep = false
+        } else if raw.starts_with("#1/") {
+            // BSD extended name: the name bytes prefix the member payload.
+            let .Some(nlen) = ar_decimal(raw[3..raw.len()]) else { break }
+            if nlen > size {
+                break
+            }
+            if nlen > MAX_ARCHIVE_NAME {
+                keep = false
+            } else {
+                let nend = data_off + nlen
+                let tend = nend
+                while tend > data_off && bytes[tend - 1] == 0 {
+                    tend -= 1
+                }
+                let name = std.text.from_utf8_slice(bytes[data_off..tend]) ?? ""
+                if name.is_empty() {
+                    keep = false
+                } else {
+                    entry_name = name
+                }
+            }
+            entry_off = data_off + nlen
+            entry_size = size - nlen
+        } else if raw.starts_with("/") {
+            // GNU extended name: offset into the `//` string table.
+            let .Some(off) = ar_decimal(raw[1..raw.len()]) else { break }
+            let .Some(name) = ar_gnu_name(bytes, name_tab_start, name_tab_len, off) else {
+                break
+            }
+            if name.is_empty() || name.len() > MAX_ARCHIVE_NAME {
+                keep = false
+            } else {
+                entry_name = name
+            }
+        } else {
+            let name = if raw.ends_with("/") {
+                raw[0..raw.len() - 1].clone()
+            } else {
+                raw.clone()
+            }
+            if name.is_empty() || name.len() > MAX_ARCHIVE_NAME {
+                keep = false
+            } else {
+                entry_name = name
+            }
+        }
+        if keep {
+            out.push(ArchiveEntry {
+                name: entry_name,
+                offset: entry_off,
+                size: entry_size,
+                compressed_size: entry_size,
+                method: 0,
+                crc32: 0,
+            })
+        }
+        pos = data_off + size
+        if pos % 2 == 1 {
+            pos += 1
+        }
+    }
+    .Some(out)
+}
+
+/// Parses ZIP central-directory entries from raw bytes; `.None` when no usable EOCD is found or
+/// its central directory lies outside the file.
+///
+/// Truncated entries end the walk with the entries parsed so far. ZIP64 archives (sentinel
+/// counts/offsets of `0xFFFF`/`0xFFFFFFFF`) and multi-disk archives are not supported: ZIP64
+/// sentinel entries are skipped and a ZIP64 entry count returns `.None` (documented limitation,
+/// extracting them is out of scope).
+pub fn parse_zip(bytes: [u8]) -> Option<Vec<ArchiveEntry>> {
+    let .Some(eocd) = zip_eocd(bytes) else { return .None }
+    let total = (u16_le(bytes, eocd + 10) ?? 0).to_u64()
+    if total == 0xFFFF {
+        // shortcut: ZIP64 entry count; needs the ZIP64 locator/record to resolve.
+        return .None
+    }
+    let cd_size = (u32_le(bytes, eocd + 12) ?? 0).to_u64()
+    let cd_off = (u32_le(bytes, eocd + 16) ?? 0).to_u64()
+    if cd_off > bytes.len() || cd_size > bytes.len() - cd_off {
+        return .None
+    }
+    let out: Vec<ArchiveEntry> = Vec.new()
+    let pos = cd_off
+    let index: u64 = 0
+    while index < total && out.len() < MAX_ARCHIVE_ENTRIES {
+        if pos + 46 > bytes.len() || (u32_le(bytes, pos) ?? 1) != 0x02014b50 {
+            break
+        }
+        let name_len = (u16_le(bytes, pos + 28) ?? 0).to_u64()
+        let extra_len = (u16_le(bytes, pos + 30) ?? 0).to_u64()
+        let comment_len = (u16_le(bytes, pos + 32) ?? 0).to_u64()
+        let rec_len = 46 + name_len + extra_len + comment_len
+        if rec_len > bytes.len() - pos {
+            break
+        }
+        let method = u16_le(bytes, pos + 10) ?? 0
+        let crc32 = u32_le(bytes, pos + 16) ?? 0
+        let compressed_size = (u32_le(bytes, pos + 20) ?? 0).to_u64()
+        let size = (u32_le(bytes, pos + 24) ?? 0).to_u64()
+        let local_off = (u32_le(bytes, pos + 42) ?? 0).to_u64()
+        let name = std.text.from_utf8_slice(bytes[pos + 46..pos + 46 + name_len]) ?? ""
+        let supported = !name.is_empty() && name_len <= MAX_ARCHIVE_NAME
+        let not_zip64 = compressed_size != 0xFFFFFFFF && size != 0xFFFFFFFF
+            && local_off != 0xFFFFFFFF
+        // The local header is 30 fixed bytes plus the name; anything else is out of file.
+        let in_file = local_off + 30 <= bytes.len()
+        if supported && not_zip64 && in_file {
+            out.push(ArchiveEntry {
+                name,
+                offset: local_off,
+                size,
+                compressed_size,
+                method,
+                crc32,
+            })
+        }
+        pos += rec_len
+        index += 1
+    }
+    .Some(out)
+}
+
+/// Dispatches by magic; `.None` for bytes that are not a recognized archive container.
+pub fn parse_archive(bytes: [u8]) -> Option<Vec<ArchiveEntry>> {
+    if bytes.len() >= 8 && magic_at(bytes, 0, b"!<arch>\n") {
+        parse_ar(bytes)
+    } else {
+        parse_zip(bytes)
+    }
+}
+
+/// Trims trailing spaces from an `ar` header name field and returns it as text.
+priv fn ar_trim(field: [u8]) -> str {
+    let start: u64 = 0
+    let end = field.len()
+    while start < end && field[start] == ' ' {
+        start += 1
+    }
+    while end > start && field[end - 1] == ' ' {
+        end -= 1
+    }
+    std.text.from_utf8_slice(field[start..end]) ?? ""
+}
+
+/// Parses a space-padded unsigned decimal `ar` field; `.None` when empty or not digits.
+priv fn ar_decimal(s: str) -> Option<u64> {
+    let v: u64 = 0
+    let digits: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            let d = c.to_u64() - 48
+            if v > (std.u64.MAX - d) / 10 {
+                return .None
+            }
+            v = v * 10 + d
+            digits += 1
+        } else if c != ' ' && c != 0 {
+            return .None
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Resolves a GNU `/offset` name from the `//` string table (names end in `/\n`).
+priv fn ar_gnu_name(bytes: [u8], tab_start: u64, tab_len: u64, off: u64) -> Option<str> {
+    if tab_len == 0 || off >= tab_len {
+        return .None
+    }
+    let base = tab_start + off
+    let limit = tab_start + tab_len
+    let end = base
+    while end < limit && bytes[end] != '/' && bytes[end] != '\n' {
+        end += 1
+    }
+    if end == base {
+        return .None
+    }
+    .Some(std.text.from_utf8_slice(bytes[base..end]) ?? "")
+}
+
+/// Finds the last ZIP end-of-central-directory signature in the bounded tail.
+priv fn zip_eocd(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 22 {
+        return .None
+    }
+    let earliest = if bytes.len() > MAX_ZIP_TAIL { bytes.len() - MAX_ZIP_TAIL } else { 0 }
+    let i = bytes.len() - 22
+    loop {
+        if (u32_le(bytes, i) ?? 1) == 0x06054b50 {
+            return .Some(i)
+        }
+        if i == earliest {
+            return .None
+        }
+        i -= 1
+    }
+}
