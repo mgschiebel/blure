@@ -21,6 +21,10 @@ not release documentation; remove/trim before publishing a release site.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
   (196 tests passing), both binaries built, both headless PTY scripts passing.
+- Session wound down cleanly at user request after the parallel-wave batch (`539faf3`,
+  `ca11d14`, `65fa7a1`, handoff `8e6a2a5`); repo clean and synced with `origin/main`, all
+  temporary Herdr worktrees/agents from this batch were removed. No blure parallel workers are
+  running. Next session starts with **build workflows** (see section below).
 
 ## User working preferences / standing instructions
 
@@ -163,6 +167,30 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 - Blood 0.0.25/TLS/crypto are pre-alpha/unaudited; remote TLS auth is accepted risk documented
   in SECURITY/DECISIONS; 1.0.0 remains blocked.
 
+## Next session starting point — build workflows (user-selected)
+
+The user asked to pick back up with **build workflows** next session. Suggested concrete start:
+
+1. **Wire new engine modules into the build/dispatch surface** (and update tests/docs/counts):
+   - WASM decoder: add `.Wasm` dispatch to `engine.disassemble`/`arch_supports_disassembly`,
+     TUI arch support, MCP disassemble tests; account for function-body local-declaration skip.
+   - Patch API: expose an MCP `patch_bytes` tool (bounds-checked, capped/destructive annotation,
+     config/write policy), update README/ARCHITECTURE/catalog and tests.
+   - Expose new engine utilities via MCP/TUI or callgraph/panes as appropriate:
+     `resolve_indirect_calls`, `classes`/`extract_vtables` (`list_classes`, `list_vtables`),
+     `elf_build_id`, `flirt` `.pat` search, `sign`/`search_signature`, IL VM, `callgraph`
+     utilities; keep protocol/DTO additions documented.
+2. **Harden CI/build workflows**: verify `.github/workflows/ci.yml` covers secret scan,
+   `blood pkg lock --check`/fetch, check/lint/test, both binary builds, MCP smoke, both PTY
+   scripts. Add release/tag workflow or documented release checklist for semver (`v0.3.0`
+   candidate after integration batch; 1.0.0 still blocked on Blood GA + audited/GA TLS), artifact
+   naming/checksums and packaging notes; keep binaries out of git.
+3. **Tests/corpus**: scaffold standalone `tests/` corpus/fixture generator + runner required by
+   DECISIONS, add regression tests for the newly wired tools/dispatchers, fuzz/property seeds
+   for parsers.
+4. Then resume remaining Wave 2 workstreams below (PE/Mach-O/ELF detail, full FLIRT `.sig`,
+   arch/analysis depth, TUI/console parity, remote streaming).
+
 ## Next steps (suggested wave order toward Wave 2 static parity)
 
 1. **WS-2.7 finish**: TUI types pane, richer C grammar (function pointers, bitfields,
@@ -225,7 +253,8 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 ## Reconnect protocol
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md`, relevant recent
-   `docs/workstreams/WS-*.md`, and `docs/BLOOD_NOTES.md`.
+   `docs/workstreams/WS-*.md`, and `docs/BLOOD_NOTES.md`. This session was wound down at user
+   request; user will resume with build workflows (above).
 2. Run gate (`blood check`, `blood lint`, `blood test`, build both binaries, both PTY scripts)
    to confirm baseline.
 3. Pick the next Wave 2 workstream from the list above (write a brief if missing), implement
