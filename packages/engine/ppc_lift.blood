@@ -1,0 +1,858 @@
+/// PowerPC (32/64-bit little-endian, `decode_ppc` output) → ESIL lifter: turns one decoded
+/// `Instruction` into a comma-separated expression that `engine.eval_esil` (il.blood) can run.
+/// Pure and deterministic: the same instruction always gives the same string. Unsupported
+/// mnemonics/operands return `.None`; malformed or oversized operand text is rejected before
+/// any unbounded scan.
+///
+/// Operand style is the one `decode_ppc` emits: registers `r0`-`r31` (and `cr0`-`cr7` compare
+/// fields), immediates as `0x…` or `-0x…`, memory as `0x10(r1)` / `-0x10(r1)`.
+///
+/// Supported subset (everything else returns `.None`):
+/// - immediate/upper: `li`, `lis`, `addi`, `addis`, `addic`, `addic.`, `subfic`, `mulli`,
+///   `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.` (the immediate is sign-extended to 64 bits;
+///   the logical forms take a zero-extended 16-bit immediate, `oris`/`xoris`/`andis.` shift it
+///   left 16).
+/// - compares: `cmpi`/`cmpwi`/`cmpdi` (signed), `cmpli`/`cmplwi`/`cmpldi` (unsigned) and
+///   `cmpw`/`cmpd` (register compare). They write a `crN` pseudo-register bitmask instead of a
+///   real condition register (see "flags" below).
+/// - register ALU: `add`, `subf`, `subfc`, `neg`, `mullw`, `mulld`, `divw`, `divwu`, `and`,
+///   `or`, `xor`, `nor`, `nand`, `andc`, `orc`, `eqv`; `mr` is read as a 2-operand move (the
+///   decoder prints `or rD,rS,rS`, which lifts the same way).
+/// - shifts: word `slw`/`srw`/`sraw` (amount `rB & 31`), `srawi` (`sh` field), and dword
+///   `sld`/`srd`/`srad` (amount `rB & 63`).
+/// - loads/stores, D/DS-form with `off(rA)`: `lwz`/`lwzu`, `lbz`/`lbzu`, `lhz`/`lhzu`,
+///   `lha`/`lhau`, `ld`/`ldu`, `stw`/`stwu`, `stb`/`stbu`, `sth`/`sthu`, `std`/`stdu`. Memory is
+///   little-endian, assembled from il.blood byte cells; `lha`/`lhau` sign-extend bit 15.
+///
+/// Width policy: the lifter has no 32/64-bit flag (an `Instruction` does not carry it), so
+/// registers are treated as 64-bit full-width values and full-width ops (`add`, `subf`, `and`,
+/// ...) are not masked. Word ops (`mullw`, `divw`, `divwu`, `slw`, `srw`, `sraw`, `srawi`) work
+/// on the low 32 bits and produce a result sign-extended to 64 (PPC64 semantics); 32-bit PPC
+/// callers must keep register values sign-extended at 32 bits themselves. Immediates are lifted
+/// as their 64-bit two's-complement value, so `li r4,-1` gives `0xffffffffffffffff`.
+///
+/// Flag policy: `cr0`-`cr7` are written as a bitmask — LT `0x8`, GT `0x4`, EQ `0x2`, SO always
+/// `0` — by an unsigned `cr,a,b,<,0x8,*,…,=,` expression; signed compares (`cmp*`) flip bit 63 of
+/// both sides first so the VM's unsigned compare gives a signed result. `crN` is a scratch
+/// register, not a real condition register. XER carry (`addc`, `subfc`, …) is not modeled and
+/// the record (`.`) suffix is stripped: a dotted mnemonic lifts like the plain one, without
+/// writing `cr0`.
+///
+/// `r0` in a D/DS-form base position reads as the constant `0x0` (PPC semantics); as a value
+/// operand it is the ordinary register `r0`. `li`/`lis` are the `r0`-base aliases, so they lift
+/// as `dst = imm` / `dst = imm << 16`.
+///
+/// Memory scratch registers `__tmp0` (effective address) and `__tmp1` (loaded/stored value) are
+/// written by every memory lift and stay in the resulting `IlState.regs`. Update forms
+/// (`lwzu`, `stwu`, …) also store the effective address back into the base register after the
+/// access; update forms whose base is `r0` and update loads whose destination equals the base
+/// (both reserved encodings) return `.None`. `ld`/`ldu`/`std`/`stdu` offsets have their low two
+/// bits masked off, because the decoder prints the raw 16-bit DS field whose low bits hold the
+/// XO opcode extension.
+///
+/// Out of scope (`.None`): control flow (`b`, `ba`, `bl`, `bc`/`bt`/`bf`, `blr`, `bclr`,
+/// `bctr`, …), `nop` and `mr`-style no-ops return an empty expression instead; `nop` is `""`.
+/// Also `.None`: `rlwinm`/`rlwimi` and the `slwi`/`srwi` aliases (the decoder never emits them),
+/// carry chains (`addc`, `adde`, `addme`, `addze`, `subfe`, `subfme`, `subfze`), high multiplies
+/// (`mulhw`, `mulhwu`), `divd`/`divdu`, `mfspr`/`mtspr`/`mtcrf` and the other opcode-31 system
+/// forms, and all floating-point/Altivec/VSX forms. `divw`/`divwu` both lift to unsigned 32-bit
+/// division, so a negative `divw` dividend differs from hardware.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const PPL_MAX_OPERANDS: u64 = 96
+/// Longest single immediate accepted (decimal `u64::MAX` is 20 characters).
+priv const PPL_MAX_IMM: u64 = 24
+/// Most top-level comma-separated parts accepted (PowerPC instructions carry at most 4).
+priv const PPL_MAX_PARTS: u64 = 4
+/// Largest D-form displacement accepted (the decoder only produces 16-bit signed offsets).
+priv const PPL_MAX_DISP: u64 = 0xffff
+priv const PPL_MASK32: u64 = 0xffffffff
+priv const PPL_MASK64: u64 = 0xffffffffffffffff
+priv const PPL_SIGN: u64 = 0x8000000000000000
+/// DS-form offsets are multiples of 4; the printed low bits are the XO opcode extension.
+priv const PPL_DS_ALIGN: u64 = 0xfffffffffffffffc
+
+/// Append one token to a comma-separated ESIL expression.
+priv fn ppl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn ppl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn ppl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > PPL_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if b >= '0' && b <= '9' {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; never negative.
+priv fn ppl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > PPL_MAX_IMM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return ppl_parse_digits(text[2..], 16)
+    }
+    ppl_parse_digits(text, 10)
+}
+
+/// Parses `-0x10` / `0x10` / `16` as `(negative, magnitude)`.
+priv fn ppl_parse_signed(text: str) -> Option<(bool, u64)> {
+    if text.is_empty() || text.len() > PPL_MAX_IMM {
+        return .None
+    }
+    if text.byte(0) == '-' {
+        let rest = text[1..].trim().clone()
+        let .Some(mag) = ppl_parse_num(rest) else { return .None }
+        return .Some((true, mag))
+    }
+    let .Some(mag) = ppl_parse_num(text) else { return .None }
+    .Some((false, mag))
+}
+
+/// A signed immediate as its 64-bit two's-complement value.
+priv fn ppl_signed_val(text: str) -> Option<u64> {
+    let .Some((neg, mag)) = ppl_parse_signed(text) else { return .None }
+    if mag == 0 || !neg {
+        return .Some(mag)
+    }
+    .Some(std.u64.MAX - mag + 1)
+}
+
+/// Parses `r0`-`r31` (no leading zeros) to its index.
+priv fn ppl_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if text.len() == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 31 {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn ppl_reg_name(idx: u64) -> str {
+    "r${idx & 31}"
+}
+
+/// Parses `cr0`-`cr7` to its index.
+priv fn ppl_cr(text: str) -> Option<u64> {
+    if text.len() != 3 || text.byte(0) != 'c' || text.byte(1) != 'r' {
+        return .None
+    }
+    let b = text.byte(2)
+    if b < '0' || b > '7' {
+        return .None
+    }
+    .Some((b - '0').to_u64())
+}
+
+priv fn ppl_cr_name(idx: u64) -> str {
+    "cr${idx & 7}"
+}
+
+/// Splits operand text on top-level commas (parentheses group their contents) into at most
+/// `PPL_MAX_PARTS` trimmed parts.
+priv fn ppl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > PPL_MAX_OPERANDS * 2 {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= PPL_MAX_PARTS {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= PPL_MAX_PARTS {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// One parsed `off(base)` memory reference; `disp` is the 64-bit two's-complement offset.
+@derive(Copy)
+priv struct PplMem {
+    base: u64
+    disp: u64
+}
+
+/// Parses `0x10(r1)` / `-0x10(r1)`; `.None` on missing parentheses, a bad register or a bad,
+/// oversized offset.
+priv fn ppl_parse_mem(text: str) -> Option<PplMem> {
+    if text.len() < 4 || text.len() > PPL_MAX_OPERANDS || text.byte(text.len() - 1) != ')' {
+        return .None
+    }
+    let open: u64 = text.len()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            if open != text.len() {
+                return .None
+            }
+            open = i
+        } else if b == ')' && i != text.len() - 1 {
+            return .None
+        }
+        i += 1
+    }
+    if open == text.len() || open == 0 {
+        return .None
+    }
+    let .Some(base) = ppl_reg(text[open + 1..text.len() - 1].trim()) else { return .None }
+    let .Some((neg, mag)) = ppl_parse_signed(text[0..open].trim()) else { return .None }
+    if mag > PPL_MAX_DISP {
+        return .None
+    }
+    let disp: u64 = if mag == 0 || !neg { mag } else { std.u64.MAX - mag + 1 }
+    .Some(PplMem { base, disp })
+}
+
+/// Emits `__tmp0 = base + disp`, with `r0` as base reading as the constant 0.
+priv fn ppl_ea(out: str, mem: PplMem) -> str {
+    let b = ppl_add(out, "__tmp0")
+    if mem.base == 0 {
+        b = ppl_add(b, "0x0")
+    } else {
+        b = ppl_add(b, ppl_reg_name(mem.base))
+    }
+    if mem.disp != 0 {
+        b = ppl_add(b, ppl_imm_tok(mem.disp))
+        b = ppl_add(b, "+")
+    }
+    ppl_add(b, "=")
+}
+
+/// Loads `width` little-endian bytes at `__tmp0` into `dst`, one byte cell at a time. An update
+/// form writes the effective address into `upd` before the load, which is safe because the
+/// caller rejects `dst == base`.
+priv fn ppl_load(out: str, width: u64, dst: u64, upd: Option<u64>) -> str {
+    let b = out.clone()
+    if upd is .Some(idx) {
+        b = ppl_add(b, ppl_reg_name(idx))
+        b = ppl_add(b, "__tmp0")
+        b = ppl_add(b, "=")
+    }
+    b = ppl_add(ppl_add(ppl_add(b, "__tmp1"), "[__tmp0]"), "=")
+    let i: u64 = 1
+    while i < width {
+        b = ppl_add(ppl_add(ppl_add(ppl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+        b = ppl_add(b, "=")
+        b = ppl_add(ppl_add(ppl_add(ppl_add(b, "__tmp1"), "[__tmp0]"), ppl_imm_tok(i * 8)), "<<")
+        b = ppl_add(ppl_add(ppl_add(b, "__tmp1"), "|"), "=")
+        i += 1
+    }
+    ppl_add(ppl_add(ppl_add(b, ppl_reg_name(dst)), "__tmp1"), "=")
+}
+
+/// Stores `width` little-endian bytes of `src` at `__tmp0`, one byte cell at a time. `src` is
+/// captured in `__tmp1` before an update form rewrites a base register that may be `src`.
+priv fn ppl_store(out: str, width: u64, src: u64, upd: Option<u64>) -> str {
+    let b = ppl_add(ppl_add(ppl_add(out, "__tmp1"), ppl_reg_name(src)), "=")
+    if upd is .Some(idx) {
+        b = ppl_add(b, ppl_reg_name(idx))
+        b = ppl_add(b, "__tmp0")
+        b = ppl_add(b, "=")
+    }
+    let i: u64 = 0
+    while i < width {
+        b = ppl_add(ppl_add(b, "__tmp1"), "=[__tmp0]")
+        if i + 1 < width {
+            b = ppl_add(ppl_add(ppl_add(ppl_add(b, "__tmp0"), "__tmp0"), "0x1"), "+")
+            b = ppl_add(b, "=")
+            b = ppl_add(ppl_add(ppl_add(ppl_add(b, "__tmp1"), "__tmp1"), "0x8"), ">>")
+            b = ppl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Sign-extends `dst` from bit `bits-1` (8/16/32) to the full 64-bit register.
+priv fn ppl_sext(out: str, dst: u64, bits: u64) -> str {
+    let low: u64 = if bits >= 64 { PPL_MASK64 } else { (1 << bits) - 1 }
+    let b = ppl_add(out, ppl_reg_name(dst))
+    b = ppl_add(b, ppl_imm_tok(bits - 1))
+    b = ppl_add(b, ">>")
+    b = ppl_add(b, "?{")
+    b = ppl_add(b, ppl_reg_name(dst))
+    b = ppl_add(b, ppl_reg_name(dst))
+    b = ppl_add(b, ppl_imm_tok(PPL_MASK64 - low))
+    b = ppl_add(b, "|")
+    b = ppl_add(b, "=")
+    ppl_add(b, "}")
+}
+
+/// `dst = dst & 0xffffffff` then sign-extend bit 31 (the 32-bit word result).
+priv fn ppl_word_done(out: str, dst: u64) -> str {
+    ppl_sext(out, dst, 32)
+}
+
+/// A register read complemented with `0xffffffffffffffff` (`andc`/`orc`/`nor`/…).
+priv fn ppl_not_reg(name: str) -> str {
+    ppl_add(ppl_add(name, ppl_imm_tok(PPL_MASK64)), "^")
+}
+
+/// `dst = a op b` (`not_a`/`not_b` complement an input, `not_res` the result).
+priv fn ppl_lift_alu(ops: [str], op: str, not_a: bool, not_b: bool, not_res: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let a = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    let out = ppl_add("", ppl_reg_name(d))
+    let x: str = if not_a { ppl_not_reg(ppl_reg_name(a)) } else { ppl_reg_name(a) }
+    let y: str = if not_b { ppl_not_reg(ppl_reg_name(b)) } else { ppl_reg_name(b) }
+    let z = ppl_add(ppl_add(ppl_add(out, x), y), op)
+    if not_res {
+        return .Some(ppl_add(ppl_add(ppl_add(z, ppl_imm_tok(PPL_MASK64)), "^"), "="))
+    }
+    .Some(ppl_add(z, "="))
+}
+
+/// `dst = b - a` for `subf`/`subfc` (PowerPC subtract-from operand order).
+priv fn ppl_lift_sub(ops: [str]) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let a = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    let out = ppl_add(ppl_add(ppl_add(ppl_add("", ppl_reg_name(d)), ppl_reg_name(b)), ppl_reg_name(a)), "-")
+    .Some(ppl_add(out, "="))
+}
+
+/// `dst = 0 - a` for `neg`.
+priv fn ppl_lift_neg(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let a = ppl_reg(ops[1])?
+    let out = ppl_add(ppl_add(ppl_add(ppl_add("", ppl_reg_name(d)), "0x0"), ppl_reg_name(a)), "-")
+    .Some(ppl_add(out, "="))
+}
+
+/// `dst = src` for the `mr` alias.
+priv fn ppl_lift_mr(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let s = ppl_reg(ops[1])?
+    .Some(ppl_add(ppl_add(ppl_add("", ppl_reg_name(d)), ppl_reg_name(s)), "="))
+}
+
+/// `dst = src op imm` (`swap` gives `dst = imm op src`); `shift` adds `<< 16` to the immediate.
+priv fn ppl_lift_imm3(ops: [str], op: str, shift: bool, swap: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let s = ppl_reg(ops[1])?
+    let imm = ppl_signed_val(ops[2])?
+    let out = ppl_add("", ppl_reg_name(d))
+    if swap {
+        let x = ppl_add(out, ppl_imm_tok(imm))
+        let x2: str = if shift { ppl_add(ppl_add(x, "0x10"), "<<") } else { x }
+        let x3 = ppl_add(x2, ppl_reg_name(s))
+        return .Some(ppl_add(ppl_add(x3, op), "="))
+    }
+    let y = ppl_add(out, ppl_reg_name(s))
+    let y2 = ppl_add(y, ppl_imm_tok(imm))
+    let y3: str = if shift { ppl_add(ppl_add(y2, "0x10"), "<<") } else { y2 }
+    .Some(ppl_add(ppl_add(y3, op), "="))
+}
+
+/// `li`/`lis`: `dst = imm` (`lis` adds `<< 16`).
+priv fn ppl_lift_imm2(ops: [str], shift: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let imm = ppl_signed_val(ops[1])?
+    let out = ppl_add(ppl_add("", ppl_reg_name(d)), ppl_imm_tok(imm))
+    let out2: str = if shift { ppl_add(ppl_add(out, "0x10"), "<<") } else { out }
+    .Some(ppl_add(out2, "="))
+}
+
+/// `ori`/`xori`/`andi.` and their `*is` upper forms: `dst = src op (uimm << 16)`.
+priv fn ppl_lift_logic_imm(ops: [str], op: str, shift: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let s = ppl_reg(ops[1])?
+    let .Some((neg, mag)) = ppl_parse_signed(ops[2]) else { return .None }
+    if neg || mag > PPL_MAX_DISP {
+        return .None
+    }
+    let out = ppl_add(ppl_add(ppl_add("", ppl_reg_name(d)), ppl_reg_name(s)), ppl_imm_tok(mag))
+    let out2: str = if shift { ppl_add(ppl_add(out, "0x10"), "<<") } else { out }
+    .Some(ppl_add(ppl_add(out2, op), "="))
+}
+
+/// One term of the `crN` bitmask: `(a ^ SIGN) op (b ^ SIGN) * weight`.
+priv fn ppl_cmp_term(out: str, a: str, b: str, signed: bool, op: str, weight: u64) -> str {
+    let x = ppl_add(out, a)
+    if signed {
+        x = ppl_add(x, ppl_imm_tok(PPL_SIGN))
+        x = ppl_add(x, "^")
+    }
+    x = ppl_add(x, b)
+    if signed {
+        x = ppl_add(x, ppl_imm_tok(PPL_SIGN))
+        x = ppl_add(x, "^")
+    }
+    x = ppl_add(x, op)
+    x = ppl_add(x, ppl_imm_tok(weight))
+    ppl_add(x, "*")
+}
+
+/// `crN = LT*8 | GT*4 | EQ*2`; `signed` compares after flipping bit 63 of both sides.
+priv fn ppl_lift_cmp(cr: u64, a: str, b: str, signed: bool) -> str {
+    let out = ppl_add("", ppl_cr_name(cr))
+    out = ppl_cmp_term(out, a, b, signed, "<", 8)
+    out = ppl_cmp_term(out, a, b, signed, ">", 4)
+    out = ppl_add(out, "+")
+    out = ppl_cmp_term(out, a, b, signed, "==", 2)
+    out = ppl_add(out, "+")
+    ppl_add(out, "=")
+}
+
+/// `cmpi`/`cmpli` family: `crN, rA, imm` written as a `crN` bitmask.
+priv fn ppl_lift_cmp_imm(ops: [str], signed: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(cr) = ppl_cr(ops[0]) else { return .None }
+    let a = ppl_reg(ops[1])?
+    let imm = ppl_signed_val(ops[2])?
+    .Some(ppl_lift_cmp(cr, ppl_reg_name(a), ppl_imm_tok(imm), signed))
+}
+
+/// `cmpw`/`cmpd`: `crN, rA, rB` written as a `crN` bitmask.
+priv fn ppl_lift_cmp_reg(ops: [str]) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(cr) = ppl_cr(ops[0]) else { return .None }
+    let a = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    .Some(ppl_lift_cmp(cr, ppl_reg_name(a), ppl_reg_name(b), true))
+}
+
+/// `mullw`: low 32 bits of the product, sign-extended (PPC64 word-op result).
+priv fn ppl_lift_mullw(ops: [str]) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let a = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    let out = ppl_add("", ppl_reg_name(d))
+    out = ppl_add(out, ppl_reg_name(a))
+    out = ppl_add(out, ppl_reg_name(b))
+    out = ppl_add(out, "*")
+    out = ppl_add(out, ppl_imm_tok(PPL_MASK32))
+    out = ppl_add(out, "&")
+    out = ppl_add(out, "=")
+    .Some(ppl_word_done(out, d))
+}
+
+/// `divw`/`divwu`: unsigned 32-bit division, sign-extended (signed `divw` is not modeled).
+priv fn ppl_lift_divw(ops: [str]) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let a = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    let out = ppl_add("", ppl_reg_name(d))
+    out = ppl_add(out, ppl_reg_name(a))
+    out = ppl_add(out, ppl_imm_tok(PPL_MASK32))
+    out = ppl_add(out, "&")
+    out = ppl_add(out, ppl_reg_name(b))
+    out = ppl_add(out, ppl_imm_tok(PPL_MASK32))
+    out = ppl_add(out, "&")
+    out = ppl_add(out, "/")
+    out = ppl_add(out, ppl_imm_tok(PPL_MASK32))
+    out = ppl_add(out, "&")
+    out = ppl_add(out, "=")
+    .Some(ppl_word_done(out, d))
+}
+
+/// 32-bit arithmetic shift right of `src` by the amount tokens in `amt`.
+priv fn ppl_sra32(out: str, src: str, amt: str) -> str {
+    let b = ppl_add(out, src)
+    b = ppl_add(b, ppl_imm_tok(PPL_MASK32))
+    b = ppl_add(b, "&")
+    b = ppl_add(b, amt)
+    b = ppl_add(b, ">>")
+    b = ppl_add(b, src)
+    b = ppl_add(b, ppl_imm_tok(PPL_MASK32))
+    b = ppl_add(b, "&")
+    b = ppl_add(b, "0x1f")
+    b = ppl_add(b, ">>")
+    b = ppl_add(b, ppl_imm_tok(PPL_MASK32))
+    b = ppl_add(b, "0x20")
+    b = ppl_add(b, amt)
+    b = ppl_add(b, "-")
+    b = ppl_add(b, "<<")
+    b = ppl_add(b, "*")
+    b = ppl_add(b, "|")
+    b = ppl_add(b, ppl_imm_tok(PPL_MASK32))
+    ppl_add(b, "&")
+}
+
+/// Word shifts `slw`/`srw`/`sraw` by `rB & 31`; `kind` 0 is `<<`, 1 `>>`, 2 arithmetic.
+priv fn ppl_lift_shift_word(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let s = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    let src = ppl_reg_name(s)
+    let amt = ppl_add(ppl_add(ppl_reg_name(b), "0x1f"), "&")
+    let out = ppl_add("", ppl_reg_name(d))
+    if kind == 2 {
+        let x = ppl_sra32(out, src, amt)
+        return .Some(ppl_word_done(ppl_add(x, "="), d))
+    }
+    let y = ppl_add(out, src)
+    y = ppl_add(y, ppl_imm_tok(PPL_MASK32))
+    y = ppl_add(y, "&")
+    y = ppl_add(y, amt)
+    y = ppl_add(y, if kind == 0 { "<<" } else { ">>" })
+    y = ppl_add(y, ppl_imm_tok(PPL_MASK32))
+    y = ppl_add(y, "&")
+    y = ppl_add(y, "=")
+    .Some(ppl_word_done(y, d))
+}
+
+/// `srawi rA, rS, sh`: 32-bit arithmetic shift right by a 0-31 immediate.
+priv fn ppl_lift_srawi(ops: [str]) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let s = ppl_reg(ops[1])?
+    let .Some((neg, amt)) = ppl_parse_signed(ops[2]) else { return .None }
+    if neg || amt > 31 {
+        return .None
+    }
+    let out = ppl_add("", ppl_reg_name(d))
+    let x = ppl_sra32(out, ppl_reg_name(s), ppl_imm_tok(amt))
+    .Some(ppl_word_done(ppl_add(x, "="), d))
+}
+
+/// Dword shifts `sld`/`srd`/`srad` by `rB & 63`; `kind` 0 is `<<`, 1 `>>`, 2 arithmetic.
+priv fn ppl_lift_shift_dword(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let d = ppl_reg(ops[0])?
+    let s = ppl_reg(ops[1])?
+    let b = ppl_reg(ops[2])?
+    let src = ppl_reg_name(s)
+    let amt = ppl_add(ppl_add(ppl_reg_name(b), "0x3f"), "&")
+    let out = ppl_add("", ppl_reg_name(d))
+    if kind == 2 {
+        let x = ppl_add(out, src)
+        x = ppl_add(x, amt)
+        x = ppl_add(x, ">>")
+        x = ppl_add(x, src)
+        x = ppl_add(x, "0x3f")
+        x = ppl_add(x, ">>")
+        x = ppl_add(x, ppl_imm_tok(PPL_MASK64))
+        x = ppl_add(x, "0x40")
+        x = ppl_add(x, amt)
+        x = ppl_add(x, "-")
+        x = ppl_add(x, "<<")
+        x = ppl_add(x, "*")
+        x = ppl_add(x, "|")
+        return .Some(ppl_add(x, "="))
+    }
+    let y = ppl_add(out, src)
+    y = ppl_add(y, amt)
+    y = ppl_add(y, if kind == 0 { "<<" } else { ">>" })
+    .Some(ppl_add(y, "="))
+}
+
+/// `(width, load, signed, update)` for the supported D/DS-form memory mnemonics.
+priv fn ppl_mem_spec(m: str) -> Option<(u64, bool, bool, bool)> {
+    if m == "lwz" {
+        .Some((4, true, false, false))
+    } else if m == "lwzu" {
+        .Some((4, true, false, true))
+    } else if m == "lbz" {
+        .Some((1, true, false, false))
+    } else if m == "lbzu" {
+        .Some((1, true, false, true))
+    } else if m == "lhz" {
+        .Some((2, true, false, false))
+    } else if m == "lhzu" {
+        .Some((2, true, false, true))
+    } else if m == "lha" {
+        .Some((2, true, true, false))
+    } else if m == "lhau" {
+        .Some((2, true, true, true))
+    } else if m == "ld" {
+        .Some((8, true, false, false))
+    } else if m == "ldu" {
+        .Some((8, true, false, true))
+    } else if m == "stw" {
+        .Some((4, false, false, false))
+    } else if m == "stwu" {
+        .Some((4, false, false, true))
+    } else if m == "stb" {
+        .Some((1, false, false, false))
+    } else if m == "stbu" {
+        .Some((1, false, false, true))
+    } else if m == "sth" {
+        .Some((2, false, false, false))
+    } else if m == "sthu" {
+        .Some((2, false, false, true))
+    } else if m == "std" {
+        .Some((8, false, false, false))
+    } else if m == "stdu" {
+        .Some((8, false, false, true))
+    } else {
+        .None
+    }
+}
+
+/// Single-register loads/stores with `off(rA)` addressing.
+priv fn ppl_lift_mem(ops: [str], m: str) -> Option<str> {
+    let .Some((width, load, signed, update)) = ppl_mem_spec(m) else { return .None }
+    if ops.len() != 2 {
+        return .None
+    }
+    let r = ppl_reg(ops[0])?
+    let mem = ppl_parse_mem(ops[1])?
+    let ds = m == "ld" || m == "ldu" || m == "std" || m == "stdu"
+    if ds {
+        mem.disp = mem.disp & PPL_DS_ALIGN
+    }
+    if update && mem.base == 0 {
+        return .None
+    }
+    if update && load && mem.base == r {
+        return .None
+    }
+    let upd: Option<u64> = if update { .Some(mem.base) } else { .None }
+    let out = ppl_ea("", mem)
+    if load {
+        let b = ppl_load(out, width, r, upd)
+        if !signed {
+            return .Some(b)
+        }
+        let mask: u64 = if width >= 8 { PPL_MASK64 } else { (1 << (width * 8)) - 1 }
+        let c = ppl_add(ppl_add(ppl_add(b, ppl_reg_name(r)), ppl_reg_name(r)), ppl_imm_tok(mask))
+        return .Some(ppl_sext(ppl_add(ppl_add(c, "&"), "="), r, width * 8))
+    }
+    .Some(ppl_store(out, width, r, upd))
+}
+
+/// One dispatch over the decoded mnemonic; everything unsupported is `.None`.
+priv fn ppl_lift(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m == "nop" {
+        return .Some("")
+    }
+    if m.ends_with(".") && m.len() > 1 {
+        m = m[0..m.len() - 1].clone()
+    }
+    let ops = ppl_split_ops(insn.operands)?
+    if m == "li" {
+        return ppl_lift_imm2(ops, false)
+    }
+    if m == "lis" {
+        return ppl_lift_imm2(ops, true)
+    }
+    if m == "mr" {
+        return ppl_lift_mr(ops)
+    }
+    if m == "addi" || m == "addic" {
+        return ppl_lift_imm3(ops, "+", false, false)
+    }
+    if m == "addis" {
+        return ppl_lift_imm3(ops, "+", true, false)
+    }
+    if m == "subfic" {
+        return ppl_lift_imm3(ops, "-", false, true)
+    }
+    if m == "mulli" {
+        return ppl_lift_imm3(ops, "*", false, false)
+    }
+    if m == "ori" {
+        return ppl_lift_logic_imm(ops, "|", false)
+    }
+    if m == "oris" {
+        return ppl_lift_logic_imm(ops, "|", true)
+    }
+    if m == "xori" {
+        return ppl_lift_logic_imm(ops, "^", false)
+    }
+    if m == "xoris" {
+        return ppl_lift_logic_imm(ops, "^", true)
+    }
+    if m == "andi" {
+        return ppl_lift_logic_imm(ops, "&", false)
+    }
+    if m == "andis" {
+        return ppl_lift_logic_imm(ops, "&", true)
+    }
+    if m == "cmpi" || m == "cmpwi" || m == "cmpdi" {
+        return ppl_lift_cmp_imm(ops, true)
+    }
+    if m == "cmpli" || m == "cmplwi" || m == "cmpldi" {
+        return ppl_lift_cmp_imm(ops, false)
+    }
+    if m == "cmpw" || m == "cmpd" {
+        return ppl_lift_cmp_reg(ops)
+    }
+    if m == "add" {
+        return ppl_lift_alu(ops, "+", false, false, false)
+    }
+    if m == "subf" || m == "subfc" {
+        return ppl_lift_sub(ops)
+    }
+    if m == "neg" {
+        return ppl_lift_neg(ops)
+    }
+    if m == "mullw" {
+        return ppl_lift_mullw(ops)
+    }
+    if m == "mulld" {
+        return ppl_lift_alu(ops, "*", false, false, false)
+    }
+    if m == "divw" || m == "divwu" {
+        return ppl_lift_divw(ops)
+    }
+    if m == "and" {
+        return ppl_lift_alu(ops, "&", false, false, false)
+    }
+    if m == "or" {
+        return ppl_lift_alu(ops, "|", false, false, false)
+    }
+    if m == "xor" {
+        return ppl_lift_alu(ops, "^", false, false, false)
+    }
+    if m == "nor" {
+        return ppl_lift_alu(ops, "|", false, false, true)
+    }
+    if m == "nand" {
+        return ppl_lift_alu(ops, "&", false, false, true)
+    }
+    if m == "andc" {
+        return ppl_lift_alu(ops, "&", false, true, false)
+    }
+    if m == "orc" {
+        return ppl_lift_alu(ops, "|", false, true, false)
+    }
+    if m == "eqv" {
+        return ppl_lift_alu(ops, "^", false, false, true)
+    }
+    if m == "slw" {
+        return ppl_lift_shift_word(ops, 0)
+    }
+    if m == "srw" {
+        return ppl_lift_shift_word(ops, 1)
+    }
+    if m == "sraw" {
+        return ppl_lift_shift_word(ops, 2)
+    }
+    if m == "srawi" {
+        return ppl_lift_srawi(ops)
+    }
+    if m == "sld" {
+        return ppl_lift_shift_dword(ops, 0)
+    }
+    if m == "srd" {
+        return ppl_lift_shift_dword(ops, 1)
+    }
+    if m == "srad" {
+        return ppl_lift_shift_dword(ops, 2)
+    }
+    ppl_lift_mem(ops, m)
+}
+
+/// Lifts one decoded PowerPC instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_ppc(insn: Instruction) -> Option<str> {
+    ppl_lift(insn)
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (little-endian `.Ppc` via
+/// `decode_ppc`; other architectures and big-endian images give `.None`).
+pub fn lift_ppc_at(img: Image, addr: u64) -> Option<str> {
+    if !(img.info.arch is .Ppc) || !img.info.little_endian {
+        return .None
+    }
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_ppc(buf.view_of(), addr) else { return .None }
+    lift_ppc(insn)
+}
