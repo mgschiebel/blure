@@ -1,0 +1,448 @@
+/// Switch/jump-table detection over analyzed x86-64 function ranges.
+///
+/// Heuristics and limits (deliberately conservative; false positives become xrefs later):
+/// - Only x86-64 images are inspected; other architectures return an empty list rather than
+///   guessing (AArch64/ARM table idioms are not decoded here).
+/// - Every block of every analyzed function (or the function address range when a function has
+///   no blocks) is linearly decoded, capped at `SWITCH_MAX_INSNS` instructions per function.
+/// - An indirect `jmp` (no encoded target) dispatches through a memory operand:
+///   `[reg*4|8 + abs32]`, `[lea-base + reg*4|8 + disp]` (base from the most recent
+///   `lea reg, [rip + disp]`), or `[rip + disp]` (single slot). Register-only `jmp reg` is not
+///   recovered because the load+add front end is not tracked here.
+/// - Entry size is 4 for a scale of 4 and 8 otherwise. 4-byte entries are usually 32-bit
+///   offsets relative to `BinaryInfo.image_base`, so `base + value` is tried first; 8-byte
+///   entries are usually absolute pointers, so the raw value is tried first and `base + value`
+///   is the fallback.
+/// - Count comes from the nearest preceding `cmp reg, imm`/`mov reg, imm` with `imm` <= 255
+///   (`imm + 1` entries), otherwise by growing while entries resolve into executable sections.
+///   Both are capped at `SWITCH_MAX_ENTRIES`; a table is dropped when no entry resolves.
+/// - Every read is section- and file-bounds checked; address/offset math is overflow-checked.
+namespace engine
+
+/// One recovered switch/jump table.
+@derive(Eq, Show)
+pub struct SwitchTable {
+    /// Address of the indirect branch/table dispatch instruction.
+    pub insn_addr: u64
+    /// Start address of the table in the image.
+    pub table_addr: u64
+    /// Entry width in bytes (4 or 8).
+    pub entry_size: u64
+    /// Table slots examined by the count heuristic (may exceed `targets.len()`).
+    pub count: u64
+    /// Resolved target addresses, deduplicated in table order.
+    pub targets: Vec<u64>
+}
+
+priv const SWITCH_MAX_ENTRIES: u64 = 256
+priv const SWITCH_MAX_INSNS: u64 = 4096
+priv const SWITCH_MAX_BOUND: u64 = 255
+
+/// Parsed x86-64 memory operand as formatted by the decoder.
+priv struct SwitchMem {
+    /// Base register name, `"rip"`, or `""` for an absolute displacement.
+    base: str = ""
+    has_index: bool = false
+    scale: u64 = 1
+    disp: i64 = 0
+}
+
+/// Per-function scan carry-over: bound immediate, RIP-relative `lea` base and instruction budget.
+priv struct SwitchScan {
+    bound: Option<u64> = .None
+    lea_reg: str = ""
+    lea_addr: Option<u64> = .None
+    prev_end: u64 = 0
+    budget: u64 = SWITCH_MAX_INSNS
+}
+
+/// Finds switch tables in the analyzed function ranges of `img`.
+///
+/// Results are sorted by `insn_addr` and deduplicated. Unsupported architectures, empty input,
+/// malformed/truncated bytes and tables outside executable sections yield no entries.
+pub fn find_switch_tables(img: Image, analysis: Analysis) -> Vec<SwitchTable> {
+    let out: Vec<SwitchTable> = Vec.new()
+    if !(img.info.arch is .X86_64) {
+        return out
+    }
+    for i in 0..analysis.functions.len() {
+        let f = analysis.functions[i]
+        let st = SwitchScan {}
+        if f.blocks.len() > 0 {
+            for b in 0..f.blocks.len() {
+                let blk = f.blocks[b]
+                if b > 0 && blk.addr != st.prev_end {
+                    st.bound = .None
+                    st.lea_reg = ""
+                    st.lea_addr = .None
+                }
+                let .Some(end) = sw_range_end(blk.addr, blk.size) else { continue }
+                sw_scan_range(img, blk.addr, end, mut st, mut out)
+                st.prev_end = end
+            }
+        } else if f.size > 0 {
+            let .Some(end) = sw_range_end(f.addr, f.size) else { return out }
+            sw_scan_range(img, f.addr, end, mut st, mut out)
+        }
+    }
+    out.sort_by_key { t => t.insn_addr }
+    sw_dedup(out)
+}
+
+/// Resolves `count` table entries at `table_addr` into absolute executable targets.
+///
+/// `entry_size` must be 4 or 8. `base` is the image base for relative tables: 4-byte entries
+/// try `base + value` first, 8-byte entries try the raw value first. Pass 0 for absolute-only
+/// semantics.
+/// Reads stop at the first unreadable slot, unresolvable values are skipped, and the count is
+/// capped at `SWITCH_MAX_ENTRIES`. Targets are deduplicated in table order.
+pub fn read_table_entries(img: Image, table_addr: u64, entry_size: u64, count: u64, base: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if entry_size != 4 && entry_size != 8 {
+        return out
+    }
+    let cap = if count < SWITCH_MAX_ENTRIES { count } else { SWITCH_MAX_ENTRIES }
+    let i: u64 = 0
+    while i < cap {
+        let .Some(raw) = sw_read_entry(img, table_addr, entry_size, i) else { break }
+        let .Some(t) = sw_resolve_entry(img, raw, entry_size, base) else {
+            i += 1
+            continue
+        }
+        if !out.contains(t) {
+            out.push(t)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn sw_scan_range(img: Image, start: u64, end: u64, mut st: SwitchScan, mut out: Vec<SwitchTable>) {
+    let cur = start
+    while cur < end && st.budget > 0 {
+        let .Some(insn) = sw_decode(img, cur) else { break }
+        if insn.size == 0 {
+            break
+        }
+        st.budget -= 1
+        if insn.mnemonic == "lea" {
+            if sw_lea_rip(insn) is .Some(pair) {
+                let (dst, addr) = pair
+                st.lea_reg = dst
+                st.lea_addr = .Some(addr)
+            }
+        } else if insn.mnemonic == "cmp" || insn.mnemonic == "mov" {
+            if sw_small_imm(insn.operands) is .Some(n) {
+                st.bound = .Some(n)
+            }
+        } else if insn.mnemonic == "jmp" && insn.target is .None {
+            if sw_table(img, insn, st) is .Some(t) {
+                out.push(t)
+            }
+        }
+        cur += insn.size
+    }
+}
+
+/// Builds one `SwitchTable` from an indirect `jmp`, or `.None` when the operand is not a
+/// recognizable table dispatch or nothing validated.
+priv fn sw_table(img: Image, insn: Instruction, st: SwitchScan) -> Option<SwitchTable> {
+    let .Some(m) = sw_parse_mem(insn.operands) else { return .None }
+    let .Some(table_addr) = sw_table_addr(insn, m, st) else { return .None }
+    let entry_size = if m.scale == 4 {
+        4
+    } else if !m.has_index || m.scale == 8 {
+        8
+    } else {
+        return .None
+    }
+    let base = img.info.image_base
+    let wanted = if !m.has_index {
+        1
+    } else if st.bound is .Some(n) {
+        n + 1
+    } else {
+        sw_grow_count(img, table_addr, entry_size, base)
+    }
+    let slots = sw_readable_count(img, table_addr, entry_size, wanted)
+    if slots == 0 {
+        return .None
+    }
+    let targets = read_table_entries(img, table_addr, entry_size, slots, base)
+    if targets.len() == 0 {
+        return .None
+    }
+    .Some(SwitchTable { insn_addr: insn.addr, table_addr, entry_size, count: slots, targets })
+}
+
+/// Computes the table address from a memory operand, or `.None` for unsupported forms.
+priv fn sw_table_addr(insn: Instruction, m: SwitchMem, st: SwitchScan) -> Option<u64> {
+    if m.base == "rip" {
+        return sw_rip_mem(insn)
+    }
+    if m.base.is_empty() {
+        if m.disp <= 0 {
+            return .None
+        }
+        return .Some(m.disp.to_u64())
+    }
+    if st.lea_reg.is_empty() || st.lea_reg != m.base {
+        return .None
+    }
+    let .Some(a) = st.lea_addr else { return .None }
+    sw_add_signed(a, m.disp)
+}
+
+/// Parses `[base + index*scale + disp]` operand text produced by the x86-64 decoder.
+priv fn sw_parse_mem(ops: str) -> Option<SwitchMem> {
+    let lb = ops.find("[") ?? 9999
+    if lb >= ops.len() {
+        return .None
+    }
+    let rb = ops.find("]") ?? 9999
+    if rb <= lb || rb > ops.len() {
+        return .None
+    }
+    let inside = ops[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let m = SwitchMem {}
+    let toks = inside.split(" ")
+    let neg = false
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if t == "+" {
+            neg = false
+        } else if t == "-" {
+            neg = true
+        } else if t.starts_with("0x") {
+            let .Some(v) = sw_parse_hex(t) else { return .None }
+            let mag = v.to_i64()
+            m.disp = if neg { 0 - mag } else { mag }
+        } else {
+            let star = t.find("*") ?? 9999
+            if star < t.len() {
+                m.has_index = true
+                m.scale = sw_parse_dec(t[star + 1..])
+            } else if m.base.is_empty() {
+                m.base = t.clone()
+            } else {
+                m.has_index = true
+            }
+        }
+    }
+    .Some(m)
+}
+
+/// Extracts `(dst, absolute rip target)` from `lea dst, [rip + disp]`.
+priv fn sw_lea_rip(insn: Instruction) -> Option<(str, u64)> {
+    let ops = insn.operands
+    let comma = ops.find(",") ?? 9999
+    if comma >= ops.len() {
+        return .None
+    }
+    let dst = ops[0..comma].trim()
+    if dst.is_empty() || dst.contains("[") || dst.contains(" ") {
+        return .None
+    }
+    if !ops[comma + 1..].trim().starts_with("[rip") {
+        return .None
+    }
+    let .Some(addr) = sw_rip_mem(insn) else { return .None }
+    .Some((dst.clone(), addr))
+}
+
+/// Resolves a `[rip + disp]` operand to `insn.addr + insn.size + disp`.
+priv fn sw_rip_mem(insn: Instruction) -> Option<u64> {
+    if insn.size > std.u64.MAX - insn.addr {
+        return .None
+    }
+    let .Some(m) = sw_parse_mem(insn.operands) else { return .None }
+    if m.base != "rip" {
+        return .None
+    }
+    sw_add_signed(insn.addr + insn.size, m.disp)
+}
+
+/// Signed displacement addition without wrapping.
+priv fn sw_add_signed(base: u64, disp: i64) -> Option<u64> {
+    if disp >= 0 {
+        let d = disp.to_u64()
+        if base > std.u64.MAX - d {
+            return .None
+        }
+        return .Some(base + d)
+    }
+    let mag = (0 - (disp + 1)).to_u64() + 1
+    if base < mag {
+        return .None
+    }
+    .Some(base - mag)
+}
+
+/// Returns the small immediate of `cmp/mov reg, imm` when it can be a table bound.
+priv fn sw_small_imm(ops: str) -> Option<u64> {
+    let comma = ops.find(",") ?? 9999
+    if comma == 0 || comma >= ops.len() {
+        return .None
+    }
+    if ops[0..comma].contains("[") {
+        return .None
+    }
+    let rest = ops[comma + 1..].trim()
+    if !rest.starts_with("0x") {
+        return .None
+    }
+    let .Some(v) = sw_parse_hex(rest) else { return .None }
+    if v > SWITCH_MAX_BOUND {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses `0x...` (at most 16 hex digits) without trapping on junk.
+priv fn sw_parse_hex(s: str) -> Option<u64> {
+    if !s.starts_with("0x") || s.len() < 3 || s.len() > 18 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 2..s.len() {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        val = val * 16 + n.to_u64()
+    }
+    .Some(val)
+}
+
+/// Parses a decimal number; non-digits or an empty string yield 0.
+priv fn sw_parse_dec(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return 0
+        }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+/// Reads one little-endian entry, or `.None` when it lies outside section/file data.
+priv fn sw_read_entry(img: Image, table_addr: u64, entry_size: u64, i: u64) -> Option<u64> {
+    if i >= SWITCH_MAX_ENTRIES {
+        return .None
+    }
+    let off = i * entry_size
+    if table_addr > std.u64.MAX - off {
+        return .None
+    }
+    let .Some(b) = img.read_at(table_addr + off, entry_size) else { return .None }
+    if entry_size == 4 {
+        if b.len() < 4 {
+            return .None
+        }
+        return .Some(b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24))
+    }
+    if b.len() < 8 {
+        return .None
+    }
+    let v: u64 = 0
+    for k in 0..8 {
+        v = v | (b[k].to_u64() << (k * 8))
+    }
+    .Some(v)
+}
+
+/// Maps a raw entry to an absolute address that lands in an executable section.
+///
+/// 4-byte tables are normally image-base-relative, so `base + raw` is preferred; 8-byte tables
+/// are normally absolute pointers, so `raw` is preferred with the relative form as fallback.
+priv fn sw_resolve_entry(img: Image, raw: u64, entry_size: u64, base: u64) -> Option<u64> {
+    if entry_size == 4 {
+        if base != 0 && base <= std.u64.MAX - raw {
+            let t = base + raw
+            if sw_is_exec(img, t) {
+                return .Some(t)
+            }
+        }
+        if sw_is_exec(img, raw) {
+            return .Some(raw)
+        }
+        return .None
+    }
+    if sw_is_exec(img, raw) {
+        return .Some(raw)
+    }
+    if base != 0 && base <= std.u64.MAX - raw {
+        let t = base + raw
+        if sw_is_exec(img, t) {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn sw_is_exec(img: Image, addr: u64) -> bool {
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.perms.exec && addr >= s.addr && addr - s.addr < s.size {
+            return true
+        }
+    }
+    false
+}
+
+/// Grows the entry count until the first entry that does not resolve into executable code.
+priv fn sw_grow_count(img: Image, table_addr: u64, entry_size: u64, base: u64) -> u64 {
+    let n: u64 = 0
+    while n < SWITCH_MAX_ENTRIES {
+        let .Some(raw) = sw_read_entry(img, table_addr, entry_size, n) else { break }
+        if sw_resolve_entry(img, raw, entry_size, base) is .None {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+/// Number of consecutive readable slots, capped at `wanted`.
+priv fn sw_readable_count(img: Image, table_addr: u64, entry_size: u64, wanted: u64) -> u64 {
+    let cap = if wanted < SWITCH_MAX_ENTRIES { wanted } else { SWITCH_MAX_ENTRIES }
+    let n: u64 = 0
+    while n < cap {
+        let .Some(_) = sw_read_entry(img, table_addr, entry_size, n) else { break }
+        n += 1
+    }
+    n
+}
+
+/// `addr + size` without wrapping.
+priv fn sw_range_end(addr: u64, size: u64) -> Option<u64> {
+    if size > std.u64.MAX - addr {
+        return .None
+    }
+    .Some(addr + size)
+}
+
+priv fn sw_decode(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 15) else { return .None }
+    decode_x86_64(buf.view_of(), addr)
+}
+
+/// Keeps the first table for each dispatch instruction.
+priv fn sw_dedup(tables: Vec<SwitchTable>) -> Vec<SwitchTable> {
+    let out: Vec<SwitchTable> = Vec.new()
+    for i in 0..tables.len() {
+        let t = tables[i]
+        let seen = false
+        for j in 0..out.len() {
+            if out[j].insn_addr == t.insn_addr {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(t.clone())
+        }
+    }
+    out
+}
