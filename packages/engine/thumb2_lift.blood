@@ -1,0 +1,324 @@
+/// Thumb-2 (32-bit Thumb) → ESIL lifter: turns one decoded `Instruction` into a comma-separated
+/// expression that `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same
+/// instruction always gives the same string. Unsupported mnemonics/operands return `.None`;
+/// malformed or oversized operand text is rejected before any unbounded scan.
+///
+/// This complements `arm_lift.blood`, which lifts the 16-bit Thumb and ARM32 forms. The
+/// 32-bit decoder (`thumb2.blood`) uses the same operand style (`r0`-`r12`, `sp`, `lr`, `pc`,
+/// `#0x…`, `[r0, #4]`, `{r4, lr}`), so the operand parser, memory byte loops and assignment
+/// builders are shared with `arm_lift.blood` (`arl_*`, same namespace and package).
+///
+/// Supported subset (everything else returns `.None`):
+/// - 16-bit instructions (`.size != 4`) delegate to `lift_thumb`.
+/// - `movw`/`movt`, `addw`/`subw`.
+/// - The modified-immediate ALU subset: `add`/`adds`/`and`/`ands`/`bic`/`bics`/`eor`/`eors`/
+///   `mov`/`movs`/`mvn`/`mvns`/`orr`/`orrs`/`rsb`/`rsbs`/`sub`/`subs`, each with the `.w`
+///   suffix the decoder emits (`adds.w`, `mov.w`, …).
+/// - `ldr.w`/`str.w`, `ldrb.w`/`strb.w`, `ldrh.w`/`strh.w`, `ldrsb.w`/`ldrsh.w` with
+///   `[base]`, `[base, #disp]`, pre-index `[base, #disp]!` and post-index `[base], #disp`.
+///   Signed loads sign-extend to 32 bits.
+/// - `ldrd`/`strd`: two consecutive 32-bit words at `[base, #disp]`.
+/// - `push.w`/`pop.w` and `ldmia.w`/`ldmdb.w`/`stmia.w`/`stmdb.w` register lists, including the
+///   `base!` write-back form.
+/// - Bitfield ops `ubfx`/`sbfx`/`bfi`/`bfc` and the 32-bit extends `sxtb.w`/`sxth.w`/
+///   `uxtb.w`/`uxth.w`.
+///
+/// Branches (`b.w`, `bl`) and the carry-consuming `adc.w`/`sbc.w` return `.None`: control flow
+/// is the caller's job and no ESIL token exposes the VM's `carry` flag.
+///
+/// Width policy matches `arm_lift.blood`: every register is one 32-bit ESIL register and each
+/// value-producing lift ends with a `0xffffffff` mask. Split fields are extracted with `>>` and
+/// `&` on 32-bit values (`sbfx` then sign-extends with the same `?{}` sequence as signed loads);
+/// `bfi`/`bfc` clear the target field with an inverted mask before OR-ing the new bits in.
+///
+/// `ldrd`/`strd` lift exactly what the operand text says: the Thumb-2 decoder prints no `!`, so
+/// no base write-back is emitted even though the architecture implies one.
+/// `shortcut: ldrd/strd implicit write-back dropped, add it when the decoder prints it`.
+///
+/// Memory is byte-addressed little-endian, assembled from il.blood byte cells in ascending
+/// address order. Scratch registers `__tmp0` (working address), `__tmp1` (loaded/stored value)
+/// and `__tmp2` (list/pair base address) stay in the resulting `IlState.regs`. Lifted
+/// expressions stay inside `MAX_IL_STEPS` and `MAX_IL_TOKEN` (the largest is a 16-register
+/// list, well under the step cap).
+namespace engine
+
+/// Maps a `ldr.w`-style mnemonic to the base name `arl_lift_mem` dispatches on; `""` otherwise.
+priv fn tl_mem_base(m: str) -> str {
+    if m == "ldr.w" {
+        "ldr"
+    } else if m == "str.w" {
+        "str"
+    } else if m == "ldrb.w" {
+        "ldrb"
+    } else if m == "strb.w" {
+        "strb"
+    } else if m == "ldrh.w" {
+        "ldrh"
+    } else if m == "strh.w" {
+        "strh"
+    } else if m == "ldrsb.w" {
+        "ldrsb"
+    } else if m == "ldrsh.w" {
+        "ldrsh"
+    } else {
+        ""
+    }
+}
+
+/// `ubfx`, `sbfx`, `bfi` and `bfc`: `rd, [rn,] #lsb, #width`, width 1..32, lsb + width <= 32.
+priv fn tl_lift_bitfield(ops: [str], m: str) -> Option<str> {
+    let has_src = m != "bfc"
+    if has_src && ops.len() != 4 {
+        return .None
+    }
+    if !has_src && ops.len() != 3 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    if d.kind != .Reg {
+        return .None
+    }
+    let src = ""
+    let at: u64 = if has_src { 2 } else { 1 }
+    if has_src {
+        let s = arl_parse_op(ops[1])?
+        if s.kind != .Reg {
+            return .None
+        }
+        src = s.reg.clone()
+    }
+    let .Some(lsb) = arl_parse_imm(ops[at]) else { return .None }
+    let .Some(width) = arl_parse_imm(ops[at + 1]) else { return .None }
+    if width == 0 || width > 32 || lsb + width > 32 {
+        return .None
+    }
+    let mask = arl_low_mask(width)
+    if m == "bfi" || m == "bfc" {
+        let keep = 0xffffffff - (mask << lsb)
+        let b = arl_add("", d.reg)
+        b = arl_add(b, d.reg)
+        b = arl_add(b, arl_imm_tok(keep))
+        b = arl_add(b, "&")
+        if m == "bfc" {
+            return .Some(arl_add(b, "="))
+        }
+        b = arl_add(b, src)
+        b = arl_add(b, arl_imm_tok(mask))
+        b = arl_add(b, "&")
+        if lsb != 0 {
+            b = arl_add(b, arl_imm_tok(lsb))
+            b = arl_add(b, "<<")
+        }
+        return .Some(arl_add(arl_add(b, "|"), "="))
+    }
+    let b = arl_add("", d.reg)
+    b = arl_add(b, src)
+    if lsb != 0 {
+        b = arl_add(b, arl_imm_tok(lsb))
+        b = arl_add(b, ">>")
+    }
+    b = arl_add(b, arl_imm_tok(mask))
+    b = arl_add(b, "&")
+    b = arl_add(b, "=")
+    if m == "sbfx" && width < 32 {
+        b = arl_sign_extend(b, d.reg, width)
+    }
+    .Some(b)
+}
+
+/// `sxtb.w`/`sxth.w`/`uxtb.w`/`uxth.w`: mask to `bits`, sign-extending for the `s` forms.
+priv fn tl_lift_extend(ops: [str], bits: u64, signed: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = arl_parse_op(ops[0])?
+    let s = arl_parse_op(ops[1])?
+    if d.kind != .Reg || s.kind != .Reg {
+        return .None
+    }
+    let b = arl_add("", d.reg)
+    b = arl_add(b, s.reg)
+    b = arl_add(b, arl_imm_tok(arl_low_mask(bits)))
+    b = arl_add(b, "&")
+    b = arl_add(b, "=")
+    if signed {
+        b = arl_sign_extend(b, d.reg, bits)
+    }
+    .Some(b)
+}
+
+/// `ldrd`/`strd`: two 32-bit words at `[base, #disp]`, the second at `+4`.
+priv fn tl_lift_dual(ops: [str], is_load: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let a = arl_parse_op(ops[0])?
+    let c = arl_parse_op(ops[1])?
+    let m = arl_parse_op(ops[2])?
+    if a.kind != .Reg || c.kind != .Reg || m.kind != .Mem {
+        return .None
+    }
+    let b = arl_ea("", "__tmp2", m.reg, m.disp)
+    b = arl_add(b, "__tmp0")
+    b = arl_add(b, "__tmp2")
+    b = arl_add(b, "=")
+    if is_load {
+        b = arl_load(b, 4, a.reg)
+    } else {
+        b = arl_store(b, 4, a.reg)
+    }
+    b = arl_ea(b, "__tmp0", "__tmp2", 4)
+    if is_load {
+        b = arl_load(b, 4, c.reg)
+    } else {
+        b = arl_store(b, 4, c.reg)
+    }
+    .Some(b)
+}
+
+/// `ldmia.w`/`stmia.w` (increment after) and `ldmdb.w`/`stmdb.w` (decrement before) with an
+/// optional `base!` write-back; `__tmp2` walks the ascending addresses.
+priv fn tl_lift_multi(ops: [str], is_load: bool, db: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let base_text = ops[0]
+    if base_text.is_empty() {
+        return .None
+    }
+    let wb = base_text.byte(base_text.len() - 1) == '!'
+    let rb_text = if wb { base_text[0..base_text.len() - 1].trim().clone() } else { base_text.clone() }
+    let .Some(rb) = arl_reg(rb_text) else { return .None }
+    let regs = arl_parse_list(ops[1])?
+    if regs.len() == 0 || regs.len() > 16 {
+        return .None
+    }
+    let n = regs.len().to_i64() * 4
+    let start: i64 = if db { 0 - n } else { 0 }
+    let b = arl_ea("", "__tmp2", rb, start)
+    let i: u64 = 0
+    while i < regs.len() {
+        b = arl_ea(b, "__tmp0", "__tmp2", 0)
+        if is_load {
+            b = arl_load(b, 4, regs[i].clone())
+        } else {
+            b = arl_store(b, 4, regs[i].clone())
+        }
+        b = arl_ea(b, "__tmp2", "__tmp2", 4)
+        i += 1
+    }
+    if wb {
+        b = arl_ea(b, rb, "__tmp2", start)
+    }
+    .Some(b)
+}
+
+/// Lifts one decoded Thumb-2 instruction to an ESIL expression for `eval_esil`.
+/// 16-bit instructions delegate to `lift_thumb`; `.None` for unsupported mnemonics/operands.
+pub fn lift_thumb2(insn: Instruction) -> Option<str> {
+    if insn.size != 4 {
+        return lift_thumb(insn)
+    }
+    let ops = arl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "bl" || m == "b.w" {
+        return .None
+    }
+    if m == "movw" {
+        return arl_lift_movw(ops, false)
+    }
+    if m == "movt" {
+        return arl_lift_movw(ops, true)
+    }
+    if m == "addw" || m == "subw" {
+        if ops.len() != 3 {
+            return .None
+        }
+        if m == "addw" {
+            return arl_lift_alu(ops, "+")
+        }
+        return arl_lift_alu(ops, "-")
+    }
+    if m == "add.w" || m == "adds.w" {
+        return arl_lift_alu(ops, "+")
+    }
+    if m == "sub.w" || m == "subs.w" {
+        return arl_lift_alu(ops, "-")
+    }
+    if m == "and.w" || m == "ands.w" {
+        return arl_lift_alu(ops, "&")
+    }
+    if m == "orr.w" || m == "orrs.w" {
+        return arl_lift_alu(ops, "|")
+    }
+    if m == "eor.w" || m == "eors.w" {
+        return arl_lift_alu(ops, "^")
+    }
+    if m == "bic.w" || m == "bics.w" {
+        return arl_lift_bic(ops)
+    }
+    if m == "rsb.w" || m == "rsbs.w" {
+        return arl_lift_rsb(ops)
+    }
+    if m == "mov.w" || m == "movs.w" {
+        return arl_lift_mov(ops, "&")
+    }
+    if m == "mvn.w" || m == "mvns.w" {
+        return arl_lift_mov(ops, "^")
+    }
+    if m == "ldrd" {
+        return tl_lift_dual(ops, true)
+    }
+    if m == "strd" {
+        return tl_lift_dual(ops, false)
+    }
+    if m == "push.w" {
+        return arl_lift_transfer(ops, true)
+    }
+    if m == "pop.w" {
+        return arl_lift_transfer(ops, false)
+    }
+    if m == "ldmia.w" {
+        return tl_lift_multi(ops, true, false)
+    }
+    if m == "stmia.w" {
+        return tl_lift_multi(ops, false, false)
+    }
+    if m == "ldmdb.w" {
+        return tl_lift_multi(ops, true, true)
+    }
+    if m == "stmdb.w" {
+        return tl_lift_multi(ops, false, true)
+    }
+    if m == "ubfx" || m == "sbfx" || m == "bfi" || m == "bfc" {
+        return tl_lift_bitfield(ops, m)
+    }
+    if m == "sxtb.w" {
+        return tl_lift_extend(ops, 8, true)
+    }
+    if m == "sxth.w" {
+        return tl_lift_extend(ops, 16, true)
+    }
+    if m == "uxtb.w" {
+        return tl_lift_extend(ops, 8, false)
+    }
+    if m == "uxth.w" {
+        return tl_lift_extend(ops, 16, false)
+    }
+    let ls = tl_mem_base(m)
+    if ls != "" {
+        return arl_lift_mem(ops, ls)
+    }
+    .None
+}
+
+/// Decodes and lifts one Thumb instruction at `addr` from `img` (`.Thumb` only; `.None`
+/// otherwise or when undecodable).
+pub fn lift_thumb2_at(img: Image, addr: u64) -> Option<str> {
+    if img.info.arch is .Thumb {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        let .Some(insn) = decode_thumb(buf.view_of(), addr) else { return .None }
+        return lift_thumb2(insn)
+    }
+    .None
+}
