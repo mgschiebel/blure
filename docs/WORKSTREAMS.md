@@ -107,9 +107,12 @@ Parallel after Wave 1 integration; briefs to be written:
   grammar and type persistence remain. Briefs: `WS-2.7-c-type-parser.md`,
   `WS-2.7-mcp-types-tools.md`, `WS-2.7-apply-type.md`, `WS-2.7-tui-types-pane.md`.
 - WS-2.8 Classes/RTTI/vtables + demangling. **PARTIAL DONE**: pure-Blood Itanium C++
-  demangler (`packages/engine/demangle.blood`, `engine.demangle`) and MCP `demangle` tool;
-  classes/RTTI/vtables and TUI integration remain. Briefs: `WS-2.8-itanium-demangler.md`,
-  `WS-2.8-2.9-mcp-integration.md`.
+  demangler (`packages/engine/demangle.blood`, base36 subs/nested ctors/conversion ops),
+  MCP `demangle` tool, and ELF C++ class/vtable/typeinfo extraction
+  (`packages/engine/classes.blood`, incl. relocation-filled slots); RTTI hierarchy/method
+  labels, Mach-O/PE C++, MCP/TUI class panes and deeper demangler gaps remain. Briefs:
+  `WS-2.8-itanium-demangler.md`, `WS-2.8-2.9-mcp-integration.md`,
+  `WS-2.8-classes-rtti-vtables.md`.
 - WS-2.9 FLIRT/signatures, magic/inquiry, diffing. **PARTIAL DONE**: pure-Blood file
   magic/inquiry (`packages/engine/magic.blood`: ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/
   docs/scripts + Mach-O endian fix), bounded binary diff (`packages/engine/diff.blood`) and

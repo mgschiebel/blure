@@ -1,0 +1,224 @@
+/// C++ class, RTTI and vtable recovery from Itanium ABI symbols and section bytes.
+///
+/// ELF images carry compiler-generated `_ZTV<encoding>` (vtable), `_ZTI<encoding>` (typeinfo)
+/// and `_ZTS<encoding>` (typeinfo name) objects in their symbol tables. This module derives the
+/// readable class name from those symbols, reads the two-word Itanium vtable header
+/// (offset-to-top and typeinfo pointer) and then the pointer slots that follow it, keeping only
+/// slots that resolve to a mapped section and stopping at the first zero or unmapped pointer.
+/// Slots left zero in the file are resolved through the image's relocations, which is how shared
+/// objects and PIE executables (whose vtables are fixed up at load time) become readable.
+///
+/// Only `.Elf64`/`.Elf32` images are inspected; empty images, non-ELF formats and images without
+/// vtable symbols return an empty result. Every read is bounds-checked against the image's
+/// sections, so truncated or hostile vtable bytes stop the scan instead of trapping.
+namespace engine
+
+/// One recovered C++ vtable and the class it belongs to.
+@derive(Eq, Show)
+pub struct VtableInfo {
+    /// Readable class name derived from the mangled symbol (`_ZTVN2ns3FooE` -> `ns::Foo`).
+    pub class_name: str
+    /// Virtual address of the `_ZTV` object, i.e. its offset-to-top slot.
+    pub vtable_addr: u64
+    /// Typeinfo object address when the header's typeinfo slot resolves into a mapped section.
+    pub typeinfo_addr: Option<u64>
+    /// Addresses of the virtual method slots after the two-word Itanium header.
+    pub methods: Vec<u64>
+}
+
+/// Two pointer-sized Itanium vtable header slots: offset-to-top and typeinfo pointer.
+priv const VT_HEADER: u64 = 16
+/// Upper bound on bytes read for one vtable: header plus 1024 method slots.
+priv const VT_MAX_BYTES: u64 = VT_HEADER + 8192
+
+/// Recovers every class vtable with a readable name, sorted by class name then vtable address.
+pub fn extract_classes(img: Image) -> Vec<VtableInfo> {
+    let all = extract_vtables(img)
+    let out: Vec<VtableInfo> = Vec.new()
+    for i in 0..all.len() {
+        if !all[i].class_name.is_empty() {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+/// Recovers every vtable symbol in the image, sorted by class name then vtable address.
+pub fn extract_vtables(img: Image) -> Vec<VtableInfo> {
+    let out: Vec<VtableInfo> = Vec.new()
+    if !(img.info.format is .Elf64) && !(img.info.format is .Elf32) {
+        return out
+    }
+    for i in 0..img.symbols.len() {
+        let sym = img.symbols[i]
+        if sym.import || sym.addr == 0 || !sym.name.starts_with("_ZTV") {
+            continue
+        }
+        let .Some(info) = read_vtable(img, sym.addr, sym.size, class_name(sym.name)) else {
+            continue
+        }
+        out.push(info)
+    }
+    sort_dedup(out)
+}
+
+/// Reads the header and method slots of the vtable at `addr`.
+///
+/// `sym_size` bounds the read when the symbol table records a size; otherwise the containing
+/// section does. Returns `.None` when the header cannot be read at all.
+priv fn read_vtable(img: Image, addr: u64, sym_size: u64, move class_name: str) -> Option<VtableInfo> {
+    let .Some(si) = img.section_at(addr) else { return .None }
+    let sec = img.sections[si]
+    let avail = sec.size - (addr - sec.addr)
+    let cap = if sym_size > VT_HEADER && sym_size < avail {
+        sym_size
+    } else {
+        avail
+    }
+    let want = if cap < VT_MAX_BYTES { cap } else { VT_MAX_BYTES }
+    if want < VT_HEADER {
+        return .None
+    }
+    let .Some(bytes) = img.read_upto(addr, want) else { return .None }
+    if bytes.len() < VT_HEADER {
+        return .None
+    }
+    let le = img.info.little_endian
+    let b = bytes.view_of()
+    // Header slot 0 is the offset-to-top adjustor; slot 1 is the typeinfo pointer.
+    let typeinfo_addr = slot_target(img, addr + 8, ptr_u64(b, 8, le) ?? 0)
+    let methods: Vec<u64> = Vec.new()
+    let pos = VT_HEADER
+    while pos < bytes.len() {
+        let .Some(target) = slot_target(img, addr + pos, ptr_u64(b, pos, le) ?? 0) else { break }
+        methods.push(target)
+        pos += 8
+    }
+    .Some(VtableInfo { class_name, vtable_addr: addr, typeinfo_addr, methods })
+}
+
+/// Resolves one pointer slot: the raw word when it already maps, else the image's relocation
+/// for that slot (a relative addend, or the address of the named symbol it is fixed up with).
+///
+/// Unlinked images such as shared objects and PIE executables leave vtable slots zeroed in the
+/// file and carry the real value in a relocation, so this is what makes those tables readable.
+// shortcut: the relocation table is scanned linearly per slot; index it by address when
+// images with tens of thousands of relocs become the target.
+priv fn slot_target(img: Image, addr: u64, raw: u64) -> Option<u64> {
+    if raw != 0 && img.section_at(raw).is_some() {
+        return .Some(raw)
+    }
+    for i in 0..img.relocs.len() {
+        let r = img.relocs[i]
+        if r.addr != addr {
+            continue
+        }
+        if r.symbol.is_empty() {
+            if r.addend > 0 {
+                let v = r.addend.to_u64()
+                if img.section_at(v).is_some() {
+                    return .Some(v)
+                }
+            }
+            return .None
+        }
+        for j in 0..img.symbols.len() {
+            let s = img.symbols[j]
+            if !s.import && s.addr != 0 && s.name == r.symbol {
+                return .Some(s.addr)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Derives the readable class name from a `_ZTV` symbol.
+///
+/// Prefers `engine.demangle`, which renders vtables as `vtable for ns::Foo`; falls back to
+/// reading the leading length-prefixed nested-name components for encodings the demangler does
+/// not cover (e.g. ABI tags: `_ZTVN2ns3FooB5cxx11E` -> `ns::Foo`).
+priv fn class_name(mangled: str) -> str {
+    if demangle(mangled) is .Some(text) && text.starts_with("vtable for ") {
+        return text[11..text.len()].clone()
+    }
+    nested_name(mangled)
+}
+
+/// Reads the leading `[N]<len><name>...` components of an Itanium nested-name encoding.
+///
+/// Stops at the first component that is not a bounded length-prefixed name and never slices a
+/// non-UTF-8 boundary.
+priv fn nested_name(mangled: str) -> str {
+    if mangled.len() < 5 || !mangled.starts_with("_ZT") {
+        return ""
+    }
+    if !mangled.is_char_boundary(4) {
+        return ""
+    }
+    let rest = mangled[4..mangled.len()].clone()
+    let i: u64 = if rest.starts_with("N") { 1 } else { 0 }
+    let comps: Vec<str> = Vec.new()
+    while i < rest.len() {
+        let first = rest.byte(i)
+        if first < '0' || first > '9' {
+            break
+        }
+        let n: u64 = 0
+        let j = i
+        while j < rest.len() && rest.byte(j) >= '0' && rest.byte(j) <= '9' {
+            n = n * 10 + (rest.byte(j) - '0').to_u64()
+            if n > 4096 {
+                return ""
+            }
+            j += 1
+        }
+        if n == 0 || j + n > rest.len() {
+            break
+        }
+        if !rest.is_char_boundary(j) || !rest.is_char_boundary(j + n) {
+            break
+        }
+        comps.push(rest[j..j + n].clone())
+        i = j + n
+    }
+    std.text.join(comps, "::")
+}
+
+/// Sorts by class name then vtable address and drops duplicate `(class_name, addr)` entries.
+priv fn sort_dedup(out: Vec<VtableInfo>) -> Vec<VtableInfo> {
+    let sorted: Vec<VtableInfo> = std.slice.to_vec(out.view_of())
+    sorted.sort_by({ a, b => a.class_name.cmp(b.class_name).then(a.vtable_addr.cmp(b.vtable_addr)) })
+    let keep: Vec<VtableInfo> = Vec.new()
+    for i in 0..sorted.len() {
+        let v = sorted[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.class_name == v.class_name && prev.vtable_addr == v.vtable_addr {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(v.clone())
+        }
+    }
+    keep
+}
+
+/// Reads one pointer-sized word, honoring the image's byte order.
+priv fn ptr_u64(b: [u8], at: u64, le: bool) -> Option<u64> {
+    if le {
+        return u64_le(b, at)
+    }
+    if at + 8 > b.len() {
+        return .None
+    }
+    let v: u64 = 0
+    let i = at
+    while i < at + 8 {
+        v = (v << 8) | b[i].to_u64()
+        i += 1
+    }
+    .Some(v)
+}
