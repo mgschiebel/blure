@@ -99,7 +99,11 @@ Parallel after Wave 1 integration; briefs to be written:
   x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V (`packages/engine/anal.blood`), plus x86-64
   RIP-relative GOT/PLT indirect call resolution (`packages/engine/resolve.blood`); switch
   tables, variables/types, calling conventions/noreturn and non-x86 indirect forms remain.
-  Briefs: `WS-2.6-analysis-arch-blocks.md`, `WS-2.6-indirect-call-resolution.md`.
+  Also landed: binary patching API foundation (`packages/engine/patch.blood`: section-bounds-validated
+  in-memory byte/u16/u32/u64 patches + `patched_copy`) and call-graph utilities
+  (`packages/engine/callgraph.blood`: build/callers/callees/reachable/SCC cycles). Briefs:
+  `WS-2.6-analysis-arch-blocks.md`, `WS-2.6-indirect-call-resolution.md`,
+  `WS-2.6-patch-api.md`, `WS-2.6-callgraph-utils.md`.
 - WS-2.7 C type parser + types pane/tools. **PARTIAL DONE**: pure-Blood C type parser
   (`packages/engine/ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64
   layout + malformed input errors), MCP `parse_type`/`list_types` session type store,
