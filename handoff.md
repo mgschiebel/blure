@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `db4e7b5`
-  `[WS 2.10] Add AArch64 to ESIL lifter and tests` (waves 1-4 integrated).
+- Latest feature commit before this handoff update: `15e12a6`
+  `[WS 2.2] Dispatch AArch64 bitfield decoder via decode_aarch64` (waves 1-5 integrated).
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -20,14 +20,18 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (394 tests passing), both binaries built, both headless PTY scripts passing.
+  (443 tests passing), both binaries built, both headless PTY scripts passing.
 - Parallel Herdr waves 1-3 integrated (15/15): `dwarf.blood`, `elf_version.blood`,
   `pe_detail.blood`, `macho_detail.blood`, `x86_lift.blood`; `x86_avx.blood`,
   `x86_x87.blood`, `aarch64_fp.blood`, `thumb2.blood`, `dalvik.blood`; extended
   `ctypes.blood` (fn pointers/nested/anon/bitfields/qualifiers), `switch.blood`,
   `annotations.blood`, `dwarf_info.blood`, `riscv_c.blood`; wave 4: `mips_be.blood`,
-  `ppc_be.blood`, `aarch64_mem.blood`, `archive.blood`, `aarch64_lift.blood`. Wave 5 is
-  running in Herdr worktrees: `elf_dynamic`, `rtti`, `dex_try`, `config`, `aarch64_bitfield`.
+  `ppc_be.blood`, `aarch64_mem.blood`, `archive.blood`, `aarch64_lift.blood`. Wave 5:
+  `elf_dynamic.blood`, `rtti.blood`, `dex_try.blood`, `config.blood`, `aarch64_bitfield.blood`.
+  Dispatcher wiring landed (`55cc59d`): AVX/x87/AArch64 FP+mem+bitfield/Thumb-2/RVC decode
+  through `engine.decode_x86_64`/`decode_aarch64`/`decode_thumb`/`decode_riscv32|64` with
+  `dispatch_tests.blood`. Wave 6 is running in Herdr worktrees: `pe_exports`, `arm_vfp`,
+  `x86_sse_ext`, `stackvars`, `graph_layout`.
 - Project v2 persistence (`cfea0c7`) stores session C types + applied-type associations
   (v1 files still load); MCP has 62 tools including module tools (`dwarf_lines`,
   `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`,
@@ -87,6 +91,13 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 `docs/workstreams/WS-*.md`.
 
 ## Commits landed (newest feature first)
+
+- `15e12a6`/`55cc59d` — decoder dispatch wiring + AArch64 bitfield fallback (443 tests).
+- `45f3e0d` WS-2.2 — AArch64 bitfield/EXTR/mul/div decoder (`aarch64_bitfield.blood`).
+- `87ebb3e` WS-2.15 — persisted config model (`config.blood`).
+- `28e3612` WS-2.5 — DEX try/catch parser (`dex_try.blood`).
+- `102bf53` WS-2.8 — Itanium RTTI hierarchy parser (`rtti.blood`).
+- `55cc59d` WS-2.4 — ELF `.dynamic` parser (`elf_dynamic.blood`).
 
 - `db4e7b5` WS-2.10 — AArch64 → ESIL lifter (`aarch64_lift.blood`).
 - `0fe4198` WS-2.5 — ar + ZIP archive metadata parser (`archive.blood`).
@@ -171,7 +182,7 @@ Reference docs to read before writing code: `AGENTS.md`, `docs/BLOOD_NOTES.md`,
 
 | Package | Status |
 |---|---|
-| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). ELF notes (`elf_notes.blood`: `parse_elf_notes`, `elf_build_id[_hex]`). Indirect call resolution (`resolve.blood`: x86-64 RIP-relative GOT/PLT calls). x86-32 decoder (`x8632.blood`). ESIL-style VM (`il.blood`). C++ classes/vtables (`classes.blood`). FLIRT `.pat` parser (`flirt.blood`). Binary patch API (`patch.blood`). WASM bytecode decoder (`wasm_code.blood`). Call graph utilities (`callgraph.blood`). Parallel-wave additions: `dwarf.blood` (line rows), `dwarf_info.blood` (units/functions), `elf_version.blood` (GNU symbol versions), `pe_detail.blood` (debug/PDB/resources/relocs), `macho_detail.blood` (exports/chained fixups), `x86_lift.blood` (x86-64→ESIL), `aarch64_fp.blood` (FP/SIMD), `x86_avx.blood` (VEX/AVX), `x86_x87.blood` (x87), `thumb2.blood`, `dalvik.blood`, `riscv_c.blood` (RVC), `switch.blood`, `annotations.blood`, `macho_detail`/`pe_detail`/`elf_version`, `mips_be.blood`, `ppc_be.blood`, `aarch64_mem.blood`, `archive.blood`, `aarch64_lift.blood`; C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
+| `packages/engine` | Formats: ELF64 (sections/segments/symbols/strings/relocs/needed/interp/soname), ELF32 LE (`elf32.blood`: headers/sections/segments/symbols/relocs/dynamic/interp, ARM Thumb entry bit), PE32+ (`pe.blood`), Mach-O 64 thin+fat (`macho.blood`), COFF object (`coff.blood`: sections, inline/string symbols/imports, relocs, strings), DEX (`dex.blood`: strings/types/methods/class defs, class_data method code symbols, synthetic sections), WASM (`wasm.blood`: sections/imports/exports/code offsets/start entry/strings). Decoders: x86-64 (`arch.blood`: integer/branch/mem/string/flag/system/IO/moffs/segment/loop, SSE subset, bit-scan/count, double-shifts, SSE2 converts/shuffles; AVX/x87 missing), AArch64 (`arch.blood`: int/branch/mem/sys, STP/LDP, CSEL*, literal LDR, sized/signed loads/stores, ADR/ADRP), ARM A32 + Thumb common (`arm.blood`), MIPS32/64 LE common (`mips.blood`), PPC LE common (`ppc.blood`), RISC-V RV32I/RV64I+M (`riscv.blood`); generic `disassemble` + `arch_supports_disassembly`. Analysis (`anal.blood`): recursive functions/blocks/Call/Jump/CondJump xrefs for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V, x86 main heuristic + RIP-relative Data xrefs, AArch64 ADR/ADRP Data xrefs. C type parser (`ctypes.blood`: structs/unions/enums/typedefs/pointers/arrays + LP64 layout + `TypeParseError`). Demangler (`demangle.blood`: common Itanium `_Z` names/templates/operators/ctors/specials/locals). Magic inquiry (`magic.blood`: `identify`/`detect_format` for ELF/PE/Mach-O/COFF/DEX/WASM/archives/images/docs/scripts). Binary diff (`diff.blood`: `diff_bytes` bounded prefix/suffix/hunks). Signatures (`sign.blood`: parse hex/wildcard/nibble patterns, match/search buffers and mapped image sections). ELF notes (`elf_notes.blood`: `parse_elf_notes`, `elf_build_id[_hex]`). Indirect call resolution (`resolve.blood`: x86-64 RIP-relative GOT/PLT calls). x86-32 decoder (`x8632.blood`). ESIL-style VM (`il.blood`). C++ classes/vtables (`classes.blood`). FLIRT `.pat` parser (`flirt.blood`). Binary patch API (`patch.blood`). WASM bytecode decoder (`wasm_code.blood`). Call graph utilities (`callgraph.blood`). Parallel-wave additions: `dwarf.blood` (line rows), `dwarf_info.blood` (units/functions), `elf_version.blood` (GNU symbol versions), `pe_detail.blood` (debug/PDB/resources/relocs), `macho_detail.blood` (exports/chained fixups), `x86_lift.blood` (x86-64→ESIL), `aarch64_fp.blood` (FP/SIMD), `x86_avx.blood` (VEX/AVX), `x86_x87.blood` (x87), `thumb2.blood`, `dalvik.blood`, `riscv_c.blood` (RVC), `switch.blood`, `annotations.blood`, `macho_detail`/`pe_detail`/`elf_version`, `mips_be.blood`, `ppc_be.blood`, `aarch64_mem.blood`, `archive.blood`, `aarch64_lift.blood`, `elf_dynamic.blood`, `rtti.blood`, `dex_try.blood`, `config.blood`, `aarch64_bitfield.blood`, `dispatch_tests.blood`; C parser now covers fn pointers/nested/anon/bitfields/qualifiers. |
 | `packages/protocol` | Wire DTOs: Snapshot, InstructionInfo, FunctionInfo, XrefInfo/XrefsRequest/Response, ProjectFile v1, RPC structs, conversions (`xrefs_to_from_analysis`, etc.). |
 | `packages/blure.mcp` | 62 MCP tools: `dwarf_lines`, `elf_versions`, `list_resources`, `pe_debug`, `macho_exports`, `macho_fixups`, `lift_instruction`,  `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`, `function_at`, `function_info`, `xrefs_to`, `xrefs_from`, `analyze`, `search_strings`, `search_bytes`, `list_relocs`, `read_bytes`, `call_graph`, `save_project`, `load_project`, `parse_type`, `list_types`, `apply_type`, `demangle`, `inquiry`, `diff_file`, `search_signature`, `patch_bytes`, `list_vtables`, `list_notes`, `resolve_indirect_calls`, `search_flirt`, `callers`, `callees`, `reachable_from`, `call_cycles`, `get_config`, `set_config`. Resources (`blure://session/info`, `blure://binary/{snapshot,functions,relocs}`), prompts (`triage`, `explain_function`, `find_strings`), unified `dispatch_event` for stdio/HTTP/tests, TLS+auth HTTP (`--listen`), `/rpc/open|snapshot|disassemble|read|functions|xrefs`, session config defaults, in-memory type store, JSON projects. |
 | `packages/blure.tui` | 9 panes: Sections, Functions, Imports, Exports, Strings, Disassembly, Hexdump, Xrefs (`8`), Types (`9`); search filters Strings; `:type <C decl>` parses types into Types pane; remote TLS `--connect`; console (`seek`, `pane`, `search [text]`, `type`, `entry`, `help`, `quit`), mouse, resize, compact tab labels <100 cols, RISC-V/ARM/Thumb/MIPS/PPC display arch checks. |
