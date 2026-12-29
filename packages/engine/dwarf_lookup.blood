@@ -1,0 +1,198 @@
+/// DWARF address lookup helpers: address -> source line/file and enclosing function.
+///
+/// Combines the existing parsers: `debug_lines` (`.debug_line` program rows), `parse_line_tables`
+/// (directory/file tables) and `debug_info` (compilation units and subprograms). Section bytes are
+/// untrusted, so malformed or missing input yields zero/empty fields and never traps.
+///
+/// Lookup semantics:
+/// - Line: the row with the greatest `addr <= target`; among equal addresses the last row in
+///   section order wins. The parser also emits a row for `DW_LNE_end_sequence`, so a target in a
+///   gap after a sequence resolves to that closing row. A target before the first row gets
+///   `line == 0`.
+/// - File: the row's 1-based file index is resolved through the first `.debug_line` unit's file
+///   table. `file_index` is kept even when the path cannot be resolved. Tables are only read from
+///   `.debug_line` (the existing table parser is little-endian only).
+/// - Function: the subprogram whose `low_pc <= addr < high_pc` has the smallest range
+///   (innermost); equal ranges prefer the lower `low_pc`, then the earlier DIE. `function` is ""
+///   and `func_low_pc` 0 when no range contains the address.
+/// - Unit: the enclosing function's compilation unit name; without a function, the name of the
+///   first unit whose `[low_pc, high_pc)` contains the address. `.debug_aranges` is not consulted
+///   because parsed units carry no `.debug_info` offset to join sets against.
+namespace engine
+
+/// Resolved DWARF location of one address.
+@derive(Eq, Show)
+pub struct DwarfAddrInfo {
+    pub addr: u64
+    /// Resolved source path, or "" when the file index/ranges could not be resolved.
+    pub file: str
+    /// 1-based line-table file index (`0` when no line row).
+    pub file_index: u32
+    /// Source line (`0` when no line row).
+    pub line: u32
+    /// Enclosing subprogram name, "" when no range contains the address.
+    pub function: str
+    pub func_low_pc: u64
+    /// Compilation unit name (source file), "" when unknown.
+    pub unit_name: str
+}
+
+// shortcut: fixed batch cap keeps one call from doing unbounded work; raise it for bulk callers.
+priv const DWLA_MAX_BATCH: u64 = 65_536
+
+/// Resolves line/file/function info for one address; empty fields when the image has no DWARF.
+pub fn lookup_dwarf_addr(img: Image, addr: u64) -> DwarfAddrInfo {
+    let one: [u64] = [addr]
+    let out = lookup_dwarf_addrs(img, one)
+    out.get_cloned(0) ?? dwla_empty(addr)
+}
+
+/// Resolves many addresses in input order, parsing the image's DWARF sections once.
+/// At most `DWLA_MAX_BATCH` (65536) lookups run: over the cap the extra addresses are dropped,
+/// so the result is shorter than the input rather than failing.
+pub fn lookup_dwarf_addrs(img: Image, addrs: [u64]) -> Vec<DwarfAddrInfo> {
+    let out: Vec<DwarfAddrInfo> = Vec.new()
+    let rows = dwla_rows(img)
+    let units = debug_info(img)
+    let files = dwla_line_units(img)
+    let count = if addrs.len() > DWLA_MAX_BATCH {
+        DWLA_MAX_BATCH
+    } else {
+        addrs.len()
+    }
+    for i in 0..count {
+        out.push(dwla_info_for(rows, units, files, addrs[i]))
+    }
+    out
+}
+
+/// One line row tagged with its position, so the sort is deterministic across equal addresses.
+@derive(Copy)
+priv struct DwlaRow {
+    addr: u64
+    order: u64
+    file: u32
+    line: u32
+}
+
+priv fn dwla_empty(addr: u64) -> DwarfAddrInfo {
+    DwarfAddrInfo {
+        addr,
+        file: "",
+        file_index: 0,
+        line: 0,
+        function: "",
+        func_low_pc: 0,
+        unit_name: "",
+    }
+}
+
+/// Sorted line rows: by address, then by original order (last duplicate wins on lookup).
+priv fn dwla_rows(img: Image) -> Vec<DwlaRow> {
+    let out: Vec<DwlaRow> = Vec.new()
+    let lines = debug_lines(img)
+    for i in 0..lines.len() {
+        let row = lines[i]
+        out.push(DwlaRow {
+            addr: row.addr,
+            order: i,
+            file: row.file,
+            line: row.line,
+        })
+    }
+    out.sort_by { a, b => a.addr.cmp(b.addr).then(a.order.cmp(b.order)) }
+    out
+}
+
+/// Header tables of the first `.debug_line` section; empty when missing or out of bounds.
+priv fn dwla_line_units(img: Image) -> Vec<DwarfLineUnit> {
+    let out: Vec<DwarfLineUnit> = Vec.new()
+    let total = img.data.len()
+    for i in 0..img.sections.len() {
+        let sec = img.sections[i]
+        if sec.name != ".debug_line" {
+            continue
+        }
+        if sec.size == 0 || sec.offset > total || sec.size > total - sec.offset {
+            continue
+        }
+        let bytes = img.data.view_of()
+        return parse_line_tables(bytes[sec.offset..sec.offset + sec.size])
+    }
+    out
+}
+
+/// Fills one address's info from the pre-parsed rows, units and line tables.
+priv fn dwla_info_for(
+    rows: [DwlaRow],
+    units: [DwarfUnit],
+    files: [DwarfLineUnit],
+    addr: u64,
+) -> DwarfAddrInfo {
+    let info = dwla_empty(addr)
+
+    let hit = dwla_row_at(rows, addr)
+    if hit.is_some() {
+        let row = rows[hit.unwrap_or(0)]
+        info.file_index = row.file
+        info.line = row.line
+        if files.len() > 0 {
+            let path = unit_line_file_path(files[0], row.file.to_u64())
+            info.file = path ?? ""
+        }
+    }
+
+    let found = false
+    let span: u64 = 0
+    let low: u64 = 0
+    for u in 0..units.len() {
+        let unit = units[u]
+        for fi in 0..unit.functions.len() {
+            let fun = unit.functions[fi]
+            if dwla_contains(fun.low_pc, fun.high_pc, addr) {
+                let size = fun.high_pc - fun.low_pc
+                if !found || size < span || (size == span && fun.low_pc < low) {
+                    found = true
+                    span = size
+                    low = fun.low_pc
+                    info.function = fun.name.clone()
+                    info.func_low_pc = fun.low_pc
+                    info.unit_name = unit.name.clone()
+                }
+            }
+        }
+    }
+
+    if !found {
+        let ui: u64 = 0
+        while ui < units.len() {
+            let unit = units[ui]
+            if dwla_contains(unit.low_pc, unit.high_pc, addr) {
+                info.unit_name = unit.name.clone()
+                break
+            }
+            ui += 1
+        }
+    }
+    info
+}
+
+/// Index of the last row whose address is `<= target` (upper bound minus one), or `.None`.
+priv fn dwla_row_at(rows: [DwlaRow], target: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let high = rows.len()
+    while lo < high {
+        let mid = lo + (high - lo) / 2
+        if rows[mid].addr <= target {
+            lo = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// Half-open range test that cannot overflow for huge `start`/`end`.
+priv fn dwla_contains(start: u64, end: u64, addr: u64) -> bool {
+    end > start && addr >= start && addr - start < end - start
+}
