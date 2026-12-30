@@ -1,0 +1,1644 @@
+/// Pure-Blood SSA-style IR construction over analyzed functions.
+///
+/// `build_ssa` decodes every basic block of one analyzed function (x86-64, AArch64,
+/// RISC-V 32/64; other architectures return `.None`), maps each decoded instruction to a small
+/// documented op class, collects per-instruction and per-block register def/use information using
+/// the existing canonical register helpers (`canonical_x86_reg`, `canonical_aarch64_reg`,
+/// `canonical_riscv_reg`), runs a bounded backward liveness fixpoint, and places phi nodes at
+/// merge blocks using the iterated dominance frontier pruned by liveness (a phi is inserted only
+/// for a register live-in at a reachable join block with at least two reachable predecessors).
+///
+/// IR shape:
+/// - `SsaInstruction { addr, op, dst, uses, text }`: one per decoded instruction. `op` is one of
+///   `mov`, `const`, `add`, `sub`, `load`, `store`, `call`, `branch`, `ret`, `other`. `dst` is
+///   the single canonical register destination (when the instruction writes one), `uses` is the
+///   sorted unique canonical registers read by the instruction (destination registers of
+///   read-modify-write operations are included), and `text` is `"<mnemonic> <operands>"`.
+/// - `SsaBlock { addr, succs, phis, instructions, defs, uses }`: CFG successors (sorted unique
+///   block addresses from `build_flow_graphs`), phis sorted by register name, instructions in
+///   address order, `defs` = sorted unique registers written in the block, `uses` = sorted unique
+///   registers read before their first write in the block (upward-exposed reads).
+/// - `SsaPhi { dst, uses }`: `dst` is the merged register; `uses` has one incoming register name
+///   per reachable predecessor, ordered by ascending predecessor block address. Before
+///   `rename_versions` every incoming slot holds the original register name; after renaming it
+///   holds the predecessor's SSA version.
+/// - `SsaFunction { func_addr, name, blocks, entry }`: blocks sorted ascending by address,
+///   `entry` is the CFG entry (lowest block address).
+///
+/// `rename_versions` walks the dominance tree and assigns `reg.N` names (starting at `reg.1` for
+/// definitions; reads of an entry value before any definition use `reg.0`), updates instruction
+/// defs/uses, phi defs and incoming slots, and block defs/uses. `verify_ssa` checks that every
+/// reachable use is defined earlier in its block, by a phi in its block, by a dominating block,
+/// or is an entry value, and that every phi has one valid incoming value per reachable
+/// predecessor.
+///
+/// Bounds/caps: at most `SSA_MAX_BLOCKS` blocks per function, `SSA_MAX_BLOCK_INSNS` instructions
+/// per block, `SSA_MAX_FUNC_INSNS` instructions per function and `SSA_MAX_PHI_REGS` phis per
+/// block. Liveness iterations and dominance-frontier propagation are bounded. Output is
+/// deterministic, never traps on malformed/empty/truncated input, and unsupported architectures
+/// return `.None`.
+///
+/// shortcut: `SSA_MAX_BLOCKS`/`SSA_MAX_BLOCK_INSNS`/`SSA_MAX_FUNC_INSNS`/`SSA_MAX_PHI_REGS` cap
+/// large functions; upgrade if full coverage of huge functions is needed.
+namespace engine
+
+priv const SSA_MAX_BLOCKS: u64 = 1024
+priv const SSA_MAX_BLOCK_INSNS: u64 = 512
+priv const SSA_MAX_FUNC_INSNS: u64 = 8192
+priv const SSA_MAX_PHI_REGS: u64 = 128
+
+/// One decoded machine instruction mapped to the small SSA op vocabulary.
+@derive(Eq, Show)
+pub struct SsaInstruction {
+    pub addr: u64
+    pub op: str
+    pub dst: Option<str>
+    pub uses: Vec<str>
+    pub text: str
+}
+
+/// One phi node at a merge block.
+@derive(Eq, Show)
+pub struct SsaPhi {
+    /// Register merged at this join (or its versioned SSA name after `rename_versions`).
+    pub dst: str
+    /// Incoming register/SSA names, ordered by ascending predecessor block address.
+    pub uses: Vec<str>
+}
+
+/// One SSA basic block.
+@derive(Eq, Show)
+pub struct SsaBlock {
+    pub addr: u64
+    pub succs: Vec<u64>
+    pub phis: Vec<SsaPhi>
+    pub instructions: Vec<SsaInstruction>
+    pub defs: Vec<str>
+    pub uses: Vec<str>
+}
+
+/// SSA-style IR of one analyzed function.
+@derive(Eq, Show)
+pub struct SsaFunction {
+    pub func_addr: u64
+    pub name: str
+    pub blocks: Vec<SsaBlock>
+    pub entry: u64
+}
+
+/// Builds the SSA IR for `analysis.functions[func_index]`.
+///
+/// Returns `.None` for unsupported architectures, an out-of-range index, an empty function
+/// (no basic blocks) and functions whose blocks cannot be represented in a CFG.
+pub fn build_ssa(img: Image, analysis: Analysis, func_index: u64) -> Option<SsaFunction> {
+    if !ssa_arch_supported(img.info.arch) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+
+    // Build this function's CFG in isolation so graph lookup does not depend on sorted order.
+    let sub_fns: Vec<Function> = Vec.new()
+    sub_fns.push(f.clone())
+    let sub = Analysis { functions: sub_fns, xrefs: analysis.xrefs.clone() }
+    let graphs = build_flow_graphs(img, sub)
+    if graphs.len() == 0 {
+        return .None
+    }
+    let g = graphs[0]
+    if g.blocks.len() == 0 {
+        return .None
+    }
+
+    // Cap blocks and keep only edges between retained blocks.
+    let limit = if g.blocks.len() > SSA_MAX_BLOCKS { SSA_MAX_BLOCKS } else { g.blocks.len() }
+    let flow_blocks: Vec<FlowBlock> = Vec.new()
+    let idx = Map.new<u64, u64>()
+    for i in 0..limit {
+        let b = g.blocks[i]
+        idx.insert(b.addr, i)
+        flow_blocks.push(FlowBlock { addr: b.addr, size: b.size })
+    }
+    let fg_edges: Vec<(u64, u64)> = Vec.new()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if idx.contains(e.0) && idx.contains(e.1) {
+            fg_edges.push(e)
+        }
+    }
+    let entry = if flow_blocks.len() > 0 { flow_blocks[0].addr } else { g.entry }
+    let fg = FlowGraph { entry, blocks: flow_blocks, edges: fg_edges }
+    if fg.blocks.len() == 0 {
+        return .None
+    }
+
+    // Successors and reachable predecessors of retained blocks.
+    let succs_addrs: Vec<Vec<u64>> = Vec.new()
+    for i in 0..fg.blocks.len() {
+        succs_addrs.push(Vec.new())
+    }
+    for i in 0..fg.edges.len() {
+        let e = fg.edges[i]
+        let .Some(from_i) = idx.lookup(e.0) else { continue }
+        let list = succs_addrs[from_i].clone()
+        if !list.contains(e.1) {
+            list.push(e.1)
+            succs_addrs[from_i] = ssa_sort_u64(mut list)
+        }
+    }
+
+    let rpo = reverse_postorder(fg, fg.entry)
+    let reachable_set = Set.new<u64>()
+    for i in 0..rpo.len() {
+        reachable_set.insert(rpo[i])
+    }
+    let reach_preds = Map.new<u64, Vec<u64>>()
+    for i in 0..fg.edges.len() {
+        let e = fg.edges[i]
+        if !reachable_set.contains(e.0) || !reachable_set.contains(e.1) {
+            continue
+        }
+        let list = reach_preds.lookup(e.1) ?? Vec.new()
+        if !list.contains(e.0) {
+            list.push(e.0)
+            reach_preds.insert(e.1, ssa_sort_u64(mut list))
+        }
+    }
+
+    // Decode each block and summarize its instructions.
+    let insns_by_block: Vec<Vec<SsaInstruction>> = Vec.new()
+    let scans: Vec<SsaScan> = Vec.new()
+    let total_insns: u64 = 0
+    for bi in 0..fg.blocks.len() {
+        let blk = fg.blocks[bi]
+        let insns: Vec<SsaInstruction> = Vec.new()
+        let uses: Vec<str> = Vec.new()
+        let defs: Vec<str> = Vec.new()
+        let written = Set.new<str>()
+        if ssa_range_end(blk.addr, blk.size) is .Some(end) {
+            let cur = blk.addr
+            let count: u64 = 0
+            while cur < end && count < SSA_MAX_BLOCK_INSNS && total_insns < SSA_MAX_FUNC_INSNS {
+                let .Some(insn) = ssa_decode_at(img, cur, end) else { break }
+                let ss = ssa_convert(img.info.arch, insn)
+                for k in 0..ss.uses.len() {
+                    let u = ss.uses[k]
+                    if !written.contains(u) && !uses.contains(u) {
+                        uses.push(u.clone())
+                    }
+                }
+                if ss.dst is .Some(d) {
+                    if !defs.contains(d) {
+                        defs.push(d.clone())
+                    }
+                    written.insert(d.clone())
+                }
+                let term = ssa_is_terminal(img.info.arch, insn)
+                cur += insn.size
+                count += 1
+                total_insns += 1
+                insns.push(ss)
+                if term {
+                    break
+                }
+            }
+        }
+        let su = ssa_sort_unique(mut uses)
+        let sd = ssa_sort_unique(mut defs)
+        scans.push(SsaScan { uses: su.clone(), defs: sd.clone() })
+        insns_by_block.push(insns)
+    }
+
+    // Backward liveness fixpoint (bounded) for live-in pruned phi placement.
+    let n = fg.blocks.len()
+    let live_in: Vec<Vec<str>> = Vec.new()
+    let live_out: Vec<Vec<str>> = Vec.new()
+    for i in 0..n {
+        live_in.push(Vec.new())
+        live_out.push(Vec.new())
+    }
+    let changed = true
+    let rounds: u64 = 0
+    let max_rounds = n * 16 + 8
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        for r in 0..n {
+            let i = n - 1 - r
+            let lo: Vec<str> = Vec.new()
+            for k in 0..succs_addrs[i].len() {
+                if idx.lookup(succs_addrs[i][k]) is .Some(si) {
+                    ssa_add_all(mut lo, live_in[si].clone())
+                }
+            }
+            let lo_sorted = ssa_sort_unique(mut lo)
+            let li: Vec<str> = Vec.new()
+            ssa_add_all(mut li, scans[i].uses.clone())
+            ssa_add_all(mut li, ssa_minus(lo_sorted.clone(), scans[i].defs.clone()))
+            let li_sorted = ssa_sort_unique(mut li)
+            if !ssa_same(li_sorted.clone(), live_in[i]) {
+                live_in[i] = li_sorted
+                changed = true
+            }
+            if !ssa_same(lo_sorted.clone(), live_out[i]) {
+                live_out[i] = lo_sorted
+                changed = true
+            }
+        }
+    }
+
+    // Dominance frontiers over the retained CFG.
+    let df_pairs = dominance_frontiers(fg)
+    let df_map = Map.new<u64, Vec<u64>>()
+    for i in 0..df_pairs.len() {
+        df_map.insert(df_pairs[i].0, df_pairs[i].1.clone())
+    }
+
+    // Collect defined registers deterministically and place pruned phis via IDF.
+    let defined_regs: Vec<str> = Vec.new()
+    for i in 0..n {
+        for k in 0..scans[i].defs.len() {
+            let d = scans[i].defs[k]
+            if !defined_regs.contains(d) {
+                defined_regs.push(d.clone())
+            }
+        }
+    }
+    defined_regs.sort_by { a, b => a.cmp(b) }
+
+    let phi_regs_by_block: Vec<Vec<str>> = Vec.new()
+    for i in 0..n {
+        phi_regs_by_block.push(Vec.new())
+    }
+    for ri in 0..defined_regs.len() {
+        let reg = defined_regs[ri]
+        let work: Vec<u64> = Vec.new()
+        let seen = Set.new<u64>()
+        for bi in 0..n {
+            let a = fg.blocks[bi].addr
+            if !reachable_set.contains(a) {
+                continue
+            }
+            if scans[bi].defs.contains(reg) && !seen.contains(a) {
+                seen.insert(a)
+                work.push(a)
+            }
+        }
+        let wi: u64 = 0
+        while wi < work.len() {
+            let x = work[wi]
+            wi += 1
+            let frontier = df_map.lookup(x) ?? Vec.new()
+            for fi in 0..frontier.len() {
+                let y = frontier[fi]
+                let .Some(yi) = idx.lookup(y) else { continue }
+                if phi_regs_by_block[yi].contains(reg) {
+                    continue
+                }
+                let yp = reach_preds.lookup(y) ?? Vec.new()
+                let self_join = y == fg.entry && yp.len() == 1 && yp[0] == y
+                if (yp.len() < 2 && !self_join) || !live_in[yi].contains(reg) {
+                    continue
+                }
+                if phi_regs_by_block[yi].len() >= SSA_MAX_PHI_REGS {
+                    continue
+                }
+                phi_regs_by_block[yi].push(reg.clone())
+                if !scans[yi].defs.contains(reg) && !seen.contains(y) {
+                    seen.insert(y)
+                    work.push(y)
+                }
+            }
+        }
+    }
+
+    let blocks: Vec<SsaBlock> = Vec.new()
+    for bi in 0..n {
+        let addr = fg.blocks[bi].addr
+        let regs = phi_regs_by_block[bi].clone()
+        let preds = reach_preds.lookup(addr) ?? Vec.new()
+        let phis: Vec<SsaPhi> = Vec.new()
+        let sorted_regs = regs
+        sorted_regs.sort_by { a, b => a.cmp(b) }
+        for ri in 0..sorted_regs.len() {
+            let reg = sorted_regs[ri].clone()
+            let phi_uses: Vec<str> = Vec.new()
+            for k in 0..preds.len() {
+                phi_uses.push(reg.clone())
+            }
+            phis.push(SsaPhi { dst: reg, uses: phi_uses })
+        }
+        blocks.push(SsaBlock {
+            addr,
+            succs: succs_addrs[bi].clone(),
+            phis,
+            instructions: insns_by_block[bi].clone(),
+            defs: scans[bi].defs.clone(),
+            uses: scans[bi].uses.clone(),
+        })
+    }
+    .Some(SsaFunction { func_addr: f.addr, name: f.name.clone(), blocks, entry: fg.entry })
+}
+
+/// Builds the SSA IR for the function containing `addr` (or starting exactly at `addr`).
+pub fn build_ssa_at(img: Image, analysis: Analysis, addr: u64) -> Option<SsaFunction> {
+    if !ssa_arch_supported(img.info.arch) {
+        return .None
+    }
+    if analysis.function_at(addr) is .Some(i) {
+        if build_ssa(img, analysis, i) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        if analysis.functions[i].addr == addr {
+            if build_ssa(img, analysis, i) is .Some(f) {
+                return .Some(f)
+            }
+        }
+    }
+    .None
+}
+
+/// Computes dominance frontiers over a `FlowGraph` for the entry-reachable region.
+///
+/// Output contains one `(block, frontier)` pair per reachable block sorted by block address;
+/// each frontier is sorted ascending and unique. Unreachable blocks are omitted. Iterations are
+/// bounded by the reachable block count so malformed graphs cannot loop.
+pub fn dominance_frontiers(g: FlowGraph) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = Vec.new()
+    let dom = dominators(g)
+    if dom.len() == 0 {
+        return out
+    }
+    let idom = Map.new<u64, u64>()
+    let reachable = Set.new<u64>()
+    for i in 0..dom.len() {
+        idom.insert(dom[i].0, dom[i].1)
+        reachable.insert(dom[i].0)
+    }
+    let preds = Map.new<u64, Vec<u64>>()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !reachable.contains(e.0) || !reachable.contains(e.1) {
+            continue
+        }
+        let list = preds.lookup(e.1) ?? Vec.new()
+        if !list.contains(e.0) {
+            list.push(e.0)
+            preds.insert(e.1, ssa_sort_u64(mut list))
+        }
+    }
+    let df = Map.new<u64, Vec<u64>>()
+    let bound = dom.len() + 1
+    for i in 0..dom.len() {
+        let y = dom[i].0
+        let ps = preds.lookup(y) ?? Vec.new()
+        let self_entry_loop = ps.len() == 1 && ps[0] == y && y == g.entry
+        if ps.len() < 2 && !self_entry_loop {
+            continue
+        }
+        let idy = idom.lookup(y) ?? y
+        for pi in 0..ps.len() {
+            let p = ps[pi]
+            if p == y && y == idy {
+                let cur = df.lookup(y) ?? Vec.new()
+                if !cur.contains(y) {
+                    cur.push(y)
+                    df.insert(y, ssa_sort_u64(mut cur))
+                }
+                continue
+            }
+            let runner = p
+            let steps: u64 = 0
+            while runner != idy && steps < bound {
+                let cur = df.lookup(runner) ?? Vec.new()
+                if !cur.contains(y) {
+                    cur.push(y)
+                    df.insert(runner, ssa_sort_u64(mut cur))
+                }
+                let .Some(up) = idom.lookup(runner) else { break }
+                if up == runner {
+                    break
+                }
+                runner = up
+                steps += 1
+            }
+        }
+    }
+    for i in 0..dom.len() {
+        let b = dom[i].0
+        let list = df.lookup(b) ?? Vec.new()
+        out.push((b, ssa_sort_u64(mut list)))
+    }
+    out
+}
+
+/// Checks the SSA dominance/definition invariant for the entry-reachable region.
+///
+/// Every instruction use must be defined by a phi of its block, earlier in the same block, by a
+/// block that dominates the use block, or be an entry value (a `.0` version, or an unversioned
+/// register with no definition outside the use block). Every phi must have one non-empty,
+/// available incoming value per reachable predecessor. Returns `false` for malformed functions
+/// instead of trapping.
+pub fn verify_ssa(f: SsaFunction) -> bool {
+    if f.blocks.len() == 0 {
+        return true
+    }
+    let g = ssa_flow_graph(f)
+    if g.blocks.len() == 0 {
+        return false
+    }
+    let idx = ssa_addr_index(f)
+    if !idx.contains(f.entry) {
+        return false
+    }
+    let rpo = reverse_postorder(g, f.entry)
+    if rpo.len() == 0 {
+        return false
+    }
+    let reachable = Set.new<u64>()
+    for i in 0..rpo.len() {
+        reachable.insert(rpo[i])
+    }
+    let dom = dominators(g)
+    if dom.len() == 0 {
+        return false
+    }
+    let idom = Map.new<u64, u64>()
+    for i in 0..dom.len() {
+        idom.insert(dom[i].0, dom[i].1)
+    }
+    let bound = dom.len() + 1
+
+    let reach_preds = Map.new<u64, Vec<u64>>()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !reachable.contains(e.0) || !reachable.contains(e.1) {
+            continue
+        }
+        let list = reach_preds.lookup(e.1) ?? Vec.new()
+        if !list.contains(e.0) {
+            list.push(e.0)
+            reach_preds.insert(e.1, ssa_sort_u64(mut list))
+        }
+    }
+
+    // Map every defined name to the reachable blocks that define it (phi or instruction).
+    let defs = Map.new<str, Vec<u64>>()
+    for i in 0..rpo.len() {
+        let a = rpo[i]
+        let .Some(bi) = idx.lookup(a) else { continue }
+        let blk = f.blocks[bi]
+        for pi in 0..blk.phis.len() {
+            let d = blk.phis[pi].dst
+            if d.is_empty() {
+                return false
+            }
+            ssa_add_def_block(mut defs, d.clone(), a)
+        }
+        for ii in 0..blk.instructions.len() {
+            if blk.instructions[ii].dst is .Some(d) {
+                if d.is_empty() {
+                    return false
+                }
+                ssa_add_def_block(mut defs, d.clone(), a)
+            }
+        }
+    }
+
+    for i in 0..rpo.len() {
+        let a = rpo[i]
+        let .Some(bi) = idx.lookup(a) else { continue }
+        let blk = f.blocks[bi]
+        let local = Set.new<str>()
+        for pi in 0..blk.phis.len() {
+            local.insert(blk.phis[pi].dst.clone())
+        }
+        for ii in 0..blk.instructions.len() {
+            let insn = blk.instructions[ii]
+            for ui in 0..insn.uses.len() {
+                let u = insn.uses[ui]
+                if u.is_empty() {
+                    return false
+                }
+                if local.contains(u) {
+                    continue
+                }
+                if ssa_defined_in_dominator(defs, idom, a, u.clone(), bound) {
+                    continue
+                }
+                if ssa_is_entry_value(u.clone(), defs, a, idom, bound) {
+                    continue
+                }
+                return false
+            }
+            if insn.dst is .Some(d) {
+                local.insert(d.clone())
+            }
+        }
+        let preds = reach_preds.lookup(a) ?? Vec.new()
+        for pi in 0..blk.phis.len() {
+            let phi = blk.phis[pi]
+            if phi.uses.len() != preds.len() {
+                return false
+            }
+            for k in 0..preds.len() {
+                let u = phi.uses[k]
+                if u.is_empty() {
+                    return false
+                }
+                let p = preds[k]
+                if ssa_defined_in_block(defs, u.clone(), p) {
+                    continue
+                }
+                if ssa_defined_in_dominator(defs, idom, p, u.clone(), bound) {
+                    continue
+                }
+                if ssa_is_entry_value(u.clone(), defs, p, idom, bound) {
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Renames definitions, uses, phis and block summaries into `reg.N` SSA form.
+///
+/// Walks the reachable dominance tree iteratively (bounded by block count). Definition counters
+/// are function-global so versions are unique across sibling branches; current versions are
+/// restored when leaving a dominator-tree subtree. Entry values read before any definition are
+/// named `reg.0`. Unreachable blocks are left unchanged.
+pub fn rename_versions(f: SsaFunction) -> SsaFunction {
+    let out = f.clone()
+    if out.blocks.len() == 0 {
+        return out
+    }
+    let g = ssa_flow_graph(out)
+    let idx = ssa_addr_index(out)
+    if !idx.contains(out.entry) {
+        return out
+    }
+    let rpo = reverse_postorder(g, out.entry)
+    if rpo.len() == 0 {
+        return out
+    }
+    let reachable = Set.new<u64>()
+    for i in 0..rpo.len() {
+        reachable.insert(rpo[i])
+    }
+    let dom = dominators(g)
+    if dom.len() == 0 {
+        return out
+    }
+    let idom = Map.new<u64, u64>()
+    for i in 0..dom.len() {
+        idom.insert(dom[i].0, dom[i].1)
+    }
+
+    let reach_preds = Map.new<u64, Vec<u64>>()
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !reachable.contains(e.0) || !reachable.contains(e.1) {
+            continue
+        }
+        let list = reach_preds.lookup(e.1) ?? Vec.new()
+        if !list.contains(e.0) {
+            list.push(e.0)
+            reach_preds.insert(e.1, ssa_sort_u64(mut list))
+        }
+    }
+
+    // Preserve each phi's original register name; reset incoming slot counts.
+    let phi_regs: Vec<Vec<str>> = Vec.new()
+    for bi in 0..out.blocks.len() {
+        let regs: Vec<str> = Vec.new()
+        for pi in 0..out.blocks[bi].phis.len() {
+            regs.push(out.blocks[bi].phis[pi].dst.clone())
+        }
+        phi_regs.push(regs)
+        let a = out.blocks[bi].addr
+        if reachable.contains(a) {
+            let preds = reach_preds.lookup(a) ?? Vec.new()
+            for pi in 0..out.blocks[bi].phis.len() {
+                let reg = phi_regs[bi][pi].clone()
+                let uses: Vec<str> = Vec.new()
+                for k in 0..preds.len() {
+                    uses.push(reg.clone())
+                }
+                out.blocks[bi].phis[pi].uses = uses
+            }
+        }
+    }
+
+    let children = Map.new<u64, Vec<u64>>()
+    for i in 0..dom.len() {
+        let b = dom[i].0
+        let p = dom[i].1
+        if b != p {
+            let list = children.lookup(p) ?? Vec.new()
+            if !list.contains(b) {
+                list.push(b)
+                children.insert(p, list)
+            }
+        }
+    }
+    for i in 0..dom.len() {
+        let p = dom[i].1
+        if children.lookup(p) is .Some(list) {
+            let list_copy = list.clone()
+            let sorted = ssa_sort_u64(mut list_copy)
+            children.insert(p, sorted)
+        }
+    }
+
+    let counters = Map.new<str, u64>()
+    let current = Map.new<str, u64>()
+    let undo: Vec<(str, Option<u64>)> = Vec.new()
+    let work: Vec<(u64, bool)> = Vec.new()
+    let markers: Vec<u64> = Vec.new()
+    work.push((out.entry, false))
+
+    while work.len() > 0 {
+        let ev = work.pop() ?? (0, false)
+        let addr = ev.0
+        let is_exit = ev.1
+        if is_exit {
+            let marker = markers.pop() ?? undo.len()
+            while undo.len() > marker {
+                let item = undo.pop() ?? ("", .None)
+                let reg = item.0.clone()
+                let old = item.1
+                match old {
+                    .Some(v) => { current.insert(reg, v) }
+                    .None => { let _ = current.remove(reg) }
+                }
+            }
+            continue
+        }
+        let .Some(bi) = idx.lookup(addr) else { continue }
+        let marker = undo.len()
+        markers.push(marker)
+
+        let new_uses: Vec<str> = Vec.new()
+        let new_defs: Vec<str> = Vec.new()
+        let defined_here = Set.new<str>()
+
+        // Phi definitions create versions at block entry.
+        for pi in 0..out.blocks[bi].phis.len() {
+            let reg = phi_regs[bi][pi].clone()
+            let vname = ssa_define_version(mut counters, mut current, mut undo, reg)
+            out.blocks[bi].phis[pi].dst = vname.clone()
+            if !new_defs.contains(vname) {
+                new_defs.push(vname.clone())
+            }
+            defined_here.insert(vname)
+        }
+
+        for ii in 0..out.blocks[bi].instructions.len() {
+            let old_uses = out.blocks[bi].instructions[ii].uses.clone()
+            let renamed_uses: Vec<str> = Vec.new()
+            for ui in 0..old_uses.len() {
+                let u = old_uses[ui]
+                let vn = ssa_current_name(current, u)
+                renamed_uses.push(vn.clone())
+                if !defined_here.contains(vn) && !new_uses.contains(vn) {
+                    new_uses.push(vn)
+                }
+            }
+            out.blocks[bi].instructions[ii].uses = ssa_sort_unique(mut renamed_uses)
+            let old_dst: Option<str> = out.blocks[bi].instructions[ii].dst.clone()
+            if old_dst is .Some(d) {
+                let vname = ssa_define_version(mut counters, mut current, mut undo, d.clone())
+                out.blocks[bi].instructions[ii].dst = .Some(vname.clone())
+                if !new_defs.contains(vname) {
+                    new_defs.push(vname.clone())
+                }
+                defined_here.insert(vname)
+            }
+        }
+
+        // Fill successor phi incoming slots from this predecessor's final versions.
+        let prev_addr = out.blocks[bi].addr
+        for si in 0..out.blocks[bi].succs.len() {
+            let saddr = out.blocks[bi].succs[si]
+            if !reachable.contains(saddr) {
+                continue
+            }
+            let .Some(si_idx) = idx.lookup(saddr) else { continue }
+            let spreds = reach_preds.lookup(saddr) ?? Vec.new()
+            let slot: Option<u64> = .None
+            for k in 0..spreds.len() {
+                if spreds[k] == prev_addr {
+                    slot = .Some(k)
+                }
+            }
+            let .Some(slot_i) = slot else { continue }
+            for pi in 0..out.blocks[si_idx].phis.len() {
+                let reg = phi_regs[si_idx][pi].clone()
+                let name = ssa_current_name(current, reg)
+                if slot_i < out.blocks[si_idx].phis[pi].uses.len() {
+                    out.blocks[si_idx].phis[pi].uses[slot_i] = name
+                }
+            }
+        }
+
+        out.blocks[bi].uses = ssa_sort_unique(mut new_uses)
+        out.blocks[bi].defs = ssa_sort_unique(mut new_defs)
+
+        work.push((prev_addr, true))
+        let kids = children.lookup(prev_addr) ?? Vec.new()
+        let k = kids.len()
+        while k > 0 {
+            k -= 1
+            work.push((kids[k], false))
+        }
+    }
+    out
+}
+
+/// Per-block scan summary before phi placement.
+priv struct SsaScan {
+    uses: Vec<str>
+    defs: Vec<str>
+}
+
+priv const SSA_X86_WRITE_ONLY: [str; 13] = ["mov", "movabs", "movzx", "movsx", "movsxd", "lea", "pop", "in", "popcnt", "bsf", "bsr", "tzcnt", "lzcnt"]
+priv const SSA_X86_RMW: [str; 25] = ["add", "adc", "sub", "sbb", "and", "or", "xor", "imul", "shl", "shr", "sar", "rol", "ror", "rcl", "rcr", "inc", "dec", "neg", "not", "bts", "btr", "btc", "bswap", "shld", "shrd"]
+priv const SSA_X86_ALL_RW: [str; 3] = ["xchg", "xadd", "cmpxchg"]
+
+priv fn ssa_arch_supported(arch: Arch) -> bool {
+    (arch is .X86_64) || (arch is .AArch64) || (arch is .Riscv32) || (arch is .Riscv64)
+}
+
+priv fn ssa_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
+
+priv fn ssa_decode_at(img: Image, addr: u64, end: u64) -> Option<Instruction> {
+    if addr >= end {
+        return .None
+    }
+    let max_read: u64 = if img.info.arch is .X86_64 { 15 } else { 4 }
+    let .Some(buf) = img.read_upto(addr, max_read) else { return .None }
+    let insn: Option<Instruction> = if img.info.arch is .X86_64 {
+        decode_x86_64(buf.view_of(), addr)
+    } else if img.info.arch is .AArch64 {
+        decode_aarch64(buf.view_of(), addr)
+    } else if img.info.arch is .Riscv64 {
+        decode_riscv64(buf.view_of(), addr)
+    } else if img.info.arch is .Riscv32 {
+        decode_riscv32(buf.view_of(), addr)
+    } else {
+        .None
+    }
+    let .Some(i) = insn else { return .None }
+    if i.size == 0 || i.size > end - addr {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Maps one decoded instruction to the small SSA op vocabulary and def/use sets.
+priv fn ssa_convert(arch: Arch, insn: Instruction) -> SsaInstruction {
+    let ops = ssa_split_ops(insn.operands)
+    let (iu, id) = if arch is .X86_64 {
+        ssa_x86_rw(insn.mnemonic, ops)
+    } else if arch is .AArch64 {
+        ssa_a64_rw(insn.mnemonic, ops)
+    } else {
+        ssa_rv_rw(insn.mnemonic, ops)
+    }
+    let su = ssa_sort_unique(mut iu)
+    let sd = ssa_sort_unique(mut id)
+    let dst: Option<str> = if sd.len() > 0 { .Some(sd[0].clone()) } else { .None }
+    let text = if insn.operands.is_empty() {
+        insn.mnemonic.clone()
+    } else {
+        "${insn.mnemonic} ${insn.operands}"
+    }
+    SsaInstruction { addr: insn.addr, op: ssa_op_class(arch, insn), dst, uses: su, text }
+}
+
+priv fn ssa_op_class(arch: Arch, insn: Instruction) -> str {
+    let m = insn.mnemonic
+    let ops_text = insn.operands
+    if arch is .X86_64 {
+        if m == "ret" || m == "retf" || m == "iretq" {
+            return "ret"
+        }
+        if m == "call" {
+            return "call"
+        }
+        if m == "jmp" || m.starts_with("j") || m == "loop" || m == "loope" || m == "loopne" {
+            return "branch"
+        }
+        if m.starts_with("mov") && ops_text.contains("[") {
+            let ops = ssa_split_ops(ops_text)
+            if ops.len() > 0 && ops[0].contains("[") {
+                return "store"
+            }
+            return "load"
+        }
+        if m == "mov" || m == "movabs" || m == "movzx" || m == "movsx" || m == "movsxd"
+            || m == "movq" || m == "lea" || m.starts_with("cmov") {
+            if (m == "mov" || m == "movabs") && ssa_is_second_imm(ops_text) {
+                return "const"
+            }
+            return "mov"
+        }
+        if m.starts_with("add") || m == "inc" || m == "adc" {
+            return "add"
+        }
+        if m.starts_with("sub") || m == "dec" || m == "sbb" || m == "neg" {
+            return "sub"
+        }
+        return "other"
+    }
+    if arch is .AArch64 {
+        if m == "ret" {
+            return "ret"
+        }
+        if m == "bl" || m == "blr" {
+            return "call"
+        }
+        if m == "b" || m.starts_with("b.") || m == "br" || m == "cbz" || m == "cbnz"
+            || m == "tbz" || m == "tbnz" {
+            return "branch"
+        }
+        if m.starts_with("ld") {
+            return "load"
+        }
+        if m.starts_with("st") {
+            return "store"
+        }
+        if m == "movz" || m == "movn" || m == "adr" || m == "adrp"
+            || (m == "mov" && ops_text.contains("#")) {
+            return "const"
+        }
+        if m == "mov" || m == "movk" || m == "mvn" || m == "bfm" {
+            return "mov"
+        }
+        if m.starts_with("add") || m.starts_with("adc") || m == "inc" {
+            return "add"
+        }
+        if m.starts_with("sub") || m.starts_with("sbc") || m.starts_with("neg") || m == "dec" {
+            return "sub"
+        }
+        return "other"
+    }
+    // RISC-V.
+    if m == "ret" {
+        return "ret"
+    }
+    if m == "call" || m == "c.jalr"
+        || ((m == "jal" || m == "jalr") && ops_text.starts_with("ra,")) {
+        return "call"
+    }
+    if m == "jal" || m == "jalr" || ssa_rv_is_branch(m) {
+        return "branch"
+    }
+    if ssa_rv_is_load(m) {
+        return "load"
+    }
+    if ssa_rv_is_store(m) {
+        return "store"
+    }
+    if m == "mv" || m == "c.mv" {
+        return "mov"
+    }
+    if m == "li" || m == "c.li" || m == "lui" || m == "c.lui" || m == "auipc" {
+        return "const"
+    }
+    if m == "addi" {
+        let ops = ssa_split_ops(ops_text)
+        if ops.len() > 1 {
+            let src = ops[1].trim()
+            if src == "zero" || src == "x0" {
+                return "const"
+            }
+        }
+    }
+    if m.starts_with("add") || m.starts_with("c.add") {
+        return "add"
+    }
+    if m.starts_with("sub") || m.starts_with("c.sub") || m == "neg" {
+        return "sub"
+    }
+    "other"
+}
+
+priv fn ssa_rv_is_branch(m: str) -> bool {
+    m == "j" || m == "jr" || m == "c.j" || m == "c.jr" || m == "tail"
+        || m == "beq" || m == "bne" || m == "blt" || m == "bge" || m == "bltu" || m == "bgeu"
+        || m == "beqz" || m == "bnez" || m == "c.beqz" || m == "c.bnez"
+}
+
+priv fn ssa_rv_is_load(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "ld" || m == "lbu" || m == "lhu" || m == "lwu"
+        || m == "c.lw" || m == "c.ld" || m == "c.lwsp" || m == "c.ldsp"
+        || m == "flw" || m == "fld" || m.starts_with("lr.")
+}
+
+priv fn ssa_rv_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd"
+        || m == "c.sw" || m == "c.sd" || m == "c.swsp" || m == "c.sdsp"
+        || m == "fsw" || m == "fsd" || m.starts_with("sc.")
+}
+
+priv fn ssa_is_terminal(arch: Arch, insn: Instruction) -> bool {
+    let m = insn.mnemonic
+    if arch is .X86_64 {
+        m == "ret" || m == "retf" || m == "iretq" || m == "jmp" || m == "hlt" || m == "ud2"
+            || m == "int3"
+    } else if arch is .AArch64 {
+        m == "b" || m == "br" || m == "ret" || m == "brk" || m == "hlt"
+    } else {
+        if m == "ret" || m == "j" || m == "jr" || m == "c.j" || m == "c.jr" {
+            return true
+        }
+        if m == "jal" || m == "jalr" {
+            let ops = ssa_split_ops(insn.operands)
+            if ops.len() > 0 {
+                let first = ops[0].trim()
+                if first == "zero" || first == "x0" {
+                    return true
+                }
+            }
+        }
+        false
+    }
+}
+
+priv fn ssa_is_second_imm(ops_text: str) -> bool {
+    let ops = ssa_split_ops(ops_text)
+    if ops.len() < 2 {
+        return false
+    }
+    let t = ops[1].trim()
+    if t.is_empty() {
+        return false
+    }
+    let c = t.byte(0)
+    (c >= '0' && c <= '9') || c == '-' || c == '+'
+}
+
+priv fn ssa_in(s: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if s == list[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ssa_split_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let paren: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == '(' {
+            paren += 1
+        } else if c == ')' {
+            if paren > 0 {
+                paren -= 1
+            }
+        } else if c == ',' && depth == 0 && paren == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(t[start..].trim().clone())
+    out
+}
+
+priv fn ssa_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn ssa_add_reg(arch: Arch, mut out: Vec<str>, r: str) {
+    if arch is .X86_64 && r == "rip" {
+        return
+    }
+    if !out.contains(r) {
+        out.push(r.clone())
+    }
+}
+
+priv fn ssa_reg_of(arch: Arch, op: str) -> Option<str> {
+    let t = op.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if arch is .X86_64 {
+        if t.contains("[") {
+            return .None
+        }
+        let .Some(r) = canonical_x86_reg(t) else { return .None }
+        if r == "rip" {
+            return .None
+        }
+        return .Some(r)
+    }
+    if arch is .AArch64 {
+        if t.byte(0) == '[' {
+            return .None
+        }
+        canonical_aarch64_reg(t)
+    } else {
+        canonical_riscv_reg(t)
+    }
+}
+
+priv fn ssa_collect_regs(arch: Arch, text: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !ssa_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && ssa_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = text[start..i]
+            let found: Option<str> = if arch is .X86_64 {
+                canonical_x86_reg(tok)
+            } else if arch is .AArch64 {
+                canonical_aarch64_reg(tok)
+            } else {
+                canonical_riscv_reg(tok)
+            }
+            if found is .Some(r) {
+                ssa_add_reg(arch, mut out, r)
+            }
+        }
+    }
+}
+
+/// x86-64 operand def/use rules mirroring `dataflow.blood`.
+priv fn ssa_x86_rw(mnemonic: str, ops: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let m = mnemonic
+    if m == "call" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.X86_64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if ssa_in(m, SSA_X86_WRITE_ONLY) || m.starts_with("set") {
+        if ops.len() > 0 {
+            if ssa_reg_of(.X86_64, ops[0]) is .Some(r) {
+                ssa_add_reg(.X86_64, mut defs, r)
+            } else {
+                ssa_collect_regs(.X86_64, ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            ssa_collect_regs(.X86_64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if ssa_in(m, SSA_X86_RMW) || m.starts_with("cmov") {
+        if ops.len() > 0 {
+            if ssa_reg_of(.X86_64, ops[0]) is .Some(r) {
+                ssa_add_reg(.X86_64, mut uses, r.clone())
+                ssa_add_reg(.X86_64, mut defs, r)
+            } else {
+                ssa_collect_regs(.X86_64, ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            ssa_collect_regs(.X86_64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if ssa_in(m, SSA_X86_ALL_RW) {
+        for k in 0..ops.len() {
+            if ssa_reg_of(.X86_64, ops[k]) is .Some(r) {
+                ssa_add_reg(.X86_64, mut uses, r.clone())
+                ssa_add_reg(.X86_64, mut defs, r)
+            } else {
+                ssa_collect_regs(.X86_64, ops[k], mut uses)
+            }
+        }
+        return (uses, defs)
+    }
+    for k in 0..ops.len() {
+        ssa_collect_regs(.X86_64, ops[k], mut uses)
+    }
+    (uses, defs)
+}
+
+/// AArch64 operand def/use rules mirroring `dataflow_aarch64.blood`.
+priv fn ssa_a64_rw(mnemonic: str, ops: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let m = mnemonic
+    if m == "cmp" || m == "cmn" || m == "tst" || m == "fcmp" || m == "fcmpe" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "bl" || m == "blr" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        ssa_add_reg(.AArch64, mut defs, "x30")
+        return (uses, defs)
+    }
+    if m == "ret" {
+        if ops.len() == 0 {
+            ssa_add_reg(.AArch64, mut uses, "x30")
+        } else {
+            for k in 0..ops.len() {
+                ssa_collect_regs(.AArch64, ops[k], mut uses)
+            }
+        }
+        return (uses, defs)
+    }
+    if m == "br" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "b" || m.starts_with("b.") {
+        return (uses, defs)
+    }
+    if m == "svc" {
+        ssa_add_reg(.AArch64, mut uses, "x8")
+        for k in 0..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "brk" || m == "hlt" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "ldp" || m == "ldpsw" || m == "ldnp" {
+        for k in 0..2 {
+            if k < ops.len() {
+                if ssa_reg_of(.AArch64, ops[k]) is .Some(r) {
+                    ssa_add_reg(.AArch64, mut defs, r)
+                }
+            }
+        }
+        for k in 2..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        ssa_a64_writeback(ops.view_of(), mut defs)
+        return (uses, defs)
+    }
+    if m.starts_with("ldxp") || m.starts_with("ldaxp") {
+        for k in 0..2 {
+            if k < ops.len() {
+                if ssa_reg_of(.AArch64, ops[k]) is .Some(r) {
+                    ssa_add_reg(.AArch64, mut defs, r)
+                }
+            }
+        }
+        for k in 2..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m.starts_with("ldr") || m.starts_with("ldur") || m.starts_with("ldar")
+        || m.starts_with("ldapr") || m.starts_with("ldxr") || m.starts_with("ldaxr") {
+        if ops.len() > 0 {
+            if ssa_reg_of(.AArch64, ops[0]) is .Some(r) {
+                ssa_add_reg(.AArch64, mut defs, r)
+            }
+        }
+        for k in 1..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        ssa_a64_writeback(ops.view_of(), mut defs)
+        return (uses, defs)
+    }
+    if m.starts_with("ldadd") || m.starts_with("ldclr") || m.starts_with("ldeor")
+        || m.starts_with("ldset") || m.starts_with("ldsmax") || m.starts_with("ldsmin")
+        || m.starts_with("ldumax") || m.starts_with("ldumin") || m.starts_with("swp") {
+        if ops.len() > 0 {
+            ssa_collect_regs(.AArch64, ops[0], mut uses)
+        }
+        if ops.len() > 1 {
+            if ssa_reg_of(.AArch64, ops[1]) is .Some(r) {
+                ssa_add_reg(.AArch64, mut defs, r)
+            }
+        }
+        for k in 2..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m.starts_with("casp") {
+        for k in 0..2 {
+            if k < ops.len() {
+                if ssa_reg_of(.AArch64, ops[k]) is .Some(r) {
+                    ssa_add_reg(.AArch64, mut uses, r.clone())
+                    ssa_add_reg(.AArch64, mut defs, r)
+                }
+            }
+        }
+        for k in 2..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m.starts_with("cas") {
+        if ops.len() > 0 {
+            if ssa_reg_of(.AArch64, ops[0]) is .Some(r) {
+                ssa_add_reg(.AArch64, mut uses, r.clone())
+                ssa_add_reg(.AArch64, mut defs, r)
+            } else {
+                ssa_collect_regs(.AArch64, ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m.starts_with("st") && !m.starts_with("stxr") && !m.starts_with("stlxr")
+        && !m.starts_with("stxp") && !m.starts_with("stlxp") {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        ssa_a64_writeback(ops.view_of(), mut defs)
+        return (uses, defs)
+    }
+    if m == "movk" || m == "bfm" || m == "mla" || m == "mls" {
+        if ops.len() > 0 {
+            if ssa_reg_of(.AArch64, ops[0]) is .Some(r) {
+                ssa_add_reg(.AArch64, mut uses, r.clone())
+                ssa_add_reg(.AArch64, mut defs, r)
+            } else {
+                ssa_collect_regs(.AArch64, ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            ssa_collect_regs(.AArch64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if ops.len() > 0 {
+        if ssa_reg_of(.AArch64, ops[0]) is .Some(r) {
+            ssa_add_reg(.AArch64, mut defs, r)
+        } else {
+            ssa_collect_regs(.AArch64, ops[0], mut uses)
+        }
+    }
+    for k in 1..ops.len() {
+        ssa_collect_regs(.AArch64, ops[k], mut uses)
+    }
+    (uses, defs)
+}
+
+priv fn ssa_a64_writeback(ops: [str], mut defs: Vec<str>) {
+    let n = ops.len()
+    for i in 0..n {
+        let op = ops[i].trim()
+        if op.len() < 2 || op.byte(0) != '[' {
+            continue
+        }
+        let last = op.len() - 1
+        let pre = op.byte(last) == '!'
+        let post = !pre && i + 1 < n && ss_is_a64_imm(ops[i + 1].trim())
+        if pre || post {
+            if ssa_a64_mem_base(op) is .Some(r) {
+                ssa_add_reg(.AArch64, mut defs, r)
+            }
+        }
+    }
+}
+
+priv fn ss_is_a64_imm(op: str) -> bool {
+    op.len() > 0 && op.byte(0) == '#'
+}
+
+priv fn ssa_a64_mem_base(op: str) -> Option<str> {
+    let t = op.trim()
+    let i: u64 = 0
+    let found = false
+    while i < t.len() && !found {
+        if t.byte(i) == '[' {
+            found = true
+        } else {
+            i += 1
+        }
+    }
+    if !found {
+        return .None
+    }
+    let j = i + 1
+    while j < t.len() && !ssa_ident_byte(t.byte(j)) {
+        if t.byte(j) == ']' {
+            return .None
+        }
+        j += 1
+    }
+    let start = j
+    while j < t.len() && ssa_ident_byte(t.byte(j)) {
+        j += 1
+    }
+    if j <= start {
+        return .None
+    }
+    canonical_aarch64_reg(t[start..j])
+}
+
+/// RISC-V operand def/use rules mirroring `dataflow_riscv.blood`.
+priv fn ssa_rv_rw(mnemonic: str, ops: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let m = mnemonic
+    if m == "ret" {
+        ssa_add_reg(.Riscv64, mut uses, "x1")
+        return (uses, defs)
+    }
+    if m == "call" || m == "c.jalr" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.Riscv64, ops[k], mut uses)
+        }
+        ssa_add_reg(.Riscv64, mut defs, "x1")
+        return (uses, defs)
+    }
+    if m == "c.jal" {
+        ssa_add_reg(.Riscv64, mut defs, "x1")
+        return (uses, defs)
+    }
+    if ssa_rv_is_branch(m) || ssa_rv_is_store(m) || m == "sfence.vma" {
+        for k in 0..ops.len() {
+            ssa_collect_regs(.Riscv64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "c.addi4spn" {
+        if ops.len() > 0 {
+            if ssa_reg_of(.Riscv64, ops[0]) is .Some(r) {
+                ssa_add_reg(.Riscv64, mut defs, r)
+            } else {
+                ssa_collect_regs(.Riscv64, ops[0], mut uses)
+            }
+        }
+        ssa_add_reg(.Riscv64, mut uses, "x2")
+        for k in 1..ops.len() {
+            ssa_collect_regs(.Riscv64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if ssa_rv_is_c_rmw(m) {
+        if ops.len() > 0 {
+            if ssa_reg_of(.Riscv64, ops[0]) is .Some(r) {
+                ssa_add_reg(.Riscv64, mut uses, r.clone())
+                ssa_add_reg(.Riscv64, mut defs, r)
+            } else {
+                ssa_collect_regs(.Riscv64, ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            ssa_collect_regs(.Riscv64, ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if ops.len() > 0 {
+        if ssa_reg_of(.Riscv64, ops[0]) is .Some(r) {
+            ssa_add_reg(.Riscv64, mut defs, r)
+        } else {
+            ssa_collect_regs(.Riscv64, ops[0], mut uses)
+        }
+    }
+    for k in 1..ops.len() {
+        ssa_collect_regs(.Riscv64, ops[k], mut uses)
+    }
+    (uses, defs)
+}
+
+priv fn ssa_rv_is_c_rmw(m: str) -> bool {
+    m == "c.addi" || m == "c.addiw" || m == "c.andi" || m == "c.slli"
+        || m == "c.srli" || m == "c.srai" || m == "c.addi16sp"
+        || m == "c.add" || m == "c.sub" || m == "c.xor" || m == "c.or"
+        || m == "c.and" || m == "c.addw" || m == "c.subw"
+}
+
+priv fn ssa_addr_index(f: SsaFunction) -> Map<u64, u64> {
+    let idx = Map.new<u64, u64>()
+    for i in 0..f.blocks.len() {
+        let a = f.blocks[i].addr
+        if !idx.contains(a) {
+            idx.insert(a, i)
+        }
+    }
+    idx
+}
+
+priv fn ssa_flow_graph(f: SsaFunction) -> FlowGraph {
+    let addrs: Vec<u64> = Vec.new()
+    for i in 0..f.blocks.len() {
+        addrs.push(f.blocks[i].addr)
+    }
+    let sorted_addrs = ssa_sort_u64(mut addrs)
+    let blocks: Vec<FlowBlock> = Vec.new()
+    for i in 0..sorted_addrs.len() {
+        blocks.push(FlowBlock { addr: sorted_addrs[i], size: 1 })
+    }
+    let edges: Vec<(u64, u64)> = Vec.new()
+    for i in 0..f.blocks.len() {
+        let from = f.blocks[i].addr
+        if !sorted_addrs.contains(from) {
+            continue
+        }
+        for j in 0..f.blocks[i].succs.len() {
+            let to = f.blocks[i].succs[j]
+            if sorted_addrs.contains(to) {
+                edges.push((from, to))
+            }
+        }
+    }
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let deduped: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if deduped.len() == 0 || deduped[deduped.len() - 1] != e {
+            deduped.push(e)
+        }
+    }
+    FlowGraph { entry: f.entry, blocks, edges: deduped }
+}
+
+priv fn ssa_define_version(
+    mut counters: Map<str, u64>,
+    mut current: Map<str, u64>,
+    mut undo: Vec<(str, Option<u64>)>,
+    reg: str,
+) -> str {
+    let old_count = counters.lookup(reg.clone()) ?? 0
+    let next = old_count + 1
+    counters.insert(reg.clone(), next)
+    let old_cur = current.lookup(reg.clone())
+    undo.push((reg.clone(), old_cur))
+    current.insert(reg.clone(), next)
+    "${reg}.${next}"
+}
+
+priv fn ssa_current_name(current: Map<str, u64>, reg: str) -> str {
+    let cur = current.lookup(reg.clone()) ?? 0
+    if cur == 0 {
+        "${reg}.0"
+    } else {
+        "${reg}.${cur}"
+    }
+}
+
+priv fn ssa_add_def_block(mut defs: Map<str, Vec<u64>>, name: str, block_addr: u64) {
+    let list = defs.lookup(name.clone()) ?? Vec.new()
+    if !list.contains(block_addr) {
+        list.push(block_addr)
+        defs.insert(name.clone(), list)
+    }
+}
+
+priv fn ssa_defined_in_block(defs: Map<str, Vec<u64>>, name: str, block_addr: u64) -> bool {
+    let .Some(list) = defs.lookup(name) else { return false }
+    list.contains(block_addr)
+}
+
+priv fn ssa_defined_in_dominator(
+    defs: Map<str, Vec<u64>>,
+    idom: Map<u64, u64>,
+    use_block: u64,
+    name: str,
+    bound: u64,
+) -> bool {
+    let .Some(list) = defs.lookup(name) else { return false }
+    for i in 0..list.len() {
+        let d = list[i]
+        if d != use_block && ssa_dominates_addr(idom, d, use_block, bound) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ssa_dominates_addr(idom: Map<u64, u64>, dom: u64, node: u64, bound: u64) -> bool {
+    let cur = node
+    let steps: u64 = 0
+    while steps <= bound {
+        if cur == dom {
+            return true
+        }
+        let .Some(next) = idom.lookup(cur) else { return false }
+        if next == cur {
+            return false
+        }
+        cur = next
+        steps += 1
+    }
+    false
+}
+
+/// True when `name` may be an entry/parameter value at `use_block`.
+///
+/// Versioned `reg.0` is always an entry value; other versioned names are not. Unversioned
+/// names are entry values when absent from the definition map or only defined in `use_block`
+/// itself (after the use).
+priv fn ssa_is_entry_value(
+    name: str,
+    defs: Map<str, Vec<u64>>,
+    use_block: u64,
+    idom: Map<u64, u64>,
+    bound: u64,
+) -> bool {
+    if name.ends_with(".0") {
+        return true
+    }
+    if name.contains(".") {
+        return false
+    }
+    let .Some(list) = defs.lookup(name) else { return true }
+    for i in 0..list.len() {
+        let d = list[i]
+        if d != use_block && !ssa_dominates_addr(idom, use_block, d, bound) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ssa_add_all(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+priv fn ssa_minus(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..a.len() {
+        if !b.contains(a[i]) {
+            out.push(a[i].clone())
+        }
+    }
+    out
+}
+
+priv fn ssa_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ssa_sort_unique(mut v: Vec<str>) -> Vec<str> {
+    v.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = Vec.new()
+    for i in 0..v.len() {
+        if out.len() == 0 || out[out.len() - 1] != v[i] {
+            out.push(v[i].clone())
+        }
+    }
+    out
+}
+
+priv fn ssa_sort_u64(mut v: Vec<u64>) -> Vec<u64> {
+    v.sort()
+    let out: Vec<u64> = Vec.new()
+    for i in 0..v.len() {
+        if out.len() == 0 || out[out.len() - 1] != v[i] {
+            out.push(v[i])
+        }
+    }
+    out
+}
