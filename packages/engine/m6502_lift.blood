@@ -1,0 +1,1030 @@
+/// MOS 6502 → ESIL lifter: turns one decoded `Instruction` from `m6502.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction and address always give the same string. Unsupported or
+/// malformed instructions return `.None`; oversized operand text is rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `a`, `x`, `y` hold 8-bit values (results are masked with `0xff`).
+/// - `sp` holds the 8-bit stack pointer; the stack lives at `0x0100 + sp`, and pushes store
+///   then decrement `sp` while pulls increment `sp` then load.
+/// - `pc` holds the 16-bit program counter (masked with `0xffff`).
+/// - `p` holds the 8-bit status register: `0x80` N, `0x40` V, `0x20` unused, `0x10` B,
+///   `0x08` D, `0x04` I, `0x02` Z, `0x01` C. Unwritten registers read 0, so a fresh state has
+///   all flags clear and no 6502 reset state is synthesized.
+/// The VM also tracks its own `carry`/`zero`/`sign` booleans, but those are updated by every
+/// assignment and are not readable from ESIL; 6502 flags are therefore only in `p`, and `p` is
+/// what branches and PHP/PLP use.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `lda`, `ldx`, `ldy` loads and `sta`, `stx`, `sty` stores with immediate, zero-page,
+///   zero-page indexed, absolute, absolute indexed, indexed-indirect `(zp,x)` and
+///   indirect-indexed `(zp),y` addressing as decoded. Zero-page indexing wraps modulo 256 and
+///   absolute indexing wraps modulo 65536; pointer reads wrap in zero page.
+/// - `tax`, `txa`, `tay`, `tya`, `tsx`, `txs` transfers (`txs` does not set N/Z).
+/// - `and`, `ora`, `eor` (imm/memory), `adc` and `sbc` (8-bit result, C/N/Z/V flags),
+///   `cmp`/`cpx`/`cpy` (C/N/Z, register unchanged), and `bit` (Z/N/V from A & operand).
+/// - `inc`, `dec` on direct memory, `inx`, `dex`, `iny`, `dey`.
+/// - `asl`, `lsr`, `rol`, `ror` on A or direct memory (C/N/Z flags).
+/// - `pha`, `pla`, `php`, `plp` stack transfers; `php` pushes `p | 0x30` and `plp` loads
+///   `p & 0xff` (B/unused bits are not forced on pull).
+/// - `clc`, `sec`, `cli`, `sei`, `clv`, `cld`, `sed` flag updates.
+/// - `jmp` absolute and indirect (the indirect form uses a 16-bit pointer at `addr+1`, without
+///   modeling the NMOS page-wrap bug for `$xxFF`), `jsr` absolute, `rts`, and the eight
+///   conditional branches (`bcc`, `bcs`, `beq`, `bmi`, `bne`, `bpl`, `bvc`, `bvs`). Branches
+///   first set `pc` to the fallthrough address, then conditionally overwrite `pc` with the
+///   decoded target when the flag condition holds.
+/// - `nop` → `Some("")`.
+///
+/// Not lifted (`.None`): `brk`, `rti`, illegal/undocumented opcodes (decoded as `???`), empty
+/// or unknown mnemonics, and malformed operand text. Decimal mode (`sed`/`cld`) is tracked in
+/// `p` only: `adc`/`sbc` always compute binary arithmetic.
+///
+/// Scratch registers `__tmp0` (effective address/working result), `__tmp1` (operand/value),
+/// `__tmp2` (saved accumulator/high byte), `__tmp3` (computed flag), and `__tmp4` (masked
+/// result) are written by lifts and stay in the resulting `IlState.regs`. Every expression
+/// consumes its operands and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const ML_MAX_OPERANDS: u64 = 64
+
+priv const ML_FLAG_C: u64 = 0x01
+priv const ML_FLAG_Z: u64 = 0x02
+priv const ML_FLAG_I: u64 = 0x04
+priv const ML_FLAG_D: u64 = 0x08
+priv const ML_FLAG_V: u64 = 0x40
+priv const ML_FLAG_N: u64 = 0x80
+
+@derive(Copy, Eq)
+priv enum MlKind {
+    Acc
+    Imm
+    Zp
+    Zpx
+    Zpy
+    Abs
+    AbsX
+    AbsY
+    Ind
+    Izx
+    Izy
+}
+
+/// One parsed operand: addressing mode plus its literal byte/word value.
+@derive(Copy)
+priv struct MlOperand {
+    kind: MlKind
+    value: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn ml_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn ml_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn ml_mem_tok(addr: u64) -> str {
+    "[0x${hex_u64(addr)}]"
+}
+
+/// Emits `name, value, =` for a single-token value.
+priv fn ml_set(out: str, name: str, value: str) -> str {
+    let b = ml_add(out, name)
+    b = ml_add(b, value)
+    ml_add(b, "=")
+}
+
+/// Emits `dst = src & mask`.
+priv fn ml_mask_into(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = ml_add(out, dst)
+    b = ml_add(b, src)
+    b = ml_add(b, ml_imm_tok(mask))
+    b = ml_add(b, "&")
+    ml_add(b, "=")
+}
+
+/// Parses exactly `n` hexadecimal digits (no prefix) into a value.
+priv fn ml_parse_hex_n(text: str, n: u64) -> Option<u64> {
+    if text.len() != n || n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses one operand in the exact textual forms `decode_m6502` emits.
+priv fn ml_parse_op(text: str) -> Option<MlOperand> {
+    let n = text.len()
+    if n == 0 || n > ML_MAX_OPERANDS {
+        return .None
+    }
+    if text == "a" {
+        return .Some(MlOperand { kind: .Acc, value: 0 })
+    }
+    if text.byte(0) == '#' {
+        if n != 4 || text.byte(1) != '$' {
+            return .None
+        }
+        let .Some(v) = ml_parse_hex_n(text[2..4], 2) else { return .None }
+        return .Some(MlOperand { kind: .Imm, value: v })
+    }
+    if text.byte(0) == '(' {
+        if n != 7 || text.byte(1) != '$' {
+            return .None
+        }
+        if text.byte(4) == ')' && text.byte(5) == ',' && text.byte(6) == 'y' {
+            let .Some(v) = ml_parse_hex_n(text[2..4], 2) else { return .None }
+            return .Some(MlOperand { kind: .Izy, value: v })
+        }
+        if text.byte(4) == ',' && text.byte(5) == 'x' && text.byte(6) == ')' {
+            let .Some(v) = ml_parse_hex_n(text[2..4], 2) else { return .None }
+            return .Some(MlOperand { kind: .Izx, value: v })
+        }
+        if text.byte(6) == ')' {
+            let .Some(v) = ml_parse_hex_n(text[2..6], 4) else { return .None }
+            return .Some(MlOperand { kind: .Ind, value: v })
+        }
+        return .None
+    }
+    if text.byte(0) == '$' {
+        if n == 3 {
+            let .Some(v) = ml_parse_hex_n(text[1..3], 2) else { return .None }
+            return .Some(MlOperand { kind: .Zp, value: v })
+        }
+        if n == 5 {
+            if text.byte(3) == ',' && text.byte(4) == 'x' {
+                let .Some(v) = ml_parse_hex_n(text[1..3], 2) else { return .None }
+                return .Some(MlOperand { kind: .Zpx, value: v })
+            }
+            if text.byte(3) == ',' && text.byte(4) == 'y' {
+                let .Some(v) = ml_parse_hex_n(text[1..3], 2) else { return .None }
+                return .Some(MlOperand { kind: .Zpy, value: v })
+            }
+            let .Some(v) = ml_parse_hex_n(text[1..5], 4) else { return .None }
+            return .Some(MlOperand { kind: .Abs, value: v })
+        }
+        if n == 7 && text.byte(5) == ',' {
+            let .Some(v) = ml_parse_hex_n(text[1..5], 4) else { return .None }
+            if text.byte(6) == 'x' {
+                return .Some(MlOperand { kind: .AbsX, value: v })
+            }
+            if text.byte(6) == 'y' {
+                return .Some(MlOperand { kind: .AbsY, value: v })
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Appends tokens that compute `op`'s effective address into `__tmp0`.
+priv fn ml_emit_addr(out: str, op: MlOperand) -> Option<str> {
+    let b = out.clone()
+    if op.kind is .Zp {
+        return .Some(ml_set(b, "__tmp0", ml_imm_tok(op.value & 0xff)))
+    }
+    if op.kind is .Zpx {
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, ml_imm_tok(op.value & 0xff))
+        b = ml_add(b, "x")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xff")
+        b = ml_add(b, "&")
+        return .Some(ml_add(b, "="))
+    }
+    if op.kind is .Zpy {
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, ml_imm_tok(op.value & 0xff))
+        b = ml_add(b, "y")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xff")
+        b = ml_add(b, "&")
+        return .Some(ml_add(b, "="))
+    }
+    if op.kind is .Abs {
+        return .Some(ml_set(b, "__tmp0", ml_imm_tok(op.value & 0xffff)))
+    }
+    if op.kind is .AbsX {
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, ml_imm_tok(op.value & 0xffff))
+        b = ml_add(b, "x")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xffff")
+        b = ml_add(b, "&")
+        return .Some(ml_add(b, "="))
+    }
+    if op.kind is .AbsY {
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, ml_imm_tok(op.value & 0xffff))
+        b = ml_add(b, "y")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xffff")
+        b = ml_add(b, "&")
+        return .Some(ml_add(b, "="))
+    }
+    if op.kind is .Izx {
+        // Pointer at (zp + x) & 0xff, low byte then high byte at pointer + 1.
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, ml_imm_tok(op.value & 0xff))
+        b = ml_add(b, "x")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xff")
+        b = ml_add(b, "&")
+        b = ml_add(b, "=")
+        b = ml_set(b, "__tmp1", "[__tmp0]")
+        b = ml_add(b, "__tmp2")
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, "0x1")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xff")
+        b = ml_add(b, "&")
+        b = ml_add(b, "=")
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, "[__tmp2]")
+        b = ml_add(b, "0x8")
+        b = ml_add(b, "<<")
+        b = ml_add(b, "__tmp1")
+        b = ml_add(b, "|")
+        return .Some(ml_add(b, "="))
+    }
+    if op.kind is .Izy {
+        // Pointer at zp, high byte at (zp + 1) & 0xff; add y with 16-bit wrap.
+        let lo = op.value & 0xff
+        let hi = (lo + 1) & 0xff
+        b = ml_set(b, "__tmp1", ml_mem_tok(lo))
+        b = ml_set(b, "__tmp2", ml_mem_tok(hi))
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, "__tmp2")
+        b = ml_add(b, "0x8")
+        b = ml_add(b, "<<")
+        b = ml_add(b, "__tmp1")
+        b = ml_add(b, "|")
+        b = ml_add(b, "y")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xffff")
+        b = ml_add(b, "&")
+        return .Some(ml_add(b, "="))
+    }
+    .None
+}
+
+/// True for addressing modes that address direct memory (no immediate/indirect/accumulator).
+priv fn ml_direct_mem(kind: MlKind) -> bool {
+    (kind is .Zp) || (kind is .Zpx) || (kind is .Zpy) || (kind is .Abs) || (kind is .AbsX)
+        || (kind is .AbsY)
+}
+
+/// Emits tokens loading `op`'s value into `dest` (0..255).
+priv fn ml_load_operand(out: str, op: MlOperand, dest: str) -> Option<str> {
+    if op.kind is .Imm {
+        return .Some(ml_set(out, dest, ml_imm_tok(op.value & 0xff)))
+    }
+    let b = ml_emit_addr(out, op)?
+    .Some(ml_set(b, dest, "[__tmp0]"))
+}
+
+/// Updates status bits N (0x80) and Z (0x02) from the 8-bit register `src`.
+priv fn ml_nz(out: str, src: str) -> str {
+    let b = ml_add(out, "p")
+    b = ml_add(b, "p")
+    b = ml_add(b, "0x7f")
+    b = ml_add(b, "&")
+    b = ml_add(b, src)
+    b = ml_add(b, "0x80")
+    b = ml_add(b, "&")
+    b = ml_add(b, "|")
+    b = ml_add(b, "=")
+    b = ml_add(b, "p")
+    b = ml_add(b, "p")
+    b = ml_add(b, "0xfd")
+    b = ml_add(b, "&")
+    b = ml_add(b, src)
+    b = ml_add(b, "0x0")
+    b = ml_add(b, "==")
+    b = ml_add(b, "0x2")
+    b = ml_add(b, "*")
+    b = ml_add(b, "|")
+    ml_add(b, "=")
+}
+
+/// Sets or clears one status bit in `p`.
+priv fn ml_flag_const(out: str, mask: u64, value: bool) -> str {
+    let b = ml_add(out, "p")
+    b = ml_add(b, "p")
+    if value {
+        b = ml_add(b, ml_imm_tok(mask))
+        b = ml_add(b, "|")
+    } else {
+        b = ml_add(b, ml_imm_tok(0xff ^ mask))
+        b = ml_add(b, "&")
+    }
+    ml_add(b, "=")
+}
+
+/// Applies the 0/1 boolean in `__tmp3` to status bit `mask`.
+priv fn ml_flag_tmp3(out: str, mask: u64) -> str {
+    let b = ml_add(out, "p")
+    b = ml_add(b, "p")
+    b = ml_add(b, ml_imm_tok(0xff ^ mask))
+    b = ml_add(b, "&")
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, ml_imm_tok(mask))
+    b = ml_add(b, "*")
+    b = ml_add(b, "|")
+    ml_add(b, "=")
+}
+
+/// Emits `a = (a esil_op rhs) & 0xff`.
+priv fn ml_a_binop(out: str, rhs: str, esil_op: str) -> str {
+    let b = ml_add(out, "a")
+    b = ml_add(b, "a")
+    b = ml_add(b, rhs)
+    b = ml_add(b, esil_op)
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    ml_add(b, "=")
+}
+
+/// Computes an 8-bit shift/rotate of `src` into `__tmp4` and updates C in `p`.
+/// `kind`: 1 ASL, 2 LSR, 3 ROL, 4 ROR.
+priv fn ml_shift(out: str, src: str, kind: u64) -> str {
+    let b = ml_add(out, "__tmp4")
+    if kind == 1 || kind == 3 {
+        b = ml_add(b, src)
+        b = ml_add(b, "0x1")
+        b = ml_add(b, "<<")
+        if kind == 3 {
+            b = ml_add(b, "p")
+            b = ml_add(b, "0x1")
+            b = ml_add(b, "&")
+            b = ml_add(b, "|")
+        }
+        b = ml_add(b, "0xff")
+        b = ml_add(b, "&")
+        b = ml_add(b, "=")
+    } else {
+        b = ml_add(b, src)
+        b = ml_add(b, "0x1")
+        b = ml_add(b, ">>")
+        if kind == 4 {
+            b = ml_add(b, "p")
+            b = ml_add(b, "0x1")
+            b = ml_add(b, "&")
+            b = ml_add(b, "0x7")
+            b = ml_add(b, "<<")
+            b = ml_add(b, "|")
+        }
+        b = ml_add(b, "0xff")
+        b = ml_add(b, "&")
+        b = ml_add(b, "=")
+    }
+    b = ml_add(b, "__tmp3")
+    if kind == 1 || kind == 3 {
+        b = ml_add(b, src)
+        b = ml_add(b, "0x7")
+        b = ml_add(b, ">>")
+        b = ml_add(b, "0x1")
+        b = ml_add(b, "&")
+    } else {
+        b = ml_add(b, src)
+        b = ml_add(b, "0x1")
+        b = ml_add(b, "&")
+    }
+    b = ml_add(b, "=")
+    ml_flag_tmp3(b, ML_FLAG_C)
+}
+
+/// Appends `__tmp0 = 0x100 + sp` (the next stack cell address).
+priv fn ml_stack_addr(out: str) -> str {
+    let b = ml_add(out, "__tmp0")
+    b = ml_add(b, "sp")
+    b = ml_add(b, "0x100")
+    b = ml_add(b, "+")
+    ml_add(b, "=")
+}
+
+/// Emits `sp = (sp + 1) & 0xff`.
+priv fn ml_sp_inc(out: str) -> str {
+    let b = ml_add(out, "sp")
+    b = ml_add(b, "sp")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "+")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    ml_add(b, "=")
+}
+
+/// Emits `sp = (sp - 1) & 0xff`.
+priv fn ml_sp_dec(out: str) -> str {
+    let b = ml_add(out, "sp")
+    b = ml_add(b, "sp")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "-")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    ml_add(b, "=")
+}
+
+/// Pushes `value_tok` (a register name already holding the byte, or `a`/`p` expression).
+priv fn ml_push_value(out: str, value_tok: str) -> str {
+    let b = ml_stack_addr(out)
+    b = ml_add(b, value_tok)
+    b = ml_add(b, "=[__tmp0]")
+    ml_sp_dec(b)
+}
+
+/// Pushes `__tmp1`.
+priv fn ml_push_tmp1(out: str) -> str {
+    ml_push_value(out, "__tmp1")
+}
+
+priv fn ml_lift_load(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    let b = ml_load_operand("", op, reg_name)?
+    .Some(ml_nz(b, reg_name))
+}
+
+priv fn ml_lift_store(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    let b = ml_emit_addr("", op)?
+    let b = ml_add(b, reg_name)
+    .Some(ml_add(b, "=[__tmp0]"))
+}
+
+priv fn ml_lift_transfer(insn: Instruction, dst: str, src: str, set_flags: bool) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    let b = ml_mask_into("", dst, src, 0xff)
+    if set_flags {
+        return .Some(ml_nz(b, dst))
+    }
+    .Some(b)
+}
+
+priv fn ml_lift_step_reg(insn: Instruction, dst: str, esil_op: str) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    let b = ml_mask_into("", "__tmp1", dst, 0xff)
+    b = ml_add(b, dst)
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, esil_op)
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    .Some(ml_nz(b, dst))
+}
+
+priv fn ml_lift_logic(insn: Instruction, esil_op: str) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    let b = ml_load_operand("", op, "__tmp1")?
+    let b = ml_a_binop(b, "__tmp1", esil_op)
+    .Some(ml_nz(b, "a"))
+}
+
+priv fn ml_lift_adc(insn: Instruction) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    let b = ml_load_operand("", op, "__tmp1")?
+    // __tmp2 = old a (8-bit)
+    b = ml_mask_into(b, "__tmp2", "a", 0xff)
+    // __tmp0 = old_a + operand + carry_in
+    b = ml_add(b, "__tmp0")
+    b = ml_add(b, "a")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "+")
+    b = ml_add(b, "p")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "&")
+    b = ml_add(b, "+")
+    b = ml_add(b, "=")
+    // __tmp3 = sum > 0xff (new carry)
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "__tmp0")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, ">")
+    b = ml_add(b, "=")
+    b = ml_flag_tmp3(b, ML_FLAG_C)
+    b = ml_mask_into(b, "__tmp4", "__tmp0", 0xff)
+    b = ml_set(b, "a", "__tmp4")
+    b = ml_nz(b, "__tmp4")
+    // __tmp3 = (~(a ^ op) & (a ^ res) & 0x80) != 0 (signed overflow)
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "^")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "^")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "__tmp4")
+    b = ml_add(b, "^")
+    b = ml_add(b, "&")
+    b = ml_add(b, "0x80")
+    b = ml_add(b, "&")
+    b = ml_add(b, "0x0")
+    b = ml_add(b, "!=")
+    b = ml_add(b, "=")
+    b = ml_flag_tmp3(b, ML_FLAG_V)
+    .Some(b)
+}
+
+priv fn ml_lift_sbc(insn: Instruction) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    let b = ml_load_operand("", op, "__tmp1")?
+    // __tmp2 = old a (8-bit)
+    b = ml_mask_into(b, "__tmp2", "a", 0xff)
+    // __tmp0 = operand + (1 - carry_in)
+    b = ml_add(b, "__tmp0")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "p")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "&")
+    b = ml_add(b, "-")
+    b = ml_add(b, "+")
+    b = ml_add(b, "=")
+    // __tmp3 = old_a >= subtrahend (new carry, no borrow)
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "__tmp0")
+    b = ml_add(b, ">=")
+    b = ml_add(b, "=")
+    b = ml_flag_tmp3(b, ML_FLAG_C)
+    // __tmp4 = (old_a - subtrahend) & 0xff
+    b = ml_add(b, "__tmp4")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "__tmp0")
+    b = ml_add(b, "-")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    b = ml_set(b, "a", "__tmp4")
+    b = ml_nz(b, "__tmp4")
+    // __tmp3 = ((a ^ op) & (a ^ res) & 0x80) != 0 (signed overflow)
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "^")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "__tmp4")
+    b = ml_add(b, "^")
+    b = ml_add(b, "&")
+    b = ml_add(b, "0x80")
+    b = ml_add(b, "&")
+    b = ml_add(b, "0x0")
+    b = ml_add(b, "!=")
+    b = ml_add(b, "=")
+    b = ml_flag_tmp3(b, ML_FLAG_V)
+    .Some(b)
+}
+
+priv fn ml_lift_cmp(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    let b = ml_load_operand("", op, "__tmp1")?
+    // __tmp0 = (reg - operand) & 0xff
+    b = ml_add(b, "__tmp0")
+    b = ml_add(b, reg_name)
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "-")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    b = ml_nz(b, "__tmp0")
+    // __tmp3 = (reg & 0xff) >= operand (C set when no borrow)
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, reg_name)
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, ">=")
+    b = ml_add(b, "=")
+    .Some(ml_flag_tmp3(b, ML_FLAG_C))
+}
+
+priv fn ml_lift_bit(insn: Instruction) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    if op.kind != .Zp && op.kind != .Abs {
+        return .None
+    }
+    let b = ml_load_operand("", op, "__tmp1")?
+    // Z = (a & operand) == 0
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "a")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "&")
+    b = ml_add(b, "0x0")
+    b = ml_add(b, "==")
+    b = ml_add(b, "=")
+    b = ml_flag_tmp3(b, ML_FLAG_Z)
+    // N = operand bit 7, V = operand bit 6
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "0x7")
+    b = ml_add(b, ">>")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    b = ml_flag_tmp3(b, ML_FLAG_N)
+    b = ml_add(b, "__tmp3")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "0x6")
+    b = ml_add(b, ">>")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    .Some(ml_flag_tmp3(b, ML_FLAG_V))
+}
+
+priv fn ml_lift_incdec(insn: Instruction, esil_op: str) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    if !ml_direct_mem(op.kind) {
+        return .None
+    }
+    let b = ml_emit_addr("", op)?
+    // __tmp1 = ([__tmp0] +/- 1) & 0xff
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "[__tmp0]")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, esil_op)
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "=[__tmp0]")
+    .Some(ml_nz(b, "__tmp1"))
+}
+
+priv fn ml_lift_shift(insn: Instruction, kind: u64) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    if op.kind is .Acc {
+        let acc_b = ml_shift("", "a", kind)
+        acc_b = ml_set(acc_b, "a", "__tmp4")
+        return .Some(ml_nz(acc_b, "a"))
+    }
+    if !ml_direct_mem(op.kind) {
+        return .None
+    }
+    let b = ml_emit_addr("", op)?
+    b = ml_set(b, "__tmp1", "[__tmp0]")
+    b = ml_shift(b, "__tmp1", kind)
+    b = ml_add(b, "__tmp4")
+    b = ml_add(b, "=[__tmp0]")
+    .Some(ml_nz(b, "__tmp4"))
+}
+
+priv fn ml_lift_branch(insn: Instruction) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    if op.kind != .Abs {
+        return .None
+    }
+    let m = insn.mnemonic
+    let mask: u64 = if m == "beq" || m == "bne" {
+        ML_FLAG_Z
+    } else if m == "bcs" || m == "bcc" {
+        ML_FLAG_C
+    } else if m == "bmi" || m == "bpl" {
+        ML_FLAG_N
+    } else {
+        ML_FLAG_V
+    }
+    let invert = m == "bne" || m == "bcc" || m == "bpl" || m == "bvc"
+    let base = insn.addr & 0xffff
+    let size = insn.size & 0xffff
+    let next = (base + size) & 0xffff
+    let target = op.value & 0xffff
+    let b = ml_set("", "pc", ml_imm_tok(next))
+    b = ml_add(b, "p")
+    b = ml_add(b, ml_imm_tok(mask))
+    b = ml_add(b, "&")
+    if invert {
+        b = ml_add(b, "!")
+    }
+    b = ml_add(b, "?{")
+    b = ml_add(b, "pc")
+    b = ml_add(b, ml_imm_tok(target))
+    b = ml_add(b, "=")
+    .Some(ml_add(b, "}"))
+}
+
+priv fn ml_lift_jmp(insn: Instruction) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    if op.kind is .Abs {
+        return .Some(ml_set("", "pc", ml_imm_tok(op.value & 0xffff)))
+    }
+    if op.kind is .Ind {
+        let b = ml_set("", "__tmp0", ml_imm_tok(op.value & 0xffff))
+        // __tmp2 = (__tmp0 + 1) & 0xffff
+        b = ml_add(b, "__tmp2")
+        b = ml_add(b, "__tmp0")
+        b = ml_add(b, "0x1")
+        b = ml_add(b, "+")
+        b = ml_add(b, "0xffff")
+        b = ml_add(b, "&")
+        b = ml_add(b, "=")
+        // __tmp1 = lo; then __tmp1 = (hi << 8) | lo
+        b = ml_set(b, "__tmp1", "[__tmp0]")
+        b = ml_add(b, "__tmp1")
+        b = ml_add(b, "[__tmp2]")
+        b = ml_add(b, "0x8")
+        b = ml_add(b, "<<")
+        b = ml_add(b, "__tmp1")
+        b = ml_add(b, "|")
+        b = ml_add(b, "=")
+        return .Some(ml_set(b, "pc", "__tmp1"))
+    }
+    .None
+}
+
+priv fn ml_lift_jsr(insn: Instruction) -> Option<str> {
+    let op = ml_parse_op(insn.operands)?
+    if op.kind != .Abs {
+        return .None
+    }
+    let ret = ((insn.addr & 0xffff) + 2) & 0xffff
+    // push high byte
+    let b = ml_add("", "__tmp1")
+    b = ml_add(b, ml_imm_tok(ret))
+    b = ml_add(b, "0x8")
+    b = ml_add(b, ">>")
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    b = ml_push_tmp1(b)
+    // push low byte
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, ml_imm_tok(ret))
+    b = ml_add(b, "0xff")
+    b = ml_add(b, "&")
+    b = ml_add(b, "=")
+    b = ml_push_tmp1(b)
+    .Some(ml_set(b, "pc", ml_imm_tok(op.value & 0xffff)))
+}
+
+priv fn ml_lift_rts(insn: Instruction) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    // Pull low byte.
+    let b = ml_sp_inc("")
+    b = ml_stack_addr(b)
+    b = ml_set(b, "__tmp1", "[__tmp0]")
+    // Pull high byte into __tmp2.
+    b = ml_sp_inc(b)
+    b = ml_stack_addr(b)
+    b = ml_set(b, "__tmp2", "[__tmp0]")
+    // pc = (((hi << 8) | lo) + 1) & 0xffff
+    b = ml_add(b, "pc")
+    b = ml_add(b, "__tmp2")
+    b = ml_add(b, "0x8")
+    b = ml_add(b, "<<")
+    b = ml_add(b, "__tmp1")
+    b = ml_add(b, "|")
+    b = ml_add(b, "0x1")
+    b = ml_add(b, "+")
+    b = ml_add(b, "0xffff")
+    b = ml_add(b, "&")
+    .Some(ml_add(b, "="))
+}
+
+priv fn ml_lift_push(insn: Instruction, kind: u64) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    if kind == 1 {
+        // PHA
+        return .Some(ml_push_value("", "a"))
+    }
+    if kind == 2 {
+        // PHP: push p | 0x30
+        let php_b = ml_add("", "__tmp1")
+        php_b = ml_add(php_b, "p")
+        php_b = ml_add(php_b, "0x10")
+        php_b = ml_add(php_b, "|")
+        php_b = ml_add(php_b, "0x20")
+        php_b = ml_add(php_b, "|")
+        php_b = ml_add(php_b, "0xff")
+        php_b = ml_add(php_b, "&")
+        php_b = ml_add(php_b, "=")
+        return .Some(ml_push_tmp1(php_b))
+    }
+    if kind == 3 {
+        // PLA
+        let pla_b = ml_sp_inc("")
+        pla_b = ml_stack_addr(pla_b)
+        pla_b = ml_set(pla_b, "a", "[__tmp0]")
+        return .Some(ml_nz(pla_b, "a"))
+    }
+    // PLP
+    let plp_b = ml_sp_inc("")
+    plp_b = ml_stack_addr(plp_b)
+    plp_b = ml_add(plp_b, "p")
+    plp_b = ml_add(plp_b, "[__tmp0]")
+    plp_b = ml_add(plp_b, "0xff")
+    plp_b = ml_add(plp_b, "&")
+    .Some(ml_add(plp_b, "="))
+}
+
+/// Lifts one decoded 6502 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_m6502(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > 4 {
+        return .None
+    }
+    if m == "nop" {
+        if insn.operands.is_empty() {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "lda" {
+        return ml_lift_load(insn, "a")
+    }
+    if m == "ldx" {
+        return ml_lift_load(insn, "x")
+    }
+    if m == "ldy" {
+        return ml_lift_load(insn, "y")
+    }
+    if m == "sta" {
+        return ml_lift_store(insn, "a")
+    }
+    if m == "stx" {
+        return ml_lift_store(insn, "x")
+    }
+    if m == "sty" {
+        return ml_lift_store(insn, "y")
+    }
+    if m == "tax" {
+        return ml_lift_transfer(insn, "x", "a", true)
+    }
+    if m == "txa" {
+        return ml_lift_transfer(insn, "a", "x", true)
+    }
+    if m == "tay" {
+        return ml_lift_transfer(insn, "y", "a", true)
+    }
+    if m == "tya" {
+        return ml_lift_transfer(insn, "a", "y", true)
+    }
+    if m == "tsx" {
+        return ml_lift_transfer(insn, "x", "sp", true)
+    }
+    if m == "txs" {
+        return ml_lift_transfer(insn, "sp", "x", false)
+    }
+    if m == "and" {
+        return ml_lift_logic(insn, "&")
+    }
+    if m == "ora" {
+        return ml_lift_logic(insn, "|")
+    }
+    if m == "eor" {
+        return ml_lift_logic(insn, "^")
+    }
+    if m == "adc" {
+        return ml_lift_adc(insn)
+    }
+    if m == "sbc" {
+        return ml_lift_sbc(insn)
+    }
+    if m == "cmp" {
+        return ml_lift_cmp(insn, "a")
+    }
+    if m == "cpx" {
+        return ml_lift_cmp(insn, "x")
+    }
+    if m == "cpy" {
+        return ml_lift_cmp(insn, "y")
+    }
+    if m == "bit" {
+        return ml_lift_bit(insn)
+    }
+    if m == "inc" {
+        return ml_lift_incdec(insn, "+")
+    }
+    if m == "dec" {
+        return ml_lift_incdec(insn, "-")
+    }
+    if m == "inx" {
+        return ml_lift_step_reg(insn, "x", "+")
+    }
+    if m == "dex" {
+        return ml_lift_step_reg(insn, "x", "-")
+    }
+    if m == "iny" {
+        return ml_lift_step_reg(insn, "y", "+")
+    }
+    if m == "dey" {
+        return ml_lift_step_reg(insn, "y", "-")
+    }
+    if m == "asl" {
+        return ml_lift_shift(insn, 1)
+    }
+    if m == "lsr" {
+        return ml_lift_shift(insn, 2)
+    }
+    if m == "rol" {
+        return ml_lift_shift(insn, 3)
+    }
+    if m == "ror" {
+        return ml_lift_shift(insn, 4)
+    }
+    if m == "bcc" || m == "bcs" || m == "beq" || m == "bmi" || m == "bne" || m == "bpl"
+        || m == "bvc" || m == "bvs" {
+        return ml_lift_branch(insn)
+    }
+    if m == "jmp" {
+        return ml_lift_jmp(insn)
+    }
+    if m == "jsr" {
+        return ml_lift_jsr(insn)
+    }
+    if m == "rts" {
+        return ml_lift_rts(insn)
+    }
+    if m == "clc" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_C, false))
+        }
+        return .None
+    }
+    if m == "sec" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_C, true))
+        }
+        return .None
+    }
+    if m == "cli" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_I, false))
+        }
+        return .None
+    }
+    if m == "sei" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_I, true))
+        }
+        return .None
+    }
+    if m == "clv" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_V, false))
+        }
+        return .None
+    }
+    if m == "cld" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_D, false))
+        }
+        return .None
+    }
+    if m == "sed" {
+        if insn.operands.is_empty() {
+            return .Some(ml_flag_const("", ML_FLAG_D, true))
+        }
+        return .None
+    }
+    if m == "pha" {
+        return ml_lift_push(insn, 1)
+    }
+    if m == "php" {
+        return ml_lift_push(insn, 2)
+    }
+    if m == "pla" {
+        return ml_lift_push(insn, 3)
+    }
+    if m == "plp" {
+        return ml_lift_push(insn, 4)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_m6502_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let .Some(insn) = decode_m6502(buf.view_of(), addr) else { return .None }
+    lift_m6502(insn)
+}
