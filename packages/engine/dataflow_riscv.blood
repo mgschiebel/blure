@@ -1,0 +1,540 @@
+/// RISC-V (RV32/RV64) register def/use and basic-block liveness analysis.
+///
+/// For every analyzed RISC-V function this decodes the instructions of each basic block in
+/// address order, summarizes the registers it reads before writing (`uses`) and writes (`defs`),
+/// then runs a bounded backward liveness fixpoint over the function's CFG edges
+/// (`build_flow_graphs`). Other architectures, empty input and functions without blocks yield
+/// empty/safe results; malformed and truncated bytes stop decoding without trapping.
+///
+/// Register canonicalization (register-level liveness):
+/// - Integer registers canonicalize to `x1`..`x31`. ABI aliases map as follows:
+///   `ra` -> `x1`, `sp` -> `x2`, `gp` -> `x3`, `tp` -> `x4`, `t0`..`t2` -> `x5`..`x7`,
+///   `s0`/`fp` -> `x8`, `s1` -> `x9`, `a0`..`a7` -> `x10`..`x17`,
+///   `s2`..`s11` -> `x18`..`x27`, `t3`..`t6` -> `x28`..`x31`.
+/// - `zero`/`x0` is the hardwired zero register and returns `.None`: reads contribute no live
+///   register and writes are dropped, so it never appears in uses/defs.
+/// - Floating-point registers (`ft*`/`fs*`/`fa*`), CSR names, immediates and any other name
+///   return `.None` and are ignored.
+///
+/// Instruction rules (implicit effects are deliberately small and documented):
+/// - Data-processing/ALU/load/AMO/CSR default: operand 0 is the destination (`defs`) and the
+///   remaining register operands are read (`uses`), so `addi rd, rs1, imm` reads `rs1` and writes
+///   `rd`, `lw rd, off(rs1)` reads the base `rs1` and writes `rd`, `mul`/`div`/`rem` read `rs1`/
+///   `rs2` and write `rd`, `lr`/`sc`/`amo*` write `rd` and read `rs2`/`rs1`, and `csr*` write
+///   `rd` and read `rs1` (the CSR name and zimm are ignored).
+/// - Stores (`sb`/`sh`/`sw`/`sd`, `c.sw*`/`c.sd*`, `fsw`/`fsd`) and branches (`beq`..`bgeu`,
+///   `beqz`/`bnez`, `c.beqz`/`c.bnez`) only read their register operands. `sfence.vma` also
+///   only reads.
+/// - `ret` reads `ra` (`x1`). `jal rd, target` writes `rd` (a write to `zero` is dropped) and
+///   is an unconditional terminator only when `rd` is `zero`. `jalr rd, off(rs1)` writes `rd`
+///   and reads the base `rs1`; `jr`/`j`/`c.j`/`c.jr` only read. `call` and `c.jalr` write `ra`
+///   and read their register operands; `c.jal` writes `ra`.
+/// - Compressed `c.addi`/`c.addiw`/`c.andi`/`c.slli`/`c.srli`/`c.srai`/`c.addi16sp` and
+///   `c.add`/`c.sub`/`c.xor`/`c.or`/`c.and`/`c.addw`/`c.subw` read and write operand 0 as
+///   RISC-V aliases do; `c.addi4spn` writes its destination and reads `sp`. Other compressed
+///   forms follow the default/store/load rules above.
+/// - `uses` contains registers read before the first write in the block; `defs` contains every
+///   register written. All register lists are sorted and deduplicated.
+/// - Successors are the `Jump`/`CondJump`/fallthrough edges produced by `build_flow_graphs`.
+///   Liveness is `live_out = union(live_in(succ))`, `live_in = uses ∪ (live_out − defs)`,
+///   iterated backwards until stable (at most `blocks * 16` rounds).
+/// - Functions and blocks are emitted sorted ascending by address (ties by input order), so
+///   output is deterministic for a given analysis.
+///
+/// shortcut: at most `DFR_MAX_INSNS` decoded instructions per block, `DFR_MAX_FUNCTIONS`
+/// functions and `DFR_MAX_BLOCKS` blocks per function; upgrade if larger inputs need coverage.
+namespace engine
+
+priv const DFR_MAX_INSNS: u64 = 4096
+priv const DFR_MAX_FUNCTIONS: u64 = 4096
+priv const DFR_MAX_BLOCKS: u64 = 65536
+
+priv const DFR_ABI: [str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
+    "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+]
+
+/// Per-block register def/use and liveness summary of one RISC-V basic block.
+@derive(Eq, Show)
+pub struct RiscvBlockDataflow {
+    pub addr: u64
+    pub size: u64
+    /// Sorted unique registers written in the block.
+    pub defs: Vec<str>
+    /// Sorted unique registers read before being written in the block.
+    pub uses: Vec<str>
+    /// Sorted unique live-in registers after the liveness fixpoint.
+    pub live_in: Vec<str>
+    /// Sorted unique live-out registers after the liveness fixpoint.
+    pub live_out: Vec<str>
+}
+
+/// Register dataflow summary of one analyzed RISC-V function.
+@derive(Eq, Show)
+pub struct RiscvFunctionDataflow {
+    pub func_addr: u64
+    /// One entry per block, sorted ascending by block address.
+    pub blocks: Vec<RiscvBlockDataflow>
+}
+
+/// Returns the canonical liveness register name for a RISC-V integer register alias.
+///
+/// `x1`..`x31` map to themselves and ABI names map to `xN` (`ra` -> `x1`, `sp` -> `x2`,
+/// `fp`/`s0` -> `x8`, ...). `zero`/`x0` and non-register names return `.None`.
+pub fn canonical_riscv_reg(name: str) -> Option<str> {
+    if name == "zero" || name == "x0" {
+        return .None
+    }
+    if name == "fp" {
+        return .Some("x8")
+    }
+    for i in 1..32 {
+        if name == DFR_ABI[i] {
+            return .Some("x${i}")
+        }
+    }
+    if name.len() >= 2 && name.len() <= 3 && name.byte(0) == 'x' {
+        let .Some(idx) = dfr_parse_dec(name[1..], 31) else { return .None }
+        if idx == 0 {
+            return .None
+        }
+        return .Some("x${idx}")
+    }
+    .None
+}
+
+/// Computes per-block def/use and backward liveness for every analyzed RISC-V function.
+pub fn analyze_riscv_dataflow(img: Image, analysis: Analysis) -> Vec<RiscvFunctionDataflow> {
+    let out: Vec<RiscvFunctionDataflow> = Vec.new()
+    if !(img.info.arch is .Riscv32) && !(img.info.arch is .Riscv64) {
+        return out
+    }
+    let graphs = build_flow_graphs(img, analysis)
+    let nf = analysis.functions.len()
+    let fcap = if nf > DFR_MAX_FUNCTIONS { DFR_MAX_FUNCTIONS } else { nf }
+    let order: Vec<u64> = Vec.new()
+    for i in 0..fcap {
+        order.push(i)
+    }
+    order.sort_by_key { i => analysis.functions[i].addr }
+    for k in 0..order.len() {
+        out.push(dfr_function(img, analysis, order[k], graphs))
+    }
+    out
+}
+
+/// Per-block facts before the liveness fixpoint.
+priv struct DfrBlock {
+    addr: u64
+    size: u64
+    uses: Vec<str>
+    defs: Vec<str>
+}
+
+priv fn dfr_function(img: Image, analysis: Analysis, fi: u64, graphs: Vec<FlowGraph>) -> RiscvFunctionDataflow {
+    let f = analysis.functions[fi]
+    let nb = f.blocks.len()
+    let bcap = if nb > DFR_MAX_BLOCKS { DFR_MAX_BLOCKS } else { nb }
+    let b_order: Vec<u64> = Vec.new()
+    for b in 0..bcap {
+        b_order.push(b)
+    }
+    b_order.sort_by_key { b => f.blocks[b].addr }
+    let n = b_order.len()
+    let facts: Vec<DfrBlock> = Vec.new()
+    for k in 0..n {
+        facts.push(dfr_scan_block(img, f.blocks[b_order[k]]))
+    }
+
+    let live_in: Vec<Vec<str>> = Vec.new()
+    let live_out: Vec<Vec<str>> = Vec.new()
+    for i in 0..n {
+        live_in.push(Vec.new())
+        live_out.push(Vec.new())
+    }
+
+    // Take a snapshot of the function's CFG edges from `build_flow_graphs` (address pairs).
+    let edges: Vec<(u64, u64)> = Vec.new()
+    if dfr_find_graph(graphs, f.addr) is .Some(g) {
+        for i in 0..g.edges.len() {
+            edges.push(g.edges[i])
+        }
+    }
+    let addr_to_idx = Map.new<u64, u64>()
+    for i in 0..n {
+        addr_to_idx.insert(facts[i].addr, i)
+    }
+    let succs: Vec<Vec<u64>> = Vec.new()
+    for i in 0..n {
+        let list: Vec<u64> = Vec.new()
+        let a = facts[i].addr
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            if e.0 == a {
+                if addr_to_idx.lookup(e.1) is .Some(j) {
+                    dfr_push_idx(mut list, j)
+                }
+            }
+        }
+        succs.push(list)
+    }
+
+    let changed = true
+    let rounds: u64 = 0
+    let max_rounds = n * 16
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        for r in 0..n {
+            let i = n - 1 - r
+            let lo: Vec<str> = Vec.new()
+            for k in 0..succs[i].len() {
+                dfr_add_all(mut lo, live_in[succs[i][k]].clone())
+            }
+            let lo_sorted = dfr_sort(mut lo)
+            let li: Vec<str> = Vec.new()
+            dfr_add_all(mut li, facts[i].uses.clone())
+            dfr_add_all(mut li, dfr_minus(lo_sorted, facts[i].defs.clone()))
+            let li_sorted = dfr_sort(mut li)
+            if !dfr_same(li_sorted, live_in[i]) {
+                live_in[i] = li_sorted
+                changed = true
+            }
+            if !dfr_same(lo_sorted, live_out[i]) {
+                live_out[i] = lo_sorted
+                changed = true
+            }
+        }
+    }
+
+    let blocks: Vec<RiscvBlockDataflow> = Vec.new()
+    for i in 0..n {
+        blocks.push(RiscvBlockDataflow {
+            addr: facts[i].addr,
+            size: facts[i].size,
+            defs: facts[i].defs.clone(),
+            uses: facts[i].uses.clone(),
+            live_in: live_in[i].clone(),
+            live_out: live_out[i].clone(),
+        })
+    }
+    RiscvFunctionDataflow { func_addr: f.addr, blocks }
+}
+
+priv fn dfr_find_graph(graphs: Vec<FlowGraph>, entry: u64) -> Option<FlowGraph> {
+    for i in 0..graphs.len() {
+        if graphs[i].entry == entry {
+            return .Some(graphs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Decodes one block and collects its upward-exposed uses and all defs (bounded).
+priv fn dfr_scan_block(img: Image, blk: BasicBlock) -> DfrBlock {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let .Some(end) = dfr_range_end(blk.addr, blk.size) else {
+        return DfrBlock { addr: blk.addr, size: blk.size, uses, defs }
+    }
+    let written = Set.new<str>()
+    let cur = blk.addr
+    let count: u64 = 0
+    while cur < end && count < DFR_MAX_INSNS {
+        let .Some(buf) = img.read_upto(cur, 4) else { break }
+        let decoded: Option<Instruction> = if img.info.arch is .Riscv64 {
+            decode_riscv64(buf.view_of(), cur)
+        } else {
+            decode_riscv32(buf.view_of(), cur)
+        }
+        let .Some(insn) = decoded else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        count += 1
+        let ops = dfr_split_ops(insn.operands)
+        let (iu, id) = dfr_insn_rw(insn.mnemonic, ops)
+        for k in 0..iu.len() {
+            if !written.contains(iu[k]) && !uses.contains(iu[k]) {
+                uses.push(iu[k].clone())
+            }
+        }
+        for k in 0..id.len() {
+            if !defs.contains(id[k]) {
+                defs.push(id[k].clone())
+            }
+            written.insert(id[k].clone())
+        }
+        cur += insn.size
+        if dfr_is_terminal(insn) {
+            break
+        }
+    }
+    let su = dfr_sort(mut uses)
+    let sd = dfr_sort(mut defs)
+    DfrBlock { addr: blk.addr, size: blk.size, uses: su, defs: sd }
+}
+
+priv fn dfr_insn_rw(mnemonic: str, ops: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let m = mnemonic
+
+    // Returns and pseudo-calls.
+    if m == "ret" {
+        dfr_add_reg(mut uses, "x1")
+        return (uses, defs)
+    }
+    if m == "call" {
+        for k in 0..ops.len() {
+            dfr_collect_regs(ops[k], mut uses)
+        }
+        dfr_add_reg(mut defs, "x1")
+        return (uses, defs)
+    }
+    if m == "c.jalr" {
+        for k in 0..ops.len() {
+            dfr_collect_regs(ops[k], mut uses)
+        }
+        dfr_add_reg(mut defs, "x1")
+        return (uses, defs)
+    }
+    if m == "c.jal" {
+        dfr_add_reg(mut defs, "x1")
+        return (uses, defs)
+    }
+
+    // Control-flow uses and stores never write a register.
+    if dfr_is_branch(m) || dfr_is_store(m)
+        || m == "jr" || m == "j" || m == "c.j" || m == "c.jr" || m == "tail"
+        || m == "sfence.vma" {
+        for k in 0..ops.len() {
+            dfr_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // `c.addi4spn rd', imm` computes an address from `sp` (the decoder omits the base operand).
+    if m == "c.addi4spn" {
+        if ops.len() > 0 {
+            if dfr_reg_of(ops[0]) is .Some(r) {
+                dfr_add_reg(mut defs, r)
+            } else {
+                dfr_collect_regs(ops[0], mut uses)
+            }
+        }
+        dfr_add_reg(mut uses, "x2")
+        for k in 1..ops.len() {
+            dfr_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Compressed two-operand ALU forms read and write operand 0 (`rd` is both source and dest).
+    if dfr_is_c_rmw(m) {
+        if ops.len() > 0 {
+            if dfr_reg_of(ops[0]) is .Some(r) {
+                dfr_add_reg(mut uses, r)
+                dfr_add_reg(mut defs, r)
+            } else {
+                dfr_collect_regs(ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            dfr_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Default data-processing/ALU/load/AMO/CSR rule: operand 0 is the destination.
+    if ops.len() > 0 {
+        if dfr_reg_of(ops[0]) is .Some(r) {
+            dfr_add_reg(mut defs, r)
+        } else {
+            dfr_collect_regs(ops[0], mut uses)
+        }
+    }
+    for k in 1..ops.len() {
+        dfr_collect_regs(ops[k], mut uses)
+    }
+    (uses, defs)
+}
+
+priv fn dfr_is_branch(m: str) -> bool {
+    m == "beq" || m == "bne" || m == "blt" || m == "bge" || m == "bltu" || m == "bgeu"
+        || m == "beqz" || m == "bnez" || m == "c.beqz" || m == "c.bnez"
+}
+
+priv fn dfr_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd"
+        || m == "c.sw" || m == "c.sd" || m == "c.swsp" || m == "c.sdsp"
+        || m == "fsw" || m == "fsd"
+}
+
+priv fn dfr_is_c_rmw(m: str) -> bool {
+    m == "c.addi" || m == "c.addiw" || m == "c.andi" || m == "c.slli"
+        || m == "c.srli" || m == "c.srai" || m == "c.addi16sp"
+        || m == "c.add" || m == "c.sub" || m == "c.xor" || m == "c.or"
+        || m == "c.and" || m == "c.addw" || m == "c.subw"
+}
+
+/// Canonical register named by a whole operand, or `.None` for memory/immediate operands.
+priv fn dfr_reg_of(op: str) -> Option<str> {
+    let t = op.trim()
+    if t.is_empty() {
+        return .None
+    }
+    canonical_riscv_reg(t)
+}
+
+/// Adds every canonical RISC-V integer register token found in operand text.
+priv fn dfr_collect_regs(text: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !dfr_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && dfr_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if canonical_riscv_reg(text[start..i]) is .Some(r) {
+                dfr_add_reg(mut out, r)
+            }
+        }
+    }
+}
+
+priv fn dfr_split_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(t[start..].trim().clone())
+    out
+}
+
+priv fn dfr_is_zero_op(op: str) -> bool {
+    let t = op.trim()
+    t == "zero" || t == "x0"
+}
+
+/// Unconditional jump/return: control does not fall through to a following instruction.
+priv fn dfr_is_terminal(insn: Instruction) -> bool {
+    let m = insn.mnemonic
+    if m == "ret" || m == "j" || m == "jr" || m == "c.j" || m == "c.jr" {
+        return true
+    }
+    if m == "jal" || m == "jalr" {
+        let ops = dfr_split_ops(insn.operands)
+        if ops.len() > 0 && dfr_is_zero_op(ops[0]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dfr_parse_dec(text: str, max: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 2 {
+        return .None
+    }
+    if text.len() > 1 && text.byte(0) == '0' {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        v = v * 10 + (b - '0').to_u64()
+        if v > max {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn dfr_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn dfr_add_reg(mut out: Vec<str>, r: str) {
+    if !out.contains(r) {
+        out.push(r.clone())
+    }
+}
+
+priv fn dfr_sort(mut v: Vec<str>) -> Vec<str> {
+    v.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = Vec.new()
+    for i in 0..v.len() {
+        if out.len() == 0 || out[out.len() - 1] != v[i] {
+            out.push(v[i].clone())
+        }
+    }
+    out
+}
+
+priv fn dfr_add_all(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+priv fn dfr_minus(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..a.len() {
+        if !b.contains(a[i]) {
+            out.push(a[i].clone())
+        }
+    }
+    out
+}
+
+priv fn dfr_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dfr_push_idx(mut out: Vec<u64>, j: u64) {
+    if !out.contains(j) {
+        out.push(j)
+    }
+}
+
+priv fn dfr_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
