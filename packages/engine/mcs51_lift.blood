@@ -1,0 +1,1877 @@
+/// Intel 8051 (MCS-51) → ESIL lifter: turns one decoded `Instruction` from `mcs51.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and deterministic:
+/// the same instruction and address always give the same string. Unsupported, undefined (`???`)
+/// or malformed instructions return `.None`; oversized mnemonic/operand text is rejected before
+/// scanning, and no input can trap.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `a`, `b` hold 8-bit values; writes are masked with `0xff`.
+/// - `r0`..`r7` hold the eight 8-bit working registers (bank 0 as standalone ESIL registers).
+///   Register-bank switching is not modeled: direct addresses `0x00`..`0x07` are ordinary
+///   internal RAM cells distinct from `r0`..`r7`, and PSW bits RS0/RS1 are only stored.
+/// - `dptr` holds the 16-bit data pointer (masked with `0xffff`); `dpl`/`dph` mirror its low and
+///   high bytes. Lifts that write `dptr` refresh `dpl`/`dph`; lifts that write the `dpl`/`dph`
+///   direct SFRs refresh `dptr` as well. Seed `dptr` for instructions that name `dptr`.
+/// - `sp` holds the 8-bit stack pointer (masked with `0xff`); `pc` holds the 16-bit program
+///   counter (masked with `0xffff`). Only jumps/calls/returns/`movc @a+pc` derive a PC value;
+///   other lifted instructions leave `pc` untouched.
+/// - `psw` holds the 8-bit program status word at 8051 bit positions: `0x80` CY (carry), `0x40`
+///   AC (auxiliary carry), `0x20` F0, `0x10` RS1, `0x08` RS0, `0x04` OV (overflow), `0x02` F1,
+///   `0x01` P (parity). Carry/AC/OV are written by arithmetic and rotate/bit/compare operations;
+///   P is recomputed as odd parity on every write to `a`. Unwritten registers read 0.
+/// - `dpl` and `dph` appear as direct SFR aliases; `sp`, `psw`, `acc` (`a`) and `b` are also
+///   direct-SFR aliases. Writes to those direct names update the corresponding register.
+///
+/// Memory model (il.blood byte cells; addresses outside ranges below read 0 / store harmlessly):
+/// - `0x0000..0x007f`: internal RAM (`$00`..`$7f` direct/indirect).
+/// - `0x0080..0x00ff`: SFR cells (`p0` 0x80, `pcon` 0x87, `tcon` 0x88, `tmod` 0x89, `p1` 0x90,
+///   `scon` 0x98, `sbuf` 0x99, `p2` 0xa0, `ie` 0xa8, `p3` 0xb0, `ip` 0xb8 and numeric SFR
+///   direct addresses; the aliased SFRs above live in registers instead).
+/// - Stack: internal RAM at `0x00..0xff`. SP points at the top used byte. Push pre-increments
+///   `sp` then stores; pop loads then pre-decrements `sp`. LCALL/ACALL push the 16-bit return
+///   address low byte first, then high byte (SP+1=low, SP+2=high); RET/RETI pop high then low.
+/// - Bit memory: bit address `0x00..0x7f` maps to internal RAM byte
+///   `0x20 + (bit >> 3)`, bit `bit & 7`; SFR bit address `0x80..0xff` maps to SFR byte
+///   `bit & 0xf8`, bit `bit & 7` (`p0.0`..`p3.7` are bit addresses `0x80`..`0xb7`). PSW bit
+///   addresses use SFR memory cells, not the `psw` register; carry via `clr/setb/cpl c` uses
+///   the `psw` register bit 7.
+/// - External data memory for `movx`: `0x10000 + addr16`, where `@dptr` uses `dptr & 0xffff`
+///   and `@r0`/`@r1` use the zero-extended 8-bit register value (P2 high byte not modeled).
+/// - Program/code memory for `movc`: `0x20000 + addr16`. `@a+dptr` uses `(dptr + a) & 0xffff`;
+///   `@a+pc` uses `(fallthrough + a) & 0xffff` with fallthrough `(addr + size) & 0xffff`
+///   (the hardware already-advanced PC, independent of a seeded `pc` register).
+///
+/// Supported subset (every non-`???` instruction the decoder emits; anything else returns
+/// `.None`):
+/// - `nop` → `Some("")`; all `mov` forms except bit moves; `mov dptr,#$imm16`; `movc`;
+///   `movx`; `xch a,...` (direct/Rn/@Ri) and `xchd a,@Ri`.
+/// - `add`/`addc`/`subb` with immediate/direct/Rn/@Ri; `orl`/`anl`/`xrl` on `a`, on direct
+///   (`direct,a` / `direct,#imm`) and `orl`/`anl c,bit|/bit`; `inc`/`dec` on a/Rn/direct/@Ri
+///   plus `inc dptr`.
+/// - `clr`/`setb`/`cpl` on a/C/bit; `rl`/`rlc`/`rr`/`rrc`/`swap a`; `mul ab`/`div ab`;
+///   `da a` (standard decimal-adjust approximation using AC and updating C; AC/OV preserved).
+///   `div ab` guards `b == 0`: no trap, A/B stay unchanged, C/OV clear.
+/// - `push`/`pop` direct; `ljmp`/`ajmp`/`sjmp`/`jmp @a+dptr`; `jc`/`jnc`/`jz`/`jnz`;
+///   `jb`/`jnb`/`jbc`; `cjne` (a,#imm / a,direct / Rn,#imm / @Ri,#imm); `djnz` direct/Rn;
+///   `lcall`/`acall`/`ret`/`reti`. Conditional branches set `pc` to the fallthrough address
+///   first and then conditionally overwrite `pc` with the decoded/call target. `reti` behaves
+///   like `ret` (interrupt priority/edge state is not modeled).
+///
+/// Scratch registers `__tmp0` (address/wide sum), `__tmp1` (operand/result byte), `__tmp2`
+/// (saved accumulator/target), `__tmp3` (computed flag boolean), `__tmp4` (masked result) and
+/// `__tmp5` (carry-in/memory byte) are written by lifts and stay in the resulting `IlState.regs`.
+/// Every expression consumes its operands and stays well inside `MAX_IL_STEPS`/`MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const M51_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted; longer text is rejected before scanning.
+priv const M51_MAX_TEXT: u64 = 64
+/// Longest numeric literal digits accepted (16-bit values fit in 4).
+priv const M51_MAX_DIGITS: u64 = 4
+
+priv const M51_PSW_C: u64 = 0x80
+priv const M51_PSW_AC: u64 = 0x40
+priv const M51_PSW_OV: u64 = 0x04
+priv const M51_PSW_P: u64 = 0x01
+
+/// External data-memory (MOVX) cell base.
+priv const M51_EXT_BASE: u64 = 0x10000
+/// Program/code-memory (MOVC) cell base.
+priv const M51_CODE_BASE: u64 = 0x20000
+
+@derive(Copy, Eq)
+priv enum M51DirectKind {
+    A
+    B
+    Sp
+    Psw
+    Dpl
+    Dph
+    Mem
+}
+
+/// One resolved direct address: a register/SFR alias or an internal RAM/SFR byte cell.
+@derive(Copy)
+priv struct M51Direct {
+    kind: M51DirectKind
+    addr: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn m51_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn m51_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn m51_mem_tok(addr: u64) -> str {
+    "[0x${hex_u64(addr)}]"
+}
+
+priv fn m51_store_tok(addr: u64) -> str {
+    "=[0x${hex_u64(addr)}]"
+}
+
+/// Emits `dst, value, =`.
+priv fn m51_set(out: str, dst: str, value: str) -> str {
+    let b = m51_add(out, dst)
+    b = m51_add(b, value)
+    m51_add(b, "=")
+}
+
+priv fn m51_set_imm(out: str, dst: str, v: u64) -> str {
+    m51_set(out, dst, m51_imm_tok(v))
+}
+
+/// Emits `dst = src & mask`.
+priv fn m51_mask_into(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = m51_add(out, dst)
+    b = m51_add(b, src)
+    b = m51_add(b, m51_imm_tok(mask))
+    b = m51_add(b, "&")
+    m51_add(b, "=")
+}
+
+/// Parses exactly 1..max_digits hexadecimal digits (no prefix) into a value.
+priv fn m51_parse_hex_digits(text: str, max_digits: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > max_digits || text.len() > M51_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses immediate `#$xx` (1..2 hex digits).
+priv fn m51_parse_imm8(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '#' || text.byte(1) != '$' {
+        return .None
+    }
+    m51_parse_hex_digits(text[2..], 2)
+}
+
+/// Parses immediate `#$xxxx` (1..4 hex digits).
+priv fn m51_parse_imm16(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '#' || text.byte(1) != '$' {
+        return .None
+    }
+    m51_parse_hex_digits(text[2..], 4)
+}
+
+/// Parses a `$xxxx` code/data address operand (1..4 hex digits).
+priv fn m51_parse_target(text: str) -> Option<u64> {
+    if text.len() < 2 || text.byte(0) != '$' {
+        return .None
+    }
+    m51_parse_hex_digits(text[1..], 4)
+}
+
+/// Parses `r0`..`r7`, returning the register name.
+priv fn m51_parse_reg8(text: str) -> Option<str> {
+    if text.len() != 2 || text.byte(0) != 'r' {
+        return .None
+    }
+    let n = text.byte(1)
+    if n < '0' || n > '7' {
+        return .None
+    }
+    .Some(text.clone())
+}
+
+/// Parses `@r0`/`@r1`, returning the base register name (`r0`/`r1`).
+priv fn m51_parse_ri(text: str) -> Option<str> {
+    if text.len() != 3 || text.byte(0) != '@' || text.byte(1) != 'r' {
+        return .None
+    }
+    let n = text.byte(2)
+    if n == '0' {
+        return .Some("r0")
+    }
+    if n == '1' {
+        return .Some("r1")
+    }
+    .None
+}
+
+/// Maps a direct address byte to its alias or memory cell.
+priv fn m51_direct_of(addr: u64) -> M51Direct {
+    if addr == 0xE0 {
+        return M51Direct { kind: .A, addr: addr }
+    }
+    if addr == 0xF0 {
+        return M51Direct { kind: .B, addr: addr }
+    }
+    if addr == 0x81 {
+        return M51Direct { kind: .Sp, addr: addr }
+    }
+    if addr == 0xD0 {
+        return M51Direct { kind: .Psw, addr: addr }
+    }
+    if addr == 0x82 {
+        return M51Direct { kind: .Dpl, addr: addr }
+    }
+    if addr == 0x83 {
+        return M51Direct { kind: .Dph, addr: addr }
+    }
+    M51Direct { kind: .Mem, addr: addr }
+}
+
+/// Parses the decoder's symbolic direct names or `$xx`.
+priv fn m51_parse_direct(text: str) -> Option<M51Direct> {
+    let addr: u64 = if text == "p0" {
+        0x80
+    } else if text == "sp" {
+        0x81
+    } else if text == "dpl" {
+        0x82
+    } else if text == "dph" {
+        0x83
+    } else if text == "pcon" {
+        0x87
+    } else if text == "tcon" {
+        0x88
+    } else if text == "tmod" {
+        0x89
+    } else if text == "p1" {
+        0x90
+    } else if text == "scon" {
+        0x98
+    } else if text == "sbuf" {
+        0x99
+    } else if text == "p2" {
+        0xA0
+    } else if text == "ie" {
+        0xA8
+    } else if text == "p3" {
+        0xB0
+    } else if text == "ip" {
+        0xB8
+    } else if text == "psw" {
+        0xD0
+    } else if text == "acc" {
+        0xE0
+    } else if text == "b" {
+        0xF0
+    } else if text.len() >= 2 && text.byte(0) == '$' {
+        let .Some(v) = m51_parse_hex_digits(text[1..], 2) else { return .None }
+        return .Some(m51_direct_of(v))
+    } else {
+        return .None
+    }
+    .Some(m51_direct_of(addr))
+}
+
+/// Parses a bit operand: `$xx` or `p0.0`..`p3.7`, returning the 8-bit bit address.
+priv fn m51_parse_bit(text: str) -> Option<u64> {
+    if text.len() >= 2 && text.byte(0) == '$' {
+        return m51_parse_hex_digits(text[1..], 2)
+    }
+    if text.len() == 4 && text.byte(0) == 'p' && text.byte(2) == '.' {
+        let p = text.byte(1)
+        let n = text.byte(3)
+        if p < '0' || p > '3' || n < '0' || n > '7' {
+            return .None
+        }
+        let port = (p - '0').to_u64()
+        let bit = (n - '0').to_u64()
+        return .Some(0x80 + port * 0x10 + bit)
+    }
+    .None
+}
+
+/// Splits operand text on commas into 0..3 trimmed non-empty parts.
+priv fn m51_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > M51_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 3 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 3 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// PSW flag helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// `psw = (psw & ~mask) | (__tmp3 * mask)`; `__tmp3` must hold a 0/1 boolean.
+priv fn m51_flag_tmp3(out: str, mask: u64) -> str {
+    let b = m51_add(out, "psw")
+    b = m51_add(b, "psw")
+    b = m51_add(b, m51_imm_tok(0xff ^ mask))
+    b = m51_add(b, "&")
+    b = m51_add(b, "__tmp3")
+    b = m51_add(b, m51_imm_tok(mask))
+    b = m51_add(b, "*")
+    b = m51_add(b, "|")
+    m51_add(b, "=")
+}
+
+/// Sets or clears one PSW bit.
+priv fn m51_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = m51_add(out, "psw")
+    b = m51_add(b, "psw")
+    if set {
+        b = m51_add(b, m51_imm_tok(mask))
+        b = m51_add(b, "|")
+    } else {
+        b = m51_add(b, m51_imm_tok(0xff ^ mask))
+        b = m51_add(b, "&")
+    }
+    m51_add(b, "=")
+}
+
+/// Emits `reg = reg ^ (reg >> shift)`.
+priv fn m51_fold_xor(out: str, reg: str, shift: u64) -> str {
+    let b = m51_add(out, reg)
+    b = m51_add(b, reg)
+    b = m51_add(b, reg)
+    b = m51_add(b, m51_imm_tok(shift))
+    b = m51_add(b, ">>")
+    b = m51_add(b, "^")
+    m51_add(b, "=")
+}
+
+/// Recomputes PSW parity (odd parity of A) from the low byte of `a`.
+priv fn m51_update_parity(out: str) -> str {
+    let b = m51_mask_into(out, "__tmp3", "a", 0xff)
+    b = m51_fold_xor(b, "__tmp3", 4)
+    b = m51_fold_xor(b, "__tmp3", 2)
+    b = m51_fold_xor(b, "__tmp3", 1)
+    let c = m51_add(b, "psw")
+    let c = m51_add(c, "psw")
+    let c = m51_add(c, m51_imm_tok(0xff ^ M51_PSW_P))
+    let c = m51_add(c, "&")
+    let c = m51_add(c, "__tmp3")
+    let c = m51_add(c, m51_imm_tok(M51_PSW_P))
+    let c = m51_add(c, "&")
+    let c = m51_add(c, "|")
+    m51_add(c, "=")
+}
+
+/// Assigns a byte token to `a`, masked, and refreshes parity.
+priv fn m51_assign_a(out: str, src_tok: str) -> str {
+    let b = m51_mask_into(out, "a", src_tok, 0xff)
+    m51_update_parity(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct operands and memory helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Reads a direct operand (register/SFR alias or byte cell) into scratch `dst`.
+priv fn m51_read_direct(out: str, d: M51Direct, dst: str) -> str {
+    if d.kind is .A {
+        return m51_mask_into(out, dst, "a", 0xff)
+    }
+    if d.kind is .B {
+        return m51_mask_into(out, dst, "b", 0xff)
+    }
+    if d.kind is .Sp {
+        return m51_mask_into(out, dst, "sp", 0xff)
+    }
+    if d.kind is .Psw {
+        return m51_mask_into(out, dst, "psw", 0xff)
+    }
+    if d.kind is .Dpl {
+        return m51_mask_into(out, dst, "dpl", 0xff)
+    }
+    if d.kind is .Dph {
+        return m51_mask_into(out, dst, "dph", 0xff)
+    }
+    let b = m51_add(out, dst)
+    let b = m51_add(b, m51_mem_tok(d.addr))
+    m51_add(b, "=")
+}
+
+/// Writes a single-token value (`src_tok`) to a direct operand.
+priv fn m51_write_direct(out: str, d: M51Direct, src_tok: str) -> str {
+    if d.kind is .A {
+        return m51_assign_a(out, src_tok)
+    }
+    if d.kind is .B {
+        return m51_mask_into(out, "b", src_tok, 0xff)
+    }
+    if d.kind is .Sp {
+        return m51_mask_into(out, "sp", src_tok, 0xff)
+    }
+    if d.kind is .Psw {
+        return m51_mask_into(out, "psw", src_tok, 0xff)
+    }
+    if d.kind is .Dpl {
+        let b = m51_mask_into(out, "dpl", src_tok, 0xff)
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, m51_imm_tok(0xff00))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "dpl")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "|")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        return m51_add(b, "=")
+    }
+    if d.kind is .Dph {
+        let b = m51_mask_into(out, "dph", src_tok, 0xff)
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, "dph")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "8")
+        let b = m51_add(b, "<<")
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "|")
+        return m51_add(b, "=")
+    }
+    let b = m51_add(out, src_tok)
+    m51_add(b, m51_store_tok(d.addr))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bit-memory helpers.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m51_bit_byte(bit_addr: u64) -> u64 {
+    if bit_addr < 0x80 {
+        0x20 + (bit_addr >> 3)
+    } else {
+        bit_addr & 0xf8
+    }
+}
+
+priv fn m51_bit_pos(bit_addr: u64) -> u64 {
+    bit_addr & 7
+}
+
+/// Reads a bit into `dst` as 0/1.
+priv fn m51_read_bit(out: str, bit_addr: u64, dst: str) -> str {
+    let b = m51_add(out, dst)
+    let b = m51_add(b, m51_mem_tok(m51_bit_byte(bit_addr)))
+    let b = m51_add(b, m51_imm_tok(m51_bit_pos(bit_addr)))
+    let b = m51_add(b, ">>")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "&")
+    m51_add(b, "=")
+}
+
+/// Clears one bit in its mapped memory byte.
+priv fn m51_bit_clear(out: str, bit_addr: u64) -> str {
+    let byte = m51_bit_byte(bit_addr)
+    let mask = 1 << m51_bit_pos(bit_addr)
+    let b = m51_add(out, "__tmp0")
+    let b = m51_add(b, m51_mem_tok(byte))
+    let b = m51_add(b, m51_imm_tok(0xff ^ mask))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp0")
+    m51_add(b, m51_store_tok(byte))
+}
+
+/// Sets one bit in its mapped memory byte.
+priv fn m51_bit_set(out: str, bit_addr: u64) -> str {
+    let byte = m51_bit_byte(bit_addr)
+    let mask = 1 << m51_bit_pos(bit_addr)
+    let b = m51_add(out, "__tmp0")
+    let b = m51_add(b, m51_mem_tok(byte))
+    let b = m51_add(b, m51_imm_tok(mask))
+    let b = m51_add(b, "|")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp0")
+    m51_add(b, m51_store_tok(byte))
+}
+
+/// Toggles one bit in its mapped memory byte.
+priv fn m51_bit_toggle(out: str, bit_addr: u64) -> str {
+    let byte = m51_bit_byte(bit_addr)
+    let mask = 1 << m51_bit_pos(bit_addr)
+    let b = m51_add(out, "__tmp0")
+    let b = m51_add(b, m51_mem_tok(byte))
+    let b = m51_add(b, m51_imm_tok(mask))
+    let b = m51_add(b, "^")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp0")
+    m51_add(b, m51_store_tok(byte))
+}
+
+/// Stores a 0/1 value token (`val_tok`) into one bit.
+priv fn m51_write_bit(out: str, bit_addr: u64, val_tok: str) -> str {
+    let byte = m51_bit_byte(bit_addr)
+    let pos = m51_bit_pos(bit_addr)
+    let mask = 1 << pos
+    let b = m51_add(out, "__tmp0")
+    let b = m51_add(b, m51_mem_tok(byte))
+    let b = m51_add(b, m51_imm_tok(0xff ^ mask))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, val_tok)
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, m51_imm_tok(pos))
+    let b = m51_add(b, "<<")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp0")
+    m51_add(b, m51_store_tok(byte))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source operand load.
+// ---------------------------------------------------------------------------------------------
+
+/// Loads `#imm8`, `rN`, `@Ri` or direct operand text into scratch `dst`.
+priv fn m51_load_src(out: str, text: str, dst: str) -> Option<str> {
+    if !text.is_empty() && text.byte(0) == '#' {
+        let .Some(v) = m51_parse_imm8(text) else { return .None }
+        return .Some(m51_set_imm(out, dst, v))
+    }
+    let maybe_reg = m51_parse_reg8(text)
+    if maybe_reg is .Some(_) {
+        let .Some(reg) = maybe_reg else { return .None }
+        return .Some(m51_mask_into(out, dst, reg, 0xff))
+    }
+    let maybe_ri = m51_parse_ri(text)
+    if maybe_ri is .Some(_) {
+        let .Some(reg) = maybe_ri else { return .None }
+        let b = m51_mask_into(out, "__tmp0", reg, 0xff)
+        let b = m51_add(b, dst)
+        let b = m51_add(b, "[__tmp0]")
+        return .Some(m51_add(b, "="))
+    }
+    let maybe_d = m51_parse_direct(text)
+    if maybe_d is .Some(_) {
+        let .Some(d) = maybe_d else { return .None }
+        return .Some(m51_read_direct(out, d, dst))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arithmetic, logic and flags.
+// ---------------------------------------------------------------------------------------------
+
+/// `add`/`addc`/`subb`: `kind` 0 add, 1 addc, 2 subb.
+priv fn m51_lift_addsub(out: str, kind: u64, src_text: str) -> Option<str> {
+    let b = m51_load_src(out, src_text, "__tmp1")?
+    b = m51_mask_into(b, "__tmp2", "a", 0xff)
+    if kind == 1 || kind == 2 {
+        // __tmp5 = carry-in bit from PSW bit 7.
+        let c = m51_add(b, "__tmp5")
+        let c = m51_add(c, "psw")
+        let c = m51_add(c, m51_imm_tok(7))
+        let c = m51_add(c, ">>")
+        let c = m51_add(c, m51_imm_tok(1))
+        let c = m51_add(c, "&")
+        b = m51_add(c, "=")
+    } else {
+        b = m51_set_imm(b, "__tmp5", 0)
+    }
+    if kind == 0 || kind == 1 {
+        // __tmp0 = wide sum a + operand (+ carry).
+        let c = m51_add(b, "__tmp0")
+        let c = m51_add(c, "__tmp2")
+        let c = m51_add(c, "__tmp1")
+        let c = m51_add(c, "+")
+        if kind == 1 {
+            c = m51_add(c, "__tmp5")
+            c = m51_add(c, "+")
+        }
+        let c = m51_add(c, "=")
+        let c = m51_mask_into(c, "__tmp4", "__tmp0", 0xff)
+        // C = wide sum > 0xff.
+        let c = m51_add(c, "__tmp3")
+        let c = m51_add(c, "__tmp0")
+        let c = m51_add(c, m51_imm_tok(0xff))
+        let c = m51_add(c, ">")
+        let c = m51_add(c, "=")
+        let c = m51_flag_tmp3(c, M51_PSW_C)
+        // AC = ((a & 0xf) + (b & 0xf) + ci) > 0xf.
+        let c = m51_add(c, "__tmp3")
+        let c = m51_add(c, "__tmp2")
+        let c = m51_add(c, m51_imm_tok(0x0f))
+        let c = m51_add(c, "&")
+        let c = m51_add(c, "__tmp1")
+        let c = m51_add(c, m51_imm_tok(0x0f))
+        let c = m51_add(c, "&")
+        let c = m51_add(c, "+")
+        if kind == 1 {
+            c = m51_add(c, "__tmp5")
+            c = m51_add(c, "+")
+        }
+        let c = m51_add(c, m51_imm_tok(0x0f))
+        let c = m51_add(c, ">")
+        let c = m51_add(c, "=")
+        let c = m51_flag_tmp3(c, M51_PSW_AC)
+        // OV = (~(a ^ b) & (a ^ result) & 0x80) != 0.
+        let c = m51_add(c, "__tmp3")
+        let c = m51_add(c, "__tmp2")
+        let c = m51_add(c, "__tmp1")
+        let c = m51_add(c, "^")
+        let c = m51_add(c, m51_imm_tok(0xff))
+        let c = m51_add(c, "^")
+        let c = m51_add(c, "__tmp2")
+        let c = m51_add(c, "__tmp4")
+        let c = m51_add(c, "^")
+        let c = m51_add(c, "&")
+        let c = m51_add(c, m51_imm_tok(0x80))
+        let c = m51_add(c, "&")
+        let c = m51_add(c, m51_imm_tok(0))
+        let c = m51_add(c, "!=")
+        let c = m51_add(c, "=")
+        let c = m51_flag_tmp3(c, M51_PSW_OV)
+        return .Some(m51_assign_a(c, "__tmp4"))
+    }
+    // subb: __tmp0 = operand + carry-in.
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "__tmp5")
+    let b = m51_add(b, "+")
+    let b = m51_add(b, "=")
+    // __tmp4 = (a - __tmp0) & 0xff.
+    let b = m51_add(b, "__tmp4")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, "-")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    // C = a < subtrahend (borrow).
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, "<")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_C)
+    // AC = (a & 0xf) < ((b & 0xf) + ci).
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, m51_imm_tok(0x0f))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(0x0f))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "__tmp5")
+    let b = m51_add(b, "+")
+    let b = m51_add(b, "<")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_AC)
+    // OV = ((a ^ b) & (a ^ result) & 0x80) != 0.
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "^")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp4")
+    let b = m51_add(b, "^")
+    let b = m51_add(b, "&")
+    let b = m51_add(b, m51_imm_tok(0x80))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, m51_imm_tok(0))
+    let b = m51_add(b, "!=")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_OV)
+    .Some(m51_assign_a(b, "__tmp4"))
+}
+
+/// `orl`/`anl`/`xrl a,src`: updates A and parity only; C/AC/OV are preserved.
+priv fn m51_lift_logic_a(out: str, op_tok: str, src_text: str) -> Option<str> {
+    let b = m51_load_src(out, src_text, "__tmp1")?
+    let b = m51_add(b, "__tmp4")
+    let b = m51_add(b, "a")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, op_tok)
+    let b = m51_add(b, "=")
+    .Some(m51_assign_a(b, "__tmp4"))
+}
+
+/// `orl c,bit` (or `c,/bit`) and `anl c,bit` (or `c,/bit`).
+priv fn m51_lift_c_bit_logic(out: str, m: str, bit_text: str) -> Option<str> {
+    let complemented = bit_text.len() > 0 && bit_text.byte(0) == '/'
+    let raw = if complemented {
+        bit_text[1..].clone()
+    } else {
+        bit_text.clone()
+    }
+    let .Some(bit_addr) = m51_parse_bit(raw) else { return .None }
+    let b = m51_read_bit("", bit_addr, "__tmp3")
+    if complemented {
+        // __tmp3 = __tmp3 ^ 1
+        b = m51_add(b, "__tmp3")
+        b = m51_add(b, "__tmp3")
+        b = m51_add(b, m51_imm_tok(1))
+        b = m51_add(b, "^")
+        b = m51_add(b, "=")
+    }
+    // __tmp1 = current carry bit.
+    b = m51_add(b, "__tmp1")
+    b = m51_add(b, "psw")
+    b = m51_add(b, m51_imm_tok(7))
+    b = m51_add(b, ">>")
+    b = m51_add(b, m51_imm_tok(1))
+    b = m51_add(b, "&")
+    b = m51_add(b, "=")
+    // __tmp3 = carry op bit.
+    b = m51_add(b, "__tmp3")
+    b = m51_add(b, "__tmp1")
+    let op_tok = if m == "orl" { "|" } else { "&" }
+    b = m51_add(b, "__tmp3")
+    b = m51_add(b, op_tok)
+    b = m51_add(b, "=")
+    .Some(m51_flag_tmp3(b, M51_PSW_C))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Moves, exchanges, movc/movx.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m51_lift_mov(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let d = raw[0]
+    let s = raw[1]
+    if d == "a" {
+        if !s.is_empty() && s.byte(0) == '#' {
+            let .Some(v) = m51_parse_imm8(s) else { return .None }
+            return .Some(m51_assign_a("", m51_imm_tok(v)))
+        }
+        let maybe_reg = m51_parse_reg8(s)
+        if maybe_reg is .Some(_) {
+            let .Some(reg) = maybe_reg else { return .None }
+            return .Some(m51_assign_a("", reg))
+        }
+        let maybe_ri = m51_parse_ri(s)
+        if maybe_ri is .Some(_) {
+            let .Some(reg) = maybe_ri else { return .None }
+            let b = m51_mask_into("", "__tmp0", reg, 0xff)
+            let b = m51_add(b, "__tmp1")
+            let b = m51_add(b, "[__tmp0]")
+            let b = m51_add(b, "=")
+            return .Some(m51_assign_a(b, "__tmp1"))
+        }
+        let maybe_d = m51_parse_direct(s)
+        if maybe_d is .Some(_) {
+            let .Some(sd) = maybe_d else { return .None }
+            let b = m51_read_direct("", sd, "__tmp1")
+            return .Some(m51_assign_a(b, "__tmp1"))
+        }
+        return .None
+    }
+    if d == "c" {
+        let .Some(bit_addr) = m51_parse_bit(s) else { return .None }
+        let b = m51_read_bit("", bit_addr, "__tmp3")
+        return .Some(m51_flag_tmp3(b, M51_PSW_C))
+    }
+    if d == "dptr" {
+        let .Some(v) = m51_parse_imm16(s) else { return .None }
+        let b = m51_set_imm("", "dptr", v)
+        let b = m51_set_imm(b, "dpl", v & 0xff)
+        return .Some(m51_set_imm(b, "dph", (v >> 8) & 0xff))
+    }
+    let maybe_reg = m51_parse_reg8(d)
+    if maybe_reg is .Some(_) {
+        let .Some(reg) = maybe_reg else { return .None }
+        if s == "a" {
+            return .Some(m51_mask_into("", reg, "a", 0xff))
+        }
+        if !s.is_empty() && s.byte(0) == '#' {
+            let .Some(v) = m51_parse_imm8(s) else { return .None }
+            return .Some(m51_set_imm("", reg, v))
+        }
+        let maybe_sd = m51_parse_direct(s)
+        if maybe_sd is .Some(_) {
+            let .Some(sd) = maybe_sd else { return .None }
+            let b = m51_read_direct("", sd, "__tmp1")
+            return .Some(m51_mask_into(b, reg, "__tmp1", 0xff))
+        }
+        return .None
+    }
+    let maybe_ri = m51_parse_ri(d)
+    if maybe_ri is .Some(_) {
+        let .Some(reg) = maybe_ri else { return .None }
+        if s == "a" {
+            let b = m51_mask_into("", "__tmp0", reg, 0xff)
+            let b = m51_add(b, "a")
+            return .Some(m51_add(b, "=[__tmp0]"))
+        }
+        if !s.is_empty() && s.byte(0) == '#' {
+            let .Some(v) = m51_parse_imm8(s) else { return .None }
+            let b = m51_mask_into("", "__tmp0", reg, 0xff)
+            let b = m51_add(b, m51_imm_tok(v))
+            return .Some(m51_add(b, "=[__tmp0]"))
+        }
+        let maybe_sd = m51_parse_direct(s)
+        if maybe_sd is .Some(_) {
+            let .Some(sd) = maybe_sd else { return .None }
+            let b = m51_read_direct("", sd, "__tmp1")
+            let b = m51_mask_into(b, "__tmp0", reg, 0xff)
+            let b = m51_add(b, "__tmp1")
+            return .Some(m51_add(b, "=[__tmp0]"))
+        }
+        return .None
+    }
+    if s == "c" {
+        let maybe_bit = m51_parse_bit(d)
+        if maybe_bit is .Some(_) {
+            let .Some(bit_addr) = maybe_bit else { return .None }
+            // __tmp1 = carry bit 0/1.
+            let b = m51_add("", "__tmp1")
+            let b = m51_add(b, "psw")
+            let b = m51_add(b, m51_imm_tok(7))
+            let b = m51_add(b, ">>")
+            let b = m51_add(b, m51_imm_tok(1))
+            let b = m51_add(b, "&")
+            let b = m51_add(b, "=")
+            return .Some(m51_write_bit(b, bit_addr, "__tmp1"))
+        }
+        return .None
+    }
+    let maybe_d = m51_parse_direct(d)
+    if maybe_d is .Some(_) {
+        let .Some(dd) = maybe_d else { return .None }
+        if s == "a" {
+            return .Some(m51_write_direct("", dd, "a"))
+        }
+        if !s.is_empty() && s.byte(0) == '#' {
+            let .Some(v) = m51_parse_imm8(s) else { return .None }
+            return .Some(m51_write_direct("", dd, m51_imm_tok(v)))
+        }
+        let maybe_reg = m51_parse_reg8(s)
+        if maybe_reg is .Some(_) {
+            let .Some(reg) = maybe_reg else { return .None }
+            let b = m51_mask_into("", "__tmp1", reg, 0xff)
+            return .Some(m51_write_direct(b, dd, "__tmp1"))
+        }
+        let maybe_ri = m51_parse_ri(s)
+        if maybe_ri is .Some(_) {
+            let .Some(reg) = maybe_ri else { return .None }
+            let b = m51_mask_into("", "__tmp0", reg, 0xff)
+            let b = m51_add(b, "__tmp1")
+            let b = m51_add(b, "[__tmp0]")
+            let b = m51_add(b, "=")
+            return .Some(m51_write_direct(b, dd, "__tmp1"))
+        }
+        let maybe_sd = m51_parse_direct(s)
+        if maybe_sd is .Some(_) {
+            let .Some(sd) = maybe_sd else { return .None }
+            let b = m51_read_direct("", sd, "__tmp1")
+            return .Some(m51_write_direct(b, dd, "__tmp1"))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn m51_lift_xch(raw: [str]) -> Option<str> {
+    if raw.len() != 2 || raw[0] != "a" {
+        return .None
+    }
+    let s = raw[1]
+    let maybe_reg = m51_parse_reg8(s)
+    if maybe_reg is .Some(_) {
+        let .Some(reg) = maybe_reg else { return .None }
+        let b = m51_mask_into("", "__tmp1", "a", 0xff)
+        let b = m51_assign_a(b, reg)
+        return .Some(m51_mask_into(b, reg, "__tmp1", 0xff))
+    }
+    let maybe_ri = m51_parse_ri(s)
+    if maybe_ri is .Some(_) {
+        let .Some(reg) = maybe_ri else { return .None }
+        let b = m51_mask_into("", "__tmp0", reg, 0xff)
+        let b = m51_mask_into(b, "__tmp1", "a", 0xff)
+        let b = m51_add(b, "a")
+        let b = m51_add(b, "[__tmp0]")
+        let b = m51_add(b, "=")
+        let b = m51_update_parity(b)
+        let b = m51_add(b, "__tmp1")
+        return .Some(m51_add(b, "=[__tmp0]"))
+    }
+    let maybe_d = m51_parse_direct(s)
+    if maybe_d is .Some(_) {
+        let .Some(d) = maybe_d else { return .None }
+        let b = m51_read_direct("", d, "__tmp2")
+        let b = m51_mask_into(b, "__tmp1", "a", 0xff)
+        let b = m51_write_direct(b, d, "__tmp1")
+        return .Some(m51_assign_a(b, "__tmp2"))
+    }
+    .None
+}
+
+priv fn m51_lift_xchd(raw: [str]) -> Option<str> {
+    if raw.len() != 2 || raw[0] != "a" {
+        return .None
+    }
+    let .Some(reg) = m51_parse_ri(raw[1]) else { return .None }
+    let b = m51_mask_into("", "__tmp0", reg, 0xff)
+    let b = m51_add(b, "__tmp5")
+    let b = m51_add(b, "[__tmp0]")
+    let b = m51_add(b, "=")
+    // __tmp5 = memory byte; __tmp1 = memory low nibble.
+    let b = m51_mask_into(b, "__tmp1", "__tmp5", 0x0f)
+    // __tmp2 = A low nibble.
+    let b = m51_mask_into(b, "__tmp2", "a", 0x0f)
+    // __tmp3 = (A & 0xf0) | mem_low.
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "a")
+    let b = m51_add(b, m51_imm_tok(0xf0))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, "=")
+    let b = m51_assign_a(b, "__tmp3")
+    // __tmp4 = (mem & 0xf0) | old A low.
+    let b = m51_add(b, "__tmp4")
+    let b = m51_add(b, "__tmp5")
+    let b = m51_add(b, m51_imm_tok(0xf0))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp4")
+    .Some(m51_add(b, "=[__tmp0]"))
+}
+
+priv fn m51_lift_movc(insn: Instruction, raw: [str]) -> Option<str> {
+    if raw.len() != 2 || raw[0] != "a" {
+        return .None
+    }
+    let src = raw[1]
+    if src == "@a+dptr" {
+        // __tmp0 = ((dptr + A) & 0xffff) + 0x20000.
+        let b = m51_add("", "__tmp0")
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "a")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "+")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, m51_imm_tok(M51_CODE_BASE))
+        let b = m51_add(b, "+")
+        let b = m51_add(b, "=")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, "[__tmp0]")
+        let b = m51_add(b, "=")
+        return .Some(m51_assign_a(b, "__tmp1"))
+    }
+    if src == "@a+pc" {
+        let base = m51_fallthrough(insn)
+        // __tmp0 = (((base + A) & 0xffff) + 0x20000).
+        let b = m51_add("", "__tmp0")
+        let b = m51_add(b, m51_imm_tok(base))
+        let b = m51_add(b, "a")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "+")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, m51_imm_tok(M51_CODE_BASE))
+        let b = m51_add(b, "+")
+        let b = m51_add(b, "=")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, "[__tmp0]")
+        let b = m51_add(b, "=")
+        return .Some(m51_assign_a(b, "__tmp1"))
+    }
+    .None
+}
+
+priv fn m51_lift_movx(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    if raw[0] == "a" {
+        let src = raw[1]
+        if src == "@dptr" {
+            // __tmp0 = (dptr & 0xffff) + 0x10000.
+            let b = m51_add("", "__tmp0")
+            let b = m51_add(b, "dptr")
+            let b = m51_add(b, m51_imm_tok(0xffff))
+            let b = m51_add(b, "&")
+            let b = m51_add(b, m51_imm_tok(M51_EXT_BASE))
+            let b = m51_add(b, "+")
+            let b = m51_add(b, "=")
+            let b = m51_add(b, "__tmp1")
+            let b = m51_add(b, "[__tmp0]")
+            let b = m51_add(b, "=")
+            return .Some(m51_assign_a(b, "__tmp1"))
+        }
+        let maybe_ri = m51_parse_ri(src)
+        if maybe_ri is .Some(_) {
+            let .Some(reg) = maybe_ri else { return .None }
+            let b = m51_add("", "__tmp0")
+            let b = m51_add(b, reg)
+            let b = m51_add(b, m51_imm_tok(0xff))
+            let b = m51_add(b, "&")
+            let b = m51_add(b, m51_imm_tok(M51_EXT_BASE))
+            let b = m51_add(b, "+")
+            let b = m51_add(b, "=")
+            let b = m51_add(b, "__tmp1")
+            let b = m51_add(b, "[__tmp0]")
+            let b = m51_add(b, "=")
+            return .Some(m51_assign_a(b, "__tmp1"))
+        }
+        return .None
+    }
+    if raw[1] != "a" {
+        return .None
+    }
+    let dst = raw[0]
+    if dst == "@dptr" {
+        let b = m51_add("", "__tmp0")
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, m51_imm_tok(M51_EXT_BASE))
+        let b = m51_add(b, "+")
+        let b = m51_add(b, "=")
+        let b = m51_add(b, "a")
+        return .Some(m51_add(b, "=[__tmp0]"))
+    }
+    let maybe_ri = m51_parse_ri(dst)
+    if maybe_ri is .Some(_) {
+        let .Some(reg) = maybe_ri else { return .None }
+        let b = m51_add("", "__tmp0")
+        let b = m51_add(b, reg)
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, m51_imm_tok(M51_EXT_BASE))
+        let b = m51_add(b, "+")
+        let b = m51_add(b, "=")
+        let b = m51_add(b, "a")
+        return .Some(m51_add(b, "=[__tmp0]"))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Increment/decrement, rotates, mul/div/da.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m51_step_tmp1(out: str, dec: bool) -> str {
+    let b = m51_add(out, "__tmp1")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(1))
+    if dec {
+        b = m51_add(b, "-")
+    } else {
+        b = m51_add(b, "+")
+    }
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    m51_add(b, "=")
+}
+
+priv fn m51_lift_incdec(raw: [str], m: str) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let dec = m == "dec"
+    let arg = raw[0]
+    if arg == "dptr" {
+        if dec {
+            return .None
+        }
+        let b = m51_mask_into("", "__tmp0", "dptr", 0xffff)
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, m51_imm_tok(1))
+        let b = m51_add(b, "+")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        let b = m51_set(b, "dptr", "__tmp0")
+        let b = m51_mask_into(b, "dpl", "__tmp0", 0xff)
+        let b = m51_add(b, "dph")
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, "8")
+        let b = m51_add(b, ">>")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        return .Some(m51_add(b, "="))
+    }
+    if arg == "a" {
+        let b = m51_mask_into("", "__tmp1", "a", 0xff)
+        let b = m51_step_tmp1(b, dec)
+        return .Some(m51_assign_a(b, "__tmp1"))
+    }
+    let maybe_reg = m51_parse_reg8(arg)
+    if maybe_reg is .Some(_) {
+        let .Some(reg) = maybe_reg else { return .None }
+        let b = m51_mask_into("", "__tmp1", reg, 0xff)
+        let b = m51_step_tmp1(b, dec)
+        return .Some(m51_mask_into(b, reg, "__tmp1", 0xff))
+    }
+    let maybe_ri = m51_parse_ri(arg)
+    if maybe_ri is .Some(_) {
+        let .Some(reg) = maybe_ri else { return .None }
+        let b = m51_mask_into("", "__tmp0", reg, 0xff)
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, "[__tmp0]")
+        let b = m51_add(b, "=")
+        let b = m51_step_tmp1(b, dec)
+        let b = m51_add(b, "__tmp1")
+        return .Some(m51_add(b, "=[__tmp0]"))
+    }
+    let maybe_d = m51_parse_direct(arg)
+    if maybe_d is .Some(_) {
+        let .Some(d) = maybe_d else { return .None }
+        let b = m51_read_direct("", d, "__tmp1")
+        let b = m51_step_tmp1(b, dec)
+        return .Some(m51_write_direct(b, d, "__tmp1"))
+    }
+    .None
+}
+
+/// `rl`/`rlc`/`rr`/`rrc`/`swap a`; `kind`: 0 rl, 1 rlc, 2 rr, 3 rrc, 4 swap.
+priv fn m51_lift_rotate_a(raw: [str], kind: u64) -> Option<str> {
+    if raw.len() != 1 || raw[0] != "a" {
+        return .None
+    }
+    let b = m51_mask_into("", "__tmp1", "a", 0xff)
+    if kind == 4 {
+        // __tmp0 = ((a & 0xf) << 4) | (a >> 4).
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(0x0f))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, m51_imm_tok(4))
+        let b = m51_add(b, "<<")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(4))
+        let b = m51_add(b, ">>")
+        let b = m51_add(b, "|")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        return .Some(m51_assign_a(b, "__tmp0"))
+    }
+    if kind == 0 {
+        // __tmp0 = ((a << 1) | (a >> 7)) & 0xff.
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(1))
+        let b = m51_add(b, "<<")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(7))
+        let b = m51_add(b, ">>")
+        let b = m51_add(b, "|")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        return .Some(m51_assign_a(b, "__tmp0"))
+    }
+    if kind == 2 {
+        // __tmp0 = ((a >> 1) | (a << 7)) & 0xff.
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(1))
+        let b = m51_add(b, ">>")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(7))
+        let b = m51_add(b, "<<")
+        let b = m51_add(b, "|")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        return .Some(m51_assign_a(b, "__tmp0"))
+    }
+    if kind == 1 {
+        // rlc: old carry -> bit 0; bit 7 -> new carry.
+        let b = m51_add(b, "__tmp2")
+        let b = m51_add(b, "psw")
+        let b = m51_add(b, m51_imm_tok(7))
+        let b = m51_add(b, ">>")
+        let b = m51_add(b, m51_imm_tok(1))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        let b = m51_add(b, "__tmp3")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(7))
+        let b = m51_add(b, ">>")
+        let b = m51_add(b, m51_imm_tok(1))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        let b = m51_add(b, "__tmp0")
+        let b = m51_add(b, "__tmp1")
+        let b = m51_add(b, m51_imm_tok(1))
+        let b = m51_add(b, "<<")
+        let b = m51_add(b, "__tmp2")
+        let b = m51_add(b, "|")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "=")
+        let b = m51_flag_tmp3(b, M51_PSW_C)
+        return .Some(m51_assign_a(b, "__tmp0"))
+    }
+    // rrc: old carry -> bit 7; bit 0 -> new carry.
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "psw")
+    let b = m51_add(b, m51_imm_tok(7))
+    let b = m51_add(b, ">>")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, ">>")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, m51_imm_tok(7))
+    let b = m51_add(b, "<<")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_C)
+    .Some(m51_assign_a(b, "__tmp0"))
+}
+
+priv fn m51_lift_mul(raw: [str]) -> Option<str> {
+    if raw.len() != 1 || raw[0] != "ab" {
+        return .None
+    }
+    // __tmp0 = (a & 0xff) * (b & 0xff).
+    let b = m51_add("", "__tmp0")
+    let b = m51_add(b, "a")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "b")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "*")
+    let b = m51_add(b, "=")
+    // B = high byte; C = 0; OV = high byte != 0.
+    let b = m51_mask_into(b, "__tmp4", "__tmp0", 0xff)
+    let b = m51_add(b, "b")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, m51_imm_tok(8))
+    let b = m51_add(b, ">>")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_flag_const(b, M51_PSW_C, false)
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, ">")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_OV)
+    .Some(m51_assign_a(b, "__tmp4"))
+}
+
+priv fn m51_lift_div(raw: [str]) -> Option<str> {
+    if raw.len() != 1 || raw[0] != "ab" {
+        return .None
+    }
+    let b = m51_mask_into("", "__tmp1", "a", 0xff)
+    let b = m51_mask_into(b, "__tmp2", "b", 0xff)
+    // Only divide when B != 0; B == 0 leaves A/B unchanged and cannot trap.
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, m51_imm_tok(0))
+    let b = m51_add(b, "!=")
+    let b = m51_add(b, "?{")
+    // __tmp0 = quotient; __tmp4 = remainder.
+    let b = m51_add(b, "__tmp0")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "/")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp4")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "%")
+    let b = m51_add(b, "=")
+    let b = m51_assign_a(b, "__tmp0")
+    let b = m51_mask_into(b, "b", "__tmp4", 0xff)
+    let b = m51_add(b, "}")
+    // C = 0, OV = 0.
+    let b = m51_add(b, "psw")
+    let b = m51_add(b, "psw")
+    let b = m51_add(b, m51_imm_tok(0xff ^ M51_PSW_C ^ M51_PSW_OV))
+    let b = m51_add(b, "&")
+    .Some(m51_add(b, "="))
+}
+
+priv fn m51_lift_da(raw: [str]) -> Option<str> {
+    if raw.len() != 1 || raw[0] != "a" {
+        return .None
+    }
+    let b = m51_mask_into("", "__tmp1", "a", 0xff)
+    // __tmp2 = old carry; __tmp3 = old AC.
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "psw")
+    let b = m51_add(b, m51_imm_tok(7))
+    let b = m51_add(b, ">>")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "psw")
+    let b = m51_add(b, m51_imm_tok(6))
+    let b = m51_add(b, ">>")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    // __tmp3 = ((a & 0xf) > 9) | old_AC.
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(0x0f))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, m51_imm_tok(9))
+    let b = m51_add(b, ">")
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "?{")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(6))
+    let b = m51_add(b, "+")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "}")
+    // __tmp3 = old_C | (a > 0x9f).
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(0x9f))
+    let b = m51_add(b, ">")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_C)
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "?{")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, m51_imm_tok(0x60))
+    let b = m51_add(b, "+")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    let b = m51_add(b, "=")
+    let b = m51_add(b, "}")
+    .Some(m51_assign_a(b, "__tmp1"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack, branches and control flow.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m51_sp_inc(out: str) -> str {
+    let b = m51_add(out, "sp")
+    let b = m51_add(b, "sp")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "+")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    m51_add(b, "=")
+}
+
+priv fn m51_sp_dec(out: str) -> str {
+    let b = m51_add(out, "sp")
+    let b = m51_add(b, "sp")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "-")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    m51_add(b, "=")
+}
+
+priv fn m51_lift_push(raw: [str], is_pop: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(d) = m51_parse_direct(raw[0]) else { return .None }
+    if is_pop {
+        // __tmp1 = [sp]; sp = sp - 1; direct = __tmp1.
+        let b = m51_add("", "__tmp1")
+        let b = m51_add(b, "[sp]")
+        let b = m51_add(b, "=")
+        let b = m51_sp_dec(b)
+        return .Some(m51_write_direct(b, d, "__tmp1"))
+    }
+    // __tmp1 = direct; sp = sp + 1; [sp] = __tmp1.
+    let b = m51_read_direct("", d, "__tmp1")
+    let b = m51_sp_inc(b)
+    let b = m51_add(b, "__tmp1")
+    .Some(m51_add(b, "=[sp]"))
+}
+
+/// 16-bit fallthrough address `(addr + size) & 0xffff`.
+priv fn m51_fallthrough(insn: Instruction) -> u64 {
+    ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+}
+
+/// Parses the branch target operand, preferring the decoder's `.target` field when present.
+priv fn m51_lift_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(op_target) = m51_parse_target(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffff {
+            return .None
+        }
+        return .Some(t)
+    }
+    .Some(op_target)
+}
+
+/// Emits `pc = fallthrough` then conditionally `pc = target`.
+priv fn m51_branch_cond(out: str, cond_out: str, fall: u64, target: u64) -> str {
+    let b = m51_set_imm(out, "pc", fall)
+    let b = m51_add(b, cond_out)
+    let b = m51_add(b, "?{")
+    let b = m51_set_imm(b, "pc", target)
+    m51_add(b, "}")
+}
+
+/// Emits LCALL/ACALL: push return address low byte then high byte, then set PC.
+priv fn m51_push_return(out: str, insn: Instruction) -> str {
+    let ret = m51_fallthrough(insn)
+    let b = m51_set_imm(out, "__tmp1", ret & 0xff)
+    let b = m51_sp_inc(b)
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "=[sp]")
+    let b = m51_set_imm(b, "__tmp1", (ret >> 8) & 0xff)
+    let b = m51_sp_inc(b)
+    let b = m51_add(b, "__tmp1")
+    m51_add(b, "=[sp]")
+}
+
+priv fn m51_lift_ret(raw: [str]) -> Option<str> {
+    if !raw.is_empty() {
+        return .None
+    }
+    // __tmp2 = [sp] high byte; sp--; __tmp1 = [sp] low byte; sp--.
+    let b = m51_add("", "__tmp2")
+    let b = m51_add(b, "[sp]")
+    let b = m51_add(b, "=")
+    let b = m51_sp_dec(b)
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "[sp]")
+    let b = m51_add(b, "=")
+    let b = m51_sp_dec(b)
+    let b = m51_add(b, "pc")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, m51_imm_tok(8))
+    let b = m51_add(b, "<<")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "|")
+    let b = m51_add(b, m51_imm_tok(0xffff))
+    let b = m51_add(b, "&")
+    .Some(m51_add(b, "="))
+}
+
+priv fn m51_lift_cjne(insn: Instruction, raw: [str]) -> Option<str> {
+    if raw.len() != 3 {
+        return .None
+    }
+    let .Some(target) = m51_lift_target(insn, raw[2]) else { return .None }
+    let first = raw[0]
+    let second = raw[1]
+    let b: str = ""
+    if first == "a" {
+        b = m51_mask_into(b, "__tmp2", "a", 0xff)
+        if !second.is_empty() && second.byte(0) == '#' {
+            let .Some(v) = m51_parse_imm8(second) else { return .None }
+            b = m51_set_imm(b, "__tmp1", v)
+        } else {
+            let .Some(sd) = m51_parse_direct(second) else { return .None }
+            b = m51_read_direct(b, sd, "__tmp1")
+        }
+    } else {
+        let maybe_reg = m51_parse_reg8(first)
+        if maybe_reg is .Some(_) {
+            let .Some(reg) = maybe_reg else { return .None }
+            b = m51_mask_into(b, "__tmp2", reg, 0xff)
+        } else {
+            let maybe_ri = m51_parse_ri(first)
+            if maybe_ri is .Some(_) {
+                let .Some(reg) = maybe_ri else { return .None }
+                b = m51_mask_into(b, "__tmp0", reg, 0xff)
+                b = m51_add(b, "__tmp2")
+                b = m51_add(b, "[__tmp0]")
+                b = m51_add(b, "=")
+            } else {
+                return .None
+            }
+        }
+        let .Some(v) = m51_parse_imm8(second) else { return .None }
+        b = m51_set_imm(b, "__tmp1", v)
+    }
+    // C = first < second.
+    let b = m51_add(b, "__tmp3")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "<")
+    let b = m51_add(b, "=")
+    let b = m51_flag_tmp3(b, M51_PSW_C)
+    // pc = fallthrough; if first != second, pc = target.
+    let b = m51_set_imm(b, "pc", m51_fallthrough(insn))
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "__tmp1")
+    let b = m51_add(b, "!=")
+    let b = m51_add(b, "?{")
+    let b = m51_set_imm(b, "pc", target)
+    .Some(m51_add(b, "}"))
+}
+
+priv fn m51_lift_djnz(insn: Instruction, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(target) = m51_lift_target(insn, raw[1]) else { return .None }
+    let first = raw[0]
+    let maybe_reg = m51_parse_reg8(first)
+    let b: str = ""
+    if maybe_reg is .Some(_) {
+        let .Some(reg) = maybe_reg else { return .None }
+        b = m51_mask_into(b, "__tmp2", reg, 0xff)
+        b = m51_step_tmp2(b)
+        b = m51_mask_into(b, reg, "__tmp2", 0xff)
+    } else {
+        let .Some(d) = m51_parse_direct(first) else { return .None }
+        b = m51_read_direct(b, d, "__tmp2")
+        b = m51_step_tmp2(b)
+        b = m51_write_direct(b, d, "__tmp2")
+    }
+    let b = m51_set_imm(b, "pc", m51_fallthrough(insn))
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, "?{")
+    let b = m51_set_imm(b, "pc", target)
+    .Some(m51_add(b, "}"))
+}
+
+priv fn m51_step_tmp2(out: str) -> str {
+    let b = m51_add(out, "__tmp2")
+    let b = m51_add(b, "__tmp2")
+    let b = m51_add(b, m51_imm_tok(1))
+    let b = m51_add(b, "-")
+    let b = m51_add(b, m51_imm_tok(0xff))
+    let b = m51_add(b, "&")
+    m51_add(b, "=")
+}
+
+priv fn m51_lift_bit_branch(insn: Instruction, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(bit_addr) = m51_parse_bit(raw[0]) else { return .None }
+    let .Some(target) = m51_lift_target(insn, raw[1]) else { return .None }
+    let fall = m51_fallthrough(insn)
+    let b = m51_read_bit("", bit_addr, "__tmp3")
+    let b = m51_set_imm(b, "pc", fall)
+    if m == "jbc" {
+        let b = m51_add(b, "__tmp3")
+        let b = m51_add(b, "?{")
+        let b = m51_bit_clear(b, bit_addr)
+        let b = m51_set_imm(b, "pc", target)
+        return .Some(m51_add(b, "}"))
+    }
+    let b = m51_add(b, "__tmp3")
+    if m == "jnb" {
+        b = m51_add(b, "!")
+    }
+    let b = m51_add(b, "?{")
+    let b = m51_set_imm(b, "pc", target)
+    .Some(m51_add(b, "}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry points.
+// ---------------------------------------------------------------------------------------------
+
+/// Lifts one decoded 8051 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/undefined/malformed instructions (never traps).
+pub fn lift_mcs51(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > M51_MAX_MNEMONIC {
+        return .None
+    }
+    let raw = m51_split_ops(insn.operands)?
+    if m == "nop" {
+        if raw.is_empty() {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "mov" {
+        return m51_lift_mov(raw)
+    }
+    if m == "movc" {
+        return m51_lift_movc(insn, raw)
+    }
+    if m == "movx" {
+        return m51_lift_movx(raw)
+    }
+    if m == "xch" {
+        return m51_lift_xch(raw)
+    }
+    if m == "xchd" {
+        return m51_lift_xchd(raw)
+    }
+    if m == "add" || m == "addc" || m == "subb" {
+        if raw.len() != 2 || raw[0] != "a" {
+            return .None
+        }
+        let kind: u64 = if m == "add" {
+            0
+        } else if m == "addc" {
+            1
+        } else {
+            2
+        }
+        return m51_lift_addsub("", kind, raw[1])
+    }
+    if m == "orl" || m == "anl" || m == "xrl" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let op_tok = if m == "orl" {
+            "|"
+        } else if m == "anl" {
+            "&"
+        } else {
+            "^"
+        }
+        if raw[0] == "c" {
+            if m == "xrl" {
+                return .None
+            }
+            return m51_lift_c_bit_logic("", m, raw[1])
+        }
+        if raw[0] == "a" {
+            return m51_lift_logic_a("", op_tok, raw[1])
+        }
+        let .Some(d) = m51_parse_direct(raw[0]) else { return .None }
+        let b = m51_read_direct("", d, "__tmp1")
+        let b = m51_add(b, "__tmp4")
+        let b = m51_add(b, "__tmp1")
+        if raw[1] == "a" {
+            let b = m51_add(b, "a")
+            let b = m51_add(b, op_tok)
+            let b = m51_add(b, "=")
+            return .Some(m51_write_direct(b, d, "__tmp4"))
+        }
+        if !raw[1].is_empty() && raw[1].byte(0) == '#' {
+            let .Some(v) = m51_parse_imm8(raw[1]) else { return .None }
+            let b = m51_add(b, m51_imm_tok(v))
+            let b = m51_add(b, op_tok)
+            let b = m51_add(b, "=")
+            return .Some(m51_write_direct(b, d, "__tmp4"))
+        }
+        return .None
+    }
+    if m == "inc" || m == "dec" {
+        return m51_lift_incdec(raw, m)
+    }
+    if m == "clr" || m == "setb" || m == "cpl" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let arg = raw[0]
+        if m == "clr" && arg == "a" {
+            return .Some(m51_assign_a("", m51_imm_tok(0)))
+        }
+        if arg == "a" && m == "cpl" {
+            let b = m51_mask_into("", "__tmp1", "a", 0xff)
+            let b = m51_add(b, "__tmp1")
+            let b = m51_add(b, "__tmp1")
+            let b = m51_add(b, m51_imm_tok(0xff))
+            let b = m51_add(b, "^")
+            let b = m51_add(b, "=")
+            return .Some(m51_assign_a(b, "__tmp1"))
+        }
+        if arg == "c" {
+            if m == "clr" {
+                return .Some(m51_flag_const("", M51_PSW_C, false))
+            }
+            if m == "setb" {
+                return .Some(m51_flag_const("", M51_PSW_C, true))
+            }
+            // cpl c
+            let b = m51_add("", "psw")
+            let b = m51_add(b, "psw")
+            let b = m51_add(b, m51_imm_tok(M51_PSW_C))
+            let b = m51_add(b, "^")
+            return .Some(m51_add(b, "="))
+        }
+        let maybe_bit = m51_parse_bit(arg)
+        if maybe_bit is .Some(_) {
+            let .Some(bit_addr) = maybe_bit else { return .None }
+            if m == "clr" {
+                return .Some(m51_bit_clear("", bit_addr))
+            }
+            if m == "setb" {
+                return .Some(m51_bit_set("", bit_addr))
+            }
+            return .Some(m51_bit_toggle("", bit_addr))
+        }
+        return .None
+    }
+    if m == "rl" || m == "rlc" || m == "rr" || m == "rrc" || m == "swap" {
+        let kind: u64 = if m == "rl" {
+            0
+        } else if m == "rlc" {
+            1
+        } else if m == "rr" {
+            2
+        } else if m == "rrc" {
+            3
+        } else {
+            4
+        }
+        return m51_lift_rotate_a(raw, kind)
+    }
+    if m == "mul" {
+        return m51_lift_mul(raw)
+    }
+    if m == "div" {
+        return m51_lift_div(raw)
+    }
+    if m == "da" {
+        return m51_lift_da(raw)
+    }
+    if m == "push" {
+        return m51_lift_push(raw, false)
+    }
+    if m == "pop" {
+        return m51_lift_push(raw, true)
+    }
+    if m == "ljmp" || m == "ajmp" || m == "sjmp" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = m51_lift_target(insn, raw[0]) else { return .None }
+        return .Some(m51_set_imm("", "pc", t))
+    }
+    if m == "jmp" {
+        if raw.len() != 1 || raw[0] != "@a+dptr" {
+            return .None
+        }
+        let b = m51_add("", "pc")
+        let b = m51_add(b, "dptr")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "a")
+        let b = m51_add(b, m51_imm_tok(0xff))
+        let b = m51_add(b, "&")
+        let b = m51_add(b, "+")
+        let b = m51_add(b, m51_imm_tok(0xffff))
+        let b = m51_add(b, "&")
+        return .Some(m51_add(b, "="))
+    }
+    if m == "jc" || m == "jnc" || m == "jz" || m == "jnz" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = m51_lift_target(insn, raw[0]) else { return .None }
+        let fall = m51_fallthrough(insn)
+        let cond: str = ""
+        if m == "jc" {
+            cond = m51_add(cond, "psw")
+            cond = m51_add(cond, m51_imm_tok(M51_PSW_C))
+            cond = m51_add(cond, "&")
+        } else if m == "jnc" {
+            cond = m51_add(cond, "psw")
+            cond = m51_add(cond, m51_imm_tok(M51_PSW_C))
+            cond = m51_add(cond, "&")
+            cond = m51_add(cond, "!")
+        } else if m == "jz" {
+            cond = m51_add(cond, "a")
+            cond = m51_add(cond, m51_imm_tok(0xff))
+            cond = m51_add(cond, "&")
+            cond = m51_add(cond, m51_imm_tok(0))
+            cond = m51_add(cond, "==")
+        } else {
+            cond = m51_add(cond, "a")
+            cond = m51_add(cond, m51_imm_tok(0xff))
+            cond = m51_add(cond, "&")
+            cond = m51_add(cond, m51_imm_tok(0))
+            cond = m51_add(cond, "!=")
+        }
+        return .Some(m51_branch_cond("", cond, fall, t))
+    }
+    if m == "jb" || m == "jnb" || m == "jbc" {
+        return m51_lift_bit_branch(insn, m, raw)
+    }
+    if m == "cjne" {
+        return m51_lift_cjne(insn, raw)
+    }
+    if m == "djnz" {
+        return m51_lift_djnz(insn, raw)
+    }
+    if m == "lcall" || m == "acall" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = m51_lift_target(insn, raw[0]) else { return .None }
+        let b = m51_push_return("", insn)
+        return .Some(m51_set_imm(b, "pc", t))
+    }
+    if m == "ret" || m == "reti" {
+        return m51_lift_ret(raw)
+    }
+    .None
+}
+
+/// Decodes and lifts one 8051 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_mcs51_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let .Some(insn) = decode_mcs51(buf.view_of(), addr) else { return .None }
+    lift_mcs51(insn)
+}
