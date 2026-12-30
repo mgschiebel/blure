@@ -1,0 +1,1273 @@
+/// SPARC (V8, 32-bit big-endian, `decode_sparc` output) → ESIL lifter: turns one decoded
+/// `Instruction` into a comma-separated expression that `engine.eval_esil` (il.blood) can run.
+/// Pure and deterministic: the same instruction always gives the same string. Unsupported
+/// mnemonics/operands return `.None`; malformed or oversized operand text is rejected before
+/// any unbounded scan.
+///
+/// Operand style is the one `decode_sparc` emits: registers `%g0`-`%g7`, `%o0`-`%o7`,
+/// `%l0`-`%l7`, `%i0`-`%i7`, `%sp`, `%fp`; immediates as `0x…` or negative decimal (`-96`);
+/// memory as `[%o0]`, `[%o0+0x4]`, `[%o0-0x4]`, `[%o0+%o1]`; `sethi` as
+/// `%hi(0x…), %rd`; `jmpl` targets as `%o7+0x8, %rd`.
+///
+/// Register names in ESIL are the decoder names without `%`: `%g0`-`%g7` → `g0`-`g7`,
+/// `%o0`-`%o7` → `o0`-`o7`, `%l0`-`%l7` → `l0`-`l7`, `%i0`-`%i7` → `i0`-`i7`. The `%sp`
+/// alias is canonicalized to `o6` and `%fp` to `i6`. `%g0` reads as the literal `0x0`; a write
+/// to it is dropped (`pop`). `pc` is a plain ESIL register written by control flow; callers
+/// advance it on branch fallthrough. `psr` is a synthetic SPARC PSR register holding the
+/// integer condition codes at their architectural bits: N `0x800000`, Z `0x400000`,
+/// V `0x200000`, C `0x100000` (other PSR bits are preserved).
+///
+/// Width policy: every SPARC register is one 32-bit ESIL register and each value-producing
+/// lift masks the result with `0xffffffff`. Immediates are lifted as 64-bit two's-complement
+/// values and masked with the result; arithmetic is modulo 2^32. Shift amounts are reduced
+/// modulo 32 (`& 0x1f`) from a register or a 0..31 immediate. `sra` replicates bit 31.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` → `Some("")`.
+/// - `sethi %hi(imm22<<10), %rd` → `rd = imm22 << 10` (the decoder already shifts the field).
+/// - ALU register/immediate `add`, `sub`, `and`, `or`, `xor`, `andn`, `orn`, `xnor` and their
+///   `*cc` forms (`addcc`, `subcc`, `andcc`, `orcc`, `xorcc`, `andncc`, `orncc`, `xnorcc`).
+///   The `*cc` forms also update `psr` N/Z/V/C; the plain forms leave `psr` alone.
+/// - shifts `sll`, `srl`, `sra` by register or immediate.
+/// - loads `ld`, `ldub`, `lduh`, `ldsb`, `ldsh`, `ldd` and stores `st`, `stb`, `sth`, `std`,
+///   plus `ldstub` and `swap`. Memory is big-endian byte-addressed; `ldd`/`std` require an
+///   even register number and transfer the high word at the lower address into the even
+///   register and the low word at +4 into the next register. Signed loads sign-extend to 32
+///   bits. `ldstuba` and `swapa` are V9 little-endian forms and return `.None`.
+/// - `save`/`restore` lift their `rs1 + op2 → rd` arithmetic only: SPARC register-window
+///   rotation is not modeled (no ESIL window swap), so `save %sp,-96,%sp` updates `o6`.
+/// - `call` → `o7 = addr; pc = target`; `jmpl`/`return` → `rd = addr + 8; pc = rs1 + op2`;
+///   `retl` → `pc = o7 + 8`; `ret` → `pc = i7 + 8`.
+/// - conditional branches `bn`/`beq`/`ble`/`bl`/`bleu`/`bcs`/`bneg`/`bvs`/`ba`/`bne`/`bg`/
+///   `bge`/`bgu`/`bcc`/`bpos`/`bvc` (with optional `,a` annul suffix ignored) test `psr` and
+///   write `pc` when taken. `ba` is unconditional and `bn` emits `""`.
+///
+/// Out of scope (`.None`): carry/overflow multiply/divide and tagged forms (`addx`, `addxcc`,
+/// `umul*`, `smul*`, `udiv*`, `mulscc`, `tadd*`, `tsub*`), V9 64-bit shifts (`*x`), traps
+/// (`t*`), `ldstuba`/`swapa`, and `???` unknown words.
+///
+/// Memory scratch registers `__tmp0` (effective address), `__tmp1` (loaded/stored value),
+/// `__b` (byte temp), `__tmp2` (swap temp), `__x`/`__y`/`__r`/`__t`/`__f` (ALU/flags temps)
+/// stay in the resulting `IlState.regs`. Lifted expressions stay inside `MAX_IL_STEPS` and
+/// `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest full operand text accepted.
+priv const SPL_MAX_TEXT: u64 = 128
+/// Longest single operand/address accepted.
+priv const SPL_MAX_PART: u64 = 64
+/// Longest numeric literal accepted.
+priv const SPL_MAX_NUM: u64 = 24
+/// Most top-level comma-separated parts accepted.
+priv const SPL_MAX_PARTS: u64 = 4
+priv const SPL_MASK32: u64 = 0xffffffff
+priv const SPL_PSR_N: u64 = 0x800000
+priv const SPL_PSR_Z: u64 = 0x400000
+priv const SPL_PSR_V: u64 = 0x200000
+priv const SPL_PSR_C: u64 = 0x100000
+/// Clears the N/Z/V/C bits (bits 20-23) of `psr` while preserving the rest.
+priv const SPL_PSR_CLEAR: u64 = 0xff0fffff
+
+/// One parsed operand: a register or an immediate (64-bit two's-complement token value).
+priv struct SpVal {
+    is_reg: bool
+    reg: str
+    index: u64
+    zero: bool
+    imm: u64
+}
+
+/// One parsed address expression (`base`, `base+disp`, `base-disp` or `base+index`).
+priv struct SpAddr {
+    base: str
+    base_zero: bool
+    disp: i64
+    index: str
+    index_zero: bool
+    has_index: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn spl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn spl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Two's-complement 64-bit form of an unsigned magnitude.
+priv fn spl_neg_raw(mag: u64) -> u64 {
+    if mag == 0 {
+        0
+    } else {
+        (std.u64.MAX - mag) + 1
+    }
+}
+
+priv fn spl_i64_tok(v: i64) -> str {
+    if v < 0 {
+        let mag = (0 - (v + 1)).to_u64() + 1
+        return spl_imm_tok(spl_neg_raw(mag))
+    }
+    spl_imm_tok(v.to_u64())
+}
+
+priv fn spl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn spl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > SPL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if spl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; never negative.
+priv fn spl_parse_unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > SPL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return spl_parse_digits(text[2..], 16)
+    }
+    spl_parse_digits(text, 10)
+}
+
+/// Parses a signed `-0x…`/`-decimal`/`0x…`/decimal immediate as a 64-bit two's-complement
+/// token value; magnitudes are capped at 32 bits.
+priv fn spl_parse_imm_token(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > SPL_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        if t.len() < 2 {
+            return .None
+        }
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > SPL_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = spl_parse_unsigned(t) else { return .None }
+    if mag > SPL_MASK32 {
+        return .None
+    }
+    if neg {
+        return .Some(spl_neg_raw(mag))
+    }
+    .Some(mag)
+}
+
+/// Maps a decoder register name to its 0..31 register number (`%sp`=14, `%fp`=30).
+priv fn spl_reg_index(text: str) -> Option<u64> {
+    if text == "%sp" {
+        return .Some(14)
+    }
+    if text == "%fp" {
+        return .Some(30)
+    }
+    if text.len() != 3 || text.byte(0) != '%' {
+        return .None
+    }
+    let bank = text.byte(1)
+    let d = text.byte(2)
+    if d < '0' || d > '7' {
+        return .None
+    }
+    let n = (d - '0').to_u64()
+    if bank == 'g' {
+        return .Some(n)
+    }
+    if bank == 'o' {
+        return .Some(8 + n)
+    }
+    if bank == 'l' {
+        return .Some(16 + n)
+    }
+    if bank == 'i' {
+        return .Some(24 + n)
+    }
+    .None
+}
+
+/// Canonical ESIL register name for a 0..31 SPARC register number.
+priv fn spl_reg_name(idx: u64) -> str {
+    if idx < 8 {
+        "g${idx}"
+    } else if idx < 16 {
+        "o${idx - 8}"
+    } else if idx < 24 {
+        "l${idx - 16}"
+    } else {
+        "i${idx - 24}"
+    }
+}
+
+priv fn spl_val_reg(idx: u64) -> SpVal {
+    SpVal {
+        is_reg: true,
+        reg: spl_reg_name(idx),
+        index: idx,
+        zero: idx == 0,
+        imm: 0,
+    }
+}
+
+priv fn spl_val_imm(v: u64) -> SpVal {
+    SpVal { is_reg: false, reg: "", index: 0, zero: false, imm: v }
+}
+
+priv fn spl_parse_reg(text: str) -> Option<SpVal> {
+    let .Some(idx) = spl_reg_index(text) else { return .None }
+    .Some(spl_val_reg(idx))
+}
+
+/// Token that reads a register (`%g0` reads as `0x0`) or an immediate.
+priv fn spl_val_tok(v: SpVal) -> str {
+    if v.is_reg {
+        if v.zero {
+            return "0x0"
+        }
+        return v.reg.clone()
+    }
+    spl_imm_tok(v.imm)
+}
+
+priv fn spl_parse_val(text: str) -> Option<SpVal> {
+    if text.is_empty() || text.len() > SPL_MAX_PART {
+        return .None
+    }
+    if text.byte(0) == '%' {
+        return spl_parse_reg(text)
+    }
+    let .Some(v) = spl_parse_imm_token(text) else { return .None }
+    .Some(spl_val_imm(v))
+}
+
+/// Splits operand text on top-level commas (brackets and parentheses group their contents) into
+/// at most `SPL_MAX_PARTS` non-empty trimmed parts.
+priv fn spl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > SPL_MAX_TEXT {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' || b == '(' {
+            depth += 1
+        } else if b == ']' || b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= SPL_MAX_PARTS {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= SPL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn spl_make_addr(base_idx: u64, disp: i64, has_index: bool, index_idx: u64) -> SpAddr {
+    SpAddr {
+        base: spl_reg_name(base_idx),
+        base_zero: base_idx == 0,
+        disp,
+        index: if has_index { spl_reg_name(index_idx) } else { "" },
+        index_zero: has_index && index_idx == 0,
+        has_index,
+    }
+}
+
+/// Parses `base`, `base+disp`, `base-disp` or `base+index`.
+priv fn spl_parse_addr(text: str) -> Option<SpAddr> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > SPL_MAX_PART {
+        return .None
+    }
+    let cut: u64 = 0
+    let found = false
+    let i: u64 = 1
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '+' || b == '-' {
+            cut = i
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        let .Some(base) = spl_reg_index(t) else { return .None }
+        return .Some(spl_make_addr(base, 0, false, 0))
+    }
+    let base_text = t[0..cut].trim().clone()
+    let .Some(base) = spl_reg_index(base_text) else { return .None }
+    let op = t.byte(cut)
+    let rest = t[cut + 1..t.len()].trim().clone()
+    if rest.is_empty() {
+        return .None
+    }
+    if rest.byte(0) == '%' {
+        if op != '+' {
+            return .None
+        }
+        let .Some(idx) = spl_reg_index(rest) else { return .None }
+        return .Some(spl_make_addr(base, 0, true, idx))
+    }
+    let .Some(mag) = spl_parse_unsigned(rest) else { return .None }
+    if mag > SPL_MASK32 {
+        return .None
+    }
+    let disp: i64 = if op == '-' { 0 - mag.to_i64() } else { mag.to_i64() }
+    .Some(spl_make_addr(base, disp, false, 0))
+}
+
+/// Parses a bracketed memory operand `[...]`.
+priv fn spl_parse_mem(text: str) -> Option<SpAddr> {
+    let n = text.len()
+    if n < 3 || n > SPL_MAX_PART {
+        return .None
+    }
+    if text.byte(0) != '[' || text.byte(n - 1) != ']' {
+        return .None
+    }
+    let inner = text[1..n - 1].trim().clone()
+    spl_parse_addr(inner)
+}
+
+/// Parses `%hi(0x…)` printed by the decoder for `sethi`.
+priv fn spl_parse_hi(text: str) -> Option<u64> {
+    if text.len() < 6 || text.len() > SPL_MAX_PART {
+        return .None
+    }
+    if !text.starts_with("%hi(") || !text.ends_with(")") {
+        return .None
+    }
+    let inner = text[4..text.len() - 1].trim().clone()
+    if inner.is_empty() || inner.len() > SPL_MAX_NUM {
+        return .None
+    }
+    let .Some(v) = spl_parse_unsigned(inner) else { return .None }
+    if v > SPL_MASK32 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Appends tokens pushing the 32-bit effective address of `addr`.
+priv fn spl_emit_addr(out: str, addr: SpAddr) -> str {
+    let b = if addr.base_zero { spl_add(out, "0x0") } else { spl_add(out, addr.base) }
+    if addr.has_index {
+        let t = if addr.index_zero { "0x0" } else { addr.index.clone() }
+        b = spl_add(b, t)
+        b = spl_add(b, "+")
+    }
+    if addr.disp != 0 {
+        b = spl_add(b, spl_i64_tok(addr.disp))
+        b = spl_add(b, "+")
+    }
+    b = spl_add(b, spl_imm_tok(SPL_MASK32))
+    spl_add(b, "&")
+}
+
+/// Emits `__tmp0 = effective_address`.
+priv fn spl_emit_ea(out: str, addr: SpAddr) -> str {
+    let b = spl_add(out, "__tmp0")
+    let b = spl_emit_addr(b, addr)
+    spl_add(b, "=")
+}
+
+/// Emits `__tmp0 = (__tmp0 + 1) & 0xffffffff`.
+priv fn spl_inc_tmp0(out: str) -> str {
+    let b = spl_add(out, "__tmp0")
+    b = spl_add(b, "__tmp0")
+    b = spl_add(b, "0x1")
+    b = spl_add(b, "+")
+    b = spl_add(b, spl_imm_tok(SPL_MASK32))
+    b = spl_add(b, "&")
+    spl_add(b, "=")
+}
+
+/// Loads `width` (1/2/4) big-endian bytes at `__tmp0` into `__tmp1`; advances `__tmp0` past the
+/// consumed bytes (width - 1 times).
+priv fn spl_load_bytes(out: str, width: u64) -> str {
+    let b = spl_add(out, "__tmp1")
+    b = spl_add(b, "[__tmp0]")
+    b = spl_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = spl_inc_tmp0(b)
+        b = spl_add(b, "__b")
+        b = spl_add(b, "[__tmp0]")
+        b = spl_add(b, "=")
+        b = spl_add(b, "__tmp1")
+        b = spl_add(b, "__tmp1")
+        b = spl_add(b, "0x8")
+        b = spl_add(b, "<<")
+        b = spl_add(b, "__b")
+        b = spl_add(b, "|")
+        b = spl_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Sign-extends `__tmp1` from bit `bits - 1` (8 or 16) within 32 bits.
+priv fn spl_sign_extend_tmp1(out: str, bits: u64) -> str {
+    let hi: u64 = if bits == 8 { 0x80 } else { 0x8000 }
+    let b = spl_add(out, "__tmp1")
+    b = spl_add(b, "__tmp1")
+    b = spl_add(b, spl_imm_tok(hi))
+    b = spl_add(b, "^")
+    b = spl_add(b, spl_imm_tok(hi))
+    b = spl_add(b, "-")
+    b = spl_add(b, spl_imm_tok(SPL_MASK32))
+    b = spl_add(b, "&")
+    spl_add(b, "=")
+}
+
+/// Stores `width` big-endian bytes of `src` at `__tmp0`; advances `__tmp0` between bytes.
+priv fn spl_emit_store(out: str, width: u64, src: str) -> str {
+    let b = out.clone()
+    let i: u64 = width
+    while i > 0 {
+        i -= 1
+        let shift = i * 8
+        b = spl_add(b, src)
+        if shift != 0 {
+            b = spl_add(b, spl_imm_tok(shift))
+            b = spl_add(b, ">>")
+        }
+        b = spl_add(b, "=[__tmp0]")
+        if i > 0 {
+            b = spl_inc_tmp0(b)
+        }
+    }
+    b
+}
+
+priv fn spl_assign_tmp1(out: str, name: str) -> str {
+    let b = spl_add(out, name)
+    let b = spl_add(b, "__tmp1")
+    spl_add(b, "=")
+}
+
+/// Builds tokens computing the 32-bit ALU result of `a op b` on the operand stack.
+priv fn spl_alu_value(op: str, a: str, b: str) -> str {
+    let s = ""
+    if op == "andn" {
+        s = spl_add(s, a)
+        s = spl_add(s, b)
+        s = spl_add(s, "0xffffffff")
+        s = spl_add(s, "^")
+        s = spl_add(s, "&")
+        s = spl_add(s, "0xffffffff")
+        return spl_add(s, "&")
+    }
+    if op == "orn" {
+        s = spl_add(s, a)
+        s = spl_add(s, b)
+        s = spl_add(s, "0xffffffff")
+        s = spl_add(s, "^")
+        s = spl_add(s, "|")
+        s = spl_add(s, "0xffffffff")
+        return spl_add(s, "&")
+    }
+    if op == "xnor" {
+        s = spl_add(s, a)
+        s = spl_add(s, b)
+        s = spl_add(s, "^")
+        s = spl_add(s, "0xffffffff")
+        s = spl_add(s, "&")
+        s = spl_add(s, "0xffffffff")
+        return spl_add(s, "^")
+    }
+    let e: str = if op == "add" {
+        "+"
+    } else if op == "sub" {
+        "-"
+    } else if op == "and" {
+        "&"
+    } else if op == "or" {
+        "|"
+    } else {
+        "^"
+    }
+    s = spl_add(s, a)
+    s = spl_add(s, b)
+    s = spl_add(s, e)
+    s = spl_add(s, spl_imm_tok(SPL_MASK32))
+    spl_add(s, "&")
+}
+
+/// Updates `psr` N/Z from `__r` and clears C/V (logical `*cc` ops).
+priv fn spl_psr_nz(out: str) -> str {
+    let b = spl_add(out, "__f")
+    b = spl_add(b, "__r")
+    b = spl_add(b, "0")
+    b = spl_add(b, "==")
+    b = spl_add(b, spl_imm_tok(SPL_PSR_Z))
+    b = spl_add(b, "*")
+    b = spl_add(b, "=")
+    b = spl_add(b, "__f")
+    b = spl_add(b, "__f")
+    b = spl_add(b, "__r")
+    b = spl_add(b, "0x80000000")
+    b = spl_add(b, "&")
+    b = spl_add(b, "0")
+    b = spl_add(b, "!=")
+    b = spl_add(b, spl_imm_tok(SPL_PSR_N))
+    b = spl_add(b, "*")
+    b = spl_add(b, "|")
+    b = spl_add(b, "=")
+    b = spl_add(b, "psr")
+    b = spl_add(b, "psr")
+    b = spl_add(b, spl_imm_tok(SPL_PSR_CLEAR))
+    b = spl_add(b, "&")
+    b = spl_add(b, "__f")
+    b = spl_add(b, "|")
+    spl_add(b, "=")
+}
+
+/// Updates `psr` N/Z/V/C from `__x`/`__y`/`__r` for `addcc` (`is_sub` false) or `subcc`.
+priv fn spl_psr_arith(out: str, is_sub: bool) -> str {
+    let b = out.clone()
+    if !is_sub {
+        // __t = __x + __y (wide, before the 32-bit mask)
+        b = spl_add(b, "__t")
+        b = spl_add(b, "__x")
+        b = spl_add(b, "__y")
+        b = spl_add(b, "+")
+        b = spl_add(b, "=")
+        // C = wide sum > 0xffffffff
+        b = spl_add(b, "__f")
+        b = spl_add(b, "__t")
+        b = spl_add(b, "0xffffffff")
+        b = spl_add(b, ">")
+        b = spl_add(b, spl_imm_tok(SPL_PSR_C))
+        b = spl_add(b, "*")
+        b = spl_add(b, "=")
+        // V = ((x ^ r) & (y ^ r) & sign) != 0
+        b = spl_add(b, "__f")
+        b = spl_add(b, "__f")
+        b = spl_add(b, "__x")
+        b = spl_add(b, "__r")
+        b = spl_add(b, "^")
+        b = spl_add(b, "__y")
+        b = spl_add(b, "__r")
+        b = spl_add(b, "^")
+        b = spl_add(b, "&")
+        b = spl_add(b, "0x80000000")
+        b = spl_add(b, "&")
+        b = spl_add(b, "0")
+        b = spl_add(b, "!=")
+        b = spl_add(b, spl_imm_tok(SPL_PSR_V))
+        b = spl_add(b, "*")
+        b = spl_add(b, "|")
+        b = spl_add(b, "=")
+    } else {
+        // C = borrow (__x < __y)
+        b = spl_add(b, "__f")
+        b = spl_add(b, "__x")
+        b = spl_add(b, "__y")
+        b = spl_add(b, "<")
+        b = spl_add(b, spl_imm_tok(SPL_PSR_C))
+        b = spl_add(b, "*")
+        b = spl_add(b, "=")
+        // V = ((x ^ y) & (x ^ r) & sign) != 0
+        b = spl_add(b, "__f")
+        b = spl_add(b, "__f")
+        b = spl_add(b, "__x")
+        b = spl_add(b, "__y")
+        b = spl_add(b, "^")
+        b = spl_add(b, "__x")
+        b = spl_add(b, "__r")
+        b = spl_add(b, "^")
+        b = spl_add(b, "&")
+        b = spl_add(b, "0x80000000")
+        b = spl_add(b, "&")
+        b = spl_add(b, "0")
+        b = spl_add(b, "!=")
+        b = spl_add(b, spl_imm_tok(SPL_PSR_V))
+        b = spl_add(b, "*")
+        b = spl_add(b, "|")
+        b = spl_add(b, "=")
+    }
+    // Z
+    b = spl_add(b, "__f")
+    b = spl_add(b, "__f")
+    b = spl_add(b, "__r")
+    b = spl_add(b, "0")
+    b = spl_add(b, "==")
+    b = spl_add(b, spl_imm_tok(SPL_PSR_Z))
+    b = spl_add(b, "*")
+    b = spl_add(b, "|")
+    b = spl_add(b, "=")
+    // N
+    b = spl_add(b, "__f")
+    b = spl_add(b, "__f")
+    b = spl_add(b, "__r")
+    b = spl_add(b, "0x80000000")
+    b = spl_add(b, "&")
+    b = spl_add(b, "0")
+    b = spl_add(b, "!=")
+    b = spl_add(b, spl_imm_tok(SPL_PSR_N))
+    b = spl_add(b, "*")
+    b = spl_add(b, "|")
+    b = spl_add(b, "=")
+    // Clear N/Z/V/C and OR in the new flags.
+    b = spl_add(b, "psr")
+    b = spl_add(b, "psr")
+    b = spl_add(b, spl_imm_tok(SPL_PSR_CLEAR))
+    b = spl_add(b, "&")
+    b = spl_add(b, "__f")
+    b = spl_add(b, "|")
+    spl_add(b, "=")
+}
+
+priv fn spl_lift_alu(ops: [str], op: str, cc: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(rs1) = spl_parse_reg(ops[0]) else { return .None }
+    let .Some(op2) = spl_parse_val(ops[1]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[2]) else { return .None }
+    let a = spl_val_tok(rs1)
+    let b = spl_val_tok(op2)
+    if !cc {
+        let start = if rd.zero { "" } else { rd.reg.clone() }
+        let s = spl_add(start, spl_alu_value(op, a, b))
+        if rd.zero {
+            return .Some(spl_add(s, "pop"))
+        }
+        return .Some(spl_add(s, "="))
+    }
+    let s = ""
+    s = spl_add(s, "__x")
+    s = spl_add(s, a)
+    s = spl_add(s, spl_imm_tok(SPL_MASK32))
+    s = spl_add(s, "&")
+    s = spl_add(s, "=")
+    s = spl_add(s, "__y")
+    s = spl_add(s, b)
+    s = spl_add(s, spl_imm_tok(SPL_MASK32))
+    s = spl_add(s, "&")
+    s = spl_add(s, "=")
+    s = spl_add(s, "__r")
+    if op == "andn" {
+        s = spl_add(s, "__x")
+        s = spl_add(s, "__y")
+        s = spl_add(s, "0xffffffff")
+        s = spl_add(s, "^")
+        s = spl_add(s, "&")
+    } else if op == "orn" {
+        s = spl_add(s, "__x")
+        s = spl_add(s, "__y")
+        s = spl_add(s, "0xffffffff")
+        s = spl_add(s, "^")
+        s = spl_add(s, "|")
+    } else if op == "xnor" {
+        s = spl_add(s, "__x")
+        s = spl_add(s, "__y")
+        s = spl_add(s, "^")
+        s = spl_add(s, "0xffffffff")
+        s = spl_add(s, "^")
+    } else {
+        let e: str = if op == "add" {
+            "+"
+        } else if op == "sub" {
+            "-"
+        } else if op == "and" {
+            "&"
+        } else if op == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        s = spl_add(s, "__x")
+        s = spl_add(s, "__y")
+        s = spl_add(s, e)
+        s = spl_add(s, spl_imm_tok(SPL_MASK32))
+        s = spl_add(s, "&")
+    }
+    s = spl_add(s, "=")
+    if !rd.zero {
+        s = spl_add(s, rd.reg)
+        s = spl_add(s, "__r")
+        s = spl_add(s, "=")
+    }
+    if op == "add" || op == "sub" {
+        s = spl_psr_arith(s, op == "sub")
+    } else {
+        s = spl_psr_nz(s)
+    }
+    .Some(s)
+}
+
+/// `kind`: 1 = `sll`, 2 = `srl`, 3 = `sra`.
+priv fn spl_lift_shift(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(rs1) = spl_parse_reg(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[2]) else { return .None }
+    let count_is_reg = false
+    let count_zero = false
+    let count_tok = ""
+    let count_imm: u64 = 0
+    if ops[1].byte(0) == '%' {
+        let .Some(cr) = spl_parse_reg(ops[1]) else { return .None }
+        count_is_reg = true
+        count_zero = cr.zero
+        count_tok = if cr.zero { "0x0" } else { cr.reg.clone() }
+    } else {
+        let t = ops[1].trim().clone()
+        if t.is_empty() || t.byte(0) == '-' {
+            return .None
+        }
+        let .Some(v) = spl_parse_unsigned(t) else { return .None }
+        if v > 31 {
+            return .None
+        }
+        count_imm = v
+    }
+    let a = spl_val_tok(rs1)
+    let s = if rd.zero { "" } else { rd.reg.clone() }
+    s = spl_add(s, a)
+    s = spl_add(s, spl_imm_tok(SPL_MASK32))
+    s = spl_add(s, "&")
+    if kind == 3 {
+        // Sign-extend the 32-bit source to 64 bits so `>>` shifts arithmetically.
+        s = spl_add(s, "dup")
+        s = spl_add(s, "0x1f")
+        s = spl_add(s, ">>")
+        s = spl_add(s, "0xffffffff00000000")
+        s = spl_add(s, "*")
+        s = spl_add(s, "|")
+    }
+    if count_is_reg {
+        s = spl_add(s, count_tok)
+        if !count_zero {
+            s = spl_add(s, "0x1f")
+            s = spl_add(s, "&")
+        }
+    } else {
+        s = spl_add(s, spl_imm_tok(count_imm))
+    }
+    if kind == 1 {
+        s = spl_add(s, "<<")
+        s = spl_add(s, spl_imm_tok(SPL_MASK32))
+        s = spl_add(s, "&")
+    } else if kind == 2 {
+        s = spl_add(s, ">>")
+    } else {
+        s = spl_add(s, ">>")
+        s = spl_add(s, spl_imm_tok(SPL_MASK32))
+        s = spl_add(s, "&")
+    }
+    if rd.zero {
+        return .Some(spl_add(s, "pop"))
+    }
+    .Some(spl_add(s, "="))
+}
+
+priv fn spl_lift_sethi(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(v) = spl_parse_hi(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[1]) else { return .None }
+    if rd.zero {
+        let s = spl_add("", spl_imm_tok(v))
+        return .Some(spl_add(s, "pop"))
+    }
+    let s = spl_add("", rd.reg)
+    let s = spl_add(s, spl_imm_tok(v))
+    .Some(spl_add(s, "="))
+}
+
+priv fn spl_lift_load(ops: [str], width: u64, signed: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(m) = spl_parse_mem(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[1]) else { return .None }
+    let b = spl_emit_ea("", m)
+    let b = spl_load_bytes(b, width)
+    let b = if signed { spl_sign_extend_tmp1(b, width * 8) } else { b }
+    if rd.zero {
+        return .Some(b)
+    }
+    .Some(spl_assign_tmp1(b, rd.reg))
+}
+
+priv fn spl_lift_ldd(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(m) = spl_parse_mem(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[1]) else { return .None }
+    if (rd.index & 1) != 0 || rd.index >= 31 {
+        return .None
+    }
+    let b = spl_emit_ea("", m)
+    let b = spl_load_bytes(b, 4)
+    let b = if rd.zero { b } else { spl_assign_tmp1(b, rd.reg) }
+    let b = spl_inc_tmp0(b)
+    let b = spl_load_bytes(b, 4)
+    let next = spl_reg_name(rd.index + 1)
+    .Some(spl_assign_tmp1(b, next))
+}
+
+priv fn spl_lift_store(ops: [str], width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(src) = spl_parse_reg(ops[0]) else { return .None }
+    let .Some(m) = spl_parse_mem(ops[1]) else { return .None }
+    let b = spl_emit_ea("", m)
+    let src_tok = if src.zero { "0x0" } else { src.reg.clone() }
+    .Some(spl_emit_store(b, width, src_tok))
+}
+
+priv fn spl_lift_std(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(src) = spl_parse_reg(ops[0]) else { return .None }
+    let .Some(m) = spl_parse_mem(ops[1]) else { return .None }
+    if (src.index & 1) != 0 || src.index >= 31 {
+        return .None
+    }
+    let next = spl_reg_name(src.index + 1)
+    let b = spl_emit_ea("", m)
+    let src_tok = if src.zero { "0x0" } else { src.reg.clone() }
+    let b = spl_emit_store(b, 4, src_tok)
+    let b = spl_inc_tmp0(b)
+    .Some(spl_emit_store(b, 4, next))
+}
+
+priv fn spl_lift_ldstub(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(m) = spl_parse_mem(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[1]) else { return .None }
+    let b = spl_emit_ea("", m)
+    b = spl_add(b, "__tmp1")
+    b = spl_add(b, "[__tmp0]")
+    b = spl_add(b, "=")
+    if !rd.zero {
+        b = spl_add(b, rd.reg)
+        b = spl_add(b, "__tmp1")
+        b = spl_add(b, "=")
+    }
+    b = spl_add(b, "0xff")
+    .Some(spl_add(b, "=[__tmp0]"))
+}
+
+priv fn spl_lift_swap(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(m) = spl_parse_mem(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[1]) else { return .None }
+    let old_tok = if rd.zero { "0x0" } else { rd.reg.clone() }
+    let b = spl_emit_ea("", m)
+    b = spl_add(b, "__tmp2")
+    b = spl_add(b, old_tok)
+    b = spl_add(b, "=")
+    b = spl_load_bytes(b, 4)
+    b = spl_emit_ea(b, m)
+    b = spl_emit_store(b, 4, "__tmp2")
+    if !rd.zero {
+        b = spl_add(b, rd.reg)
+        b = spl_add(b, "__tmp1")
+        b = spl_add(b, "=")
+    }
+    .Some(b)
+}
+
+/// Tokens pushing a truthy value when SPARC integer condition `base` holds for `psr`.
+priv fn spl_cond(base: str) -> Option<str> {
+    let s = ""
+    if base == "beq" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_Z))
+        s = spl_add(s, "&")
+        return .Some(s)
+    }
+    if base == "bne" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_Z))
+        s = spl_add(s, "&")
+        s = spl_add(s, "!")
+        return .Some(s)
+    }
+    if base == "bl" || base == "bge" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_N))
+        s = spl_add(s, "&")
+        s = spl_add(s, "0")
+        s = spl_add(s, "!=")
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_V))
+        s = spl_add(s, "&")
+        s = spl_add(s, "0")
+        s = spl_add(s, "!=")
+        s = spl_add(s, "^")
+        if base == "bge" {
+            s = spl_add(s, "!")
+        }
+        return .Some(s)
+    }
+    if base == "ble" || base == "bg" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_Z))
+        s = spl_add(s, "&")
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_N))
+        s = spl_add(s, "&")
+        s = spl_add(s, "0")
+        s = spl_add(s, "!=")
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_V))
+        s = spl_add(s, "&")
+        s = spl_add(s, "0")
+        s = spl_add(s, "!=")
+        s = spl_add(s, "^")
+        s = spl_add(s, "|")
+        if base == "bg" {
+            s = spl_add(s, "!")
+        }
+        return .Some(s)
+    }
+    if base == "bleu" || base == "bgu" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_C))
+        s = spl_add(s, "&")
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_Z))
+        s = spl_add(s, "&")
+        s = spl_add(s, "|")
+        if base == "bgu" {
+            s = spl_add(s, "!")
+        }
+        return .Some(s)
+    }
+    if base == "bcs" || base == "bcc" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_C))
+        s = spl_add(s, "&")
+        if base == "bcc" {
+            s = spl_add(s, "!")
+        }
+        return .Some(s)
+    }
+    if base == "bneg" || base == "bpos" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_N))
+        s = spl_add(s, "&")
+        if base == "bpos" {
+            s = spl_add(s, "!")
+        }
+        return .Some(s)
+    }
+    if base == "bvs" || base == "bvc" {
+        s = spl_add(s, "psr")
+        s = spl_add(s, spl_imm_tok(SPL_PSR_V))
+        s = spl_add(s, "&")
+        if base == "bvc" {
+            s = spl_add(s, "!")
+        }
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn spl_is_branch(base: str) -> bool {
+    base == "bn" || base == "beq" || base == "ble" || base == "bl" || base == "bleu"
+        || base == "bcs" || base == "bneg" || base == "bvs" || base == "ba"
+        || base == "bne" || base == "bg" || base == "bge" || base == "bgu"
+        || base == "bcc" || base == "bpos" || base == "bvc"
+}
+
+priv fn spl_target_from(hint: Option<u64>, text: str) -> Option<u64> {
+    if hint is .Some(_) {
+        let .Some(t) = hint else { return .None }
+        if t > SPL_MASK32 {
+            return .None
+        }
+        return .Some(t)
+    }
+    let t = text.trim().clone()
+    if t.is_empty() || t.byte(0) == '-' {
+        return .None
+    }
+    let .Some(v) = spl_parse_unsigned(t) else { return .None }
+    if v > SPL_MASK32 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn spl_lift_call(addr: u64, hint: Option<u64>, ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(target) = spl_target_from(hint, ops[0]) else { return .None }
+    let b = spl_add("", "o7")
+    b = spl_add(b, spl_imm_tok(addr & SPL_MASK32))
+    b = spl_add(b, "=")
+    b = spl_add(b, "pc")
+    b = spl_add(b, spl_imm_tok(target))
+    .Some(spl_add(b, "="))
+}
+
+priv fn spl_lift_jmpl(addr: u64, ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(expr) = spl_parse_addr(ops[0]) else { return .None }
+    let .Some(rd) = spl_parse_reg(ops[1]) else { return .None }
+    let b = spl_add("", "__tmp0")
+    let b = spl_emit_addr(b, expr)
+    b = spl_add(b, "=")
+    if !rd.zero {
+        let link = ((addr & SPL_MASK32) + 8) & SPL_MASK32
+        b = spl_add(b, rd.reg)
+        b = spl_add(b, spl_imm_tok(link))
+        b = spl_add(b, "=")
+    }
+    b = spl_add(b, "pc")
+    b = spl_add(b, "__tmp0")
+    .Some(spl_add(b, "="))
+}
+
+priv fn spl_lift_branch(hint: Option<u64>, ops: [str], base: str) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(target) = spl_target_from(hint, ops[0]) else { return .None }
+    if base == "bn" {
+        return .Some("")
+    }
+    if base == "ba" {
+        let b = spl_add("", "pc")
+        let b = spl_add(b, spl_imm_tok(target))
+        return .Some(spl_add(b, "="))
+    }
+    let .Some(cond) = spl_cond(base) else { return .None }
+    let b = spl_add("", cond)
+    b = spl_add(b, "?{")
+    b = spl_add(b, "pc")
+    b = spl_add(b, spl_imm_tok(target))
+    b = spl_add(b, "=")
+    .Some(spl_add(b, "}"))
+}
+
+/// Lifts one decoded SPARC instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_sparc(insn: Instruction) -> Option<str> {
+    let ops = spl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    let addr = insn.addr
+    let hint = insn.target
+    if m == "nop" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "???" {
+        return .None
+    }
+    if m == "sethi" {
+        return spl_lift_sethi(ops)
+    }
+    if m == "add" {
+        return spl_lift_alu(ops, "add", false)
+    }
+    if m == "addcc" {
+        return spl_lift_alu(ops, "add", true)
+    }
+    if m == "sub" {
+        return spl_lift_alu(ops, "sub", false)
+    }
+    if m == "subcc" {
+        return spl_lift_alu(ops, "sub", true)
+    }
+    if m == "and" {
+        return spl_lift_alu(ops, "and", false)
+    }
+    if m == "andcc" {
+        return spl_lift_alu(ops, "and", true)
+    }
+    if m == "or" {
+        return spl_lift_alu(ops, "or", false)
+    }
+    if m == "orcc" {
+        return spl_lift_alu(ops, "or", true)
+    }
+    if m == "xor" {
+        return spl_lift_alu(ops, "xor", false)
+    }
+    if m == "xorcc" {
+        return spl_lift_alu(ops, "xor", true)
+    }
+    if m == "andn" {
+        return spl_lift_alu(ops, "andn", false)
+    }
+    if m == "andncc" {
+        return spl_lift_alu(ops, "andn", true)
+    }
+    if m == "orn" {
+        return spl_lift_alu(ops, "orn", false)
+    }
+    if m == "orncc" {
+        return spl_lift_alu(ops, "orn", true)
+    }
+    if m == "xnor" {
+        return spl_lift_alu(ops, "xnor", false)
+    }
+    if m == "xnorcc" {
+        return spl_lift_alu(ops, "xnor", true)
+    }
+    if m == "save" || m == "restore" {
+        return spl_lift_alu(ops, "add", false)
+    }
+    if m == "sll" {
+        return spl_lift_shift(ops, 1)
+    }
+    if m == "srl" {
+        return spl_lift_shift(ops, 2)
+    }
+    if m == "sra" {
+        return spl_lift_shift(ops, 3)
+    }
+    if m == "call" {
+        return spl_lift_call(addr, hint, ops)
+    }
+    if m == "jmpl" || m == "return" {
+        return spl_lift_jmpl(addr, ops)
+    }
+    if m == "retl" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("pc,o7,0x8,+,0xffffffff,&,=")
+    }
+    if m == "ret" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("pc,i7,0x8,+,0xffffffff,&,=")
+    }
+    if spl_is_branch(m) {
+        return spl_lift_branch(hint, ops, m)
+    }
+    if m.len() > 2 && m.ends_with(",a") {
+        let n = m.len()
+        let base = m[0..n - 2].clone()
+        if spl_is_branch(base) {
+            return spl_lift_branch(hint, ops, base)
+        }
+    }
+    if m == "ld" {
+        return spl_lift_load(ops, 4, false)
+    }
+    if m == "ldub" {
+        return spl_lift_load(ops, 1, false)
+    }
+    if m == "ldsb" {
+        return spl_lift_load(ops, 1, true)
+    }
+    if m == "lduh" {
+        return spl_lift_load(ops, 2, false)
+    }
+    if m == "ldsh" {
+        return spl_lift_load(ops, 2, true)
+    }
+    if m == "ldd" {
+        return spl_lift_ldd(ops)
+    }
+    if m == "st" {
+        return spl_lift_store(ops, 4)
+    }
+    if m == "stb" {
+        return spl_lift_store(ops, 1)
+    }
+    if m == "sth" {
+        return spl_lift_store(ops, 2)
+    }
+    if m == "std" {
+        return spl_lift_std(ops)
+    }
+    if m == "ldstub" {
+        return spl_lift_ldstub(ops)
+    }
+    if m == "swap" {
+        return spl_lift_swap(ops)
+    }
+    .None
+}
+
+/// Decodes and lifts one big-endian SPARC instruction at `addr` from `img` (`.None` when
+/// undecodable, truncated or unsupported). `Arch` has no SPARC variant yet, so callers only
+/// pass SPARC images; non-SPARC images will usually decode as invalid and return `.None`.
+pub fn lift_sparc_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_sparc(buf.view_of(), addr) else { return .None }
+    lift_sparc(insn)
+}
