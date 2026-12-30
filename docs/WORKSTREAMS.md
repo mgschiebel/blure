@@ -307,6 +307,27 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-35.6 | `WS-35.6-dataflow-riscv.md` | RISC-V dataflow/liveness analysis (`engine/dataflow_riscv.blood`) | DONE |
 | WS-35.7 | `WS-35.7-decompile-ppc.md` | PowerPC structured pseudo-C decompiler (`engine/decompile_ppc.blood`) | DONE |
 
+### Wave 36 — Backlog integration, Phase 2 breadth batch A (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-36.1 | `WS-36.1-engine-integration-8051.md` | `Arch.Mcs51` (8051) dispatch/analysis/ABI (`engine/{types,arch,anal,abi}.blood`) | DONE |
+| WS-36.2 | `WS-36.2-mcp-integration-backlog.md` | MCP `pe_cert`, PPC decompile, `riscv_dataflow`, `assemble_aarch64`, plugin tools, `open_raw` (174 tools) | DONE |
+| WS-36.3 | `WS-36.3-tui-integration-backlog.md` | TUI PPC Pseudo, DWARF types/Dataflow panes, JVM `:method` disassembly, `:pecert`, `--raw` CLI | DONE |
+| WS-36.4 | `WS-36.4-sh-decoder.md` | SuperH SH-2/SH-4 disassembler (`engine/sh.blood`) | DONE |
+| WS-36.5 | `WS-36.5-v850-decoder.md` | NEC V850 disassembler (`engine/v850.blood`) | DONE |
+| WS-36.6 | `WS-36.6-s390-decoder.md` | IBM S390/S390x disassembler (`engine/s390.blood`) | DONE |
+| WS-36.7 | `WS-36.7-xap-decoder.md` | XAP disassembler (`engine/xap.blood`) | DONE |
+| WS-36.8 | `WS-36.8-msp430-decoder.md` | TI MSP430 disassembler (`engine/msp430.blood`) | DONE |
+| WS-36.9 | `WS-36.9-gb-decoder.md` | Game Boy LR35902 disassembler (`engine/gb.blood`) | DONE |
+| WS-36.10 | `WS-36.10-riscv-assembler.md` | RISC-V RV32/RV64 mini assembler (`engine/riscv_asm.blood`) | DONE |
+| WS-36.11 | `WS-36.11-mips-assembler.md` | MIPS mini assembler (`engine/mips_asm.blood`) | DONE |
+| WS-36.12 | `WS-36.12-rom-format-loader.md` | ROM/cartridge header parser + image builder (`engine/rom.blood`) | DONE |
+| WS-36.13 | `WS-36.13-dotnet-cil.md` | .NET CIL bytecode disassembler (`engine/cil.blood`) | DONE |
+| WS-36.14 | `WS-36.14-multiarch-data-xrefs.md` | Multi-arch data/string xref scanner (`engine/data_xrefs_multi.blood`) | DONE |
+| WS-36.15 | `WS-36.15-decompile-x86-quality.md` | x86-64 decompiler expressions/casts/calls/switches (`decompile_expr.blood`) | DONE |
+| WS-36.16 | `WS-36.16-ssa-ir.md` | SSA-style IR construction, phi placement, verify/rename (`engine/ssa.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
