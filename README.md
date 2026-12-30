@@ -16,7 +16,7 @@ for the full scope, phases, and workstreams.
 > currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/Intel-HEX/
 > S-record loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/m68k decoders with ESIL
 > lifters and emulation, a static analysis/decompiler foundation, an MCP stdio/remote server
-> with 146 structured tools, resources and prompts, and a multi-pane TUI with themes, keymaps,
+> with 150 structured tools, resources and prompts, and a multi-pane TUI with themes, keymaps,
 > decompiler and live-debug panes. The rest is planned in `docs/`.
 
 ## What works today
@@ -62,7 +62,8 @@ for the full scope, phases, and workstreams.
   `dwarf_expr_eval`, `live_debug_launch`/`attach`/`detach`/`kill`/`status`/`continue`/`step`/
   `registers`/`set_register`/`read_memory`/`write_memory`/`set_breakpoint`/`clear_breakpoint`,
   `decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`,
-  `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`.
+  `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`,
+  `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional

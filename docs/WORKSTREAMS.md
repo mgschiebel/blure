@@ -219,6 +219,19 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-28.7 | `WS-28.7-rust-demangler.md` | Rust legacy + v0 symbol demangler (`engine/rust_demangle.blood`) | DONE |
 | WS-28.8 | `WS-28.8-macho-fat-parser.md` | Mach-O fat32/fat64 parser + slice selection (`engine/macho_fat.blood`) | DONE |
 
+### Wave 29 — Wave 28 dispatch/MCP integration, daemon debug RPC, DWARF CFI, Mach-O unwind, 6502/Z80 lifters, plugin JSON, AVR (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-29.1 | `WS-29.1-wave28-integration.md` | AArch64 atomics dispatch; MCP `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` | DONE |
+| WS-29.2 | `WS-29.2-debug-rpc.md` | `/rpc/debug/*` daemon endpoints + protocol DTOs (`protocol/debug.blood`) | DONE |
+| WS-29.3 | `WS-29.3-dwarf-cfi.md` | DWARF CFI `.eh_frame`/`.debug_frame` parser (`engine/dwarf_cfi.blood`) | DONE |
+| WS-29.4 | `WS-29.4-macho-unwind.md` | Mach-O compact unwind `__unwind_info` parser (`engine/macho_unwind.blood`) | DONE |
+| WS-29.5 | `WS-29.5-m6502-lift.md` | MOS 6502 → ESIL lifter (`engine/m6502_lift.blood`) | DONE |
+| WS-29.6 | `WS-29.6-z80-lift.md` | Z80 → ESIL lifter (`engine/z80_lift.blood`) | DONE |
+| WS-29.7 | `WS-29.7-plugin-json.md` | plugin manifest JSON/file/registry loader (`engine/plugin_io.blood`) | DONE |
+| WS-29.8 | `WS-29.8-avr-decoder.md` | AVR disassembler (`engine/avr.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

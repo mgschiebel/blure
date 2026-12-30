@@ -9,8 +9,9 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `26a6f48`
-  `[WS 28.7] Add bounded Rust legacy and v0 symbol demangler` (waves 25-28 integrated).
+- Latest feature commit before this handoff update: `9407d58`
+  `[WS 29.3] Add DWARF CFI parser for .eh_frame/.debug_frame` (waves 25-29 integrated;
+  main has post-v0.3.0 commits).
 - Version: **0.3.0** in `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -21,8 +22,13 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1537 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (1612 tests passing), both binaries built, both headless PTY scripts passing, corpus
   (73 fixtures, 75 checks) + deterministic fuzz smoke (312 mutations) passing, secret scan ok.
+- Wave 29 integrated: AArch64 atomics dispatch + MCP `demangle_rust`, `wasm_sections`,
+  `macho_fat`, `list_objc_classes` (150 MCP tools); daemon `/rpc/debug/*` live-debug endpoints
+  + protocol DTOs; DWARF CFI `.eh_frame`/`.debug_frame` parser; Mach-O compact unwind
+  (`__unwind_info`) parser; MOS 6502 and Z80 → ESIL lifters; plugin manifest JSON/file/registry
+  loader; AVR decoder.
 - Wave 28 integrated: `Image.from_bytes` detects big-endian ELF, Java `.class`, Intel HEX and
   S-record; `Arch.M68k` dispatch/analysis; TUI Pseudo pane structured decompiler + flat
   fallback (`:pseudo structured|flat`); GDB RSP transport buffer; AArch64 atomics decoder;
@@ -563,3 +569,20 @@ The user asked to pick back up with **build workflows** next session. Suggested 
   dotnet/java_class/elf_core; decompiler TUI pane + deeper structuring/expression/type passes;
   remote TUI debug RPC / GDB transport; release 0.3.0 bump/tag; more arch/format parity
   (e.g. AArch64 atomics, other formats) and plugin/Lua runtime.
+
+## Session milestone (2026-12-30, waves 28-29 complete, v0.3.0 tagged)
+
+- v0.3.0 tagged at `227cd11` (version bumped in all 5 packages + MCP identity; README/release
+  notes updated).
+- Wave 28 landed: loader dispatch for BE ELF/Java/IHEX/SREC/m68k; TUI structured decompiler
+  pane (`:pseudo structured|flat`); GDB RSP transport buffer; AArch64 atomics decoder; Mach-O
+  Objective-C metadata; typed decompiler locals/expression simplification; Rust legacy+v0
+  demangler; Mach-O fat parser.
+- Wave 29 landed post-tag: wave28 integration into MCP/dispatch; daemon `/rpc/debug/*`;
+  DWARF CFI + Mach-O unwind parsers; 6502/Z80 lifters; plugin JSON/file loader; AVR decoder.
+- Gate after wave 29: 1612 tests, 0 lint findings, 150 MCP tools, both PTYs/corpus/fuzz/secret
+  scan green.
+- Remaining next work: wire AVR/6502/Z80 lifters into emulation/MCP; remote TUI debug usage of
+  `/rpc/debug/*`; more TUI parity (menus/overlays/plugin UI/debug stack/backtrace); deeper
+  decompiler (non-x86, expressions); plugin Lua runtime; more arch/format coverage; 0.4.0
+  release when ready.
