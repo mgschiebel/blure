@@ -1,0 +1,367 @@
+/// Mach-O compact unwind (`__TEXT,__unwind_info`) parser.
+///
+/// Layout follows Apple's `mach-o/compact_unwind_encoding.h` and libunwind/LLD:
+/// - `unwind_info_section_header` (28 bytes, all little-endian): version, common encodings
+///   offset/count, personalities offset/count, index offset/count.
+/// - First-level index entries are 12 bytes (functionOffset, secondLevelPagesSectionOffset,
+///   lsdaIndexArraySectionOffset); the final entry is a sentinel with page offset 0. Some
+///   synthetic/older descriptions include a fourth `lsdaIndexArrayCount` word (16-byte stride);
+///   the parser accepts that stride too when the canonical 12-byte layout fails.
+/// - Regular second-level pages (kind 2) have an 8-byte header (kind, entryPageOffset,
+///   entryCount) followed at `page + entryPageOffset` by `entryCount` 8-byte entries
+///   `{functionOffset, encoding}`. A 12-byte header with trailing encodings fields also works
+///   when `entryPageOffset` is 12, because entries are located from `entryPageOffset`.
+/// - Compressed pages (kind 3) and unknown kinds are unsupported: the result is `valid = false`
+///   rather than decoding them partially.
+///
+/// Compact unwind encoding bits (Apple ABI, one u32; `second_word` is always 0):
+/// - bit 31 not-function-start, bit 30 has-LSDA, bits 28..29 personality index (1-based into
+///   `personalities`, 0 = none), bits 24..27 mode.
+/// - Decoding defaults to x86-64 mode numbers: 0 = Standard (old/no-mode), 1 = FramePointer
+///   (RBP frame: saved-register permutation bits 0..14, stack offset bits 16..23 in 8-byte
+///   units), 2/3 = Frameless (STACK_IMMD / STACK_IND: stack-size/offset bits 16..23, register
+///   count+permutation bits 0..12), 4 = Dwarf (low 24 bits are the `__eh_frame` FDE offset).
+/// - `macho_unwind_info` uses arm64 mode numbers for AArch64 images: 2 = Frameless (stack size
+///   bits 12..23 in 16-byte units), 3 = Dwarf (low 24 bits FDE offset), 4 = FramePointer
+///   (saved X/D register-pair bits 0..4 and 8..11).
+/// - `UnwindMode.Dynamic` is reserved: Apple's compact unwind ABI defines no dynamic mode, so it
+///   is never emitted. Unknown mode nibbles yield `UnwindMode.Unknown`.
+///
+/// Input is untrusted: every offset/count is bounds-checked, entries/counts are capped, and
+/// malformed input returns `valid = false` with whatever prefix was decoded. Nothing traps.
+namespace engine
+
+priv const UI_HEADER_LEN: u64 = 28
+priv const UI_INDEX_STRIDE: u64 = 12
+priv const UI_INDEX_STRIDE_EXT: u64 = 16
+priv const UI_REGULAR_HEADER_LEN: u64 = 8
+// shortcut: hostile sections/tables are capped at 4096 entries; raise if a real binary needs more.
+priv const MAX_UNWIND_ENTRIES: u64 = 4096
+// shortcut: refuse to copy a __unwind_info section larger than 16 MiB.
+priv const MAX_UNWIND_SECTION_BYTES: u64 = 16_777_216
+
+/// Compact unwind encoding mode classification (see module docs for bit mapping).
+@derive(Copy, Eq, Show)
+pub enum UnwindMode {
+    Standard
+    FramePointer
+    Frameless
+    Dwarf
+    Dynamic
+    Unknown
+}
+
+/// One decoded compact unwind entry from a regular second-level page.
+@derive(Copy, Eq, Show)
+pub struct UnwindEntry {
+    pub function_offset: u64
+    pub mode: UnwindMode
+    pub raw_encoding: u32
+    /// Reserved: Apple compact unwind encodings are a single u32, so this is always 0.
+    pub second_word: u32
+    /// 2-bit personality index from bits 28..29 (0 = none, 1-based into `personalities`).
+    pub personality: u32
+    pub stack_size: u64
+    /// Raw saved-register bit field for the selected mode (see module docs).
+    pub saved_registers: u32
+    pub dwarf_offset: Option<u32>
+}
+
+/// Parsed compact unwind table.
+@derive(Eq, Show)
+pub struct UnwindInfo {
+    pub valid: bool
+    pub version: u32
+    pub entries: Vec<UnwindEntry>
+    pub personalities: Vec<u32>
+    pub common_encodings: Vec<u32>
+}
+
+/// Parses raw `__unwind_info` section bytes with x86-64 encoding modes.
+pub fn parse_compact_unwind(data: [u8]) -> UnwindInfo {
+    parse_compact_unwind_arch(data, Arch.X86_64)
+}
+
+/// Parses `__unwind_info` from a loaded Mach-O 64 image, when present.
+///
+/// Returns `valid = false` and empty vectors for non-Mach-O images, absent sections, and
+/// malformed/oversized sections. Fat/via-slice images whose section offsets are slice-relative
+/// may fail bounds checks and return invalid; they are never allowed to trap.
+pub fn macho_unwind_info(img: Image) -> UnwindInfo {
+    if img.info.format != .MachO64 {
+        return ui_empty_unwind(false, 0)
+    }
+    let found: Option<u64> = .None
+    for i in 0..img.sections.len() {
+        let sec = img.sections[i]
+        if sec.name == "__unwind_info" {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return ui_empty_unwind(false, 0) }
+    let sec = img.sections[idx]
+    if sec.size == 0 || sec.size > MAX_UNWIND_SECTION_BYTES {
+        return ui_empty_unwind(false, 0)
+    }
+    let .Some(bytes) = img.read_at(sec.addr, sec.size) else {
+        return ui_empty_unwind(false, 0)
+    }
+    parse_compact_unwind_arch(bytes.view_of(), img.info.arch)
+}
+
+priv fn parse_compact_unwind_arch(data: [u8], arch: Arch) -> UnwindInfo {
+    let version = if data.len >= 4 { ui_u32_at(data, 0) } else { 0 }
+    if data.len < UI_HEADER_LEN {
+        return ui_empty_unwind(false, version)
+    }
+    if version != 1 {
+        return ui_empty_unwind(false, version)
+    }
+
+    let common_off = ui_u32_at(data, 4).to_u64()
+    let common_count = ui_u32_at(data, 8).to_u64()
+    let personality_off = ui_u32_at(data, 12).to_u64()
+    let personality_count = ui_u32_at(data, 16).to_u64()
+    let index_off = ui_u32_at(data, 20).to_u64()
+    let index_count = ui_u32_at(data, 24).to_u64()
+
+    if common_count > MAX_UNWIND_ENTRIES
+        || personality_count > MAX_UNWIND_ENTRIES
+        || index_count > MAX_UNWIND_ENTRIES
+    {
+        return ui_empty_unwind(false, version)
+    }
+    if (common_count > 0 && common_off < UI_HEADER_LEN)
+        || (personality_count > 0 && personality_off < UI_HEADER_LEN)
+        || (index_count > 0 && index_off < UI_HEADER_LEN)
+    {
+        return ui_empty_unwind(false, version)
+    }
+    if !ui_fits(data.len, common_off, common_count, 4)
+        || !ui_fits(data.len, personality_off, personality_count, 4)
+    {
+        return ui_empty_unwind(false, version)
+    }
+
+    let common_encodings: Vec<u32> = Vec.new()
+    for i in 0..common_count {
+        common_encodings.push(ui_u32_at(data, common_off + i * 4))
+    }
+    let personalities: Vec<u32> = Vec.new()
+    for i in 0..personality_count {
+        personalities.push(ui_u32_at(data, personality_off + i * 4))
+    }
+
+    let entries: Vec<UnwindEntry> = Vec.new()
+    let valid = if index_count == 0 {
+        true
+    } else {
+        let ok = parse_index_entries(
+            data,
+            index_off,
+            index_count,
+            UI_INDEX_STRIDE,
+            arch,
+            mut entries,
+        )
+        if ok {
+            true
+        } else {
+            entries.clear()
+            parse_index_entries(
+                data,
+                index_off,
+                index_count,
+                UI_INDEX_STRIDE_EXT,
+                arch,
+                mut entries,
+            )
+        }
+    }
+
+    UnwindInfo {
+        valid
+        version
+        entries
+        personalities
+        common_encodings
+    }
+}
+
+priv fn parse_index_entries(
+    data: [u8],
+    index_off: u64,
+    index_count: u64,
+    stride: u64,
+    arch: Arch,
+    mut out: Vec<UnwindEntry>,
+) -> bool {
+    let len = data.len
+    if !ui_fits(len, index_off, index_count, stride) {
+        return false
+    }
+    for i in 0..index_count {
+        let at = index_off + i * stride
+        let page_off = ui_u32_at(data, at + 4).to_u64()
+        if page_off == 0 {
+            // Final sentinel entry: bounds the last page, carries no entries itself.
+            continue
+        }
+        if page_off > len || len - page_off < UI_REGULAR_HEADER_LEN {
+            return false
+        }
+        let kind = ui_u32_at(data, page_off)
+        // shortcut: compressed pages (kind 3) are not decoded; report the table invalid.
+        if kind != 2 {
+            return false
+        }
+        let entry_page_off = ui_u16_at(data, page_off + 4).to_u64()
+        let entry_count = ui_u16_at(data, page_off + 6).to_u64()
+        if entry_page_off < UI_REGULAR_HEADER_LEN {
+            return false
+        }
+        if entry_count > MAX_UNWIND_ENTRIES || out.len() + entry_count > MAX_UNWIND_ENTRIES {
+            return false
+        }
+        if entry_page_off > len - page_off {
+            return false
+        }
+        let entries_at = page_off + entry_page_off
+        if !ui_fits(len, entries_at, entry_count, 8) {
+            return false
+        }
+        for j in 0..entry_count {
+            let eat = entries_at + j * 8
+            let function_offset = ui_u32_at(data, eat).to_u64()
+            let raw = ui_u32_at(data, eat + 4)
+            out.push(ui_decode_entry(function_offset, raw, arch))
+        }
+    }
+    true
+}
+
+priv fn ui_decode_entry(function_offset: u64, raw: u32, arch: Arch) -> UnwindEntry {
+    if arch is .AArch64 {
+        ui_decode_arm64(function_offset, raw)
+    } else {
+        ui_decode_x86_64(function_offset, raw)
+    }
+}
+
+priv fn ui_decode_x86_64(function_offset: u64, raw: u32) -> UnwindEntry {
+    let mode_bits = (raw >> 24) & 0xF
+    let personality = (raw >> 28) & 0x3
+    let mode = if mode_bits == 0 {
+        UnwindMode.Standard
+    } else if mode_bits == 1 {
+        UnwindMode.FramePointer
+    } else if mode_bits == 2 || mode_bits == 3 {
+        UnwindMode.Frameless
+    } else if mode_bits == 4 {
+        UnwindMode.Dwarf
+    } else {
+        UnwindMode.Unknown
+    }
+    let stack_size = if mode_bits == 1 || mode_bits == 2 {
+        let units = ((raw >> 16) & 0xFF).to_u64()
+        units * 8
+    } else if mode_bits == 3 {
+        // STACK_IND stores the offset of the `subq` immediate in the function, not the size.
+        ((raw >> 16) & 0xFF).to_u64()
+    } else {
+        0
+    }
+    let saved_registers = if mode_bits == 1 {
+        raw & 0x0000_7FFF
+    } else if mode_bits == 2 || mode_bits == 3 {
+        raw & 0x0000_1FFF
+    } else {
+        0
+    }
+    let dwarf_offset: Option<u32> = if mode_bits == 4 {
+        Option.Some(raw & 0x00FF_FFFF)
+    } else {
+        Option.None
+    }
+    UnwindEntry {
+        function_offset
+        mode
+        raw_encoding: raw
+        second_word: 0
+        personality
+        stack_size
+        saved_registers
+        dwarf_offset
+    }
+}
+
+priv fn ui_decode_arm64(function_offset: u64, raw: u32) -> UnwindEntry {
+    let mode_bits = (raw >> 24) & 0xF
+    let personality = (raw >> 28) & 0x3
+    let mode = if mode_bits == 0 {
+        UnwindMode.Standard
+    } else if mode_bits == 2 {
+        UnwindMode.Frameless
+    } else if mode_bits == 3 {
+        UnwindMode.Dwarf
+    } else if mode_bits == 4 {
+        UnwindMode.FramePointer
+    } else {
+        UnwindMode.Unknown
+    }
+    let stack_size = if mode_bits == 2 {
+        let units = ((raw >> 12) & 0xFFF).to_u64()
+        units * 16
+    } else {
+        0
+    }
+    let saved_registers = if mode_bits == 4 {
+        raw & 0x0000_0F1F
+    } else {
+        0
+    }
+    let dwarf_offset: Option<u32> = if mode_bits == 3 {
+        Option.Some(raw & 0x00FF_FFFF)
+    } else {
+        Option.None
+    }
+    UnwindEntry {
+        function_offset
+        mode
+        raw_encoding: raw
+        second_word: 0
+        personality
+        stack_size
+        saved_registers
+        dwarf_offset
+    }
+}
+
+priv fn ui_empty_unwind(valid: bool, version: u32) -> UnwindInfo {
+    UnwindInfo {
+        valid
+        version
+        entries: Vec.new()
+        personalities: Vec.new()
+        common_encodings: Vec.new()
+    }
+}
+
+priv fn ui_fits(len: u64, off: u64, count: u64, elem: u64) -> bool {
+    if off > len {
+        return false
+    }
+    if count > (len - off) / elem {
+        return false
+    }
+    true
+}
+
+priv fn ui_u16_at(bytes: [u8], at: u64) -> u16 {
+    binfmt.u16_le(bytes, at) ?? 0
+}
+
+priv fn ui_u32_at(bytes: [u8], at: u64) -> u32 {
+    binfmt.u32_le(bytes, at) ?? 0
+}
