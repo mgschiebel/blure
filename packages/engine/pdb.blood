@@ -1,0 +1,483 @@
+/// Microsoft PDB / MSF 7.0 container parser (bounded, pure Blood).
+///
+/// Follows the Big MSF (7.0) layout: a 32-byte "Microsoft C/C++ MSF 7.00..." magic, superblock
+/// fields at 0x20, a stream directory reached through the block map page, and fixed streams 1
+/// (PDB info) and 3 (DBI). All multi-byte integers are little-endian. Every offset and length
+/// is checked against `data` with u64 arithmetic; malformed or truncated input returns an
+/// invalid `PdbFile` instead of trapping.
+namespace engine
+
+/// PDB info stream (stream 1) header summary.
+@derive(Eq, Show)
+pub struct PdbInfo {
+    /// 32 lowercase hex digits of the GUID in Windows display order (no dashes).
+    pub guid_hex: str
+    /// PDB age (matches the PE CodeView PDB age).
+    pub age: u32
+    /// PDB info stream version, normally 20000404.
+    pub version: u32
+    /// NUL-terminated embedded PDB path (bounded, lossy UTF-8).
+    pub path: str
+}
+
+/// One MSF stream directory entry.
+@derive(Eq, Show)
+pub struct PdbStream {
+    /// Declared stream size in bytes; `0xFFFF_FFFF` marks a nil stream with no blocks.
+    pub size: u32
+}
+
+/// DBI stream (stream 3) header summary.
+@derive(Eq, Show)
+pub struct PdbDbi {
+    /// DBI version header (for example 20091201).
+    pub version: u32
+    /// DBI age.
+    pub age: u32
+    /// COFF machine type (for example 0x8664 for x86-64).
+    pub machine: u16
+    /// Stream index of the public symbol index stream (`0xFFFF` when absent).
+    pub publics_stream: u16
+    /// Stream index of the symbol record stream (`0xFFFF` when absent).
+    pub symbols_stream: u16
+}
+
+/// Parsed PDB container summary.
+@derive(Eq, Show)
+pub struct PdbFile {
+    /// True when the MSF superblock, directory and any present info/DBI headers parsed cleanly.
+    pub valid: bool
+    pub block_size: u32
+    pub num_blocks: u32
+    pub stream_count: u32
+    /// Present when stream 1 holds a valid PDB info header.
+    pub info: Option<PdbInfo>
+    /// Present when stream 3 holds a valid DBI header.
+    pub dbi: Option<PdbDbi>
+    /// Stream sizes in stream-index order (raw directory values; nil is `0xFFFF_FFFF`).
+    pub streams: Vec<u32>
+}
+
+priv const PDB_HEADER_STD: u64 = 0x38
+priv const PDB_HEADER_COMPACT: u64 = 20
+priv const PDB_MAX_STREAMS: u64 = 4096
+priv const PDB_MAX_PATH: u64 = 4096
+priv const PDB_NIL_STREAM: u32 = 0xFFFF_FFFF
+priv const PDB_INFO_VERSION: u32 = 20000404
+priv const PDB_INFO_HEADER: u64 = 28
+priv const PDB_DBI_HEADER: u64 = 64
+priv const PDB_DBI_SIGNATURE: u32 = 0xFFFF_FFFF
+priv const PDB_PAGE_SIZE_MIN: u32 = 512
+priv const PDB_PAGE_SIZE_MAX: u32 = 8192
+
+priv fn pdb_invalid() -> PdbFile {
+    PdbFile {
+        valid: false,
+        block_size: 0,
+        num_blocks: 0,
+        stream_count: 0,
+        info: .None,
+        dbi: .None,
+        streams: Vec.new(),
+    }
+}
+
+priv fn pdb_magic_at(data: [u8], at: u64, pat: [u8]) -> bool {
+    if at > data.len() || pat.len() > data.len() - at {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[at + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Number of blocks occupied by a stream; nil streams occupy none.
+priv fn pdb_pages(size: u32, block_size: u64) -> u64 {
+    if size == 0 || size == PDB_NIL_STREAM {
+        return 0
+    }
+    let n = size.to_u64()
+    (n + block_size - 1) / block_size
+}
+
+priv fn pdb_map_page(
+    data: [u8],
+    compact: bool,
+    block_map_addr: u32,
+    map_index: u64,
+) -> Option<u32> {
+    if compact {
+        if map_index != 0 {
+            return .None
+        }
+        return .Some(block_map_addr)
+    }
+    u32_le(data, 0x34 + map_index * 4)
+}
+
+/// Resolves directory block `dir_block` through the block map page(s).
+priv fn pdb_dir_page(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_block: u64,
+) -> Option<u32> {
+    let entries = block_size / 4
+    if entries == 0 {
+        return .None
+    }
+    let map_index = dir_block / entries
+    let slot = dir_block % entries
+    if map_index >= map_pages {
+        return .None
+    }
+    let .Some(map_page_raw) = pdb_map_page(data, compact, block_map_addr, map_index) else {
+        return .None
+    }
+    let map_page = map_page_raw.to_u64()
+    if map_page >= num_blocks {
+        return .None
+    }
+    let map_off = map_page * block_size
+    if map_off > data.len() || block_size > data.len() - map_off {
+        return .None
+    }
+    let .Some(dir_page_raw) = u32_le(data, map_off + slot * 4) else {
+        return .None
+    }
+    if dir_page_raw.to_u64() >= num_blocks {
+        return .None
+    }
+    .Some(dir_page_raw)
+}
+
+/// Reads a little-endian u32 from the logical stream directory at byte offset `off`.
+priv fn pdb_dir_u32(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_bytes: u64,
+    off: u64,
+) -> Option<u32> {
+    if off > dir_bytes || dir_bytes - off < 4 {
+        return .None
+    }
+    let dir_block = off / block_size
+    let in_block = off % block_size
+    if block_size - in_block < 4 {
+        return .None
+    }
+    let .Some(page_raw) = pdb_dir_page(
+        data,
+        block_size,
+        num_blocks,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_block,
+    ) else {
+        return .None
+    }
+    let at = page_raw.to_u64() * block_size + in_block
+    if at > data.len() || 4 > data.len() - at {
+        return .None
+    }
+    u32_le(data, at)
+}
+
+/// Reads up to `max_bytes` from the start of stream `index`, following its block list.
+priv fn pdb_stream_read(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_bytes: u64,
+    sizes: [u32],
+    index: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if index >= sizes.len() {
+        return .None
+    }
+    let size = sizes[index]
+    if size == 0 || size == PDB_NIL_STREAM {
+        return .None
+    }
+    let size_u64 = size.to_u64()
+    let want = if size_u64 < max_bytes { size_u64 } else { max_bytes }
+    if want == 0 {
+        return .None
+    }
+    let pages_before: u64 = 0
+    let j: u64 = 0
+    while j < index {
+        pages_before += pdb_pages(sizes[j], block_size)
+        j += 1
+    }
+    let page_list_at = 4 + 4 * sizes.len() + 4 * pages_before
+    let out = std.bytes.Bytes.with_capacity(want)
+    let taken: u64 = 0
+    let p: u64 = 0
+    while taken < want {
+        let .Some(page_raw) = pdb_dir_u32(
+            data,
+            block_size,
+            num_blocks,
+            map_pages,
+            compact,
+            block_map_addr,
+            dir_bytes,
+            page_list_at + p * 4,
+        ) else {
+            return .None
+        }
+        let page = page_raw.to_u64()
+        if page >= num_blocks {
+            return .None
+        }
+        let page_off = page * block_size
+        if page_off > data.len() || block_size > data.len() - page_off {
+            return .None
+        }
+        let remaining = want - taken
+        let take = if remaining < block_size { remaining } else { block_size }
+        out.push_bytes(data[page_off..page_off + take])
+        taken += take
+        p += 1
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Formats the 16-byte GUID at `at` as 32 lowercase hex digits in Windows field order.
+priv fn pdb_guid_hex(raw: [u8], at: u64) -> str {
+    if at > raw.len() || 16 > raw.len() - at {
+        return ""
+    }
+    let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 16 {
+        out.push_hex(raw[at + order[i]].to_u64(), 2, std.enc.Case.Lower)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Returns the bounded NUL-terminated string at `start` as lossy UTF-8.
+priv fn pdb_cstr(raw: [u8], start: u64, max_len: u64) -> str {
+    if start >= raw.len() {
+        return ""
+    }
+    let avail = raw.len() - start
+    let cap = if max_len < avail { max_len } else { avail }
+    let limit = start + cap
+    let i = start
+    while i < limit {
+        if raw[i] == 0 {
+            return std.text.from_utf8_lossy(raw[start..i])
+        }
+        i += 1
+    }
+    if cap == 0 {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[start..limit])
+}
+
+priv fn pdb_parse_info(raw: [u8]) -> Option<PdbInfo> {
+    if raw.len() < PDB_INFO_HEADER {
+        return .None
+    }
+    let version = u32_le(raw, 0) ?? 0
+    if version != PDB_INFO_VERSION {
+        return .None
+    }
+    let age = u32_le(raw, 8) ?? 0
+    let guid_hex = pdb_guid_hex(raw, 12)
+    let path = pdb_cstr(raw, PDB_INFO_HEADER, PDB_MAX_PATH)
+    .Some(PdbInfo { guid_hex, age, version, path })
+}
+
+priv fn pdb_parse_dbi(raw: [u8]) -> Option<PdbDbi> {
+    if raw.len() < PDB_DBI_HEADER {
+        return .None
+    }
+    let signature = u32_le(raw, 0) ?? 0
+    if signature != PDB_DBI_SIGNATURE {
+        return .None
+    }
+    let version = u32_le(raw, 4) ?? 0
+    let age = u32_le(raw, 8) ?? 0
+    let publics_stream = u16_le(raw, 0x10) ?? 0
+    let symbols_stream = u16_le(raw, 0x14) ?? 0
+    let machine = u16_le(raw, 0x3A) ?? 0
+    .Some(PdbDbi { version, age, machine, publics_stream, symbols_stream })
+}
+
+/// Parses a PDB/MSF 7.0 image. Never traps; malformed or truncated input is invalid.
+pub fn parse_pdb(data: [u8]) -> PdbFile {
+    let standard = pdb_magic_at(
+        data,
+        0,
+        b"Microsoft C/C++ MSF 7.00\x0d\x0a\x1aDS\x00\x00\x00",
+    )
+    let compact = !standard && pdb_magic_at(data, 0, b"MSF\x00")
+    if !standard && !compact {
+        return pdb_invalid()
+    }
+    if standard && data.len() < PDB_HEADER_STD {
+        return pdb_invalid()
+    }
+    if compact && data.len() < PDB_HEADER_COMPACT {
+        return pdb_invalid()
+    }
+    let block_size: u32 = 0
+    let num_blocks: u32 = 0
+    let dir_bytes_raw: u32 = 0
+    let block_map_addr: u32 = 0
+    if standard {
+        block_size = u32_le(data, 0x20) ?? 0
+        num_blocks = u32_le(data, 0x28) ?? 0
+        dir_bytes_raw = u32_le(data, 0x2C) ?? 0
+        block_map_addr = u32_le(data, 0x34) ?? 0
+    } else {
+        block_size = u32_le(data, 4) ?? 0
+        num_blocks = u32_le(data, 8) ?? 0
+        dir_bytes_raw = u32_le(data, 12) ?? 0
+        block_map_addr = u32_le(data, 16) ?? 0
+    }
+    if block_size < PDB_PAGE_SIZE_MIN || block_size > PDB_PAGE_SIZE_MAX
+        || (block_size & (block_size - 1)) != 0 {
+        return pdb_invalid()
+    }
+    let bs = block_size.to_u64()
+    let nb = num_blocks.to_u64()
+    if nb == 0 {
+        return pdb_invalid()
+    }
+    let total = nb * bs
+    if total > data.len() {
+        return pdb_invalid()
+    }
+    if block_map_addr.to_u64() >= nb {
+        return pdb_invalid()
+    }
+    let dir_bytes = dir_bytes_raw.to_u64()
+    if dir_bytes < 4 || (dir_bytes & 3) != 0 || dir_bytes > total {
+        return pdb_invalid()
+    }
+    let dir_blocks = (dir_bytes + bs - 1) / bs
+    let entries_per_map = bs / 4
+    let map_pages = (dir_blocks + entries_per_map - 1) / entries_per_map
+    if compact && map_pages > 1 {
+        return pdb_invalid()
+    }
+    if !compact {
+        let map_header_end = 0x34 + map_pages * 4
+        if map_header_end > bs || map_header_end > data.len() {
+            return pdb_invalid()
+        }
+    }
+    let .Some(num_streams_raw) = pdb_dir_u32(
+        data,
+        bs,
+        nb,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_bytes,
+        0,
+    ) else {
+        return pdb_invalid()
+    }
+    let num_streams = num_streams_raw.to_u64()
+    if num_streams == 0 || num_streams > PDB_MAX_STREAMS {
+        return pdb_invalid()
+    }
+    if 4 + num_streams * 4 > dir_bytes {
+        return pdb_invalid()
+    }
+    let sizes: Vec<u32> = Vec.new()
+    let total_pages: u64 = 0
+    for i in 0..num_streams {
+        let .Some(sz) = pdb_dir_u32(
+            data,
+            bs,
+            nb,
+            map_pages,
+            compact,
+            block_map_addr,
+            dir_bytes,
+            4 + i * 4,
+        ) else {
+            return pdb_invalid()
+        }
+        sizes.push(sz)
+        total_pages += pdb_pages(sz, bs)
+    }
+    if 4 * (1 + num_streams + total_pages) > dir_bytes {
+        return pdb_invalid()
+    }
+    let info: Option<PdbInfo> = .None
+    if num_streams > 1 && sizes[1] != 0 && sizes[1] != PDB_NIL_STREAM {
+        let .Some(raw) = pdb_stream_read(
+            data,
+            bs,
+            nb,
+            map_pages,
+            compact,
+            block_map_addr,
+            dir_bytes,
+            sizes.view_of(),
+            1,
+            PDB_INFO_HEADER + PDB_MAX_PATH,
+        ) else {
+            return pdb_invalid()
+        }
+        let .Some(parsed) = pdb_parse_info(raw) else {
+            return pdb_invalid()
+        }
+        info = .Some(parsed)
+    }
+    let dbi: Option<PdbDbi> = .None
+    if num_streams > 3 && sizes[3] != 0 && sizes[3] != PDB_NIL_STREAM {
+        let .Some(raw) = pdb_stream_read(
+            data,
+            bs,
+            nb,
+            map_pages,
+            compact,
+            block_map_addr,
+            dir_bytes,
+            sizes.view_of(),
+            3,
+            PDB_DBI_HEADER,
+        ) else {
+            return pdb_invalid()
+        }
+        let .Some(parsed) = pdb_parse_dbi(raw) else {
+            return pdb_invalid()
+        }
+        dbi = .Some(parsed)
+    }
+    PdbFile {
+        valid: true,
+        block_size,
+        num_blocks,
+        stream_count: num_streams.to_u32(),
+        info,
+        dbi,
+        streams: sizes,
+    }
+}
