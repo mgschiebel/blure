@@ -89,12 +89,51 @@ def main():
         checks["rpc_rejects_bad_token"] = st == 401
 
         auth = {"Authorization": f"Bearer {token}"}
+        st, _, _ = https_req(ctx, port, "POST", "/rpc/data_xrefs", "{}")
+        checks["data_xrefs_requires_auth"] = st == 401
+        st, _, body = https_req(ctx, port, "POST", "/rpc/data_xrefs", "{}", auth)
+        checks["data_xrefs_no_binary_404"] = (
+            st == 404 and "no binary open" in body
+        )
+        st, _, _ = https_req(ctx, port, "POST", "/rpc/data_xrefs", "{bad", auth)
+        checks["data_xrefs_malformed_json_400"] = st == 400
+        st, _, body = https_req(ctx, port, "POST", "/rpc/data_xrefs",
+                                json.dumps({"bogus": 1}), auth)
+        checks["data_xrefs_unknown_field_400"] = (
+            st == 400 and "invalid data xrefs request" in body
+        )
+
         st, _, body = https_req(ctx, port, "POST", "/rpc/open", json.dumps({"path": target}), auth)
         snap = json.loads(body) if st == 200 else {}
         checks["rpc_open_ok"] = st == 200 and snap.get("info", {}).get("format") == "ELF64"
 
         st, _, body = https_req(ctx, port, "POST", "/rpc/snapshot", "{}", auth)
         checks["rpc_snapshot_ok"] = st == 200 and len(json.loads(body).get("sections", [])) > 5
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/data_xrefs", "{}", auth)
+        dx = json.loads(body) if st == 200 else {}
+        dx_list = dx.get("xrefs", []) if isinstance(dx, dict) else []
+        dx_shape_ok = (
+            st == 200
+            and dx.get("count") == len(dx_list)
+            and all(all(k in x for k in ("from", "to", "kind", "insn_mnemonic"))
+                    for x in dx_list)
+        )
+        checks["rpc_data_xrefs_ok"] = dx_shape_ok
+        if dx_list:
+            target_to = dx_list[0]["to"]
+            st, _, body = https_req(ctx, port, "POST", "/rpc/data_xrefs",
+                                    json.dumps({"addr": target_to}), auth)
+            dx2 = json.loads(body) if st == 200 else {}
+            dx2_list = dx2.get("xrefs", []) if isinstance(dx2, dict) else []
+            checks["rpc_data_xrefs_filter_ok"] = (
+                st == 200
+                and dx2.get("count") == len(dx2_list)
+                and len(dx2_list) >= 1
+                and all(x.get("to") == target_to for x in dx2_list)
+            )
+        else:
+            checks["rpc_data_xrefs_filter_ok"] = dx_shape_ok
 
         st, _, body = https_req(ctx, port, "POST", "/rpc/disassemble",
                                 json.dumps({"addr": snap.get("info", {}).get("entry", 0), "count": 3}), auth)
@@ -115,6 +154,7 @@ def main():
             "/rpc/debug/step", "/rpc/debug/registers", "/rpc/debug/set_register",
             "/rpc/debug/read_memory", "/rpc/debug/write_memory",
             "/rpc/debug/set_breakpoint", "/rpc/debug/clear_breakpoint",
+            "/rpc/debug/backtrace",
         ]
         debug_unauth_ok = True
         for path in debug_paths:
@@ -129,6 +169,21 @@ def main():
             st == 404
             and hdrs.get("content-type", "").startswith("application/json")
             and "no live debug session" in no_session.get("message", "")
+        )
+
+        st, hdrs, body = https_req(ctx, port, "POST", "/rpc/debug/backtrace", "{}", auth)
+        bt_no_session = json.loads(body) if body else {}
+        checks["debug_backtrace_no_session_404"] = (
+            st == 404
+            and hdrs.get("content-type", "").startswith("application/json")
+            and "no live debug session" in bt_no_session.get("message", "")
+        )
+        st, _, _ = https_req(ctx, port, "POST", "/rpc/debug/backtrace", "{bad", auth)
+        checks["debug_backtrace_malformed_json_400"] = st == 400
+        st, _, body = https_req(ctx, port, "POST", "/rpc/debug/backtrace",
+                                json.dumps({"bogus": 1}), auth)
+        checks["debug_backtrace_unknown_field_400"] = (
+            st == 400 and "invalid debug backtrace request" in body
         )
 
         st, _, _ = https_req(ctx, port, "POST", "/rpc/debug/launch", "{bad", auth)
@@ -165,6 +220,29 @@ def main():
             checks["debug_registers_ok"] = (
                 st == 200 and regs.get("rip", 0) != 0
                 and "rax" in regs and "rsp" in regs
+            )
+            bt_reg_names = [
+                "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
+            ]
+            bt_req = {
+                "pc": regs.get("rip", 0),
+                "regs": [{"name": n, "value": regs.get(n, 0)} for n in bt_reg_names],
+                "max_frames": 8,
+            }
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/backtrace",
+                                    json.dumps(bt_req), auth)
+            bt = json.loads(body) if st == 200 else {}
+            checks["debug_backtrace_ok"] = (
+                st == 200
+                and isinstance(bt.get("frames"), list)
+                and isinstance(bt.get("stop"), str)
+                and isinstance(bt.get("truncated"), bool)
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/backtrace",
+                                    json.dumps({"regs": [{"name": "bogus", "value": 1}]}), auth)
+            checks["debug_backtrace_unknown_reg_400"] = (
+                st == 400 and "unknown x86-64 register: bogus" in body
             )
             st, _, body = https_req(ctx, port, "POST", "/rpc/debug/read_memory",
                                     json.dumps({"addr": 0, "len": 0}), auth)
@@ -332,6 +410,32 @@ def main():
         dbg_pane = bytes(out[mark:]).decode("utf-8", errors="replace")
         checks["tui_remote_dbg_pane"] = (
             "[Debug]" in dbg_pane and "Debug (remote)" in dbg_pane
+        )
+
+        # Remote :dbg bt and data xrefs no longer show local-only notices.
+        mark = len(out)
+        os.write(master, b":")
+        pump(0.2)
+        os.write(master, b"dbg bt")
+        pump(0.2)
+        os.write(master, b"\n")
+        pump(0.8)
+        bt_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+        checks["tui_remote_dbg_bt"] = (
+            "remote debug" in bt_text
+            and "no live debug session" in bt_text
+            and "unavailable" not in bt_text
+        )
+        mark = len(out)
+        os.write(master, b":")
+        pump(0.2)
+        os.write(master, b"dataxrefs")
+        pump(0.2)
+        os.write(master, b"\n")
+        pump(0.8)
+        dx_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+        checks["tui_remote_data_xrefs"] = (
+            "Xrefs data" in dx_text and "local mode only" not in dx_text
         )
         os.write(master, b"q")
         pump(0.5)
