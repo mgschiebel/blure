@@ -2,16 +2,19 @@
 """Deterministically generate minimal synthetic binary fixtures for blure tests.
 
 No upstream cutter/rizin checkouts are read. Fixtures are hand-built bytes for:
-ELF64, ELF32 LE, PE32+, Mach-O 64 thin, COFF object, DEX, and WASM, plus one
-malformed/truncated fixture per format.
+ELF64 (two variants), ELF32 LE, PE32+ (plain and import/export-rich), Mach-O 64
+thin/fat/exports, COFF object, DEX, WASM, ar64 archive, and stored ZIP, plus
+malformed, corrupt-header, and truncated variants.
 
 Usage: python3 tests/generate_corpus.py [TARGET_DIR]
        python3 tests/generate_corpus.py --out TARGET_DIR
 """
 import argparse
+import hashlib
 import os
 import struct
 import sys
+import zlib
 
 
 def p16(v):
@@ -20,6 +23,10 @@ def p16(v):
 
 def p32(v):
     return struct.pack("<I", v)
+
+
+def p32be(v):
+    return struct.pack(">I", v)
 
 
 def p64(v):
@@ -78,6 +85,80 @@ def build_elf64():
     b += shdr64(1, 1, 6, 0x401000, 0x80, 5, 0, 0, 16, 0)
     b += shdr64(7, 1, 2, 0x402000, 0x90, 12, 0, 0, 4, 0)
     b += shdr64(15, 3, 0, 0, 0xA0, len(shstr), 0, 0, 1, 0)
+    return bytes(b)
+
+
+def build_elf64_rich():
+    b = bytearray()
+    # ELF64 header (64 bytes), two program headers (.load + TLS), sections below.
+    b += b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    b += p16(2) + p16(62) + p32(1)  # ET_EXEC, EM_X86_64, EV_CURRENT
+    b += p64(0x401000) + p64(64) + p64(0x240)
+    b += p32(0) + p16(64) + p16(56) + p16(2) + p16(64) + p16(8) + p16(7)
+    # PT_LOAD covering the image, and PT_TLS pointing at .tdata at 0x140.
+    b += (
+        p32(1) + p32(5) + p64(0) + p64(0x400000) + p64(0x400000)
+        + p64(0x440) + p64(0x440) + p64(0x1000)
+    )
+    b += (
+        p32(7) + p32(6) + p64(0x140) + p64(0x404000) + p64(0x404000)
+        + p64(8) + p64(16) + p64(8)
+    )
+    text = b"\x55\x48\x89\xe5\xc3\x55\x48\x89\xe5\xc3"
+    rodata = b"hello rich elf\x00"
+    note_desc = bytes(range(1, 9))
+    note = p32(4) + p32(len(note_desc)) + p32(3) + b"GNU\x00" + note_desc
+    tdata = b"\x10\x11\x12\x13\x14\x15\x16\x17"
+    strtab = b"\x00main\x00helper\x00puts\x00"
+    shstr = (
+        b"\x00.text\x00.rodata\x00.note.gnu.build-id\x00.tdata\x00"
+        b".symtab\x00.strtab\x00.shstrtab\x00"
+    )
+    # .symtab: null, main (defined), helper (defined), puts (import).
+    def sym(name_off, st_info, shndx, value, size):
+        return p32(name_off) + bytes([st_info, 0]) + p16(shndx) + p64(value) + p64(size)
+
+    symtab = (
+        b"\x00" * 24
+        + sym(1, 0x12, 1, 0x401000, 5)
+        + sym(6, 0x12, 1, 0x401005, 5)
+        + sym(13, 0x12, 0, 0, 0)
+    )
+    pad_to(b, 0x100)
+    b += text
+    pad_to(b, 0x110)
+    b += rodata
+    pad_to(b, 0x120)
+    b += note
+    pad_to(b, 0x140)
+    b += tdata
+    pad_to(b, 0x160)
+    b += symtab
+    pad_to(b, 0x1C0)
+    b += strtab
+    pad_to(b, 0x1E0)
+    b += shstr
+    pad_to(b, 0x240)
+    # Section headers: null, .text, .rodata, .note.gnu.build-id, .tdata, .symtab,
+    # .strtab, .shstrtab. Names are offsets into .shstrtab.
+    names = {
+        ".text": 1,
+        ".rodata": 7,
+        ".note.gnu.build-id": 15,
+        ".tdata": 34,
+        ".symtab": 41,
+        ".strtab": 49,
+        ".shstrtab": 57,
+    }
+    b += b"\x00" * 64
+    b += shdr64(names[".text"], 1, 6, 0x401000, 0x100, len(text), 0, 0, 16, 0)
+    b += shdr64(names[".rodata"], 1, 2, 0x402000, 0x110, len(rodata), 0, 0, 4, 0)
+    b += shdr64(names[".note.gnu.build-id"], 7, 2, 0x403000, 0x120, len(note), 0, 0, 4, 0)
+    b += shdr64(names[".tdata"], 1, 3, 0x404000, 0x140, len(tdata), 0, 0, 8, 0)
+    b += shdr64(names[".symtab"], 2, 0, 0, 0x160, len(symtab), 6, 1, 8, 24)
+    b += shdr64(names[".strtab"], 3, 0, 0, 0x1C0, len(strtab), 0, 0, 1, 0)
+    b += shdr64(names[".shstrtab"], 3, 0, 0, 0x1E0, len(shstr), 0, 0, 1, 0)
+    pad_to(b, 0x440)
     return bytes(b)
 
 
@@ -173,6 +254,79 @@ def build_pe32plus():
     return bytes(b)
 
 
+def build_pe32plus_rich():
+    b = bytearray()
+    b += b"MZ"
+    pad_to(b, 0x3C)
+    b += p32(0x40)
+    pad_to(b, 0x40)
+    b += b"PE\x00\x00"
+    b += p16(0x8664) + p16(2) + p32(0) + p32(0) + p32(0) + p16(0xF0) + p16(0x0022)
+    # Optional header (240 bytes, PE32+).
+    b += p16(0x020B) + bytes([0, 0])
+    b += p32(0x200) + p32(0x200) + p32(0) + p32(0x1000) + p32(0x1000)
+    b += p64(0x140000000)
+    b += p32(0x1000) + p32(0x200)
+    b += p16(6) + p16(0) + p16(0) + p16(0) + p16(6) + p16(0)
+    b += p32(0) + p32(0x3000) + p32(0x200) + p32(0)
+    b += p16(3) + p16(0)
+    b += p64(0x100000) + p64(0x1000) + p64(0x100000) + p64(0x1000)
+    b += p32(0) + p32(16)
+    for d in range(16):
+        if d == 0:
+            b += p32(0x2000) + p32(0x100)  # export directory
+        elif d == 1:
+            b += p32(0x2200) + p32(0x28)   # import directory
+        else:
+            b += p32(0) + p32(0)
+    # .text (rx) and .rdata (r); raw size 0x400 covers 0x400..0x800.
+    b += b".text\x00\x00\x00"
+    b += p32(0x100) + p32(0x1000) + p32(0x200) + p32(0x200)
+    b += p32(0) + p32(0) + p16(0) + p16(0) + p32(0x60000020)
+    b += b".rdata\x00\x00"
+    b += p32(0x800) + p32(0x2000) + p32(0x400) + p32(0x400)
+    b += p32(0) + p32(0) + p16(0) + p16(0) + p32(0x40000040)
+    pad_to(b, 0x200)
+    b += b"\x55\x48\x89\xe5\xc3"
+    pad_to(b, 0x400)
+    # Export directory at file 0x400 (RVA 0x2000).
+    b += (
+        p32(0) + p32(0) + p16(0) + p16(0)
+        + p32(0x2180) + p32(5) + p32(4) + p32(3)
+        + p32(0x2100) + p32(0x2110) + p32(0x2120)
+    )
+    pad_to(b, 0x450)
+    b += b"KERNEL32.Sleep\x00"
+    pad_to(b, 0x500)
+    b += p32(0x1000) + p32(0x1010) + p32(0x2050) + p32(0x1020)
+    pad_to(b, 0x510)
+    b += p32(0x2140) + p32(0x2148) + p32(0x2150)
+    pad_to(b, 0x520)
+    b += p16(0) + p16(1) + p16(2)
+    pad_to(b, 0x540)
+    b += b"alpha\x00"
+    pad_to(b, 0x548)
+    b += b"beta\x00"
+    pad_to(b, 0x550)
+    b += b"FwdFn\x00"
+    pad_to(b, 0x580)
+    b += b"app.dll\x00"
+    # Import descriptor at file 0x600 (RVA 0x2200), then the all-zero terminator.
+    pad_to(b, 0x600)
+    b += p32(0x2300) + p32(0) + p32(0) + p32(0x23C0) + p32(0x2340)
+    b += b"\x00" * 20
+    pad_to(b, 0x700)
+    b += p64(0x2380) + p64(0x8000000000000009) + p64(0)
+    pad_to(b, 0x740)
+    b += p64(0x2380) + p64(0x8000000000000009) + p64(0)
+    pad_to(b, 0x780)
+    b += p16(1) + b"CreateFileW\x00"
+    pad_to(b, 0x7C0)
+    b += b"KERNEL32.dll\x00"
+    pad_to(b, 0x800)
+    return bytes(b)
+
+
 def build_macho64():
     b = bytearray()
     # mach_header_64 (32 bytes).
@@ -199,6 +353,65 @@ def build_macho64():
     # nlist_64: _main (defined) and _printf (import).
     b += p32(1) + bytes([0x0F, 1]) + p16(0) + p64(0x100000100)
     b += p32(7) + bytes([0x01, 0]) + p16(0) + p64(0)
+    pad_to(b, 0x160)
+    return bytes(b)
+
+
+def build_macho64_fat():
+    thin = build_macho64()
+    b = bytearray()
+    # Big-endian FAT_MAGIC header with one x86_64 slice at 0x1000.
+    b += p32be(0xCAFEBABE) + p32be(1)
+    b += p32be(0x01000007) + p32be(3) + p32be(0x1000) + p32be(len(thin)) + p32be(12)
+    pad_to(b, 0x1000)
+    b += thin
+    return bytes(b)
+
+
+def uleb128(v):
+    out = bytearray()
+    while True:
+        byte = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def build_macho64_exports():
+    # Dyld export trie with one root child "foo" exporting address 0x100.
+    trie = bytearray()
+    trie += b"\x00"                 # root terminal size
+    trie += b"\x01"                 # one child
+    trie += b"foo\x00"
+    trie += uleb128(7)              # child offset
+    trie += b"\x03"                 # terminal size
+    trie += b"\x00"                 # flags
+    trie += uleb128(0x100)          # address
+    trie += b"\x00"                 # no children
+    b = bytearray()
+    # mach_header_64: ncmds=2 (LC_SEGMENT_64 + LC_DYLD_INFO_ONLY), sizeofcmds=200.
+    b += p32(0xFEEDFACF) + p32(0x01000007) + p32(3) + p32(2)
+    b += p32(2) + p32(200) + p32(0) + p32(0)
+    # LC_SEGMENT_64 with one __text section.
+    b += p32(0x19) + p32(152)
+    b += fixed16("__TEXT")
+    b += p64(0x100000000) + p64(0x1000) + p64(0) + p64(0x160)
+    b += p32(7) + p32(5) + p32(1) + p32(0)
+    b += fixed16("__text") + fixed16("__TEXT")
+    b += p64(0x100000100) + p64(0x10)
+    b += p32(0x100) + p32(0) + p32(0) + p32(0)
+    b += p32(0x80000400) + b"\x00" * 12
+    # LC_DYLD_INFO_ONLY: export trie at 0x140.
+    b += p32(0x80000022) + p32(48)
+    b += p32(0) * 8
+    b += p32(0x140) + p32(len(trie))
+    pad_to(b, 0x100)
+    b += b"\x55\x48\x89\xe5\xc3"
+    pad_to(b, 0x140)
+    b += trie
     pad_to(b, 0x160)
     return bytes(b)
 
@@ -291,6 +504,25 @@ def build_dex():
     pad_to(b, 0x200)
     # class_data_item: 0 static, 0 instance, 1 direct, 0 virtual, method idx 0, access 0x1000, code off 0x180.
     b += bytes([0, 0, 1, 0, 0, 1, 0x80, 0x03])
+    assert len(b) == 0x208
+    # map_list at 0x208: header, string_ids, method_ids, and the map_list itself.
+    map_off = len(b)
+    items = [
+        (0x0000, 1, 0),
+        (0x0001, 4, 112),
+        (0x0005, 1, 148),
+        (0x1000, 1, map_off),
+    ]
+    b += p32(len(items))
+    for kind, count, offset in items:
+        b += p16(kind) + p16(0) + p32(count) + p32(offset)
+    file_size = len(b)
+    b[32:36] = p32(file_size)
+    b[52:56] = p32(map_off)
+    b[104:108] = p32(file_size - 188)
+    # DEX checksum covers [12, file_size); signature covers [32, file_size).
+    b[12:32] = hashlib.sha1(bytes(b[32:file_size])).digest()
+    b[8:12] = p32(zlib.adler32(bytes(b[12:file_size])) & 0xFFFFFFFF)
     return bytes(b)
 
 
@@ -310,8 +542,51 @@ def build_wasm():
     wasm_section(b, 7, b"\x02\x04main\x00\x01\x03mem\x02\x00")
     wasm_section(b, 10, b"\x01\x04\x00\x41\x2a\x0b")
     wasm_section(b, 11, b"\x01\x00\x41\x00\x0b\x0bhello wasm\x00")
-    wasm_section(b, 0, b"\x04name\x00")
+    # Custom name section: module "fixture" and function 1 named "main".
+    name_payload = (
+        b"\x04name"
+        + b"\x00\x08\x07fixture"
+        + b"\x01\x07\x01\x01\x04main"
+    )
+    wasm_section(b, 0, name_payload)
     return bytes(b)
+
+
+def build_ar64_valid():
+    payload = b"hello ar"
+    hdr = bytearray()
+    hdr += b"member.o/".ljust(16, b" ")
+    hdr += b"0".ljust(12, b" ")
+    hdr += b"0".ljust(6, b" ")
+    hdr += b"0".ljust(6, b" ")
+    hdr += b"100644".ljust(8, b" ")
+    hdr += str(len(payload)).encode("ascii").ljust(10, b" ")
+    hdr += b"`\n"
+    if len(hdr) != 60:
+        raise AssertionError("bad ar header length")
+    return b"!<arch>\n" + bytes(hdr) + payload
+
+
+def build_zip_valid():
+    name = b"hello.txt"
+    data = b"hello zip\n"
+    crc = zlib.crc32(data) & 0xFFFFFFFF
+    local = (
+        p32(0x04034B50) + p16(20) + p16(0) + p16(0) + p16(0) + p16(0)
+        + p32(crc) + p32(len(data)) + p32(len(data))
+        + p16(len(name)) + p16(0) + name + data
+    )
+    cd = (
+        p32(0x02014B50) + p16(20) + p16(20) + p16(0) + p16(0) + p16(0) + p16(0)
+        + p32(crc) + p32(len(data)) + p32(len(data))
+        + p16(len(name)) + p16(0) + p16(0) + p16(0) + p16(0)
+        + p32(0) + p32(0) + name
+    )
+    eocd = (
+        p32(0x06054B50) + p16(0) + p16(0) + p16(1) + p16(1)
+        + p32(len(cd)) + p32(len(local)) + p16(0)
+    )
+    return local + cd + eocd
 
 
 def build_malformed_elf64():
@@ -342,22 +617,182 @@ def build_malformed_wasm():
     return b"\x00asm\x01\x00\x00\x00\x01\x04\x01"
 
 
-FIXTURES = [
-    {"name": "elf64_valid.bin", "format": "ELF64", "malformed": False, "build": build_elf64},
-    {"name": "elf64_malformed.bin", "format": None, "malformed": True, "build": build_malformed_elf64},
-    {"name": "elf32_valid.bin", "format": "ELF32", "malformed": False, "build": build_elf32},
-    {"name": "elf32_malformed.bin", "format": None, "malformed": True, "build": build_malformed_elf32},
-    {"name": "pe32plus_valid.bin", "format": "PE", "malformed": False, "build": build_pe32plus},
-    {"name": "pe32plus_malformed.bin", "format": None, "malformed": True, "build": build_malformed_pe},
-    {"name": "macho64_valid.bin", "format": "Mach-O 64", "malformed": False, "build": build_macho64},
-    {"name": "macho64_malformed.bin", "format": None, "malformed": True, "build": build_malformed_macho64},
-    {"name": "coff_valid.bin", "format": "COFF", "malformed": False, "build": build_coff},
-    {"name": "coff_malformed.bin", "format": None, "malformed": True, "build": build_malformed_coff},
-    {"name": "dex_valid.bin", "format": "DEX", "malformed": False, "build": build_dex},
-    {"name": "dex_malformed.bin", "format": None, "malformed": True, "build": build_malformed_dex},
-    {"name": "wasm_valid.bin", "format": "WASM", "malformed": False, "build": build_wasm},
-    {"name": "wasm_malformed.bin", "format": None, "malformed": True, "build": build_malformed_wasm},
+def build_malformed_ar():
+    return b"!<arch"
+
+
+def build_malformed_zip():
+    return b"PK\x03\x04\x00\x00\x00\x00"
+
+
+def _patch(base, offset, data):
+    b = bytearray(base)
+    b[offset:offset + len(data)] = data
+    return bytes(b)
+
+
+def build_elf64_bad():
+    # Absurd e_shnum.
+    return _patch(build_elf64(), 60, p16(0xFFFF))
+
+
+def build_elf64_rich_bad():
+    return _patch(build_elf64_rich(), 60, p16(0xFFFF))
+
+
+def build_elf32_bad():
+    # Unsupported big-endian class marker (the ELF32 loader rejects it).
+    return _patch(build_elf32(), 5, b"\x02")
+
+
+def _pe_bad(base):
+    b = bytearray(base)
+    pe_off = struct.unpack_from("<I", b, 0x3C)[0]
+    # Absurd COFF NumberOfSections.
+    b[pe_off + 6:pe_off + 8] = p16(0xFFFF)
+    return bytes(b)
+
+
+def build_pe32plus_bad():
+    return _pe_bad(build_pe32plus())
+
+
+def build_pe32plus_rich_bad():
+    return _pe_bad(build_pe32plus_rich())
+
+
+def build_macho64_bad():
+    # Absurd ncmds.
+    return _patch(build_macho64(), 16, p32(0xFFFFFFFF))
+
+
+def build_macho64_fat_bad():
+    # Absurd nfat_arch (big-endian field at offset 4).
+    return _patch(build_macho64_fat(), 4, p32be(0xFFFFFFFF))
+
+
+def build_macho64_exports_bad():
+    return _patch(build_macho64_exports(), 16, p32(0xFFFFFFFF))
+
+
+def build_coff_bad():
+    # Absurd section count.
+    return _patch(build_coff(), 2, p16(0xFFFF))
+
+
+def build_dex_bad():
+    # Absurd declared file_size.
+    return _patch(build_dex(), 32, p32(0xFFFFFFFF))
+
+
+def build_wasm_bad():
+    # First section declares a payload longer than the file.
+    b = bytearray(build_wasm())
+    b[9] = 0x7F
+    return bytes(b)
+
+
+def build_zip_bad():
+    # EOCD central-directory offset points outside the file.
+    b = bytearray(build_zip_valid())
+    eocd = len(b) - 22
+    b[eocd + 16:eocd + 20] = p32(0xFFFFFFF0)
+    return bytes(b)
+
+
+VALID_SPECS = [
+    {"name": "elf64_valid.bin", "format": "ELF64", "kind": "elf64", "malformed": False,
+     "build": build_elf64, "bad_build": build_elf64_bad},
+    {"name": "elf64_rich_valid.bin", "format": "ELF64", "kind": "elf64", "malformed": False,
+     "build": build_elf64_rich, "bad_build": build_elf64_rich_bad},
+    {"name": "elf32_valid.bin", "format": "ELF32", "kind": "elf32", "malformed": False,
+     "build": build_elf32, "bad_build": build_elf32_bad},
+    {"name": "pe32plus_valid.bin", "format": "PE", "kind": "pe", "malformed": False,
+     "build": build_pe32plus, "bad_build": build_pe32plus_bad},
+    {"name": "pe32plus_rich_valid.bin", "format": "PE", "kind": "pe", "malformed": False,
+     "build": build_pe32plus_rich, "bad_build": build_pe32plus_rich_bad},
+    {"name": "macho64_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
+     "build": build_macho64, "bad_build": build_macho64_bad},
+    {"name": "macho64_fat_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
+     "build": build_macho64_fat, "bad_build": build_macho64_fat_bad},
+    {"name": "macho64_exports_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
+     "build": build_macho64_exports, "bad_build": build_macho64_exports_bad},
+    {"name": "coff_valid.bin", "format": "COFF", "kind": "coff", "malformed": False,
+     "build": build_coff, "bad_build": build_coff_bad},
+    {"name": "dex_valid.bin", "format": "DEX", "kind": "dex", "malformed": False,
+     "build": build_dex, "bad_build": build_dex_bad},
+    {"name": "wasm_valid.bin", "format": "WASM", "kind": "wasm", "malformed": False,
+     "build": build_wasm, "bad_build": build_wasm_bad},
+    {"name": "ar64_valid.a", "format": None, "kind": "ar", "malformed": False,
+     "build": build_ar64_valid},
+    {"name": "zip_valid.zip", "format": None, "kind": "zip", "malformed": False,
+     "build": build_zip_valid, "bad_build": build_zip_bad},
 ]
+
+MALFORMED_SPECS = [
+    {"name": "elf64_malformed.bin", "format": None, "kind": "elf64", "malformed": True,
+     "build": build_malformed_elf64},
+    {"name": "elf32_malformed.bin", "format": None, "kind": "elf32", "malformed": True,
+     "build": build_malformed_elf32},
+    {"name": "pe32plus_malformed.bin", "format": None, "kind": "pe", "malformed": True,
+     "build": build_malformed_pe},
+    {"name": "macho64_malformed.bin", "format": None, "kind": "macho64", "malformed": True,
+     "build": build_malformed_macho64},
+    {"name": "coff_malformed.bin", "format": None, "kind": "coff", "malformed": True,
+     "build": build_malformed_coff},
+    {"name": "dex_malformed.bin", "format": None, "kind": "dex", "malformed": True,
+     "build": build_malformed_dex},
+    {"name": "wasm_malformed.bin", "format": None, "kind": "wasm", "malformed": True,
+     "build": build_malformed_wasm},
+    {"name": "ar64_malformed.a", "format": None, "kind": "ar", "malformed": True,
+     "build": build_malformed_ar},
+    {"name": "zip_malformed.zip", "format": None, "kind": "zip", "malformed": True,
+     "build": build_malformed_zip},
+]
+
+
+def _trunc_builder(base_build, index):
+    def build():
+        data = base_build()
+        n = len(data)
+        cuts = [1, max(2, n // 2), max(3, (2 * n) // 3)]
+        cut = cuts[index]
+        if cut >= n:
+            cut = n - 1
+        return data[:cut]
+    return build
+
+
+FIXTURES = []
+for _spec in VALID_SPECS:
+    FIXTURES.append(_spec)
+    if _spec.get("bad_build") is not None:
+        _bad_name = _spec["name"].replace("_valid", "_bad")
+        if _bad_name == _spec["name"]:
+            _stem, _ext = os.path.splitext(_spec["name"])
+            _bad_name = _stem + "_bad" + _ext
+        FIXTURES.append({
+            "name": _bad_name,
+            "format": _spec["format"],
+            "kind": _spec["kind"],
+            "malformed": True,
+            "expect_error": True,
+            "build": _spec["bad_build"],
+        })
+    _stem, _ext = os.path.splitext(_spec["name"])
+    for _idx in range(3):
+        FIXTURES.append({
+            "name": f"{_stem}_trunc_{_idx + 1:02d}{_ext}",
+            "format": _spec["format"],
+            "kind": _spec["kind"],
+            "malformed": True,
+            "truncated": True,
+            "build": _trunc_builder(_spec["build"], _idx),
+        })
+for _spec in MALFORMED_SPECS:
+    _copy = dict(_spec)
+    _copy.setdefault("expect_error", True)
+    FIXTURES.append(_copy)
 
 
 def generate(target):
@@ -381,7 +816,10 @@ def main():
     target = args.out or args.target or default_dir
     written = generate(target)
     for spec, path, size in written:
-        kind = "malformed" if spec["malformed"] else spec["format"]
+        if spec["malformed"]:
+            kind = "truncated" if spec.get("truncated") else "malformed"
+        else:
+            kind = spec["format"] or f"{spec['kind']} archive"
         print(f"{os.path.relpath(path)}  {size} bytes  {kind}")
     print(f"wrote {len(written)} fixtures to {target}")
     return 0

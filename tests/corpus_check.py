@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Run generated binary fixtures through blure-mcp over stdio.
 
+Valid fixtures open and exercise format-appropriate MCP tools; malformed,
+corrupt-header, and truncated fixtures must fail gracefully (or parse partially
+for truncations) without taking the server down. After every negative input the
+runner checks tools/list, then reopens a valid fixture at the end.
+
 Usage: python3 tests/corpus_check.py [--mcp PATH] [--fixtures DIR]
        python3 tests/corpus_check.py [--mcp PATH] [FIXTURE_DIR]
 
@@ -83,6 +88,8 @@ class McpClient:
                 resp = json.loads(line.decode("utf-8", errors="replace"))
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"invalid JSON from server: {exc}: {line[:200]!r}") from exc
+            if not isinstance(resp, dict):
+                raise RuntimeError(f"JSON-RPC frame is not an object: {resp!r}")
             if resp.get("id") == rid:
                 return resp
             # Ignore server notifications or unrelated ids.
@@ -135,6 +142,15 @@ class McpClient:
             pass
 
 
+class FixtureFailure(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise FixtureFailure(message)
+
+
 def error_text(resp):
     if "error" in resp:
         return json.dumps(resp["error"], ensure_ascii=False)
@@ -148,24 +164,300 @@ def error_text(resp):
     return ""
 
 
-def extract_format(resp):
+def structured_content(resp):
     result = resp.get("result")
     if not isinstance(result, dict) or result.get("isError"):
         return None
     structured = result.get("structuredContent")
-    if isinstance(structured, dict) and isinstance(structured.get("format"), str):
-        return structured["format"]
+    if isinstance(structured, dict):
+        return structured
     content = result.get("content")
     if isinstance(content, list) and content:
-        text = content[0].get("text") if isinstance(content[0], dict) else None
-        if isinstance(text, str):
+        first = content[0]
+        if isinstance(first, dict) and isinstance(first.get("text"), str):
             try:
-                parsed = json.loads(text)
+                parsed = json.loads(first["text"])
             except json.JSONDecodeError:
                 parsed = None
-            if isinstance(parsed, dict) and isinstance(parsed.get("format"), str):
-                return parsed["format"]
+            if isinstance(parsed, dict):
+                return parsed
     return None
+
+
+def tool_result_text(resp):
+    result = resp.get("result")
+    if not isinstance(result, dict) or result.get("isError"):
+        return None
+    content = result.get("content")
+    if not isinstance(content, list) or not content:
+        return None
+    first = content[0]
+    if isinstance(first, dict) and isinstance(first.get("text"), str):
+        return first["text"]
+    return None
+
+
+def call_tool_json(client, name, arguments):
+    resp = client.call_tool(name, arguments)
+    if "error" in resp:
+        raise FixtureFailure(f"{name} JSON-RPC error: {error_text(resp)}")
+    result = resp.get("result")
+    require(isinstance(result, dict), f"{name}: missing result object")
+    require(not result.get("isError"), f"{name} failed: {error_text(resp)}")
+    data = structured_content(resp)
+    require(isinstance(data, dict), f"{name}: missing structured content")
+    return data
+
+
+def call_tool_text(client, name, arguments):
+    resp = client.call_tool(name, arguments)
+    if "error" in resp:
+        raise FixtureFailure(f"{name} JSON-RPC error: {error_text(resp)}")
+    result = resp.get("result")
+    require(isinstance(result, dict), f"{name}: missing result object")
+    require(not result.get("isError"), f"{name} failed: {error_text(resp)}")
+    text = tool_result_text(resp)
+    require(isinstance(text, str) and text.strip() != "", f"{name}: empty text result")
+    return text
+
+
+def list_tool_names(client):
+    resp = client.request("tools/list", {})
+    require("error" not in resp, f"tools/list JSON-RPC error: {error_text(resp)}")
+    result = resp.get("result")
+    require(isinstance(result, dict), "tools/list: missing result object")
+    tools = result.get("tools")
+    require(isinstance(tools, list) and tools, "tools/list: missing tools array")
+    names = set()
+    for tool in tools:
+        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+            names.add(tool["name"])
+    require({"open", "info", "list_archive"} <= names, "tools/list: expected core tools missing")
+    return names
+
+
+def is_tool_error(resp):
+    if "error" in resp:
+        return True
+    result = resp.get("result")
+    return isinstance(result, dict) and bool(result.get("isError"))
+
+
+def result_reason(resp):
+    if "error" in resp:
+        return "json-rpc error: " + error_text(resp).splitlines()[0]
+    text = error_text(resp)
+    if text:
+        return text.splitlines()[0]
+    return "handled"
+
+
+EXPECT_SECTIONS = {
+    "elf64_valid.bin": [".text", ".rodata", ".shstrtab"],
+    "elf64_rich_valid.bin": [".text", ".rodata", ".note.gnu.build-id", ".tdata", ".symtab", ".strtab"],
+    "elf32_valid.bin": [".text", ".rodata", ".symtab", ".dynamic", ".rel.dyn"],
+    "pe32plus_valid.bin": [".text", ".rdata"],
+    "pe32plus_rich_valid.bin": [".text", ".rdata"],
+    "macho64_valid.bin": ["__text"],
+    "macho64_fat_valid.bin": ["__text"],
+    "macho64_exports_valid.bin": ["__text"],
+    "coff_valid.bin": [".text", ".rdata"],
+    "dex_valid.bin": ["header", "string_ids", "method_ids", "class_defs", "data"],
+    "wasm_valid.bin": ["type", "import", "export", "code", "data", "custom:name"],
+}
+
+EXPECT_SYMBOLS = {
+    "elf64_rich_valid.bin": ["main", "helper", "puts"],
+    "elf32_valid.bin": ["main", "puts"],
+    "pe32plus_rich_valid.bin": ["alpha", "beta", "FwdFn", "CreateFileW", "ordinal_9"],
+    "macho64_valid.bin": ["_main", "_printf"],
+    "coff_valid.bin": ["main", "puts", "very_long_symbol"],
+    "dex_valid.bin": ["Lcom/Example;", "Lcom/Example;->main"],
+    "wasm_valid.bin": ["env.print", "main"],
+}
+
+
+def check_valid_binary(client, spec, path):
+    name = spec["name"]
+    expected_format = spec["format"]
+    info = call_tool_json(client, "open", {"path": path})
+    for key in (
+        "path", "format", "arch", "bits", "little_endian", "entry", "image_base",
+        "sections", "segments", "symbols", "strings", "relocs", "libraries",
+        "interp", "soname", "seek",
+    ):
+        require(key in info, f"open/info missing key {key!r}")
+    require(info.get("path") == path, f"open path mismatch: {info.get('path')!r}")
+    require(info.get("format") == expected_format,
+            f"expected format {expected_format!r}, got {info.get('format')!r}")
+    require(isinstance(info.get("sections"), int) and info["sections"] > 0,
+            "open info reported no sections")
+
+    info2 = call_tool_json(client, "info", {})
+    require(info2.get("format") == expected_format,
+            f"info format {info2.get('format')!r} != {expected_format!r}")
+    require(info2.get("path") == path, "info path mismatch")
+    require(info2.get("entry") == info.get("entry"), "info entry mismatch")
+
+    sections_out = call_tool_json(client, "list_sections", {})
+    sections = sections_out.get("sections")
+    require(isinstance(sections, list) and len(sections) == info["sections"],
+            "list_sections count mismatch")
+    for sec in sections:
+        for key in ("name", "addr", "size", "offset", "read", "write", "exec", "kind"):
+            require(key in sec, f"list_sections entry missing {key!r}")
+    section_names = {sec["name"] for sec in sections}
+    for needed in EXPECT_SECTIONS.get(name, []):
+        require(needed in section_names, f"missing expected section {needed!r}")
+
+    symbols_out = call_tool_json(client, "list_symbols", {})
+    symbols = symbols_out.get("symbols")
+    require(isinstance(symbols, list) and len(symbols) == info["symbols"],
+            "list_symbols count mismatch")
+    for sym in symbols:
+        for key in ("name", "addr", "size", "kind", "bind", "import"):
+            require(key in sym, f"list_symbols entry missing {key!r}")
+    symbol_names = {sym["name"] for sym in symbols}
+    for needed in EXPECT_SYMBOLS.get(name, []):
+        require(needed in symbol_names, f"missing expected symbol {needed!r}")
+
+    hex_section = next((sec for sec in sections if sec["size"] >= 4), None)
+    require(hex_section is not None, "no readable section for hexdump")
+    hexdump = call_tool_text(client, "hexdump", {"addr": hex_section["addr"], "len": 4})
+    require(len(hexdump.strip()) >= 4, "hexdump text unexpectedly short")
+
+    def contains_addr(addr):
+        for sec in sections:
+            if sec["size"] > 0 and sec["addr"] <= addr < sec["addr"] + sec["size"]:
+                return True
+        return False
+
+    exec_section = next(
+        (sec for sec in sections if sec.get("exec") and sec["size"] > 0), None
+    )
+    dis_addr = info["entry"]
+    if not contains_addr(dis_addr):
+        dis_addr = exec_section["addr"] if exec_section else dis_addr
+    disasm = call_tool_json(client, "disassemble", {"addr": dis_addr, "count": 2})
+    instructions = disasm.get("instructions")
+    require(isinstance(instructions, list) and len(instructions) >= 1,
+            f"disassemble expected instructions at 0x{dis_addr:x}")
+    for insn in instructions:
+        for key in ("addr", "size", "bytes_hex", "mnemonic", "operands"):
+            require(key in insn, f"disassemble entry missing {key!r}")
+
+    kind = spec["kind"]
+    if kind in ("elf64", "elf32"):
+        notes = call_tool_json(client, "list_notes", {})
+        require(isinstance(notes.get("notes"), list), "list_notes missing notes array")
+        require(isinstance(notes.get("build_id"), str), "list_notes missing build_id string")
+        for note in notes["notes"]:
+            for key in ("name", "kind", "desc_hex"):
+                require(key in note, f"list_notes entry missing {key!r}")
+        tls = call_tool_json(client, "elf_tls", {})
+        require(isinstance(tls.get("found"), bool), "elf_tls missing found flag")
+        if name == "elf64_rich_valid.bin":
+            require(notes["build_id"] == "0102030405060708",
+                    f"unexpected build_id {notes['build_id']!r}")
+            require(any(n["name"] == "GNU" and n["kind"] == 3 for n in notes["notes"]),
+                    "rich ELF missing GNU build-id note")
+            require(tls["found"] is True, "rich ELF missing PT_TLS")
+            require(tls.get("filesz") == 8 and tls.get("memsz") == 16,
+                    f"rich ELF TLS sizes wrong: {tls}")
+            require(tls.get("template_hex") == "1011121314151617",
+                    f"rich ELF TLS template wrong: {tls.get('template_hex')!r}")
+        else:
+            require(tls["found"] is False, "plain ELF unexpectedly has PT_TLS")
+    elif kind == "pe":
+        exports_out = call_tool_json(client, "pe_exports", {})
+        imports_out = call_tool_json(client, "pe_imports", {})
+        exports = exports_out.get("exports")
+        imports = imports_out.get("imports")
+        require(isinstance(exports, list), "pe_exports missing exports array")
+        require(isinstance(imports, list), "pe_imports missing imports array")
+        for entry in exports:
+            for key in ("name", "ordinal", "rva", "forwarder"):
+                require(key in entry, f"pe_exports entry missing {key!r}")
+        for entry in imports:
+            for key in ("library", "name", "ordinal", "thunk_rva", "delay"):
+                require(key in entry, f"pe_imports entry missing {key!r}")
+        if name == "pe32plus_rich_valid.bin":
+            export_names = {e["name"] for e in exports}
+            require({"alpha", "beta", "FwdFn"} <= export_names,
+                    f"rich PE exports incomplete: {sorted(export_names)}")
+            require(any(e["name"] == "FwdFn" and e["forwarder"] == "KERNEL32.Sleep"
+                        for e in exports), "rich PE missing forwarder")
+            require(any(i["library"] == "KERNEL32.dll" and i["name"] == "CreateFileW"
+                        for i in imports), "rich PE missing CreateFileW import")
+            require(any(i["library"] == "KERNEL32.dll" and i["ordinal"] == 9
+                        for i in imports), "rich PE missing ordinal import")
+        else:
+            require(exports == [] and imports == [],
+                    "plain PE unexpectedly has import/export directories")
+    elif kind == "macho64":
+        exports_out = call_tool_json(client, "macho_exports", {})
+        exports = exports_out.get("exports")
+        require(isinstance(exports, list), "macho_exports missing exports array")
+        for entry in exports:
+            for key in ("name", "flags", "addr"):
+                require(key in entry, f"macho_exports entry missing {key!r}")
+        if name == "macho64_exports_valid.bin":
+            require(any(e["name"] == "foo" and e["addr"] == 0x100000100 for e in exports),
+                    f"macho_exports missing foo: {exports!r}")
+        else:
+            require(exports == [], f"unexpected Mach-O exports: {exports!r}")
+    elif kind == "dex":
+        verified = call_tool_json(client, "verify_dex", {})
+        for key in ("header_ok", "size_ok", "checksum_ok", "signature_ok"):
+            require(verified.get(key) is True, f"verify_dex {key} not true: {verified!r}")
+        map_out = call_tool_json(client, "dex_map_list", {})
+        items = map_out.get("items")
+        require(isinstance(items, list) and len(items) >= 4, "dex_map_list missing items")
+        map_names = {item.get("kind_name") for item in items}
+        require({"header_item", "string_id_item", "method_id_item", "map_list"} <= map_names,
+                f"dex_map_list kinds incomplete: {sorted(str(n) for n in map_names)}")
+        for item in items:
+            for key in ("kind", "kind_name", "size", "offset"):
+                require(key in item, f"dex_map_list entry missing {key!r}")
+    elif kind == "wasm":
+        types_out = call_tool_json(client, "wasm_types", {})
+        for key in ("types", "func_type_indices", "import_funcs", "export_funcs"):
+            require(isinstance(types_out.get(key), list), f"wasm_types missing {key}")
+        require(len(types_out["types"]) >= 1, "wasm_types returned no types")
+        require(any(f["module"] == "env" and f["field"] == "print"
+                    for f in types_out["import_funcs"]), "wasm_types missing env.print")
+        require(any(f["name"] == "main" and f.get("type_index") == 0
+                    for f in types_out["export_funcs"]), "wasm_types missing main export")
+        names_out = call_tool_json(client, "wasm_names", {})
+        require(names_out.get("module") == "fixture",
+                f"wasm_names module wrong: {names_out.get('module')!r}")
+        require(any(f.get("index") == 1 and f.get("name") == "main"
+                    for f in names_out.get("functions", [])),
+                "wasm_names missing function 1 main")
+
+
+def check_valid_archive(client, spec, path):
+    data = call_tool_json(client, "list_archive", {"path": path})
+    entries = data.get("entries")
+    require(isinstance(entries, list) and len(entries) == 1,
+            f"list_archive expected 1 entry, got {entries!r}")
+    entry = entries[0]
+    for key in ("name", "offset", "size", "compressed_size", "method", "crc32"):
+        require(key in entry, f"list_archive entry missing {key!r}")
+    if spec["kind"] == "ar":
+        require(entry["name"] == "member.o", f"ar member name wrong: {entry['name']!r}")
+        require(entry["offset"] == 68, f"ar member offset wrong: {entry['offset']}")
+        require(entry["size"] == 8 and entry["compressed_size"] == 8,
+                f"ar member size wrong: {entry}")
+        require(entry["method"] == 0 and entry["crc32"] == 0,
+                f"ar member metadata wrong: {entry}")
+    else:
+        require(entry["name"] == "hello.txt", f"zip member name wrong: {entry['name']!r}")
+        require(entry["offset"] == 0, f"zip member offset wrong: {entry['offset']}")
+        require(entry["size"] == 10 and entry["compressed_size"] == 10,
+                f"zip member size wrong: {entry}")
+        require(entry["method"] == 0, f"zip method wrong: {entry['method']}")
+        require(entry["crc32"] == 1209125192, f"zip crc wrong: {entry['crc32']}")
 
 
 def main():
@@ -197,6 +489,15 @@ def main():
     results = []
     client = McpClient(mcp_path)
     handshake_ok = False
+
+    def record(ok, name, detail):
+        nonlocal passed, failed
+        results.append((ok, name, detail))
+        if ok:
+            passed += 1
+        else:
+            failed += 1
+
     try:
         init = client.request("initialize", {
             "protocolVersion": "2025-11-25",
@@ -207,76 +508,109 @@ def main():
             raise RuntimeError(f"initialize failed: {error_text(init) or init}")
         client.notify("notifications/initialized")
         handshake_ok = True
+        list_tool_names(client)
 
         crashed = None
         for spec in generate_corpus.FIXTURES:
             name = spec["name"]
             path = os.path.join(fixture_dir, name)
             if crashed is not None:
-                results.append((False, name, f"not run: {crashed}"))
-                failed += 1
+                record(False, name, f"not run: {crashed}")
                 continue
+            if not spec["malformed"]:
+                try:
+                    if spec["kind"] in ("ar", "zip"):
+                        check_valid_archive(client, spec, path)
+                        detail = f"valid {spec['kind']} archive and format tools"
+                    else:
+                        check_valid_binary(client, spec, path)
+                        detail = f"valid {spec['format']} and format tools"
+                except FixtureFailure as exc:
+                    record(False, name, str(exc))
+                    continue
+                except Exception as exc:  # timeout, EOF, protocol error
+                    crashed = f"transport failure on {name}: {exc}"
+                    record(False, name, crashed)
+                    if client.alive():
+                        client.kill()
+                    continue
+                if not client.alive():
+                    crashed = f"server exited with code {client.proc.returncode} after {name}"
+                    record(False, name, crashed)
+                    continue
+                record(True, name, detail)
+                continue
+
+            # Malformed, corrupt-header, and truncated fixtures.
+            tool = "list_archive" if spec["kind"] in ("ar", "zip") else "open"
             try:
-                resp = client.call_tool("open", {"path": path})
-            except Exception as exc:  # timeout, EOF, protocol error
+                resp = client.call_tool(tool, {"path": path})
+            except Exception as exc:
                 crashed = f"transport failure on {name}: {exc}"
-                results.append((False, name, crashed))
-                failed += 1
+                record(False, name, crashed)
                 if client.alive():
                     client.kill()
                 continue
-            if spec["malformed"]:
-                is_error = (resp.get("result") or {}).get("isError") if isinstance(resp.get("result"), dict) else False
-                handled = ("error" in resp) or bool(is_error)
-                if not handled:
-                    results.append((False, name, f"expected graceful error, got {resp!r}"))
-                    failed += 1
-                elif not client.alive():
-                    crashed = f"server exited with code {client.proc.returncode} after {name}"
-                    results.append((False, name, crashed))
-                    failed += 1
-                else:
-                    reason = error_text(resp).splitlines()[0] if error_text(resp) else "handled"
-                    results.append((True, name, f"malformed handled: {reason}"))
-                    passed += 1
-            else:
-                expected = spec["format"]
-                if not client.alive():
-                    crashed = f"server exited with code {client.proc.returncode} after {name}"
-                    results.append((False, name, crashed))
-                    failed += 1
-                    continue
-                if resp.get("error") or (isinstance(resp.get("result"), dict) and resp["result"].get("isError")):
-                    results.append((False, name, f"expected {expected}, got error: {error_text(resp)}"))
-                    failed += 1
-                else:
-                    actual = extract_format(resp)
-                    if actual != expected:
-                        results.append((False, name, f"expected format {expected!r}, got {actual!r}"))
-                        failed += 1
+            if not client.alive():
+                crashed = f"server exited with code {client.proc.returncode} after {name}"
+                record(False, name, crashed)
+                continue
+            handled = is_tool_error(resp)
+            if not handled:
+                data = structured_content(resp)
+                if spec.get("truncated") and isinstance(data, dict):
+                    if tool == "open":
+                        ok_partial = data.get("format") == spec["format"]
                     else:
-                        results.append((True, name, f"format {actual}"))
-                        passed += 1
+                        ok_partial = isinstance(data.get("entries"), list)
+                    if not ok_partial:
+                        record(False, name, f"truncated returned unexpected result {resp!r}")
+                        continue
+                else:
+                    record(False, name, f"expected graceful error, got {resp!r}")
+                    continue
+            try:
+                list_tool_names(client)
+                require(client.alive(), "server exited after malformed input")
+            except Exception as exc:
+                record(False, name, f"server unhealthy after malformed input: {exc}")
+                if not client.alive():
+                    crashed = f"server exited after {name}"
+                continue
+            if handled:
+                detail = f"handled error: {result_reason(resp)}"
+            else:
+                detail = "truncated input parsed partially without crash"
+            record(True, name, detail)
+
+        # After all malformed inputs, reopening a valid fixture must still work.
+        if crashed is None:
+            try:
+                reopen = call_tool_json(
+                    client, "open", {"path": os.path.join(fixture_dir, "elf64_valid.bin")}
+                )
+                require(reopen.get("format") == "ELF64",
+                        f"reopen returned format {reopen.get('format')!r}")
+                record(True, "reopen_after_malformed", "ELF64 reopened and info answered")
+            except Exception as exc:
+                record(False, "reopen_after_malformed", str(exc))
+        else:
+            record(False, "reopen_after_malformed", f"not run: {crashed}")
 
         if handshake_ok:
             rc = client.shutdown()
             if rc is None:
-                results.append((False, "clean_exit", "server did not exit after stdin EOF"))
-                failed += 1
+                record(False, "clean_exit", "server did not exit after stdin EOF")
             elif rc != 0:
-                results.append((False, "clean_exit", f"server exit code {rc}"))
-                failed += 1
+                record(False, "clean_exit", f"server exit code {rc}")
             else:
-                results.append((True, "clean_exit", "exit 0"))
-                passed += 1
+                record(True, "clean_exit", "exit 0")
             if not client.alive():
                 err = client.stderr_text().strip()
                 if err:
-                    results.append((False, "stderr", err.splitlines()[-1]))
-                    failed += 1
+                    record(False, "stderr", err.splitlines()[-1])
     except Exception as exc:
-        results.append((False, "handshake", str(exc)))
-        failed += 1
+        record(False, "handshake", str(exc))
         client.kill()
     finally:
         if client.alive():
