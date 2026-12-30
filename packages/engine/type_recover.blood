@@ -1,0 +1,929 @@
+/// Rough x86-64 type/expression recovery on top of stack-frame and instruction analysis.
+///
+/// This is a deliberately small heuristic pass for the future decompiler: it scans each
+/// analyzed x86-64 function's decoded instructions (bounded by blocks/size with caps), tracks
+/// register writes/uses by exact width (so `rax`/`eax`/`ax`/`al` do not alias for width
+/// inference), follows simple `[rbp +/- disp]`/`[rsp +/- disp]` stack accesses, treats `lea`
+/// results as pointers and SSE moves as floats, and combines those observations with the stack
+/// slots reported by `summarize_stack_frames`.
+///
+/// Parameters are the SysV64 integer argument registers `rdi`/`rsi`/`rdx`/`rcx`/`r8`/`r9` read
+/// before their first write. A `lea` directly into an otherwise untouched argument register is
+/// also treated as a pointer parameter (address-computation heuristic). Return type comes from
+/// the last write to `rax`/`eax`/`ax`/`al` or `xmm0`.
+///
+/// Locals are named `local_-0x10`/`local_0x10` from their stack offset and sorted by offset;
+/// parameters are sorted by argument index. Malformed/truncated input ends the scan of that
+/// function rather than trapping.
+///
+/// shortcut: at most `TR_MAX_INSNS` decoded instructions per function and `TR_MAX_FUNCS`
+/// functions in `recover_types`; upgrade if whole large binaries need full type recovery.
+namespace engine
+
+priv const TR_MAX_INSNS: u64 = 4096
+priv const TR_MAX_FUNCS: u64 = 4096
+priv const TR_MAX_LOCALS: u64 = 256
+priv const TR_ARG_REGS: [str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+
+/// Rough inferred type of a recovered local, parameter or return value. Widths are in bits.
+@derive(Copy, Eq, Show)
+pub enum InferredType {
+    Unknown
+    Int(u16)
+    UInt(u16)
+    Pointer(u16)
+    Float(u16)
+}
+
+/// One recovered stack local with deterministic name and access flags.
+@derive(Eq, Show)
+pub struct InferredLocal {
+    pub stack_offset: i64
+    pub name: str
+    pub ty: InferredType
+    pub written: bool
+    pub read: bool
+}
+
+/// Structured type summary of one function.
+@derive(Eq, Show)
+pub struct FunctionTypes {
+    pub func_addr: u64
+    pub locals: Vec<InferredLocal>
+    pub return_type: InferredType
+    pub params: Vec<(u64, InferredType)>
+}
+
+priv struct TRMem {
+    base: str
+    disp: i64
+    has_index: bool
+}
+
+priv struct TRRegState {
+    name: str
+    ty: InferredType
+}
+
+priv struct TRParamState {
+    index: u64
+    reg: str
+    read_before_write: bool
+    written: bool
+    lea_pointer: bool
+    ty: InferredType
+}
+
+@derive(Copy)
+priv struct TRLocalState {
+    offset: i64
+    ty: InferredType
+    size: u64
+    read: bool
+    written: bool
+}
+
+priv struct TRScan {
+    regs: Vec<TRRegState>
+    params: Vec<TRParamState>
+    locals: Vec<TRLocalState>
+    ret_ty: InferredType
+    ret_seq: u64
+    xmm0_ty: InferredType
+    xmm0_seq: u64
+    seq: u64
+    budget: u64
+}
+
+/// Recovers rough types for one analyzed x86-64 function. Returns `.None` for non-x86-64
+/// images or an out-of-range function index.
+pub fn recover_function_types(img: Image, analysis: Analysis, func_index: u64) -> Option<FunctionTypes> {
+    if !(img.info.arch is .X86_64) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let frames = summarize_stack_frames(img, analysis)
+    if func_index >= frames.len() {
+        return .None
+    }
+    .Some(tr_function(img, analysis.functions[func_index], frames[func_index]))
+}
+
+/// Recovers rough types for analyzed x86-64 functions, in analysis order and capped.
+pub fn recover_types(img: Image, analysis: Analysis) -> Vec<FunctionTypes> {
+    let out: Vec<FunctionTypes> = Vec.new()
+    if !(img.info.arch is .X86_64) {
+        return out
+    }
+    let frames = summarize_stack_frames(img, analysis)
+    let n = analysis.functions.len()
+    let cap = if n < TR_MAX_FUNCS { n } else { TR_MAX_FUNCS }
+    for i in 0..cap {
+        if i < frames.len() {
+            out.push(tr_function(img, analysis.functions[i], frames[i]))
+        }
+    }
+    out
+}
+
+/// Scans one function and builds its summary.
+priv fn tr_function(img: Image, f: Function, frame: StackFrame) -> FunctionTypes {
+    let locals: Vec<TRLocalState> = Vec.new()
+    for i in 0..frame.vars.len() {
+        if locals.len() >= TR_MAX_LOCALS {
+            break
+        }
+        let v = frame.vars[i]
+        locals.push(TRLocalState {
+            offset: v.offset,
+            ty: .Unknown,
+            size: v.size,
+            read: v.reads > 0,
+            written: v.writes > 0,
+        })
+    }
+
+    let params: Vec<TRParamState> = Vec.new()
+    for i in 0..TR_ARG_REGS.len() {
+        params.push(TRParamState {
+            index: i,
+            reg: TR_ARG_REGS[i].clone(),
+            read_before_write: false,
+            written: false,
+            lea_pointer: false,
+            ty: .Unknown,
+        })
+    }
+
+    let st = TRScan {
+        regs: Vec.new(),
+        params,
+        locals,
+        ret_ty: .Unknown,
+        ret_seq: 0,
+        xmm0_ty: .Unknown,
+        xmm0_seq: 0,
+        seq: 0,
+        budget: TR_MAX_INSNS,
+    }
+
+    if f.blocks.len() > 0 {
+        for b in 0..f.blocks.len() {
+            if st.budget == 0 {
+                break
+            }
+            let blk = f.blocks[b]
+            let .Some(end) = tr_range_end(blk.addr, blk.size) else { continue }
+            tr_scan_range(img, blk.addr, end, mut st)
+        }
+    } else if f.size > 0 {
+        let .Some(end) = tr_range_end(f.addr, f.size) else {
+            return tr_build(f, st)
+        }
+        tr_scan_range(img, f.addr, end, mut st)
+    }
+
+    tr_build(f, st)
+}
+
+/// Finalizes sorted locals, params and the return type into owned records.
+priv fn tr_build(f: Function, st: TRScan) -> FunctionTypes {
+    let locals: Vec<InferredLocal> = Vec.new()
+    for i in 0..st.locals.len() {
+        let l = st.locals[i]
+        let ty = if l.ty is .Unknown { tr_size_type(l.size) } else { l.ty }
+        locals.push(InferredLocal {
+            stack_offset: l.offset,
+            name: tr_local_name(l.offset),
+            ty,
+            written: l.written,
+            read: l.read,
+        })
+    }
+    locals.sort_by_key { l => l.stack_offset }
+
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..st.params.len() {
+        let p = st.params[i]
+        if p.read_before_write || p.lea_pointer {
+            params.push((p.index, p.ty))
+        }
+    }
+
+    let return_type = if st.xmm0_seq > st.ret_seq && st.xmm0_seq > 0 {
+        st.xmm0_ty
+    } else if st.ret_seq > 0 {
+        st.ret_ty
+    } else {
+        InferredType.Unknown
+    }
+
+    FunctionTypes {
+        func_addr: f.addr,
+        locals,
+        return_type,
+        params,
+    }
+}
+
+/// Scans a decoded address range, stopping cleanly on malformed/truncated bytes.
+priv fn tr_scan_range(img: Image, start: u64, end: u64, mut st: TRScan) {
+    let cur = start
+    while cur < end && st.budget > 0 {
+        let .Some(buf) = img.read_upto(cur, 15) else { break }
+        let .Some(insn) = decode_x86_64(buf.view_of(), cur) else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        st.budget -= 1
+        tr_scan_insn(insn, mut st)
+        cur += insn.size
+    }
+}
+
+/// Updates register, parameter, local and return observations for one instruction.
+priv fn tr_scan_insn(insn: Instruction, mut st: TRScan) {
+    let ops = tr_split_ops(insn.operands)
+    for k in 0..ops.len() {
+        let op = ops[k].trim()
+        if op.is_empty() {
+            continue
+        }
+        if op.contains("[") {
+            tr_scan_mem_regs(op, mut st)
+            if insn.mnemonic != "lea" {
+                if tr_stack_mem(op) is .Some(m) {
+                    let is_write = tr_operand_written(insn.mnemonic, k)
+                    let is_read = tr_operand_read(insn.mnemonic, k)
+                    let ty = tr_mem_type(insn, ops, k, is_write, st)
+                    tr_update_local(mut st, m.disp, ty, is_read, is_write)
+                }
+            }
+            continue
+        }
+        let gw = tr_reg_width(op)
+        if gw > 0 {
+            let .Some(canon) = canonical_x86_reg(op) else { continue }
+            let is_write = tr_operand_written(insn.mnemonic, k)
+            let is_read = tr_operand_read(insn.mnemonic, k)
+            if is_read {
+                tr_mark_read(canon, gw, false, mut st)
+            }
+            if is_write {
+                let ty = tr_write_reg_type(insn, ops, k, st)
+                tr_set_reg(canon, ty, mut st)
+                tr_mark_write_param(canon, insn.mnemonic, ty, mut st)
+            }
+        } else if tr_is_xmm(op) {
+            let is_write = tr_operand_written(insn.mnemonic, k)
+            if is_write {
+                let ty = tr_xmm_mnemonic_type(insn.mnemonic)
+                tr_set_reg(op, ty, mut st)
+            }
+        }
+    }
+}
+
+priv fn tr_operand_written(m: str, k: u64) -> bool {
+    if tr_read_only(m) {
+        return false
+    }
+    if k != 0 {
+        return false
+    }
+    if tr_write_only(m) || tr_sse_write_only(m) {
+        return true
+    }
+    // Arithmetic/unknown instructions treat operand 0 as read-modify-write.
+    !tr_read_only(m)
+}
+
+priv fn tr_operand_read(m: str, k: u64) -> bool {
+    if tr_read_only(m) {
+        return true
+    }
+    if k == 0 && (tr_write_only(m) || tr_sse_write_only(m)) {
+        return false
+    }
+    true
+}
+
+priv fn tr_read_only(m: str) -> bool {
+    m == "cmp" || m == "test" || m == "push" || m == "call" || m == "ret" || m == "retf"
+        || m == "iretq" || m == "jmp" || m == "nop" || m == "ud2" || m == "int3"
+        || m == "ucomiss" || m == "ucomisd" || m == "comiss" || m == "comisd"
+}
+
+priv fn tr_write_only(m: str) -> bool {
+    m == "mov" || m == "movabs" || m == "movzx" || m == "movsx" || m == "movsxd"
+        || m == "lea" || m == "pop" || m.starts_with("set")
+        || m == "cvttss2si" || m == "cvttsd2si" || m == "cvtss2si" || m == "cvtsd2si"
+}
+
+priv fn tr_sse_write_only(m: str) -> bool {
+    m == "movss" || m == "movsd" || m == "movaps" || m == "movups" || m == "movapd"
+        || m == "movupd" || m == "movdqa" || m == "movdqu" || m == "movd" || m == "movq"
+        || m == "cvtsi2ss" || m == "cvtsi2sd"
+}
+
+/// Infers the type written to a GPR destination operand.
+priv fn tr_write_reg_type(insn: Instruction, ops: Vec<str>, dest_idx: u64, st: TRScan) -> InferredType {
+    let m = insn.mnemonic
+    let dest = ops[dest_idx].trim()
+    let gw = tr_reg_width(dest)
+    if m == "lea" {
+        if gw == 0 {
+            return .Pointer(64)
+        }
+        return .Pointer(gw)
+    }
+    if m == "mov" || m == "movabs" || m == "movzx" || m == "movsx" || m == "movsxd" {
+        if m != "mov" && m != "movabs" {
+            return .Int(gw)
+        }
+        for j in 0..ops.len() {
+            if j == dest_idx {
+                continue
+            }
+            let src = ops[j].trim()
+            if src.contains("[") {
+                if tr_stack_mem(src) is .Some(sm) {
+                    let lty = tr_local_ty(st, sm.disp)
+                    if !(lty is .Unknown) {
+                        return lty
+                    }
+                }
+                return .Int(gw)
+            }
+            let sw = tr_reg_width(src)
+            if sw > 0 {
+                if canonical_x86_reg(src) is .Some(canon) {
+                    let sty = tr_reg_ty(st, canon)
+                    if sty is .Pointer(w) {
+                        return .Pointer(w)
+                    }
+                }
+                return .Int(gw)
+            }
+            if tr_is_xmm(src) {
+                return .Int(gw)
+            }
+            // Immediate or other constant.
+            return .Int(gw)
+        }
+        return .Int(gw)
+    }
+    if m == "pop" || m == "cvtss2si" || m == "cvtsd2si" || m == "cvttss2si" || m == "cvttsd2si" {
+        return .Int(gw)
+    }
+    if m == "movd" || m == "movq" {
+        return .Int(gw)
+    }
+    if m.starts_with("set") {
+        return .Int(8)
+    }
+    if canonical_x86_reg(dest) is .Some(canon) {
+        let existing = tr_reg_ty(st, canon)
+        if existing is .Pointer(w) {
+            if gw == 64 && m != "xor" && m != "sub" {
+                return .Pointer(w)
+            }
+        }
+    }
+    .Int(gw)
+}
+
+/// Infers the type observed at a stack memory operand (store from source or load to dest).
+priv fn tr_mem_type(insn: Instruction, ops: Vec<str>, mem_idx: u64, is_store: bool, st: TRScan) -> InferredType {
+    let m = insn.mnemonic
+    if m == "movaps" || m == "movups" || m == "movapd" || m == "movupd" || m == "movdqa"
+        || m == "movdqu" || m == "pxor" {
+        return .Float(128)
+    }
+    if m == "movd" {
+        return .Float(32)
+    }
+    if m == "movq" {
+        return .Float(64)
+    }
+    if m.ends_with("ss") {
+        return .Float(32)
+    }
+    if m.ends_with("sd") {
+        return .Float(64)
+    }
+    if m.ends_with("ps") || m.ends_with("pd") {
+        return .Float(128)
+    }
+
+    for j in 0..ops.len() {
+        if j == mem_idx {
+            continue
+        }
+        let o = ops[j].trim()
+        if o.contains("[") {
+            continue
+        }
+        let gw = tr_reg_width(o)
+        if gw > 0 {
+            if is_store {
+                if canonical_x86_reg(o) is .Some(canon) {
+                    let sty = tr_reg_ty(st, canon)
+                    if sty is .Pointer(w) {
+                        return .Pointer(w)
+                    }
+                    if sty is .Float(w) {
+                        return .Float(w)
+                    }
+                }
+            }
+            return .Int(gw)
+        }
+        if tr_is_xmm(o) {
+            return tr_xmm_mnemonic_type(m)
+        }
+        if tr_is_imm(o) {
+            if is_store {
+                return .Int(tr_imm_store_bits(insn))
+            }
+            return .Unknown
+        }
+    }
+    .Unknown
+}
+
+/// Type of an XMM destination write inferred from the SSE mnemonic suffix.
+priv fn tr_xmm_mnemonic_type(m: str) -> InferredType {
+    if m == "movq" {
+        return .Float(64)
+    }
+    if m == "movd" {
+        return .Float(32)
+    }
+    if m.ends_with("ss") {
+        return .Float(32)
+    }
+    if m.ends_with("sd") {
+        return .Float(64)
+    }
+    if m.ends_with("ps") || m.ends_with("pd") {
+        return .Float(128)
+    }
+    .Float(128)
+}
+
+/// Merges one observation into a matching stack local (locals not in the stack summary are ignored).
+priv fn tr_update_local(mut st: TRScan, offset: i64, ty: InferredType, is_read: bool, is_write: bool) {
+    for i in 0..st.locals.len() {
+        if st.locals[i].offset == offset {
+            let l = st.locals[i]
+            st.locals[i] = TRLocalState {
+                offset: l.offset,
+                ty: tr_merge(l.ty, ty),
+                size: l.size,
+                read: l.read || is_read,
+                written: l.written || is_write,
+            }
+            return
+        }
+    }
+}
+
+/// Type currently known for a canonical register.
+priv fn tr_reg_ty(st: TRScan, name: str) -> InferredType {
+    for i in 0..st.regs.len() {
+        if st.regs[i].name == name {
+            return st.regs[i].ty
+        }
+    }
+    .Unknown
+}
+
+/// Records a write to a canonical register and updates the return candidate for rax/xmm0.
+priv fn tr_set_reg(name: str, ty: InferredType, mut st: TRScan) {
+    let found = for i in 0..st.regs.len() {
+        if st.regs[i].name == name {
+            let rname = st.regs[i].name.clone()
+            st.regs[i] = TRRegState { name: rname, ty }
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        st.regs.push(TRRegState { name: name.clone(), ty })
+    }
+    if name == "rax" {
+        st.seq += 1
+        st.ret_ty = ty
+        st.ret_seq = st.seq
+    } else if name == "xmm0" {
+        st.seq += 1
+        st.xmm0_ty = ty
+        st.xmm0_seq = st.seq
+    }
+}
+
+/// Type currently known for a stack local offset.
+priv fn tr_local_ty(st: TRScan, offset: i64) -> InferredType {
+    for i in 0..st.locals.len() {
+        if st.locals[i].offset == offset {
+            return st.locals[i].ty
+        }
+    }
+    .Unknown
+}
+
+/// Records a read of an argument register before its first write and refines its type.
+priv fn tr_mark_read(reg: str, width: u16, is_ptr: bool, mut st: TRScan) {
+    for i in 0..st.params.len() {
+        if st.params[i].reg == reg {
+            let p_index = st.params[i].index
+            let p_reg = st.params[i].reg.clone()
+            let p_written = st.params[i].written
+            let p_lea = st.params[i].lea_pointer
+            let p_ty = st.params[i].ty
+            if p_written {
+                return
+            }
+            let use_ty = if is_ptr {
+                InferredType.Pointer(64)
+            } else if width > 0 {
+                InferredType.Int(width)
+            } else {
+                InferredType.Unknown
+            }
+            st.params[i] = TRParamState {
+                index: p_index,
+                reg: p_reg,
+                read_before_write: true,
+                written: false,
+                lea_pointer: p_lea,
+                ty: tr_merge(p_ty, use_ty),
+            }
+            return
+        }
+    }
+}
+
+/// Marks an argument register written; a leading `lea` keeps it as a pointer parameter.
+priv fn tr_mark_write_param(reg: str, mnemonic: str, ty: InferredType, mut st: TRScan) {
+    for i in 0..st.params.len() {
+        if st.params[i].reg == reg {
+            let p_index = st.params[i].index
+            let p_reg = st.params[i].reg.clone()
+            let p_rbw = st.params[i].read_before_write
+            let p_written = st.params[i].written
+            let p_lea = st.params[i].lea_pointer
+            let p_ty = st.params[i].ty
+            if p_rbw {
+                st.params[i] = TRParamState {
+                    index: p_index,
+                    reg: p_reg,
+                    read_before_write: true,
+                    written: true,
+                    lea_pointer: p_lea,
+                    ty: p_ty,
+                }
+                return
+            }
+            let lea_ptr = p_lea || (mnemonic == "lea" && !p_written)
+            let new_ty = if mnemonic == "lea" && !p_written { tr_merge(p_ty, ty) } else { p_ty }
+            st.params[i] = TRParamState {
+                index: p_index,
+                reg: p_reg,
+                read_before_write: p_rbw,
+                written: true,
+                lea_pointer: lea_ptr,
+                ty: new_ty,
+            }
+            return
+        }
+    }
+}
+
+/// Collects GPR tokens inside a memory operand as pointer reads (for parameter detection).
+priv fn tr_scan_mem_regs(text: str, mut st: TRScan) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !tr_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && tr_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = text[start..i]
+            let w = tr_reg_width(tok)
+            if w > 0 {
+                if canonical_x86_reg(tok) is .Some(canon) {
+                    tr_mark_read(canon, w, true, mut st)
+                }
+            }
+        }
+    }
+}
+
+/// Splits formatted operands on top-level commas (mirrors dataflow's parser).
+priv fn tr_split_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(t[start..].trim().clone())
+    out
+}
+
+/// Register width in bits for a GPR name, or 0 for immediates/XMM/non-register text.
+priv fn tr_reg_width(op: str) -> u16 {
+    let t = op.trim()
+    if t == "rip" || t.len() == 0 {
+        return 0
+    }
+    if canonical_x86_reg(t) is .None {
+        return 0
+    }
+    let n = t.len()
+    if t == "ah" || t == "ch" || t == "dh" || t == "bh" {
+        return 8
+    }
+    let last = t.byte(n - 1)
+    if n == 2 && t.byte(0) == 'r' && last >= '0' && last <= '9' {
+        return 64
+    }
+    if n == 3 && t.byte(0) == 'r' && t.byte(1) >= '0' && t.byte(1) <= '9' {
+        if last == 'b' {
+            return 8
+        }
+        if last == 'w' {
+            return 16
+        }
+        if last == 'd' {
+            return 32
+        }
+        return 64
+    }
+    if n == 2 {
+        if last == 'l' || last == 'h' {
+            return 8
+        }
+        if last == 'x' || last == 'i' || last == 'p' {
+            return 16
+        }
+        return 0
+    }
+    if n == 3 {
+        if t.byte(0) == 'e' {
+            return 32
+        }
+        if t.byte(0) == 'r' {
+            return 64
+        }
+        if last == 'l' {
+            return 8
+        }
+    }
+    0
+}
+
+priv fn tr_is_xmm(op: str) -> bool {
+    let t = op.trim()
+    if !t.starts_with("xmm") || t.len() < 4 || t.len() > 5 {
+        return false
+    }
+    for i in 3..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tr_is_imm(op: str) -> bool {
+    let t = op.trim()
+    if t.len() == 0 {
+        return false
+    }
+    if t.starts_with("0x") || t.starts_with("-0x") {
+        return true
+    }
+    let c = t.byte(0)
+    (c >= '0' && c <= '9') || (c == '-' && t.len() > 1)
+}
+
+priv fn tr_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Parses a `[rbp ...]`/`[rsp ...]` operand with a plain constant displacement.
+priv fn tr_stack_mem(op: str) -> Option<TRMem> {
+    let lb = op.find("[") ?? 9999
+    if lb >= op.len() {
+        return .None
+    }
+    let rb = op.find("]") ?? 9999
+    if rb <= lb || rb > op.len() {
+        return .None
+    }
+    let inside = op[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let m = TRMem { base: "", disp: 0, has_index: false }
+    let neg = false
+    let toks = inside.split(" ")
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if t.is_empty() {
+            continue
+        }
+        if t == "+" {
+            neg = false
+        } else if t == "-" {
+            neg = true
+        } else if t.starts_with("0x") {
+            let .Some(v) = tr_parse_hex(t) else { return .None }
+            let mag = v.to_i64()
+            m.disp = if neg { 0 - mag } else { mag }
+        } else if m.base.is_empty() {
+            m.base = t.clone()
+        } else {
+            m.has_index = true
+        }
+    }
+    if m.has_index || (m.base != "rbp" && m.base != "rsp") {
+        return .None
+    }
+    .Some(m)
+}
+
+/// Integer width of a mem-destination instruction with an immediate source.
+priv fn tr_imm_store_bits(insn: Instruction) -> u16 {
+    let i: u64 = 0
+    let n = insn.bytes.len()
+    let op66 = false
+    let rexw = false
+    let scanning = true
+    while scanning && i < n {
+        let c = insn.bytes[i]
+        if c == 0x66 {
+            op66 = true
+            i += 1
+        } else if c == 0x67 || c == 0xF0 || c == 0xF2 || c == 0xF3 || c == 0x2E || c == 0x36
+            || c == 0x3E || c == 0x26 || c == 0x64 || c == 0x65 {
+            i += 1
+        } else if c >= 0x40 && c <= 0x4F {
+            if (c & 8) != 0 {
+                rexw = true
+            }
+            i += 1
+        } else {
+            scanning = false
+        }
+    }
+    if i >= n {
+        return 32
+    }
+    let op = insn.bytes[i]
+    if op == 0xC6 || op == 0x80 || op == 0x88 || op == 0x8A || op == 0xFE {
+        return 8
+    }
+    if op == 0xC7 {
+        if rexw {
+            return 64
+        }
+        if op66 {
+            return 16
+        }
+        return 32
+    }
+    if rexw {
+        return 64
+    }
+    if op66 {
+        return 16
+    }
+    32
+}
+
+priv fn tr_size_type(size: u64) -> InferredType {
+    if size == 1 {
+        return .Int(8)
+    }
+    if size == 2 {
+        return .Int(16)
+    }
+    if size == 4 {
+        return .Int(32)
+    }
+    if size == 8 {
+        return .Int(64)
+    }
+    if size == 16 {
+        return .Int(128)
+    }
+    .Unknown
+}
+
+priv fn tr_local_name(offset: i64) -> str {
+    if offset < 0 {
+        let mag = (0 - (offset + 1)).to_u64() + 1
+        "local_-0x${hex_u64(mag)}"
+    } else {
+        "local_0x${hex_u64(offset.to_u64())}"
+    }
+}
+
+/// Combined type evidence: pointer > float > numeric (widest numeric width wins).
+priv fn tr_merge(a: InferredType, b: InferredType) -> InferredType {
+    if b is .Unknown {
+        return a
+    }
+    if a is .Unknown {
+        return b
+    }
+    if b is .Pointer(w) {
+        return .Pointer(w)
+    }
+    if a is .Pointer(w) {
+        return .Pointer(w)
+    }
+    if b is .Float(w) {
+        return .Float(w)
+    }
+    if a is .Float(w) {
+        return .Float(w)
+    }
+    let aw = tr_width(a)
+    let bw = tr_width(b)
+    let w = if aw >= bw { aw } else { bw }
+    if a is .UInt(ua) {
+        if b is .UInt(ub) {
+            let uw = if ua >= ub { ua } else { ub }
+            return .UInt(uw)
+        }
+        return .Int(w)
+    }
+    if b is .UInt(ub) {
+        return .Int(w)
+    }
+    .Int(w)
+}
+
+priv fn tr_width(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+/// Parses `0x...` (at most 16 hex digits) without trapping on junk.
+priv fn tr_parse_hex(s: str) -> Option<u64> {
+    if !s.starts_with("0x") || s.len() < 3 || s.len() > 18 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 2..s.len() {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        val = val * 16 + n.to_u64()
+    }
+    .Some(val)
+}
+
+/// Computes `start + size`, or `.None` on overflow.
+priv fn tr_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
