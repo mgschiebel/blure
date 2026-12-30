@@ -1,0 +1,764 @@
+/// DWARF call-frame information (`.eh_frame` / `.debug_frame`) record parsing.
+///
+/// The parser extracts CIE/FDE records, their header fields, augmentation pointer encodings and
+/// raw CFI instruction bytes. CFI instruction opcodes themselves are not decoded here.
+///
+/// Record framing:
+/// - `length` is a little-endian u32; 0 is the zero-length table terminator (bytes after it are
+///   ignored), 0xffffffff introduces an 8-byte extended length.
+/// - `id` is a u32. In `.eh_frame` a CIE has id 0 and an FDE's id is the distance backwards from
+///   the id field to the CIE, so `cie_offset = id_field_offset - id`. In `.debug_frame` a CIE id
+///   is normally 0xffffffff (a leading record at offset 0 with id 0 is also accepted as a CIE)
+///   and an FDE id is the CIE's section offset.
+/// - Every read is bounds-checked against both the section and the record length. Malformed
+///   records are skipped and set `valid = false`; truncated input keeps what was decoded so far
+///   and sets `valid = false` and `truncated = true`. Records, CIE/FDE counts, instruction bytes,
+///   augmentation bytes and augmentation strings are capped; hitting a cap sets `truncated = true`
+///   without making the table invalid. Record parsing assumes little-endian byte order through
+///   `parse_cfi`; the image entry points honor `img.info.little_endian`.
+///
+/// Pointer encodings (CIE `R`/`P` and FDE `pc_begin`):
+/// - format (low nibble): absptr 0x00 (uses the CIE address size), uleb128 0x01, udata2 0x02,
+///   udata4 0x03, udata8 0x04, sleb128 0x09, sdata2 0x0a, sdata4 0x0b, sdata8 0x0c; 0xff omits the
+///   value.
+/// - application (bits 4-6): 0x00 absolute, 0x10 pcrel, 0x20 textrel, 0x30 datarel, 0x40 funcrel,
+///   0x50 aligned. Only pcrel is resolved: `value = decoded + base + field_offset`, where `base`
+///   is the virtual address of section offset 0 and `field_offset` is the byte offset of the
+///   encoded field within `section` (signed deltas are applied with sign, saturating on overflow).
+///   Other applications return the raw decoded value; the indirect bit (0x80) is ignored and
+///   aligned is treated like absolute. Unknown formats fail that record gracefully.
+/// - `pc_range` uses only the encoding's format nibble (no base application), matching `.eh_frame`.
+/// - `textrel`/`datarel`/`funcrel` are not resolved because their bases are outside this parser.
+///
+/// Image helpers:
+/// - `parse_eh_frame(img)` / `parse_debug_frame(img)` look up `.eh_frame` / `.debug_frame` in
+///   ELF images and pass the section's address as `base`. A non-ELF image, missing/empty section
+///   or out-of-bounds section returns an empty table with `valid = false`.
+/// - In v1/v3 CIEs (which have no address-size field) the CIE address size defaults to 8.
+///   v4 segment selector sizes other than 0 are rejected.
+namespace engine
+
+/// One parsed CIE (Common Information Entry).
+@derive(Eq, Show)
+pub struct CfiCie {
+    pub offset: u64
+    pub version: u8
+    pub augmentation: str
+    pub address_size: u8
+    pub code_align: u64
+    pub data_align: i64
+    pub return_reg: u64
+    pub pointer_encoding: u8
+    pub lsda_encoding: Option<u8>
+    pub personality: Option<u64>
+    pub initial_instructions: Vec<u8>
+}
+
+/// One parsed FDE (Frame Description Entry).
+@derive(Eq, Show)
+pub struct CfiFde {
+    pub offset: u64
+    pub cie_offset: u64
+    pub cie_index: Option<u64>
+    pub pc_begin: u64
+    pub pc_range: u64
+    pub instructions: Vec<u8>
+    pub augmentation_bytes: Vec<u8>
+}
+
+/// Result of parsing a CFI section.
+@derive(Eq, Show)
+pub struct CfiTable {
+    pub valid: bool
+    pub cies: Vec<CfiCie>
+    pub fdes: Vec<CfiFde>
+    pub truncated: bool
+}
+
+// shortcut: fixed caps keep a hostile section from allocating without bound; raise them if a real
+// binary gets clipped by them.
+priv const CFI_MAX_RECORDS: u64 = 4_096
+priv const CFI_MAX_CIES: u64 = 4_096
+priv const CFI_MAX_FDES: u64 = 4_096
+priv const CFI_MAX_INSTR: u64 = 4_096
+priv const CFI_MAX_AUG: u64 = 4_096
+priv const CFI_MAX_STRING: u64 = 4_096
+
+/// Parse status flags: `bad` = malformed, `short` = input ended early or a cap clipped data.
+@derive(Copy)
+priv struct CfiSt {
+    bad: bool
+    short: bool
+}
+
+/// Raw record header collected in the first pass so CIEs can be indexed before FDEs are decoded.
+@derive(Copy)
+priv struct CfiRec {
+    offset: u64
+    id_at: u64
+    content_at: u64
+    end: u64
+    id: u32
+}
+
+/// Parses `.eh_frame` (when `is_eh_frame`) or `.debug_frame` bytes. `base` is the virtual address
+/// of `section[0]` used to resolve pcrel pointer encodings; see the module comment for the exact
+/// pcrel and malformed-input contract. Little-endian byte order is assumed.
+pub fn parse_cfi(section: [u8], is_eh_frame: bool, base: u64) -> CfiTable {
+    cfi_parse(section, is_eh_frame, base, true)
+}
+
+/// Parses the image's `.eh_frame` section. Absent/non-ELF/empty/out-of-bounds sections return an
+/// empty table with `valid = false`.
+pub fn parse_eh_frame(img: Image) -> CfiTable {
+    cfi_from_image(img, ".eh_frame", true)
+}
+
+/// Parses the image's `.debug_frame` section. Absent/non-ELF/empty/out-of-bounds sections return
+/// an empty table with `valid = false`.
+pub fn parse_debug_frame(img: Image) -> CfiTable {
+    cfi_from_image(img, ".debug_frame", false)
+}
+
+priv fn cfi_empty_table() -> CfiTable {
+    CfiTable {
+        valid: false,
+        cies: Vec.new(),
+        fdes: Vec.new(),
+        truncated: false,
+    }
+}
+
+priv fn cfi_from_image(img: Image, want: str, is_eh: bool) -> CfiTable {
+    if !((img.info.format is .Elf64) || (img.info.format is .Elf32)) {
+        return cfi_empty_table()
+    }
+    let total = img.data.len()
+    let bytes = img.data.view_of()
+    for i in 0..img.sections.len() {
+        let sec = img.sections[i]
+        if sec.name != want {
+            continue
+        }
+        if sec.size == 0 || sec.offset > total || sec.size > total - sec.offset {
+            continue
+        }
+        let raw = bytes[sec.offset..sec.offset + sec.size]
+        return cfi_parse(raw, is_eh, sec.addr, img.info.little_endian)
+    }
+    cfi_empty_table()
+}
+
+priv fn cfi_is_cie(is_eh: bool, r: CfiRec) -> bool {
+    if is_eh {
+        r.id == 0
+    } else {
+        r.id == 0xFFFF_FFFF || (r.id == 0 && r.offset == 0)
+    }
+}
+
+priv fn cfi_parse(section: [u8], is_eh: bool, base: u64, le: bool) -> CfiTable {
+    let cies: Vec<CfiCie> = Vec.new()
+    let fdes: Vec<CfiFde> = Vec.new()
+    let len = section.len()
+    if len == 0 {
+        // shortcut: an empty section is treated as malformed; a real empty table has a 4-byte
+        // zero-length terminator.
+        return CfiTable {
+            valid: false,
+            cies,
+            fdes,
+            truncated: false,
+        }
+    }
+    let st = CfiSt {
+        bad: false,
+        short: false,
+    }
+    let recs: Vec<CfiRec> = Vec.new()
+    let pos: u64 = 0
+    let done = false
+    while pos < len && !done {
+        if recs.len() >= CFI_MAX_RECORDS {
+            st.short = true
+            break
+        }
+        if len - pos < 4 {
+            st.bad = true
+            st.short = true
+            break
+        }
+        let l32 = cfi_u32(section, pos, len, le, mut st) ?? 0
+        if l32 == 0 {
+            done = true
+            break
+        }
+        let body_start: u64 = 0
+        let body_len: u64 = 0
+        if l32 == 0xFFFF_FFFF {
+            if len - pos < 12 {
+                st.bad = true
+                st.short = true
+                break
+            }
+            let l64 = cfi_u64(section, pos + 4, len, le, mut st) ?? 0
+            body_start = pos + 12
+            if l64 < 4 {
+                st.bad = true
+                break
+            }
+            body_len = l64
+        } else {
+            body_start = pos + 4
+            if l32 < 4 {
+                st.bad = true
+                break
+            }
+            body_len = l32.to_u64()
+        }
+        if body_len > len - body_start {
+            st.bad = true
+            st.short = true
+            break
+        }
+        let end = body_start + body_len
+        let id = cfi_u32(section, body_start, end, le, mut st) ?? 0
+        recs.push(CfiRec {
+            offset: pos,
+            id_at: body_start,
+            content_at: body_start + 4,
+            end,
+            id,
+        })
+        pos = end
+    }
+
+    for i in 0..recs.len() {
+        let r = recs[i]
+        if !cfi_is_cie(is_eh, r) {
+            continue
+        }
+        if cies.len() >= CFI_MAX_CIES {
+            st.short = true
+            continue
+        }
+        let .Some(cie) = cfi_parse_cie(section, r, base, le, mut st) else { continue }
+        cies.push(cie)
+    }
+
+    for i in 0..recs.len() {
+        let r = recs[i]
+        if cfi_is_cie(is_eh, r) {
+            continue
+        }
+        if fdes.len() >= CFI_MAX_FDES {
+            st.short = true
+            continue
+        }
+        let .Some(fde) = cfi_parse_fde(
+            section,
+            r,
+            cies.view_of(),
+            is_eh,
+            base,
+            le,
+            mut st,
+        ) else {
+            continue
+        }
+        fdes.push(fde)
+    }
+
+    CfiTable {
+        valid: !st.bad,
+        cies,
+        fdes,
+        truncated: st.short,
+    }
+}
+
+priv fn cfi_parse_cie(
+    b: [u8],
+    r: CfiRec,
+    base: u64,
+    le: bool,
+    mut st: CfiSt,
+) -> Option<CfiCie> {
+    let limit = r.end
+    let pos = r.content_at
+    let .Some(version) = cfi_u8(b, pos, limit, mut st) else { return .None }
+    pos += 1
+    if version != 1 && version != 3 && version != 4 {
+        st.bad = true
+        return .None
+    }
+    let .Some(ap) = cfi_cstr(b, pos, limit, mut st) else { return .None }
+    let augmentation = ap.0
+    pos = ap.1
+    let address_size: u8 = 8
+    if version >= 4 {
+        let .Some(a) = cfi_u8(b, pos, limit, mut st) else { return .None }
+        pos += 1
+        let .Some(seg) = cfi_u8(b, pos, limit, mut st) else { return .None }
+        pos += 1
+        if (a != 4 && a != 8) || seg != 0 {
+            st.bad = true
+            return .None
+        }
+        address_size = a
+    }
+    let .Some(ca) = cfi_uleb(b, pos, limit, mut st) else { return .None }
+    let code_align = ca.0
+    pos = ca.1
+    let .Some(da) = cfi_sleb(b, pos, limit, mut st) else { return .None }
+    let data_align = da.0
+    pos = da.1
+    let return_reg: u64 = 0
+    if version == 1 {
+        let .Some(rv) = cfi_u8(b, pos, limit, mut st) else { return .None }
+        return_reg = rv.to_u64()
+        pos += 1
+    } else {
+        let .Some(rp) = cfi_uleb(b, pos, limit, mut st) else { return .None }
+        return_reg = rp.0
+        pos = rp.1
+    }
+
+    let pointer_encoding: u8 = 0
+    let lsda_encoding: Option<u8> = .None
+    let personality: Option<u64> = .None
+    let inst_at = pos
+    if augmentation.starts_with("z") {
+        let .Some(al) = cfi_uleb(b, pos, limit, mut st) else { return .None }
+        let aug_len = al.0
+        pos = al.1
+        if pos > limit || aug_len > limit - pos {
+            st.bad = true
+            st.short = true
+            return .None
+        }
+        let aug_start = pos
+        let aug_end = pos + aug_len
+        let ap2 = aug_start
+        let i: u64 = 1
+        let chars_done = false
+        while i < augmentation.len() && !chars_done {
+            let ch = augmentation.byte(i)
+            if ch == 'L' {
+                let .Some(lv) = cfi_u8(b, ap2, aug_end, mut st) else { return .None }
+                lsda_encoding = .Some(lv)
+                ap2 += 1
+            } else if ch == 'P' {
+                let .Some(pe) = cfi_u8(b, ap2, aug_end, mut st) else { return .None }
+                ap2 += 1
+                let .Some(pp) = cfi_decode_ptr(
+                    b,
+                    ap2,
+                    aug_end,
+                    pe,
+                    address_size.to_u64(),
+                    base,
+                    le,
+                    mut st,
+                ) else {
+                    return .None
+                }
+                personality = .Some(pp.0)
+                ap2 = pp.1
+            } else if ch == 'R' {
+                let .Some(rv) = cfi_u8(b, ap2, aug_end, mut st) else { return .None }
+                pointer_encoding = rv
+                ap2 += 1
+            } else if ch == 'S' {
+                // Signal frame marker: no augmentation data bytes.
+            } else {
+                // Unknown augmentation letters have unknown payload sizes; consume the declared
+                // augmentation block and keep the fields parsed so far.
+                chars_done = true
+            }
+            i += 1
+        }
+        pos = aug_end
+        inst_at = aug_end
+    } else {
+        inst_at = pos
+    }
+
+    let ilen = limit - inst_at
+    let itake = if ilen > CFI_MAX_INSTR {
+        st.short = true
+        CFI_MAX_INSTR
+    } else {
+        ilen
+    }
+    let initial_instructions: Vec<u8> = std.slice.to_vec(b[inst_at..inst_at + itake])
+    .Some(CfiCie {
+        offset: r.offset,
+        version,
+        augmentation,
+        address_size,
+        code_align,
+        data_align,
+        return_reg,
+        pointer_encoding,
+        lsda_encoding,
+        personality,
+        initial_instructions,
+    })
+}
+
+priv fn cfi_parse_fde(
+    b: [u8],
+    r: CfiRec,
+    cies: [CfiCie],
+    is_eh: bool,
+    base: u64,
+    le: bool,
+    mut st: CfiSt,
+) -> Option<CfiFde> {
+    let cie_offset: u64 = if is_eh {
+        let idv = r.id.to_u64()
+        if idv > r.id_at {
+            st.bad = true
+            return .None
+        }
+        r.id_at - idv
+    } else {
+        r.id.to_u64()
+    }
+    let cie_index: Option<u64> = .None
+    let address_size: u64 = 8
+    let enc: u8 = 0
+    let has_z = false
+    for i in 0..cies.len() {
+        if cies[i].offset == cie_offset {
+            cie_index = .Some(i)
+            let c = cies[i]
+            address_size = c.address_size.to_u64()
+            enc = c.pointer_encoding
+            has_z = c.augmentation.starts_with("z")
+        }
+    }
+    if cie_index.is_none() {
+        st.bad = true
+    }
+
+    let limit = r.end
+    let pos = r.content_at
+    let pc_begin: u64 = 0
+    let pc_range: u64 = 0
+    if enc != 0xFF {
+        let .Some(pb) = cfi_decode_ptr(
+            b,
+            pos,
+            limit,
+            enc,
+            address_size,
+            base,
+            le,
+            mut st,
+        ) else {
+            return .None
+        }
+        pc_begin = pb.0
+        pos = pb.1
+        let range_enc = enc & 0x0F
+        let .Some(pr) = cfi_decode_ptr(
+            b,
+            pos,
+            limit,
+            range_enc,
+            address_size,
+            0,
+            le,
+            mut st,
+        ) else {
+            return .None
+        }
+        pc_range = pr.0
+        pos = pr.1
+    }
+
+    let augmentation_bytes: Vec<u8> = Vec.new()
+    if has_z {
+        let .Some(al) = cfi_uleb(b, pos, limit, mut st) else { return .None }
+        let aug_len = al.0
+        pos = al.1
+        if pos > limit || aug_len > limit - pos {
+            st.bad = true
+            st.short = true
+            return .None
+        }
+        let atake = if aug_len > CFI_MAX_AUG {
+            st.short = true
+            CFI_MAX_AUG
+        } else {
+            aug_len
+        }
+        augmentation_bytes = std.slice.to_vec(b[pos..pos + atake])
+        pos += aug_len
+    }
+
+    let ilen = limit - pos
+    let itake = if ilen > CFI_MAX_INSTR {
+        st.short = true
+        CFI_MAX_INSTR
+    } else {
+        ilen
+    }
+    let instructions: Vec<u8> = std.slice.to_vec(b[pos..pos + itake])
+    .Some(CfiFde {
+        offset: r.offset,
+        cie_offset,
+        cie_index,
+        pc_begin,
+        pc_range,
+        instructions,
+        augmentation_bytes,
+    })
+}
+
+/// Decodes one encoded pointer value at `at`; returns the value and next position.
+priv fn cfi_decode_ptr(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    enc: u8,
+    addr_size: u64,
+    base: u64,
+    le: bool,
+    mut st: CfiSt,
+) -> Option<(u64, u64)> {
+    if enc == 0xFF {
+        return .Some((0, at))
+    }
+    let fmt = enc & 0x0F
+    let app = enc & 0x70
+    let .Some(rv) = cfi_read_encoded(b, at, limit, fmt, addr_size, le, mut st) else {
+        return .None
+    }
+    let raw = rv.0
+    let sval = rv.1
+    let next = rv.2
+    let value = if app == 0x10 {
+        let signed = fmt == 0x09 || fmt == 0x0A || fmt == 0x0B || fmt == 0x0C
+        cfi_pcrel(base, at, sval, raw, signed)
+    } else {
+        raw
+    }
+    .Some((value, next))
+}
+
+/// Reads the raw encoded value: `(u64 bit pattern, signed interpretation, next position)`.
+priv fn cfi_read_encoded(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    fmt: u8,
+    addr_size: u64,
+    le: bool,
+    mut st: CfiSt,
+) -> Option<(u64, i64, u64)> {
+    if fmt == 0x00 {
+        if addr_size == 4 {
+            let .Some(v) = cfi_u32(b, at, limit, le, mut st) else { return .None }
+            let u = v.to_u64()
+            return .Some((u, u.to_i64(), at + 4))
+        } else if addr_size == 8 {
+            let .Some(v) = cfi_u64(b, at, limit, le, mut st) else { return .None }
+            return .Some((v, v.to_i64(), at + 8))
+        } else {
+            st.bad = true
+            return .None
+        }
+    } else if fmt == 0x01 {
+        let .Some(p) = cfi_uleb(b, at, limit, mut st) else { return .None }
+        return .Some((p.0, p.0.to_i64(), p.1))
+    } else if fmt == 0x02 {
+        let .Some(v) = cfi_u16(b, at, limit, le, mut st) else { return .None }
+        let u = v.to_u64()
+        return .Some((u, u.to_i64(), at + 2))
+    } else if fmt == 0x03 {
+        let .Some(v) = cfi_u32(b, at, limit, le, mut st) else { return .None }
+        let u = v.to_u64()
+        return .Some((u, u.to_i64(), at + 4))
+    } else if fmt == 0x04 {
+        let .Some(v) = cfi_u64(b, at, limit, le, mut st) else { return .None }
+        return .Some((v, v.to_i64(), at + 8))
+    } else if fmt == 0x09 {
+        let .Some(p) = cfi_sleb(b, at, limit, mut st) else { return .None }
+        return .Some((p.0.to_u64(), p.0, p.1))
+    } else if fmt == 0x0A {
+        let .Some(v) = cfi_u16(b, at, limit, le, mut st) else { return .None }
+        let s = cfi_sext(v.to_u64(), 16)
+        return .Some((s.to_u64(), s, at + 2))
+    } else if fmt == 0x0B {
+        let .Some(v) = cfi_u32(b, at, limit, le, mut st) else { return .None }
+        let s = cfi_sext(v.to_u64(), 32)
+        return .Some((s.to_u64(), s, at + 4))
+    } else if fmt == 0x0C {
+        let .Some(v) = cfi_u64(b, at, limit, le, mut st) else { return .None }
+        return .Some((v, v.to_i64(), at + 8))
+    }
+    st.bad = true
+    .None
+}
+
+priv fn cfi_sext(raw: u64, bits: u64) -> i64 {
+    let sign: u64 = 1 << (bits - 1)
+    let mask: u64 = (1 << bits) - 1
+    let v = raw & mask
+    if (v & sign) != 0 {
+        (v | (std.u64.MAX << bits)).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+/// `base + field_offset + signed/unsigned delta`, saturating instead of trapping on overflow.
+priv fn cfi_pcrel(base: u64, field_off: u64, sval: i64, raw: u64, signed: bool) -> u64 {
+    let field_addr = if field_off > std.u64.MAX - base {
+        std.u64.MAX
+    } else {
+        base + field_off
+    }
+    if signed {
+        if sval < 0 {
+            let mag = (0 - (sval + 1)).to_u64() + 1
+            if field_addr > mag { field_addr - mag } else { 0 }
+        } else {
+            let delta = sval.to_u64()
+            if delta > std.u64.MAX - field_addr { std.u64.MAX } else { field_addr + delta }
+        }
+    } else if raw > std.u64.MAX - field_addr {
+        std.u64.MAX
+    } else {
+        field_addr + raw
+    }
+}
+
+priv fn cfi_u8(b: [u8], at: u64, limit: u64, mut st: CfiSt) -> Option<u8> {
+    if at >= limit || at >= b.len() {
+        st.bad = true
+        st.short = true
+        .None
+    } else {
+        .Some(b[at])
+    }
+}
+
+priv fn cfi_u16(b: [u8], at: u64, limit: u64, le: bool, mut st: CfiSt) -> Option<u16> {
+    if at > limit || 2 > limit - at || at + 2 > b.len() {
+        st.bad = true
+        st.short = true
+        return .None
+    }
+    if le {
+        .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+    } else {
+        .Some((b[at].to_u16() << 8) | b[at + 1].to_u16())
+    }
+}
+
+priv fn cfi_u32(b: [u8], at: u64, limit: u64, le: bool, mut st: CfiSt) -> Option<u32> {
+    if at > limit || 4 > limit - at || at + 4 > b.len() {
+        st.bad = true
+        st.short = true
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+priv fn cfi_u64(b: [u8], at: u64, limit: u64, le: bool, mut st: CfiSt) -> Option<u64> {
+    if at > limit || 8 > limit - at || at + 8 > b.len() {
+        st.bad = true
+        st.short = true
+        return .None
+    }
+    let w0 = cfi_u32(b, at, limit, le, mut st)?.to_u64()
+    let w1 = cfi_u32(b, at + 4, limit, le, mut st)?.to_u64()
+    if le { .Some((w1 << 32) | w0) } else { .Some((w0 << 32) | w1) }
+}
+
+priv fn cfi_cstr(b: [u8], at: u64, limit: u64, mut st: CfiSt) -> Option<(str, u64)> {
+    let pos = at
+    while pos < limit && pos - at < CFI_MAX_STRING {
+        if b[pos] == 0 {
+            let s = std.text.from_utf8_slice(b[at..pos]) ?? ""
+            return .Some((s, pos + 1))
+        }
+        pos += 1
+    }
+    st.bad = true
+    if pos >= limit {
+        st.short = true
+    }
+    .None
+}
+
+priv fn cfi_uleb(b: [u8], at: u64, limit: u64, mut st: CfiSt) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            return .Some((result, pos))
+        }
+        shift += 7
+    }
+    st.bad = true
+    if pos >= limit {
+        st.short = true
+    }
+    .None
+}
+
+priv fn cfi_sleb(b: [u8], at: u64, limit: u64, mut st: CfiSt) -> Option<(i64, u64)> {
+    let pos = at
+    let raw: u64 = 0
+    let shift: u64 = 0
+    let last: u8 = 0
+    let done = false
+    let count: u64 = 0
+    while count < 10 && pos < limit && !done {
+        let byte = b[pos]
+        pos += 1
+        if shift < 64 {
+            raw = raw | ((byte & 0x7f).to_u64() << shift)
+        }
+        last = byte
+        shift += 7
+        count += 1
+        if (byte & 0x80) == 0 {
+            done = true
+        }
+    }
+    if !done {
+        st.bad = true
+        if pos >= limit {
+            st.short = true
+        }
+        return .None
+    }
+    if shift < 64 && (last & 0x40) != 0 {
+        raw = raw | (std.u64.MAX << shift)
+    }
+    .Some((raw.to_i64(), pos))
+}
