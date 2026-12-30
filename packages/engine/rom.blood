@@ -1,0 +1,804 @@
+/// ROM / cartridge / BIOS header detection and image builder.
+///
+/// Recognized formats (all pure, deterministic and bounds-checked; malformed or short
+/// buffers return `.Unknown` / `valid = false` and never trap):
+/// - Game Boy: Nintendo logo at 0x104, header checksum at 0x14D, title at 0x134,
+///   cartridge type/ROM size/RAM size bytes, entry at 0x100.
+/// - NES / iNES: `NES\x1a` magic, PRG/CHR page counts, mapper/flags, trainer, and the
+///   reset vector in the last PRG bank (end of PRG).
+/// - SNES: LoROM 0x7FC0, HiROM 0xFFC0 and ExHiROM 0x40FFC0 headers, plus the common
+///   +512-byte copier/dumper header variant (title, map mode, ROM/SRAM sizes,
+///   checksum/complement pair, reset vector).
+/// - GBA: 156-byte Nintendo logo at 0x4, title at 0xA0, game code at 0xAC, fixed header
+///   value, header complement checksum at 0xBD, and the ARM entry branch word at 0x0.
+/// - Genesis / Mega Drive: `SEGA` signature at 0x100, domestic/export title, 68k vector
+///   table entry (initial SP at 0x0, PC at 0x4), ROM start/end and checksum.
+///
+/// `BinFormat` has no ROM variant this wave, so `rom_image` always produces `.Unknown`
+/// format images and sets the closest honest `Arch`: NES `.M6502`, GBA `.Arm`,
+/// Genesis `.M68k`; Game Boy (Sharp LR35902, not Z80) and SNES (65C816, not 6502) stay
+/// `.Unknown`.
+///
+/// Mapping used by `rom_image`:
+/// - Game Boy / Genesis: whole file at base 0, read/exec.
+/// - GBA: whole file at 0x08000000, read/exec.
+/// - NES: PRG at 0x8000 (16 KiB images are mirrored at 0xC000; larger banked PRG maps
+///   the first bank at 0x8000, the fixed last bank at 0xC000 and remaining banks at
+///   0x10000); CHR, when present, at 0x0000. All sections read/exec.
+/// - SNES: payload after any 512-byte dumper header at base 0x8000, read/exec.
+namespace engine
+
+/// Family of ROM/cartridge header detected by this module.
+@derive(Copy, Eq, Show)
+pub enum RomKind {
+    GameBoy
+    Nes
+    Snes
+    Gba
+    Genesis
+    Unknown
+}
+
+/// Human-readable platform name for a ROM kind.
+pub fn RomKind.name(k: RomKind) -> str {
+    if k is .GameBoy {
+        "Game Boy"
+    } else if k is .Nes {
+        "NES"
+    } else if k is .Snes {
+        "SNES"
+    } else if k is .Gba {
+        "GBA"
+    } else if k is .Genesis {
+        "Genesis"
+    } else {
+        "unknown"
+    }
+}
+
+/// Structured metadata extracted from a ROM/cartridge header.
+@derive(Eq, Show)
+pub struct RomInfo {
+    /// Detected platform, or `.Unknown` when no signature matched.
+    pub kind: RomKind
+    /// True when the format signature and required header checks/bounds passed.
+    pub valid: bool
+    /// Trimmed printable title (empty when the format has no title field).
+    pub title: str
+    /// Entry address in the image's mapped address space (reset vector, PC, branch target).
+    pub entry: u64
+    /// Declared ROM size in bytes; GBA uses the file length and Genesis uses its header
+    /// ROM range (falling back to file length).
+    pub rom_size: u64
+    /// File offset where the platform header starts (0 for NES/GBA, 0x100 for GB/Genesis,
+    /// 0x7FC0/0xFFC0/0x40FFC0 (+0x200 dumper) for SNES).
+    pub header_offset: u64
+    /// Mapper/controller identifier: GB cartridge type, NES mapper number, SNES map mode
+    /// low nibble; 0 for GBA/Genesis.
+    pub mapper: u32
+    /// Stored header checksum field where applicable (SNES checksum, GB checksum, GBA
+    /// complement byte, Genesis checksum; 0 for NES).
+    pub checksum: u16
+    /// True when a platform checksum exists and matches its computed value.
+    pub checksum_valid: bool
+    /// Raw header ROM-size code (GB 0x148 / SNES 0x7FD7); 0 when not applicable.
+    pub rom_size_code: u8
+    /// Declared RAM/SRAM size in bytes.
+    pub ram_size: u64
+    /// NES PRG-ROM size in bytes (0 for other formats).
+    pub prg_size: u64
+    /// NES CHR-ROM size in bytes (0 for other formats).
+    pub chr_size: u64
+    /// Raw NES iNES flags word (flags6 | flags7 << 8); 0 for other formats.
+    pub flags: u16
+    /// NES trainer flag (512-byte trainer precedes PRG data).
+    pub has_trainer: bool
+    /// Battery-backed save memory flag where the header encodes one.
+    pub has_battery: bool
+    /// Short game/serial code where present (GBA 4-byte code, Genesis serial).
+    pub game_code: str
+    /// Genesis ROM start address from the header (0 otherwise).
+    pub rom_start: u64
+    /// Genesis ROM end address from the header (0 otherwise).
+    pub rom_end: u64
+    /// Genesis initial stack pointer from vector 0 (0 otherwise).
+    pub initial_sp: u64
+    /// Base address used when mapping the ROM image.
+    pub image_base: u64
+}
+
+priv const GB_LOGO: [u8; 48] = [
+    0xce, 0xed, 0x66, 0x66, 0xcc, 0x0d, 0x00, 0x0b, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0c, 0x00, 0x0d,
+    0x00, 0x08, 0x11, 0x1f, 0x88, 0x89, 0x00, 0x0e, 0xdc, 0xcc, 0x6e, 0xe6, 0xdd, 0xdd, 0xd9, 0x99,
+    0xbb, 0xbb, 0x67, 0x63, 0x6e, 0x0e, 0xec, 0xcc, 0xdd, 0xdc, 0x99, 0x9f, 0xbb, 0xb9, 0x33, 0x3e,
+]
+
+priv const GBA_LOGO: [u8; 156] = [
+    0x24, 0xff, 0xae, 0x51, 0x69, 0x9a, 0xa2, 0x21, 0x3d, 0x84, 0x82, 0x0a, 0x84, 0xe4, 0x09, 0xad,
+    0x11, 0x24, 0x8b, 0x98, 0xc0, 0x81, 0x7f, 0x21, 0xa3, 0x52, 0xbe, 0x19, 0x93, 0x09, 0xce, 0x20,
+    0x10, 0x46, 0x4a, 0x4a, 0xf8, 0x27, 0x31, 0xec, 0x58, 0xc7, 0xe8, 0x33, 0x82, 0xe3, 0xce, 0xbf,
+    0x85, 0xf4, 0xdf, 0x94, 0xce, 0x4b, 0x09, 0xc1, 0x94, 0x56, 0x8a, 0xc0, 0x13, 0x72, 0xa7, 0xfc,
+    0x9f, 0x84, 0x4d, 0x73, 0xa3, 0xca, 0x9a, 0x61, 0x58, 0x97, 0xa3, 0x27, 0xfc, 0x03, 0x98, 0x76,
+    0x23, 0x1d, 0xc7, 0x61, 0x03, 0x04, 0xae, 0x56, 0xbf, 0x38, 0x84, 0x00, 0x40, 0xa7, 0x0e, 0xfd,
+    0xff, 0x52, 0xfe, 0x03, 0x6f, 0x95, 0x30, 0xf1, 0x97, 0xfb, 0xc0, 0x85, 0x60, 0xd6, 0x80, 0x25,
+    0xa9, 0x63, 0xbe, 0x03, 0x01, 0x4e, 0x38, 0xe2, 0xf9, 0xa2, 0x34, 0xff, 0xbb, 0x3e, 0x03, 0x44,
+    0x78, 0x00, 0x90, 0xcb, 0x88, 0x11, 0x3a, 0x94, 0x65, 0xc0, 0x7c, 0x63, 0x87, 0xf0, 0x3c, 0xaf,
+    0xd6, 0x25, 0xe4, 0x8b, 0x38, 0x0a, 0xac, 0x72, 0x21, 0xd4, 0xf8, 0x07,
+]
+
+priv fn rom_empty_info(kind: RomKind) -> RomInfo {
+    RomInfo {
+        kind,
+        valid: false,
+        title: "",
+        entry: 0,
+        rom_size: 0,
+        header_offset: 0,
+        mapper: 0,
+        checksum: 0,
+        checksum_valid: false,
+        rom_size_code: 0,
+        ram_size: 0,
+        prg_size: 0,
+        chr_size: 0,
+        flags: 0,
+        has_trainer: false,
+        has_battery: false,
+        game_code: "",
+        rom_start: 0,
+        rom_end: 0,
+        initial_sp: 0,
+        image_base: 0,
+    }
+}
+
+/// Detects the ROM family from the platform signature (no full checksum validation).
+pub fn detect_rom_kind(data: [u8]) -> RomKind {
+    if nes_signature(data) {
+        return .Nes
+    }
+    if gba_signature(data) {
+        return .Gba
+    }
+    if gb_signature(data) {
+        return .GameBoy
+    }
+    if snes_find(data) is .Some(_) {
+        return .Snes
+    }
+    if genesis_signature(data) {
+        return .Genesis
+    }
+    .Unknown
+}
+
+/// Parses the best-matching ROM header; unknown or malformed input returns an invalid
+/// `.Unknown` `RomInfo`.
+pub fn parse_rom_header(data: [u8]) -> RomInfo {
+    if nes_signature(data) {
+        return parse_nes(data)
+    }
+    if gba_signature(data) {
+        return parse_gba(data)
+    }
+    if gb_signature(data) {
+        return parse_gb(data)
+    }
+    if snes_find(data) is .Some(info) {
+        return info
+    }
+    if genesis_signature(data) {
+        return parse_genesis(data)
+    }
+    rom_empty_info(.Unknown)
+}
+
+/// Builds an engine image with mapped ROM sections and platform metadata from `info`.
+///
+/// Empty data yields a safe image with no sections or segments; all mapping offsets are
+/// bounds-checked against `data` so manually constructed `RomInfo` values cannot trap.
+pub fn rom_image(path: str, move data: Vec<u8>, info: RomInfo) -> Image {
+    let sections: Vec<Section> = Vec.new()
+    let segments: Vec<Segment> = Vec.new()
+    let kind = info.kind
+    let base = rom_kind_base(kind, info.image_base)
+    if kind is .Nes {
+        rom_map_nes(data.view_of(), info, mut sections, mut segments)
+    } else if kind is .Snes {
+        rom_map_snes(data.view_of(), info, mut sections, mut segments)
+    } else if data.len() > 0 {
+        rom_add_region("ROM", base, 0, data.len(), mut sections, mut segments)
+    }
+    Image {
+        info: BinaryInfo {
+            path: path.clone(),
+            format: .Unknown,
+            arch: rom_kind_arch(kind),
+            bits: rom_kind_bits(kind),
+            little_endian: rom_kind_little_endian(kind),
+            entry: info.entry,
+            image_base: base,
+        },
+        data,
+        sections,
+        segments,
+        symbols: Vec.new(),
+        strings: Vec.new(),
+        relocs: Vec.new(),
+        needed_libs: Vec.new(),
+        interp: "",
+        soname: "",
+    }
+}
+
+/// Convenience wrapper: parses `data` and builds its ROM image in one call.
+pub fn rom_image_from_bytes(path: str, move data: Vec<u8>) -> Image {
+    let info = parse_rom_header(data.view_of())
+    rom_image(path, move data, info)
+}
+
+priv fn rom_kind_arch(kind: RomKind) -> Arch {
+    if kind is .Nes {
+        .M6502
+    } else if kind is .Gba {
+        .Arm
+    } else if kind is .Genesis {
+        .M68k
+    } else {
+        .Unknown
+    }
+}
+
+priv fn rom_kind_bits(kind: RomKind) -> u16 {
+    if kind is .GameBoy || kind is .Nes {
+        8
+    } else if kind is .Snes {
+        16
+    } else if kind is .Gba || kind is .Genesis {
+        32
+    } else {
+        0
+    }
+}
+
+priv fn rom_kind_little_endian(kind: RomKind) -> bool {
+    !(kind is .Genesis)
+}
+
+priv fn rom_kind_base(kind: RomKind, fallback: u64) -> u64 {
+    if kind is .Gba {
+        0x0800_0000
+    } else if kind is .Nes || kind is .Snes {
+        0x8000
+    } else if kind is .Unknown {
+        fallback
+    } else {
+        0
+    }
+}
+
+priv fn rom_add_region(name: str, addr: u64, offset: u64, size: u64, mut sections: Vec<Section>, mut segments: Vec<Segment>) {
+    if size == 0 {
+        return
+    }
+    let perms = Perms { read: true, write: false, exec: true }
+    sections.push(Section {
+        name: name.clone(),
+        addr,
+        size,
+        offset,
+        perms,
+        kind: "PROGBITS",
+    })
+    segments.push(Segment {
+        name: name.clone(),
+        addr,
+        size,
+        offset,
+        perms,
+        kind: "LOAD",
+    })
+}
+
+priv fn rom_map_nes(data: [u8], info: RomInfo, mut sections: Vec<Section>, mut segments: Vec<Segment>) {
+    let header = info.header_offset
+    if header > data.len() || data.len() - header < 16 {
+        return
+    }
+    let trainer: u64 = if info.has_trainer { 512 } else { 0 }
+    let prg_off = header + 16 + trainer
+    let prg_size = info.prg_size
+    if prg_size > 0 && rom_has(data, prg_off, prg_size) {
+        if prg_size <= 0x4000 {
+            rom_add_region("PRG", 0x8000, prg_off, prg_size, mut sections, mut segments)
+            rom_add_region("PRG_MIRROR", 0xC000, prg_off, prg_size, mut sections, mut segments)
+        } else if prg_size <= 0x8000 {
+            rom_add_region("PRG", 0x8000, prg_off, prg_size, mut sections, mut segments)
+        } else {
+            rom_add_region("PRG_BANK0", 0x8000, prg_off, 0x4000, mut sections, mut segments)
+            rom_add_region(
+                "PRG_LAST",
+                0xC000,
+                prg_off + prg_size - 0x4000,
+                0x4000,
+                mut sections,
+                mut segments,
+            )
+            rom_add_region(
+                "PRG_BANKS",
+                0x10000,
+                prg_off + 0x4000,
+                prg_size - 0x8000,
+                mut sections,
+                mut segments,
+            )
+        }
+        let chr_off = prg_off + prg_size
+        if info.chr_size > 0 && rom_has(data, chr_off, info.chr_size) {
+            rom_add_region("CHR", 0, chr_off, info.chr_size, mut sections, mut segments)
+        }
+    }
+}
+
+priv fn rom_map_snes(data: [u8], info: RomInfo, mut sections: Vec<Section>, mut segments: Vec<Segment>) {
+    let skip = snes_dumper_skip(info.header_offset)
+    if skip >= data.len() {
+        return
+    }
+    rom_add_region("ROM", 0x8000, skip, data.len() - skip, mut sections, mut segments)
+}
+
+priv fn snes_dumper_skip(header: u64) -> u64 {
+    if header == 0x81c0 || header == 0x101c0 || header == 0x4101c0 {
+        0x200
+    } else {
+        0
+    }
+}
+
+priv fn rom_has(data: [u8], off: u64, len: u64) -> bool {
+    off <= data.len() && len <= data.len() - off
+}
+
+priv fn rom_matches(data: [u8], off: u64, pat: [u8]) -> bool {
+    if !rom_has(data, off, pat.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while i < pat.len() {
+        if data[off + i] != pat[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn rom_header_text(data: [u8], off: u64, max_len: u64) -> str {
+    if off >= data.len() || max_len == 0 {
+        return ""
+    }
+    let avail = data.len() - off
+    let n = if max_len < avail { max_len } else { avail }
+    let end = off + n
+    let stop = off
+    while stop < end && data[stop] != 0 {
+        stop += 1
+    }
+    let start = off
+    while start < stop && data[start] == 0x20 {
+        start += 1
+    }
+    let finish = stop
+    while finish > start && (data[finish - 1] == 0x20 || data[finish - 1] == 0) {
+        finish -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < finish {
+        let b = data[i]
+        if b >= 0x20 && b <= 0x7e {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0x3f)
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn rom_title_printable(data: [u8], off: u64, len: u64) -> bool {
+    if !rom_has(data, off, len) {
+        return false
+    }
+    let seen = false
+    for i in 0..len {
+        let b = data[off + i]
+        if b == 0 {
+            continue
+        }
+        if b < 0x20 || b > 0x7e {
+            return false
+        }
+        if b != 0x20 {
+            seen = true
+        }
+    }
+    seen
+}
+
+priv fn rom_u16_le(data: [u8], at: u64) -> Option<u16> {
+    if !rom_has(data, at, 2) {
+        return .None
+    }
+    .Some(data[at].to_u16() | (data[at + 1].to_u16() << 8))
+}
+
+priv fn rom_u16_be(data: [u8], at: u64) -> Option<u16> {
+    if !rom_has(data, at, 2) {
+        return .None
+    }
+    .Some((data[at].to_u16() << 8) | data[at + 1].to_u16())
+}
+
+priv fn rom_u32_le(data: [u8], at: u64) -> Option<u32> {
+    if !rom_has(data, at, 4) {
+        return .None
+    }
+    .Some(
+        data[at].to_u32()
+            | (data[at + 1].to_u32() << 8)
+            | (data[at + 2].to_u32() << 16)
+            | (data[at + 3].to_u32() << 24),
+    )
+}
+
+priv fn rom_u32_be(data: [u8], at: u64) -> Option<u32> {
+    if !rom_has(data, at, 4) {
+        return .None
+    }
+    .Some(
+        (data[at].to_u32() << 24)
+            | (data[at + 1].to_u32() << 16)
+            | (data[at + 2].to_u32() << 8)
+            | data[at + 3].to_u32(),
+    )
+}
+
+priv fn nes_signature(data: [u8]) -> bool {
+    rom_has(data, 0, 4) && rom_matches(data, 0, b"NES\x1a")
+}
+
+priv fn parse_nes(data: [u8]) -> RomInfo {
+    let info = rom_empty_info(.Nes)
+    info.header_offset = 0
+    info.image_base = 0x8000
+    if data.len() < 16 {
+        return info
+    }
+    let prg_pages = data[4]
+    let chr_pages = data[5]
+    let flags6 = data[6]
+    let flags7 = data[7]
+    let ram_banks = data[8]
+    info.mapper = (flags7.to_u32() & 0xf0) | (flags6.to_u32() >> 4)
+    info.flags = flags6.to_u16() | (flags7.to_u16() << 8)
+    info.has_battery = (flags6 & 0x02) != 0
+    info.has_trainer = (flags6 & 0x04) != 0
+    info.prg_size = prg_pages.to_u64() * 16384
+    info.chr_size = chr_pages.to_u64() * 8192
+    info.rom_size = info.prg_size + info.chr_size
+    info.ram_size = ram_banks.to_u64() * 8192
+    let trainer: u64 = if info.has_trainer { 512 } else { 0 }
+    let prg_off = 16 + trainer
+    if info.prg_size >= 4 && rom_has(data, prg_off, info.prg_size) {
+        let voff = prg_off + info.prg_size - 4
+        let reset = rom_u16_le(data, voff) ?? 0
+        info.entry = reset.to_u64()
+        let chr_off = prg_off + info.prg_size
+        let chr_ok = info.chr_size == 0 || rom_has(data, chr_off, info.chr_size)
+        info.valid = prg_pages > 0 && reset >= 0x8000 && chr_ok
+    }
+    info
+}
+
+priv fn gba_signature(data: [u8]) -> bool {
+    rom_has(data, 4, 156) && rom_matches(data, 4, GBA_LOGO)
+}
+
+priv fn parse_gba(data: [u8]) -> RomInfo {
+    let info = rom_empty_info(.Gba)
+    info.header_offset = 0
+    info.image_base = 0x0800_0000
+    info.entry = 0x0800_0000
+    if rom_has(data, 0, 4) {
+        info.entry = gba_entry(data)
+    }
+    info.title = rom_header_text(data, 0xA0, 12)
+    info.game_code = rom_header_text(data, 0xAC, 4)
+    info.rom_size = data.len()
+    if rom_has(data, 0, 0xC0) {
+        let stored = data[0xBD]
+        let computed = gba_complement(data)
+        info.checksum = stored.to_u16()
+        info.checksum_valid = stored == computed
+        info.valid = info.checksum_valid
+    }
+    info
+}
+
+priv fn gba_entry(data: [u8]) -> u64 {
+    let word = rom_u32_le(data, 0) ?? 0
+    if (word & 0xff00_0000) == 0xea00_0000 {
+        let imm = (word & 0x00ff_ffff).to_i64()
+        let signed = if (imm & 0x0080_0000) != 0 { imm - 0x0100_0000 } else { imm }
+        let target = 0x0800_0000i64 + signed * 4 + 8
+        if target >= 0 {
+            return target.to_u64()
+        }
+    }
+    0x0800_0000
+}
+
+priv fn gba_complement(data: [u8]) -> u8 {
+    let sum: u64 = 0
+    let i: u64 = 0xA0
+    while i <= 0xBC {
+        sum += data[i].to_u64()
+        i += 1
+    }
+    let rem = (sum + 0x19) & 0xff
+    if rem == 0 {
+        0
+    } else {
+        (256 - rem).to_u8()
+    }
+}
+
+priv fn gb_signature(data: [u8]) -> bool {
+    rom_has(data, 0x104, 48) && rom_matches(data, 0x104, GB_LOGO)
+}
+
+priv fn parse_gb(data: [u8]) -> RomInfo {
+    let info = rom_empty_info(.GameBoy)
+    info.header_offset = 0x100
+    info.entry = 0x100
+    info.image_base = 0
+    if data.len() < 0x150 {
+        return info
+    }
+    info.title = rom_header_text(data, 0x134, 16)
+    let cart_type = data[0x147]
+    info.mapper = cart_type.to_u32()
+    info.has_battery = gb_cart_has_battery(cart_type)
+    info.rom_size_code = data[0x148]
+    info.rom_size = gb_rom_size(data[0x148])
+    info.ram_size = gb_ram_size(data[0x149])
+    let stored = data[0x14D]
+    let computed = gb_header_checksum(data, 0x134)
+    info.checksum = stored.to_u16()
+    info.checksum_valid = stored == computed
+    info.valid = info.checksum_valid
+    info
+}
+
+priv fn gb_header_checksum(data: [u8], off: u64) -> u8 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < 25 {
+        sum += data[off + i].to_u64()
+        i += 1
+    }
+    let rem = (sum + 25) & 0xff
+    if rem == 0 {
+        0
+    } else {
+        (256 - rem).to_u8()
+    }
+}
+
+priv fn gb_rom_size(code: u8) -> u64 {
+    if code <= 8 {
+        return 32768u64 << code.to_u64()
+    }
+    if code == 0x52 {
+        72 * 16384
+    } else if code == 0x53 {
+        80 * 16384
+    } else if code == 0x54 {
+        96 * 16384
+    } else {
+        0
+    }
+}
+
+priv fn gb_ram_size(code: u8) -> u64 {
+    if code == 1 {
+        2 * 1024
+    } else if code == 2 {
+        8 * 1024
+    } else if code == 3 {
+        32 * 1024
+    } else if code == 4 {
+        128 * 1024
+    } else if code == 5 {
+        64 * 1024
+    } else {
+        0
+    }
+}
+
+priv fn gb_cart_has_battery(cart_type: u8) -> bool {
+    cart_type == 0x03
+        || cart_type == 0x06
+        || cart_type == 0x09
+        || cart_type == 0x0d
+        || cart_type == 0x0f
+        || cart_type == 0x10
+        || cart_type == 0x13
+        || cart_type == 0x1b
+        || cart_type == 0x1e
+}
+
+priv fn genesis_signature(data: [u8]) -> bool {
+    rom_has(data, 0x100, 4) && rom_matches(data, 0x100, b"SEGA")
+}
+
+priv fn parse_genesis(data: [u8]) -> RomInfo {
+    let info = rom_empty_info(.Genesis)
+    info.header_offset = 0x100
+    info.image_base = 0
+    if data.len() < 0x200 {
+        return info
+    }
+    info.initial_sp = (rom_u32_be(data, 0) ?? 0).to_u64()
+    info.entry = (rom_u32_be(data, 4) ?? 0).to_u64()
+    let domestic = rom_header_text(data, 0x120, 48)
+    info.title = if domestic.is_empty() {
+        rom_header_text(data, 0x150, 48)
+    } else {
+        domestic
+    }
+    info.game_code = rom_header_text(data, 0x180, 14)
+    let stored = rom_u16_be(data, 0x18e) ?? 0
+    let computed = genesis_checksum(data)
+    info.checksum = stored
+    info.checksum_valid = stored == computed
+    info.rom_start = (rom_u32_be(data, 0x1a0) ?? 0).to_u64()
+    info.rom_end = (rom_u32_be(data, 0x1a4) ?? 0).to_u64()
+    let span = if info.rom_end >= info.rom_start {
+        info.rom_end - info.rom_start + 1
+    } else {
+        0
+    }
+    info.rom_size = if info.rom_end > 0 && span > 0 { span } else { data.len() }
+    info.valid = true
+    info
+}
+
+priv fn genesis_checksum(data: [u8]) -> u16 {
+    let sum: u64 = 0
+    let i: u64 = 0x200
+    while i + 1 < data.len() {
+        sum += (rom_u16_be(data, i) ?? 0).to_u64()
+        i += 2
+    }
+    (sum & 0xffff).to_u16()
+}
+
+priv fn snes_find(data: [u8]) -> Option<RomInfo> {
+    let fallback: Option<RomInfo> = .None
+    if snes_signature_at(data, 0x81c0, 0) is .Some(info) {
+        if info.valid {
+            return .Some(info)
+        }
+        if fallback is .None {
+            fallback = .Some(info)
+        }
+    }
+    if snes_signature_at(data, 0x101c0, 1) is .Some(info) {
+        if info.valid {
+            return .Some(info)
+        }
+        if fallback is .None {
+            fallback = .Some(info)
+        }
+    }
+    if snes_signature_at(data, 0x4101c0, 2) is .Some(info) {
+        if info.valid {
+            return .Some(info)
+        }
+        if fallback is .None {
+            fallback = .Some(info)
+        }
+    }
+    if snes_signature_at(data, 0x7fc0, 0) is .Some(info) {
+        if info.valid {
+            return .Some(info)
+        }
+        if fallback is .None {
+            fallback = .Some(info)
+        }
+    }
+    if snes_signature_at(data, 0xffc0, 1) is .Some(info) {
+        if info.valid {
+            return .Some(info)
+        }
+        if fallback is .None {
+            fallback = .Some(info)
+        }
+    }
+    if snes_signature_at(data, 0x40ffc0, 2) is .Some(info) {
+        if info.valid {
+            return .Some(info)
+        }
+        if fallback is .None {
+            fallback = .Some(info)
+        }
+    }
+    fallback
+}
+
+priv fn snes_signature_at(data: [u8], header: u64, mode_class: u8) -> Option<RomInfo> {
+    if !rom_has(data, header, 0x40) {
+        return .None
+    }
+    let mode_byte = data[header + 0x15]
+    if (mode_byte & 0xe0) != 0x20 {
+        return .None
+    }
+    let map = mode_byte & 0x0f
+    let map_ok = if mode_class == 0 {
+        map == 0 || map == 2 || map == 3
+    } else if mode_class == 1 {
+        map == 1
+    } else {
+        map == 5 || map == 0x0a
+    }
+    if !map_ok {
+        return .None
+    }
+    if !rom_title_printable(data, header, 21) {
+        return .None
+    }
+    let info = rom_empty_info(.Snes)
+    info.header_offset = header
+    info.image_base = 0x8000
+    info.title = rom_header_text(data, header, 21)
+    info.mapper = map.to_u32()
+    let cart_type = data[header + 0x16]
+    info.flags = cart_type.to_u16()
+    info.has_battery = snes_cart_has_battery(cart_type)
+    info.rom_size_code = data[header + 0x17]
+    info.rom_size = snes_rom_size(info.rom_size_code)
+    info.ram_size = snes_ram_size(data[header + 0x18])
+    let compl = rom_u16_le(data, header + 0x1c) ?? 0
+    let csum = rom_u16_le(data, header + 0x1e) ?? 0
+    info.checksum = csum
+    info.checksum_valid = (csum ^ compl) == 0xffff
+    let reset = rom_u16_le(data, header + 0x3c) ?? 0
+    info.entry = reset.to_u64()
+    info.valid = info.checksum_valid || (reset >= 0x8000 && info.rom_size_code != 0)
+    .Some(info)
+}
+
+priv fn snes_cart_has_battery(cart_type: u8) -> bool {
+    let base = cart_type & 0x0f
+    base == 2 || base == 3 || base == 5 || base == 6 || base == 9
+}
+
+priv fn snes_rom_size(code: u8) -> u64 {
+    if code <= 24 {
+        1024u64 << code.to_u64()
+    } else {
+        0
+    }
+}
+
+priv fn snes_ram_size(code: u8) -> u64 {
+    if code == 0 || code > 20 {
+        0
+    } else {
+        1024u64 << code.to_u64()
+    }
+}
