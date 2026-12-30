@@ -1,0 +1,333 @@
+/// Bounded multi-frame backtrace walker built on DWARF CFI.
+///
+/// Walks `.eh_frame` FDEs/CIEs from `dwarf_cfi.blood` and applies CFI rows via
+/// `dwarf_unwind.blood`. Each step appends a `BacktraceFrame` for the current PC, then advances
+/// to the recovered return address and caller registers.
+///
+/// Register mapping (DWARF register numbers):
+/// - x86-64: rsp = 7, rip / return address = 16; caller rsp is set to the recovered CFA when no
+///   explicit rule restores it.
+/// - AArch64: sp = 31, x30 / return address = 30, pc = 32 (pc is carried separately).
+/// - x86 (32-bit): esp = 4, eip / return address = 8.
+/// The stack pointer is inferred from the CIE return-address register (`16 -> 7`, `30 -> 31`,
+/// `8 -> 4`, fallback `7`).
+///
+/// Stop rules:
+/// - `ra == 0` (or an initial PC of 0) ends the walk with `Complete`; a frame whose RA is 0 is
+///   still included.
+/// - No covering FDE or no matching CIE stops with `MissingFde`.
+/// - Malformed/unsupported CFI, an expression/undefined CFA, or an unknown return-address rule
+///   stops with `UnsupportedRule`.
+/// - A failed stack memory read stops with `MemoryRead`.
+/// - A PC seen before in the walk stops with `Cycle` (conservative for recursion at the same PC).
+/// - Reaching `max_frames` (clamped to `BT_MAX_FRAMES`) stops with `Cap` and `truncated = true`;
+///   `max_frames == 0` returns no frames with `Cap`.
+namespace engine
+
+/// Why the backtrace walker stopped.
+@derive(Copy, Eq, Show)
+pub enum BacktraceStop {
+    Complete
+    MissingFde
+    UnsupportedRule
+    MemoryRead
+    Cycle
+    Cap
+}
+
+/// One unwound frame: PC, canonical frame address and recovered return address.
+@derive(Copy, Eq, Show)
+pub struct BacktraceFrame {
+    pub index: u64
+    pub pc: u64
+    pub cfa: u64
+    pub ra: u64
+}
+
+/// Result of a bounded backtrace walk.
+@derive(Eq, Show)
+pub struct Backtrace {
+    pub frames: Vec<BacktraceFrame>
+    pub stop: BacktraceStop
+    pub truncated: bool
+}
+
+// shortcut: fixed frame cap keeps a hostile or cyclic chain bounded; raise if real stacks need more.
+priv const BT_MAX_FRAMES: u64 = 256
+
+/// Walks a backtrace using a contiguous memory slice mapped at `mem_base`.
+/// See the module comment for register mapping and stop rules.
+pub fn unwind_backtrace(
+    cie_table: CfiTable,
+    mem_base: u64,
+    mem: [u8],
+    initial_regs: Vec<(u16, u64)>,
+    initial_pc: u64,
+    max_frames: u64,
+) -> Backtrace {
+    let frames: Vec<BacktraceFrame> = Vec.new()
+    if initial_pc == 0 {
+        return Backtrace {
+            frames,
+            stop: .Complete,
+            truncated: false,
+        }
+    }
+    let limit = if max_frames > BT_MAX_FRAMES {
+        BT_MAX_FRAMES
+    } else {
+        max_frames
+    }
+    if limit == 0 {
+        return Backtrace {
+            frames,
+            stop: .Cap,
+            truncated: true,
+        }
+    }
+    let regs: Vec<(u16, u64)> = initial_regs.clone()
+    let seen: Vec<u64> = Vec.new()
+    let pc = initial_pc
+    let stop: BacktraceStop = .Complete
+    let truncated = false
+    let done = false
+    while !done {
+        if frames.len() >= limit {
+            stop = .Cap
+            truncated = true
+            break
+        }
+        if bt_seen_pc(seen.view_of(), pc) {
+            stop = .Cycle
+            break
+        }
+        seen.push(pc)
+        let .Some(fi) = bt_find_fde(cie_table, pc) else {
+            stop = .MissingFde
+            break
+        }
+        let fde = cie_table.fdes[fi].clone()
+        let .Some(ci) = bt_find_cie(cie_table, fde) else {
+            stop = .MissingFde
+            break
+        }
+        let cie = cie_table.cies[ci].clone()
+        let .Some(row) = eval_cfa_row(cie, fde, pc) else {
+            stop = .UnsupportedRule
+            break
+        }
+        if !bt_row_supported(row) {
+            stop = .UnsupportedRule
+            break
+        }
+        let .Some(loc) = eval_cfa_location(cie, fde, pc, regs) else {
+            stop = .UnsupportedRule
+            break
+        }
+        if !bt_rule_usable(loc.ra_rule, loc.ra_register, regs.view_of()) {
+            stop = .UnsupportedRule
+            break
+        }
+        let .Some(uf) = apply_cfa_row(cie, row, regs, mem_base, mem) else {
+            stop = .MemoryRead
+            break
+        }
+        frames.push(BacktraceFrame {
+            index: frames.len(),
+            pc,
+            cfa: uf.cfa,
+            ra: uf.ra,
+        })
+        if uf.ra == 0 {
+            stop = .Complete
+            break
+        }
+        regs = bt_caller_regs(cie, uf)
+        pc = uf.ra
+    }
+    Backtrace {
+        frames,
+        stop,
+        truncated,
+    }
+}
+
+/// Walks a backtrace for an image: parses `.eh_frame` and reads stack memory through
+/// `Image.read_at` (so synthetic or mapped stack sections work; live process stacks are not
+/// available through this helper).
+pub fn unwind_backtrace_image(
+    img: Image,
+    initial_pc: u64,
+    initial_regs: Vec<(u16, u64)>,
+    max_frames: u64,
+) -> Backtrace {
+    let table = parse_eh_frame(img)
+    let frames: Vec<BacktraceFrame> = Vec.new()
+    if initial_pc == 0 {
+        return Backtrace {
+            frames,
+            stop: .Complete,
+            truncated: false,
+        }
+    }
+    let limit = if max_frames > BT_MAX_FRAMES {
+        BT_MAX_FRAMES
+    } else {
+        max_frames
+    }
+    if limit == 0 {
+        return Backtrace {
+            frames,
+            stop: .Cap,
+            truncated: true,
+        }
+    }
+    let regs: Vec<(u16, u64)> = initial_regs.clone()
+    let seen: Vec<u64> = Vec.new()
+    let pc = initial_pc
+    let stop: BacktraceStop = .Complete
+    let truncated = false
+    let done = false
+    while !done {
+        if frames.len() >= limit {
+            stop = .Cap
+            truncated = true
+            break
+        }
+        if bt_seen_pc(seen.view_of(), pc) {
+            stop = .Cycle
+            break
+        }
+        seen.push(pc)
+        let .Some(fi) = bt_find_fde(table, pc) else {
+            stop = .MissingFde
+            break
+        }
+        let fde = table.fdes[fi].clone()
+        let .Some(ci) = bt_find_cie(table, fde) else {
+            stop = .MissingFde
+            break
+        }
+        let cie = table.cies[ci].clone()
+        let .Some(row) = eval_cfa_row(cie, fde, pc) else {
+            stop = .UnsupportedRule
+            break
+        }
+        if !bt_row_supported(row) {
+            stop = .UnsupportedRule
+            break
+        }
+        let .Some(loc) = eval_cfa_location(cie, fde, pc, regs) else {
+            stop = .UnsupportedRule
+            break
+        }
+        if !bt_rule_usable(loc.ra_rule, loc.ra_register, regs.view_of()) {
+            stop = .UnsupportedRule
+            break
+        }
+        let .Some(uf) = unwind_frame(img, fde, cie, regs, pc) else {
+            stop = .MemoryRead
+            break
+        }
+        frames.push(BacktraceFrame {
+            index: frames.len(),
+            pc,
+            cfa: uf.cfa,
+            ra: uf.ra,
+        })
+        if uf.ra == 0 {
+            stop = .Complete
+            break
+        }
+        regs = bt_caller_regs(cie, uf)
+        pc = uf.ra
+    }
+    Backtrace {
+        frames,
+        stop,
+        truncated,
+    }
+}
+
+priv fn bt_find_fde(table: CfiTable, pc: u64) -> Option<u64> {
+    for i in 0..table.fdes.len() {
+        let f = table.fdes[i]
+        if pc >= f.pc_begin && (f.pc_range == 0 || pc - f.pc_begin < f.pc_range) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bt_find_cie(table: CfiTable, fde: CfiFde) -> Option<u64> {
+    if fde.cie_index is .Some(_) {
+        let ci = fde.cie_index ?? 0
+        if ci < table.cies.len() {
+            return .Some(ci)
+        }
+    }
+    for i in 0..table.cies.len() {
+        if table.cies[i].offset == fde.cie_offset {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bt_seen_pc(seen: [u64], pc: u64) -> bool {
+    for i in 0..seen.len() {
+        if seen[i] == pc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bt_row_supported(row: CfaRow) -> bool {
+    match row.cfa_rule {
+        .Expression => false,
+        .Undefined => false,
+        _ => true,
+    }
+}
+
+priv fn bt_rule_usable(rule: CfaRule, ra_reg: u16, regs: [(u16, u64)]) -> bool {
+    match rule {
+        .Undefined => false,
+        .Expression => false,
+        .SameValue => bt_has_reg(regs, ra_reg),
+        .Register(r) => bt_has_reg(regs, r),
+        .Offset(_) => true,
+        .ValOffset(_) => true,
+    }
+}
+
+priv fn bt_has_reg(regs: [(u16, u64)], reg: u16) -> bool {
+    for i in 0..regs.len() {
+        if regs[i].0 == reg {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bt_sp_reg(cie: CfiCie) -> u16 {
+    if cie.return_reg == 16 {
+        7
+    } else if cie.return_reg == 30 {
+        31
+    } else if cie.return_reg == 8 {
+        4
+    } else {
+        7
+    }
+}
+
+priv fn bt_caller_regs(cie: CfiCie, uf: UnwindedFrame) -> Vec<(u16, u64)> {
+    let out: Vec<(u16, u64)> = uf.registers.clone()
+    let sp = bt_sp_reg(cie)
+    if !bt_has_reg(out.view_of(), sp) {
+        out.push((sp, uf.cfa))
+    }
+    out
+}
