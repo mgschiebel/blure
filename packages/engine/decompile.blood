@@ -1,0 +1,1236 @@
+/// Structured pseudo-C control-flow renderer for analyzed x86-64 functions.
+///
+/// This is a display-oriented structuring pass over `build_flow_graphs` + `natural_loops`:
+/// straight-line chains render directly, simple diamonds become `if`/`else`, natural loops become
+/// `while (<cond>)` (or a bounded `while (true)` fallback), and unhandled or irreducible edges
+/// fall back to `goto loc_<hex>;` with labels only on fallback targets. It never recovers types
+/// and never traps on malformed analyses or bytes.
+///
+/// Output format:
+/// - Line 1 is `// <name> @ 0x<addr> size=0x<size>` and line 2 is `<name>(...) {` (same header
+///   and name sanitization as `pseudocode.blood`). Statements are indented four spaces per nesting
+///   level; labels are at column 0.
+/// - A conditional branch with `cmp`/`test` immediately before `jcc` renders the comparison as C:
+///   `je/jz` -> `==`, `jne/jnz` -> `!=`, signed/unsigned `< <= > >=` aliases -> same symbols
+///   (signedness is not distinguished), and `test` `je/jne` -> `(a & b) == 0` / `!= 0`. Other
+///   condition codes render `jcc(a, b)` or the bare mnemonic with a `// jcc 0x<target>` comment.
+///   The branch condition is the branch-taken path: `if (<cond>)` renders the branch target as
+///   its first arm (or the fallthrough arm with the inverted condition when the target is the
+///   merge/continuation). Inversion maps `je<->jne`, `jl<->jge`, `jle<->jg`, `jb<->jae`,
+///   `jbe<->ja`, and the sign/overflow/parity pairs, falling back to `!(...)`.
+/// - A natural loop with one conditional back-edge latch and one exit renders `while (<cond>) {`
+///   where `<cond>` is the branch condition for continuing the loop. A loop whose clean header
+///   checks one exit condition (`cmp/test` + `jcc` only) renders `while (<inverted exit cond>) {`.
+///   Other natural loops render `while (true) {` with a fallback comment; if a loop exit cannot be
+///   followed structurally it becomes a goto fallback.
+/// - Any edge that cannot be structured emits `goto loc_<hex>;`, marks the target for a
+///   `loc_<hex>:` label, sets `structured = false`, and renders the remaining unvisited blocks
+///   flat with labels. Blocks are rendered at most once; all traversal is cycle-safe and padded
+///   with a nesting-depth cap.
+/// - Caps match `pseudocode.blood`: 1024 blocks, 256 instructions/block, 4096 instructions/
+///   function, 65536 output bytes. Truncation appends `// ... (truncated: block limit)`,
+///   `// ... (truncated: block instruction limit)`, `// ... (truncated: instruction limit)`, or
+///   the output-cap `\n// ... (truncated)` marker.
+/// - Non-x86-64 images, out-of-range indexes and empty functions (no blocks and size 0) return
+///   `.None`. Functions with no blocks but non-zero size are decoded as one linear block.
+namespace engine
+
+priv const DC_MAX_BLOCKS: u64 = 1024
+priv const DC_MAX_BLOCK_INSNS: u64 = 256
+priv const DC_MAX_FUNC_INSNS: u64 = 4096
+priv const DC_MAX_OUTPUT: u64 = 65536
+priv const DC_MAX_DEPTH: u64 = 128
+priv const DC_MAX_NAME: u64 = 128
+priv const DC_MAX_MNEMONIC: u64 = 32
+priv const DC_MAX_OPERAND: u64 = 96
+
+priv const DC_TERM_NONE: u8 = 0
+priv const DC_TERM_RET: u8 = 1
+priv const DC_TERM_JMP: u8 = 2
+priv const DC_TERM_JCC: u8 = 3
+
+@derive(Eq, Show)
+pub struct DecompiledFunction {
+    pub name: str
+    pub addr: u64
+    pub text: str
+    pub structured: bool
+    pub blocks_rendered: u64
+}
+
+@derive(Copy)
+priv struct DCLoopFrame {
+    active: Option<u64> = .None
+    latch_stop: Option<u64> = .None
+    entry_header: Option<u64> = .None
+}
+
+priv struct DCLoop {
+    header: u64
+    members: Vec<u64>
+}
+
+priv struct DCGraph {
+    g: FlowGraph
+    succ: Map<u64, Vec<u64>>
+    loops: Vec<DCLoop>
+    loop_by_header: Map<u64, u64>
+}
+
+priv struct DCBlockCode {
+    insns: Vec<Instruction>
+    undecodable: Option<u64>
+    hit_block_limit: bool
+    term: u8
+    term_idx: u64
+    target: Option<u64>
+    cond: str
+    inv_cond: str
+    cond_comment: str
+}
+
+priv struct DCState {
+    out: str
+    visited: Set<u64>
+    labels: Set<u64>
+    blocks_rendered: u64
+    total_insns: u64
+    structured: bool
+    stop: bool
+}
+
+priv struct DCResult {
+    text: str
+    structured: bool
+    blocks_rendered: u64
+    labels: Vec<u64>
+}
+
+/// Decompiles one analyzed x86-64 function into bounded, structured pseudo-C.
+pub fn decompile_x86_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .X86_64) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = build_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) { g } else { FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() } }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dc_render_once(img, ctx, f, seed0)
+    let res = dc_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the x86-64 function containing `addr` (convenience wrapper).
+pub fn decompile_x86_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_x86_function(img, analysis, i)
+}
+
+/// Finds the per-function graph by entry address.
+priv fn dc_match_graph(gs: Vec<FlowGraph>, entry: u64) -> Option<FlowGraph> {
+    for i in 0..gs.len() {
+        if gs[i].entry == entry {
+            return .Some(gs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Builds the successor map and natural loops (with recovered headers) for one graph.
+priv fn dc_build_ctx(g: FlowGraph) -> DCGraph {
+    let succ = adjacency(g, false)
+    let dom = dominators(g)
+    let idom = Map.new<u64, u64>()
+    for i in 0..dom.len() {
+        idom.insert(dom[i].0, dom[i].1)
+    }
+    let raw = natural_loops(g)
+    let loops: Vec<DCLoop> = Vec.new()
+    let by_header = Map.new<u64, u64>()
+    let bound = g.blocks.len()
+    for i in 0..raw.len() {
+        let members = raw[i].clone()
+        let header = dc_loop_header(members.view_of(), idom, bound)
+        by_header.insert(header, loops.len())
+        loops.push(DCLoop { header, members })
+    }
+    DCGraph { g: g.clone(), succ, loops, loop_by_header: by_header }
+}
+
+/// The loop header is the member with the shallowest dominator-tree depth.
+priv fn dc_loop_header(members: [u64], idom: Map<u64, u64>, bound: u64) -> u64 {
+    if members.len() == 0 {
+        return 0
+    }
+    let best = members[0]
+    let best_d = dc_dom_depth(idom, best, bound)
+    let out = best
+    let out_d = best_d
+    for i in 1..members.len() {
+        let d = dc_dom_depth(idom, members[i], bound)
+        if d < out_d {
+            out = members[i]
+            out_d = d
+        }
+    }
+    out
+}
+
+priv fn dc_dom_depth(idom: Map<u64, u64>, addr: u64, bound: u64) -> u64 {
+    let cur = addr
+    let steps: u64 = 0
+    while steps < bound {
+        let .Some(next) = idom.lookup(cur) else { return steps }
+        if next == cur {
+            return steps
+        }
+        cur = next
+        steps += 1
+    }
+    steps
+}
+
+priv fn dc_find_block(g: FlowGraph, addr: u64) -> Option<FlowBlock> {
+    let lo: u64 = 0
+    let hi = g.blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if g.blocks[mid].addr < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < g.blocks.len() && g.blocks[lo].addr == addr {
+        return .Some(g.blocks[lo])
+    }
+    .None
+}
+
+priv fn dc_in_loop(ctx: DCGraph, li: u64, addr: u64) -> bool {
+    let members = ctx.loops[li].members
+    for i in 0..members.len() {
+        if members[i] == addr {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dc_latches(ctx: DCGraph, li: u64, header: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let members = ctx.loops[li].members
+    for i in 0..members.len() {
+        let u = members[i]
+        let ss = ctx.succ.lookup(u) ?? Vec.new()
+        if ss.contains(header) {
+            out.push(u)
+        }
+    }
+    out
+}
+
+priv fn dc_loop_exits(ctx: DCGraph, li: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let members = ctx.loops[li].members
+    for i in 0..members.len() {
+        let u = members[i]
+        let ss = ctx.succ.lookup(u) ?? Vec.new()
+        for k in 0..ss.len() {
+            let v = ss[k]
+            if !dc_in_loop(ctx, li, v) && !out.contains(v) {
+                out.push(v)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn dc_exit_edges_clear(ctx: DCGraph, li: u64, latch: u64, exit_block: u64) -> bool {
+    let members = ctx.loops[li].members
+    for i in 0..members.len() {
+        let u = members[i]
+        let ss = ctx.succ.lookup(u) ?? Vec.new()
+        for k in 0..ss.len() {
+            let v = ss[k]
+            if !dc_in_loop(ctx, li, v) {
+                if u != latch || v != exit_block {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn dc_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "cmp" && m != "test" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dc_invert_jcc(m: str) -> str {
+    if m == "je" || m == "jz" {
+        "jne"
+    } else if m == "jne" || m == "jnz" {
+        "je"
+    } else if m == "jl" || m == "jnge" {
+        "jge"
+    } else if m == "jge" || m == "jnl" {
+        "jl"
+    } else if m == "jle" || m == "jng" {
+        "jg"
+    } else if m == "jg" || m == "jnle" {
+        "jle"
+    } else if m == "jb" || m == "jc" || m == "jnae" {
+        "jae"
+    } else if m == "jae" || m == "jnc" || m == "jnb" {
+        "jb"
+    } else if m == "jbe" || m == "jna" {
+        "ja"
+    } else if m == "ja" || m == "jnbe" {
+        "jbe"
+    } else if m == "jo" {
+        "jno"
+    } else if m == "jno" {
+        "jo"
+    } else if m == "js" {
+        "jns"
+    } else if m == "jns" {
+        "js"
+    } else if m == "jp" {
+        "jnp"
+    } else if m == "jnp" {
+        "jp"
+    } else {
+        ""
+    }
+}
+
+priv fn dc_not(s: str) -> str {
+    let out = "!("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn dc_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(buf) = img.read_upto(cur, 15) else {
+            undecodable = .Some(cur)
+            break
+        }
+        let .Some(insn) = decode_x86_64(buf.view_of(), cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "ret" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "jmp" {
+            if pc_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if pc_is_jcc(m) {
+            if pc_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                let has_cmp = false
+                let is_test = false
+                let lhs = ""
+                let rhs = ""
+                if last_i > 0 {
+                    let prev = insns[last_i - 1]
+                    let pm = pc_sanitize(prev.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if pm == "cmp" || pm == "test" {
+                        let (lhs_raw, rhs_raw) = pc_split2(prev.operands)
+                        if !lhs_raw.is_empty() && !rhs_raw.is_empty() {
+                            has_cmp = true
+                            is_test = pm == "test"
+                            lhs = pc_operand(lhs_raw)
+                            rhs = pc_operand(rhs_raw)
+                        }
+                    }
+                }
+                if has_cmp {
+                    cond = pc_condition(m, is_test, lhs, rhs)
+                    let inv_m = dc_invert_jcc(m)
+                    if is_test && !(m == "je" || m == "jz" || m == "jne" || m == "jnz") {
+                        inv_cond = dc_not(cond)
+                    } else if !inv_m.is_empty() && (is_test || !pc_cc_op(m).is_empty()) {
+                        inv_cond = pc_condition(inv_m, is_test, lhs, rhs)
+                    } else {
+                        inv_cond = dc_not(cond)
+                    }
+                } else {
+                    cond = m.clone()
+                    let inv_m = dc_invert_jcc(m)
+                    if inv_m.is_empty() {
+                        inv_cond = dc_not(m)
+                    } else {
+                        inv_cond = inv_m
+                    }
+                    let c = "// "
+                    c.push(m)
+                    c.push(" 0x")
+                    c.push(hex_u64(t))
+                    cond_comment = c
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dc_push_indent(mut st: DCState, indent: u64) {
+    for i in 0..indent {
+        st.out.push("    ")
+    }
+}
+
+priv fn dc_comment_insn(mut st: DCState, insn: Instruction, m: str, indent: u64) {
+    dc_push_indent(mut st, indent)
+    st.out.push("// 0x")
+    st.out.push(hex_u64(insn.addr))
+    st.out.push(": ")
+    st.out.push(m)
+    let ops = pc_sanitize(insn.operands.trim().clone(), DC_MAX_OPERAND)
+    if !ops.is_empty() {
+        st.out.push(" ")
+        st.out.push(ops)
+    }
+    st.out.push("\n")
+}
+
+priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m == "cmp" || m == "test" {
+        let (lhs_raw, rhs_raw) = pc_split2(insn.operands)
+        if lhs_raw.is_empty() || rhs_raw.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    let target = pc_target(insn)
+    if pc_is_jcc(m) {
+        if target is .Some(t) {
+            dc_push_indent(mut st, indent)
+            st.out.push("if (")
+            st.out.push(m)
+            st.out.push(") goto loc_")
+            st.out.push(hex_u64(t))
+            st.out.push(";\n")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "jmp" {
+        if target is .Some(t) {
+            dc_push_indent(mut st, indent)
+            st.out.push("goto loc_")
+            st.out.push(hex_u64(t))
+            st.out.push(";\n")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "call" {
+        if target is .Some(t) {
+            dc_push_indent(mut st, indent)
+            st.out.push("call 0x")
+            st.out.push(hex_u64(t))
+            st.out.push(";\n")
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "ret" {
+        dc_push_indent(mut st, indent)
+        st.out.push("return;\n")
+        return
+    }
+
+    let (lhs, rhs) = pc_split2(insn.operands)
+    if m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" {
+        if lhs.is_empty() || rhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        dc_push_indent(mut st, indent)
+        st.out.push(pc_operand(lhs))
+        st.out.push(" = ")
+        st.out.push(pc_operand(rhs))
+        st.out.push(";\n")
+        return
+    }
+    if m == "lea" {
+        if lhs.is_empty() || rhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        dc_push_indent(mut st, indent)
+        st.out.push(pc_operand(lhs))
+        st.out.push(" = &")
+        st.out.push(pc_sanitize(rhs, DC_MAX_OPERAND))
+        st.out.push(";\n")
+        return
+    }
+    if m == "add" || m == "sub" || m == "and" || m == "or" || m == "xor" {
+        if lhs.is_empty() || rhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let dst = pc_operand(lhs)
+        let src = pc_operand(rhs)
+        dc_push_indent(mut st, indent)
+        if m == "xor" && dst == src {
+            st.out.push(dst)
+            st.out.push(" = 0;\n")
+            return
+        }
+        st.out.push(dst)
+        if m == "add" {
+            st.out.push(" += ")
+        } else if m == "sub" {
+            st.out.push(" -= ")
+        } else if m == "and" {
+            st.out.push(" &= ")
+        } else if m == "or" {
+            st.out.push(" |= ")
+        } else {
+            st.out.push(" ^= ")
+        }
+        st.out.push(src)
+        st.out.push(";\n")
+        return
+    }
+    if m == "inc" || m == "dec" {
+        if lhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        dc_push_indent(mut st, indent)
+        st.out.push(pc_operand(lhs))
+        if m == "inc" {
+            st.out.push("++;\n")
+        } else {
+            st.out.push("--;\n")
+        }
+        return
+    }
+    if m == "push" || m == "pop" {
+        if lhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        dc_push_indent(mut st, indent)
+        if m == "push" {
+            st.out.push("push(")
+        } else {
+            st.out.push("pop(")
+        }
+        st.out.push(pc_operand(lhs))
+        st.out.push(");\n")
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+priv fn dc_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dc_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dc_begin_block(mut st: DCState, addr: u64, indent: u64) -> bool {
+    if st.stop {
+        return false
+    }
+    if st.out.len() >= DC_MAX_OUTPUT {
+        st.stop = true
+        return false
+    }
+    if st.blocks_rendered >= DC_MAX_BLOCKS {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block limit)\n")
+        st.stop = true
+        return false
+    }
+    st.visited.insert(addr)
+    st.blocks_rendered += 1
+    if st.labels.contains(addr) {
+        st.out.push("loc_")
+        st.out.push(hex_u64(addr))
+        st.out.push(":\n")
+    }
+    true
+}
+
+priv fn dc_emit_cond_comment(mut st: DCState, code: DCBlockCode, indent: u64) {
+    if !code.cond_comment.is_empty() {
+        dc_push_indent(mut st, indent)
+        st.out.push(code.cond_comment)
+        st.out.push("\n")
+    }
+}
+
+priv fn dc_emit_goto(mut st: DCState, indent: u64, target: u64) {
+    dc_push_indent(mut st, indent)
+    st.out.push("goto loc_")
+    st.out.push(hex_u64(target))
+    st.out.push(";\n")
+    st.labels.insert(target)
+    st.structured = false
+}
+
+/// Walks a single-successor chain from `start`, stopping before `avoid`, cycles or branches.
+priv fn dc_single_chain(ctx: DCGraph, start: u64, avoid: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let seen = Set.new<u64>()
+    let cur = start
+    let steps: u64 = 0
+    while steps < DC_MAX_BLOCKS && !seen.contains(cur) {
+        if cur == avoid {
+            break
+        }
+        seen.insert(cur)
+        out.push(cur)
+        steps += 1
+        let ss = ctx.succ.lookup(cur) ?? Vec.new()
+        if ss.len() != 1 {
+            break
+        }
+        cur = ss[0]
+    }
+    out
+}
+
+priv fn dc_find_if_merge(ctx: DCGraph, branch: u64, t: u64, f: u64) -> Option<u64> {
+    let ct = dc_single_chain(ctx, t, branch)
+    let in_t = Set.new<u64>()
+    for i in 0..ct.len() {
+        in_t.insert(ct[i])
+    }
+    let cf = dc_single_chain(ctx, f, branch)
+    for i in 0..cf.len() {
+        if in_t.contains(cf[i]) {
+            return .Some(cf[i])
+        }
+    }
+    .None
+}
+
+priv fn dc_child_loop(loopf: DCLoopFrame) -> DCLoopFrame {
+    DCLoopFrame { active: loopf.active, latch_stop: loopf.latch_stop, entry_header: .None }
+}
+
+/// Renders a block sequence until a boundary, loop back-edge, fallback goto, or cap.
+priv fn dc_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dc_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dc_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dc_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dc_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dc_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dc_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dc_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dc_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dc_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dc_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dc_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dc_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dc_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dc_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dc_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dc_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dc_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dc_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dc_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dc_decode_block(img, b.addr, b.size)
+        dc_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dc_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dc_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dc_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
