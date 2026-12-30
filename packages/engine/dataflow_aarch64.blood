@@ -1,0 +1,660 @@
+/// AArch64 register def/use and basic-block liveness analysis.
+///
+/// For every analyzed AArch64 function this decodes the instructions of each basic block in
+/// address order, summarizes the registers it reads before writing (`uses`) and writes
+/// (`defs`), then runs a bounded backward liveness fixpoint over the function's CFG edges
+/// (`build_flow_graphs`). Other architectures, empty input and functions without blocks yield
+/// empty/safe results; malformed and truncated bytes stop decoding without trapping.
+///
+/// Register canonicalization (register-level liveness):
+/// - `xN` and `wN` (N = 0..30) both canonicalize to `xN`, so widths are not distinguished.
+/// - `sp`/`wsp` canonicalize to `sp`; `lr` -> `x30`; `fp` -> `x29`.
+/// - `xzr`/`wzr` are the zero register and return `.None`: reads are ignored and writes are
+///   dropped (they never appear in uses/defs).
+/// - Vector/scalar FP registers `vN`/`qN`/`dN`/`sN`/`hN`/`bN` (N = 0..31, optional `.arr` or
+///   lane suffix) canonicalize to `vN`.
+/// - Any other name (unknown registers, system registers, immediates, conditions, shifts)
+///   returns `.None` and is ignored.
+///
+/// Instruction rules (implicit effects are deliberately small and documented):
+/// - Most data-processing/FP/SIMD instructions write operand 0 and read the remaining register
+///   operands (`mov`, `add`, `sub`, `and`, `csel`, `adr/adrp`, FP/SIMD ops, ...). `movk`, `bfm`,
+///   `mla` and `mls` also read their destination.
+/// - `cmp`/`cmn`/`tst`/`fcmp`/`fcmpe` read all register operands and write nothing (flags are
+///   implicit and not tracked).
+/// - `str*`/`stur*`/`stlr*`/`stp`/`stnp` and LSE `st*` aliases only read their register
+///   operands. Pre-index (`[...]!`) and post-index (`[...], #imm`) memory operands additionally
+///   write back the base register (`defs` includes it).
+/// - `ldr*`/`ldur*`/`ldar*`/`ldapr*`/`ldxr*`/`ldaxr*` write operand 0 and read the rest; `ldp`/
+///   `ldpsw`/`ldnp` write operands 0 and 1 and read the rest. Memory writeback writes the base
+///   register as for stores. `ldxp`/`ldaxp` write operands 0 and 1.
+/// - LSE atomics `ldadd*`/`ldclr*`/`ldeor*`/`ldset*`/`ldsmax*`/`ldsmin*`/`ldumax*`/`ldumin*`/
+///   `swp*` read operand 0 (source) and write operand 1 (loaded old value). `cas*` both reads
+///   and writes operand 0 (compare value replaced by old value) and reads the rest; `casp*`
+///   both reads and writes operands 0 and 1 and reads the rest. `stxr*`/`stxp*`/`stlxr*`/
+///   `stlxp*` write operand 0 (status) and read the rest (default rule).
+/// - `b`/`b.cond` have no register operands. `cbz`/`cbnz`/`tbz`/`tbnz` read the tested register.
+///   `br` reads its target register. `bl` and `blr` write link register `x30` (and `blr` reads
+///   its target); `ret` with no operand reads `x30`, `ret xN` reads the listed register.
+/// - `svc` implicitly reads Linux syscall-number register `x8`. `brk`/`hlt` have no implicit
+///   registers. `bl`/`blr` are calls (not CFG terminators, no synthetic clobbers beyond `x30`).
+/// - `uses` contains registers read before the first write in the block; `defs` contains every
+///   register written. All register lists are sorted and deduplicated.
+/// - Successors are the `Jump`/`CondJump`/fallthrough edges produced by `build_flow_graphs`.
+///   Liveness is `live_out = union(live_in(succ))`, `live_in = uses ∪ (live_out − defs)`,
+///   iterated backwards until stable (at most `blocks * 16` rounds).
+///
+/// shortcut: at most `DFA_MAX_INSNS` decoded instructions per block, `DFA_MAX_FUNCTIONS`
+/// functions and `DFA_MAX_BLOCKS` blocks per function; upgrade if larger inputs need coverage.
+namespace engine
+
+priv const DFA_MAX_INSNS: u64 = 4096
+priv const DFA_MAX_FUNCTIONS: u64 = 4096
+priv const DFA_MAX_BLOCKS: u64 = 65536
+
+/// Per-block register def/use and liveness summary of one AArch64 basic block.
+@derive(Eq, Show)
+pub struct Aarch64BlockDataflow {
+    pub addr: u64
+    pub size: u64
+    /// Sorted unique registers written in the block.
+    pub defs: Vec<str>
+    /// Sorted unique registers read before being written in the block.
+    pub uses: Vec<str>
+    /// Sorted unique live-in registers after the liveness fixpoint.
+    pub live_in: Vec<str>
+    /// Sorted unique live-out registers after the liveness fixpoint.
+    pub live_out: Vec<str>
+}
+
+/// Register dataflow summary of one analyzed AArch64 function.
+@derive(Eq, Show)
+pub struct Aarch64FunctionDataflow {
+    pub func_addr: u64
+    /// One entry per `Function.blocks` element, in the same order.
+    pub blocks: Vec<Aarch64BlockDataflow>
+}
+
+/// Returns the canonical liveness register name for an AArch64 register alias.
+///
+/// `xN`/`wN` -> `xN`, `sp`/`wsp` -> `sp`, `lr` -> `x30`, `fp` -> `x29`,
+/// `vN`/`qN`/`dN`/`sN`/`hN`/`bN` -> `vN`; `xzr`/`wzr` and non-register names return `.None`.
+pub fn canonical_aarch64_reg(name: str) -> Option<str> {
+    if name == "sp" || name == "wsp" {
+        return .Some("sp")
+    }
+    if name == "lr" {
+        return .Some("x30")
+    }
+    if name == "fp" {
+        return .Some("x29")
+    }
+    if name == "xzr" || name == "wzr" {
+        return .None
+    }
+    // Ignore a vector arrangement/lane suffix (`v0.4s`, `v0.s[1]`).
+    let end = name.len()
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let base = name[0..end]
+    if base.len() < 2 || base.len() > 3 {
+        return .None
+    }
+    let c = base.byte(0)
+    if c == 'x' || c == 'w' {
+        let .Some(idx) = dfa_parse_dec(base[1..end], 30) else { return .None }
+        return .Some("x${idx}")
+    }
+    if c == 'v' || c == 'q' || c == 'd' || c == 's' || c == 'h' || c == 'b' {
+        let .Some(idx) = dfa_parse_dec(base[1..end], 31) else { return .None }
+        return .Some("v${idx}")
+    }
+    .None
+}
+
+/// Computes per-block def/use and backward liveness for every analyzed AArch64 function.
+pub fn analyze_aarch64_dataflow(img: Image, analysis: Analysis) -> Vec<Aarch64FunctionDataflow> {
+    let out: Vec<Aarch64FunctionDataflow> = Vec.new()
+    if !(img.info.arch is .AArch64) {
+        return out
+    }
+    let graphs = build_flow_graphs(img, analysis)
+    let n = analysis.functions.len()
+    let limit = if n > DFA_MAX_FUNCTIONS { DFA_MAX_FUNCTIONS } else { n }
+    for i in 0..limit {
+        out.push(dfa_function(img, analysis, i, graphs))
+    }
+    out
+}
+
+/// Per-block facts before the liveness fixpoint.
+priv struct DfaBlock {
+    addr: u64
+    size: u64
+    uses: Vec<str>
+    defs: Vec<str>
+}
+
+priv fn dfa_function(img: Image, analysis: Analysis, fi: u64, graphs: Vec<FlowGraph>) -> Aarch64FunctionDataflow {
+    let f = analysis.functions[fi]
+    let n0 = f.blocks.len()
+    let n = if n0 > DFA_MAX_BLOCKS { DFA_MAX_BLOCKS } else { n0 }
+    let facts: Vec<DfaBlock> = Vec.new()
+    for b in 0..n {
+        facts.push(dfa_scan_block(img, f.blocks[b]))
+    }
+
+    let live_in: Vec<Vec<str>> = Vec.new()
+    let live_out: Vec<Vec<str>> = Vec.new()
+    for i in 0..n {
+        live_in.push(Vec.new())
+        live_out.push(Vec.new())
+    }
+
+    // Take a snapshot of the function's CFG edges from `build_flow_graphs` (address pairs).
+    let edges: Vec<(u64, u64)> = Vec.new()
+    if dfa_find_graph(graphs, f.addr) is .Some(g) {
+        for i in 0..g.edges.len() {
+            edges.push(g.edges[i])
+        }
+    }
+    let addr_to_idx = Map.new<u64, u64>()
+    for i in 0..n {
+        addr_to_idx.insert(f.blocks[i].addr, i)
+    }
+    let succs: Vec<Vec<u64>> = Vec.new()
+    for i in 0..n {
+        let list: Vec<u64> = Vec.new()
+        let a = f.blocks[i].addr
+        for ei in 0..edges.len() {
+            let e = edges[ei]
+            if e.0 == a {
+                if addr_to_idx.lookup(e.1) is .Some(j) {
+                    dfa_push_idx(mut list, j)
+                }
+            }
+        }
+        succs.push(list)
+    }
+
+    let changed = true
+    let rounds: u64 = 0
+    let max_rounds = n * 16
+    while changed && rounds < max_rounds {
+        changed = false
+        rounds += 1
+        for r in 0..n {
+            let i = n - 1 - r
+            let lo: Vec<str> = Vec.new()
+            for k in 0..succs[i].len() {
+                dfa_add_all(mut lo, live_in[succs[i][k]].clone())
+            }
+            let lo_sorted = dfa_sort(mut lo)
+            let li: Vec<str> = Vec.new()
+            dfa_add_all(mut li, facts[i].uses.clone())
+            dfa_add_all(mut li, dfa_minus(lo_sorted, facts[i].defs.clone()))
+            let li_sorted = dfa_sort(mut li)
+            if !dfa_same(li_sorted, live_in[i]) {
+                live_in[i] = li_sorted
+                changed = true
+            }
+            if !dfa_same(lo_sorted, live_out[i]) {
+                live_out[i] = lo_sorted
+                changed = true
+            }
+        }
+    }
+
+    let blocks: Vec<Aarch64BlockDataflow> = Vec.new()
+    for i in 0..n {
+        blocks.push(Aarch64BlockDataflow {
+            addr: facts[i].addr,
+            size: facts[i].size,
+            defs: facts[i].defs.clone(),
+            uses: facts[i].uses.clone(),
+            live_in: live_in[i].clone(),
+            live_out: live_out[i].clone(),
+        })
+    }
+    Aarch64FunctionDataflow { func_addr: f.addr, blocks }
+}
+
+priv fn dfa_find_graph(graphs: Vec<FlowGraph>, entry: u64) -> Option<FlowGraph> {
+    for i in 0..graphs.len() {
+        if graphs[i].entry == entry {
+            return .Some(graphs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Decodes one block and collects its upward-exposed uses and all defs (bounded).
+priv fn dfa_scan_block(img: Image, blk: BasicBlock) -> DfaBlock {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let .Some(end) = dfa_range_end(blk.addr, blk.size) else {
+        return DfaBlock { addr: blk.addr, size: blk.size, uses, defs }
+    }
+    let written = Set.new<str>()
+    let cur = blk.addr
+    let count: u64 = 0
+    while cur < end && count < DFA_MAX_INSNS {
+        let .Some(buf) = img.read_upto(cur, 4) else { break }
+        let .Some(insn) = decode_aarch64(buf.view_of(), cur) else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        count += 1
+        let ops = dfa_split_ops(insn.operands)
+        let (iu, id) = dfa_insn_rw(insn.mnemonic, ops)
+        for k in 0..iu.len() {
+            if !written.contains(iu[k]) && !uses.contains(iu[k]) {
+                uses.push(iu[k].clone())
+            }
+        }
+        for k in 0..id.len() {
+            if !defs.contains(id[k]) {
+                defs.push(id[k].clone())
+            }
+            written.insert(id[k].clone())
+        }
+        cur += insn.size
+        if dfa_is_terminal(insn.mnemonic) {
+            break
+        }
+    }
+    let su = dfa_sort(mut uses)
+    let sd = dfa_sort(mut defs)
+    DfaBlock { addr: blk.addr, size: blk.size, uses: su, defs: sd }
+}
+
+priv fn dfa_insn_rw(mnemonic: str, ops: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let uses: Vec<str> = Vec.new()
+    let defs: Vec<str> = Vec.new()
+    let m = mnemonic
+
+    // Flag-only comparisons/tests read their operands and write no tracked registers.
+    if m == "cmp" || m == "cmn" || m == "tst" || m == "fcmp" || m == "fcmpe" {
+        for k in 0..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Control flow.
+    if m == "bl" || m == "blr" {
+        for k in 0..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        dfa_add_reg(mut defs, "x30")
+        return (uses, defs)
+    }
+    if m == "ret" {
+        if ops.len() == 0 {
+            dfa_add_reg(mut uses, "x30")
+        } else {
+            for k in 0..ops.len() {
+                dfa_collect_regs(ops[k], mut uses)
+            }
+        }
+        return (uses, defs)
+    }
+    if m == "br" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" {
+        for k in 0..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "b" || m.starts_with("b.") {
+        return (uses, defs)
+    }
+    if m == "svc" {
+        dfa_add_reg(mut uses, "x8")
+        for k in 0..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m == "brk" || m == "hlt" {
+        for k in 0..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Pair loads write the first two register operands; writeback writes the base.
+    if m == "ldp" || m == "ldpsw" || m == "ldnp" {
+        for k in 0..2 {
+            if k < ops.len() {
+                if dfa_reg_of(ops[k]) is .Some(r) {
+                    dfa_add_reg(mut defs, r)
+                }
+            }
+        }
+        for k in 2..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        dfa_writeback_def(ops.view_of(), mut defs)
+        return (uses, defs)
+    }
+    if m.starts_with("ldxp") || m.starts_with("ldaxp") {
+        for k in 0..2 {
+            if k < ops.len() {
+                if dfa_reg_of(ops[k]) is .Some(r) {
+                    dfa_add_reg(mut defs, r)
+                }
+            }
+        }
+        for k in 2..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Single-register loads write operand 0; writeback writes the base.
+    if m.starts_with("ldr") || m.starts_with("ldur") || m.starts_with("ldar")
+        || m.starts_with("ldapr") || m.starts_with("ldxr") || m.starts_with("ldaxr") {
+        if ops.len() > 0 {
+            if dfa_reg_of(ops[0]) is .Some(r) {
+                dfa_add_reg(mut defs, r)
+            }
+        }
+        for k in 1..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        dfa_writeback_def(ops.view_of(), mut defs)
+        return (uses, defs)
+    }
+
+    // LSE atomic load/swap: source is read, destination (operand 1) receives the old value.
+    if m.starts_with("ldadd") || m.starts_with("ldclr") || m.starts_with("ldeor")
+        || m.starts_with("ldset") || m.starts_with("ldsmax") || m.starts_with("ldsmin")
+        || m.starts_with("ldumax") || m.starts_with("ldumin") || m.starts_with("swp") {
+        if ops.len() > 0 {
+            dfa_collect_regs(ops[0], mut uses)
+        }
+        if ops.len() > 1 {
+            if dfa_reg_of(ops[1]) is .Some(r) {
+                dfa_add_reg(mut defs, r)
+            }
+        }
+        for k in 2..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Compare-and-swap pairs read+write the compared registers.
+    if m.starts_with("casp") {
+        for k in 0..2 {
+            if k < ops.len() {
+                if dfa_reg_of(ops[k]) is .Some(r) {
+                    dfa_add_reg(mut uses, r)
+                    dfa_add_reg(mut defs, r)
+                }
+            }
+        }
+        for k in 2..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+    if m.starts_with("cas") {
+        if ops.len() > 0 {
+            if dfa_reg_of(ops[0]) is .Some(r) {
+                dfa_add_reg(mut uses, r)
+                dfa_add_reg(mut defs, r)
+            } else {
+                dfa_collect_regs(ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Stores only read register operands; writeback writes the base.
+    if m.starts_with("st")
+        && !m.starts_with("stxr") && !m.starts_with("stlxr")
+        && !m.starts_with("stxp") && !m.starts_with("stlxp") {
+        for k in 0..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        dfa_writeback_def(ops.view_of(), mut defs)
+        return (uses, defs)
+    }
+
+    // Instructions that read and write their destination register.
+    if m == "movk" || m == "bfm" || m == "mla" || m == "mls" {
+        if ops.len() > 0 {
+            if dfa_reg_of(ops[0]) is .Some(r) {
+                dfa_add_reg(mut uses, r)
+                dfa_add_reg(mut defs, r)
+            } else {
+                dfa_collect_regs(ops[0], mut uses)
+            }
+        }
+        for k in 1..ops.len() {
+            dfa_collect_regs(ops[k], mut uses)
+        }
+        return (uses, defs)
+    }
+
+    // Default data-processing/FP/SIMD rule: operand 0 is the destination.
+    if ops.len() > 0 {
+        if dfa_reg_of(ops[0]) is .Some(r) {
+            dfa_add_reg(mut defs, r)
+        } else {
+            dfa_collect_regs(ops[0], mut uses)
+        }
+    }
+    for k in 1..ops.len() {
+        dfa_collect_regs(ops[k], mut uses)
+    }
+    (uses, defs)
+}
+
+/// Canonical register named by a whole operand, or `.None` for memory/immediate operands.
+priv fn dfa_reg_of(op: str) -> Option<str> {
+    let t = op.trim()
+    if t.is_empty() || t.byte(0) == '[' {
+        return .None
+    }
+    canonical_aarch64_reg(t)
+}
+
+/// Adds every canonical AArch64 register token found in operand text.
+priv fn dfa_collect_regs(text: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !dfa_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && dfa_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if canonical_aarch64_reg(text[start..i]) is .Some(r) {
+                dfa_add_reg(mut out, r)
+            }
+        }
+    }
+}
+
+/// If the memory operand has pre/post writeback (`[...]!` or `[...], #imm`), defs its base.
+priv fn dfa_writeback_def(ops: [str], mut defs: Vec<str>) {
+    let n = ops.len()
+    for i in 0..n {
+        let op = ops[i].trim()
+        if op.len() < 2 || op.byte(0) != '[' {
+            continue
+        }
+        let last = op.len() - 1
+        let pre = op.byte(last) == '!'
+        let post = !pre && i + 1 < n && dfa_is_imm_operand(ops[i + 1].trim())
+        if pre || post {
+            if dfa_mem_base(op) is .Some(r) {
+                dfa_add_reg(mut defs, r)
+            }
+        }
+    }
+}
+
+priv fn dfa_is_imm_operand(op: str) -> bool {
+    op.len() > 0 && op.byte(0) == '#'
+}
+
+/// Base register (the first register token inside `[...]`) of a memory operand.
+priv fn dfa_mem_base(op: str) -> Option<str> {
+    let t = op.trim()
+    let i: u64 = 0
+    let found = false
+    while i < t.len() && !found {
+        if t.byte(i) == '[' {
+            found = true
+        } else {
+            i += 1
+        }
+    }
+    if !found {
+        return .None
+    }
+    let j = i + 1
+    while j < t.len() && !dfa_ident_byte(t.byte(j)) {
+        if t.byte(j) == ']' {
+            return .None
+        }
+        j += 1
+    }
+    let start = j
+    while j < t.len() && dfa_ident_byte(t.byte(j)) {
+        j += 1
+    }
+    if j <= start {
+        return .None
+    }
+    canonical_aarch64_reg(t[start..j])
+}
+
+priv fn dfa_split_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(t[start..].trim().clone())
+    out
+}
+
+priv fn dfa_parse_dec(text: str, max: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > 2 {
+        return .None
+    }
+    if text.len() > 1 && text.byte(0) == '0' {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        v = v * 10 + (b - '0').to_u64()
+        if v > max {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn dfa_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn dfa_is_terminal(m: str) -> bool {
+    m == "b" || m == "br" || m == "ret" || m == "brk" || m == "hlt"
+}
+
+priv fn dfa_add_reg(mut out: Vec<str>, r: str) {
+    if !out.contains(r) {
+        out.push(r.clone())
+    }
+}
+
+priv fn dfa_sort(mut v: Vec<str>) -> Vec<str> {
+    v.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = Vec.new()
+    for i in 0..v.len() {
+        if out.len() == 0 || out[out.len() - 1] != v[i] {
+            out.push(v[i].clone())
+        }
+    }
+    out
+}
+
+priv fn dfa_add_all(mut dst: Vec<str>, src: Vec<str>) {
+    for i in 0..src.len() {
+        if !dst.contains(src[i]) {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+priv fn dfa_minus(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..a.len() {
+        if !b.contains(a[i]) {
+            out.push(a[i].clone())
+        }
+    }
+    out
+}
+
+priv fn dfa_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dfa_push_idx(mut out: Vec<u64>, j: u64) {
+    if !out.contains(j) {
+        out.push(j)
+    }
+}
+
+priv fn dfa_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
