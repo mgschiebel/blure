@@ -3,15 +3,30 @@
 ///
 /// Representation notes (the public `TypeDef`/`TypeField` shape is unchanged):
 /// - Field types are normalized text in `TypeField.ty`: `int *`, `char[8]`,
-///   `int (*)(int, char *)`, `struct Foo`, `enum Color`.
+///   `int *[4]`, `int (*)[4]`, `int (*)(int, char *)`, `struct Foo`, `enum Color`.
+/// - Declarator precedence is C-like: arrays/function postfix bind tighter than pointer
+///   prefixes, and parenthesized declarators group recursively (e.g. `void *(*cb)(void)`,
+///   `int (*(*get)(void))(int)`). Pointer stars, array dimensions and grouping are depth-capped.
+/// - Multiple declarators in one declaration are accepted (`int a, *b, c[4];`); struct fields
+///   and typedefs produce one entry per name. Bare top-level variable declarations are parsed
+///   and validated but do not emit `TypeDef` entries.
 /// - Anonymous or nested aggregate/enum definitions are emitted as extra `TypeDef` entries
 ///   *before* the enclosing type, named `__anon_struct_<n>`, `__anon_union_<n>` or
-///   `__anon_enum_<n>`; the member's `ty` refers to that synthetic name.
+///   `__anon_enum_<n>`; the member's `ty` refers to that synthetic name. Inline anonymous
+///   aggregates are supported as named member types (`struct { int x; } a;`); promoted C11
+///   anonymous members with no declarator (`struct { int x; };`) remain rejected.
 /// - Function pointers are 8 bytes / 8 aligned on LP64.
+/// - Qualifiers (`const`, `volatile`, `restrict`) are parsed and accepted in base types and
+///   after pointer stars, then normalized out of type text/display.
+/// - Enum constants are stored in `TypeField.offset` as two's-complement u64 values so
+///   negative enumerators round-trip through the formatter.
 /// - Forward declarations (`struct Foo;`) and unresolved typedefs (`typedef struct Foo Foo;`)
 ///   are emitted with `size: 0`, `align: 1`; a later definition wins in lookups.
-/// - Bitfields are accepted syntactically but laid out as a full field of their type:
+/// - Bitfields are accepted syntactically (positive width that fits the declared type) but
+///   laid out as a full field of their type: each bitfield gets its declared type's full
+///   size/alignment in offsets and aggregate size; bit positions are not modeled.
 ///   shortcut: bitfield packing widths are not modeled, upgrade when bit-level layout is needed.
+/// - Inputs larger than 64 KiB are rejected before parsing; malformed input returns errors.
 namespace engine
 
 @derive(Copy, Eq, Show)
@@ -50,9 +65,45 @@ priv struct CParser {
     pos: u64
 }
 
+@derive(Copy, Eq, Show)
+priv enum DeclOpKind {
+    Pointer
+    Array
+    Function
+}
+
+priv struct DeclOp {
+    kind: DeclOpKind
+    dim: u64
+    params: str
+}
+
+priv struct ParsedDeclarator {
+    name: str
+    ty: str
+    size: u64
+    align: u64
+    is_function: bool
+}
+
 /// Maximum aggregate/function-pointer nesting accepted before bailing out.
 priv fn max_type_depth() -> u64 {
     8
+}
+
+/// Maximum pointer/array declarator depth accepted before bailing out.
+priv fn max_declarator_depth() -> u64 {
+    16
+}
+
+/// Maximum input size accepted by the parser, in bytes.
+priv fn max_input_bytes() -> u64 {
+    65536
+}
+
+/// Maximum declarators accepted in a single comma-separated declaration.
+priv fn max_declarators() -> u64 {
+    512
 }
 
 priv fn ctype_error(message: str, at: u64) -> TypeParseError {
@@ -116,6 +167,10 @@ priv fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || (b >= '0' && b <= '9')
 }
 
+priv fn is_qualifier(w: str) -> bool {
+    w == "const" || w == "volatile" || w == "restrict"
+}
+
 priv fn CParser.peek_word(p: CParser) -> Option<str> {
     if p.pos >= p.src.len() || !is_ident_start(p.src.byte(p.pos)) {
         return .None
@@ -172,6 +227,10 @@ priv fn CParser.number(mut p: CParser) -> Option<u64> {
             .None
         }
         let .Some(n) = d else { break }
+        if val > (std.u64.MAX - n) / base {
+            p.pos = start
+            return .None
+        }
         val = val * base + n
         digits += 1
         p.pos += 1
@@ -184,11 +243,19 @@ priv fn CParser.number(mut p: CParser) -> Option<u64> {
     }
 }
 
-priv fn align_up(v: u64, a: u64) -> u64 {
+priv fn align_up_checked(v: u64, a: u64) -> Option<u64> {
     if a <= 1 {
-        v
+        return .Some(v)
+    }
+    let rem = v % a
+    if rem == 0 {
+        return .Some(v)
+    }
+    let add = a - rem
+    if v > std.u64.MAX - add {
+        .None
     } else {
-        ((v + a - 1) / a) * a
+        .Some(v + add)
     }
 }
 
@@ -347,118 +414,195 @@ priv fn parse_tagged_type(mut p: CParser, mut out: Vec<TypeDef>, kind_word: str,
     .Ok(("${kind_word} ${name}", size, align))
 }
 
-/// Parses pointer stars and postfix qualifiers. Returns (type text, size, align, stars).
-priv fn parse_declarator_suffix(mut p: CParser, base_ty: str, base_size: u64, base_align: u64) -> Result<(str, u64, u64, u64), TypeParseError> {
-    let ty = base_ty.clone()
+/// Composes base type text/LP64 layout with the declarator ops (from identifier outward).
+priv fn compute_decl_type(base_ty: str, base_size: u64, base_align: u64, ops: Vec<DeclOp>, at: u64) -> Result<(str, u64, u64), TypeParseError> {
+    let decl_text = ""
+    let top_ptr = false
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if op.kind is .Pointer {
+            let next = "*"
+            next.push(decl_text)
+            decl_text = next
+            top_ptr = true
+        } else if op.kind is .Array {
+            if top_ptr {
+                let wrapped = "("
+                wrapped.push(decl_text)
+                wrapped.push(")")
+                decl_text = wrapped
+                top_ptr = false
+            }
+            decl_text.push("[")
+            std.text.push_u64(mut decl_text, op.dim)
+            decl_text.push("]")
+        } else {
+            if top_ptr {
+                let wrapped = "("
+                wrapped.push(decl_text)
+                wrapped.push(")")
+                decl_text = wrapped
+                top_ptr = false
+            }
+            decl_text.push("(")
+            decl_text.push(op.params)
+            decl_text.push(")")
+        }
+    }
+    let ty = ""
+    if decl_text.is_empty() {
+        ty.push(base_ty)
+    } else if decl_text.starts_with("[") {
+        ty.push(base_ty)
+        ty.push(decl_text)
+    } else {
+        ty.push(base_ty)
+        ty.push(" ")
+        ty.push(decl_text)
+    }
     let size = base_size
     let align = base_align
-    let stars: u64 = 0
-    p.skip()
-    while p.peek() == '*' {
-        p.pos += 1
-        stars += 1
-        ty.push(" *")
-        size = 8
-        align = 8
-        p.skip()
-        if p.peek_word() is .Some(w) {
-            if w == "const" || w == "volatile" || w == "restrict" {
-                let _ = p.ident()
+    let idx = ops.len()
+    while idx > 0 {
+        idx -= 1
+        let op = ops[idx]
+        if op.kind is .Pointer {
+            size = 8
+            align = 8
+        } else if op.kind is .Array {
+            if op.dim == 0 {
+                size = 0
+            } else {
+                if size > std.u64.MAX / op.dim {
+                    return .Err(ctype_error("array size overflow", at))
+                }
+                size = size * op.dim
             }
-        }
-        p.skip()
-    }
-    .Ok((ty, size, align, stars))
-}
-
-priv fn parse_arrays(mut p: CParser, ty_in: str, size_in: u64, align_in: u64) -> Result<(str, u64, u64), TypeParseError> {
-    let ty = ty_in.clone()
-    let size = size_in
-    let align = align_in
-    p.skip()
-    while p.peek() == '[' {
-        p.pos += 1
-        p.skip()
-        let dim: u64 = if p.peek() == ']' {
-            0
         } else {
-            let .Some(n) = p.number() else {
-                return .Err(ctype_error("invalid array size", p.pos))
-            }
-            n
+            size = 0
+            align = 1
         }
-        p.skip()
-        if p.peek() != ']' {
-            return .Err(ctype_error("expected ']'", p.pos))
-        }
-        p.pos += 1
-        ty.push("[${dim}]")
-        size = size * dim
-        p.skip()
     }
     .Ok((ty, size, align))
 }
 
-/// Parses a declarator after the base type. Returns (name, ty, size, align).
-priv fn parse_declarator(mut p: CParser, mut out: Vec<TypeDef>, base_ty: str, base_size: u64, base_align: u64, depth: u64) -> Result<(str, str, u64, u64), TypeParseError> {
-    p.skip()
-    if p.peek() == '(' {
-        let save = p.pos
-        p.pos += 1
-        p.skip()
-        if p.peek() == '*' {
-            return parse_fnptr(mut p, mut out, base_ty, depth)
-        }
-        p.pos = save
-    }
-    let star = parse_declarator_suffix(mut p, base_ty, base_size, base_align)?
-    let name = p.ident() ?? ""
-    p.skip()
-    if p.peek() == '(' {
-        return .Err(ctype_error("unsupported function declarator", p.pos))
-    }
-    let arr = parse_arrays(mut p, star.0, star.1, star.2)?
-    .Ok((name, arr.0, arr.1, arr.2))
-}
-
-/// Parses `(*name)(params)` with the cursor on the first star. Always 8/8 on LP64.
-priv fn parse_fnptr(mut p: CParser, mut out: Vec<TypeDef>, base_ty: str, depth: u64) -> Result<(str, str, u64, u64), TypeParseError> {
+/// Parses a declarator's syntax into a name and ordered ops (identifier outward).
+priv fn parse_declarator_raw(mut p: CParser, mut out: Vec<TypeDef>, depth: u64) -> Result<(str, Vec<DeclOp>), TypeParseError> {
     if depth > max_type_depth() {
-        return .Err(ctype_error("type nesting too deep", p.pos))
+        return .Err(ctype_error("declarator nesting too deep", p.pos))
     }
-    let stars = ""
+    p.skip()
+    let ptr_count: u64 = 0
     while p.peek() == '*' {
         p.pos += 1
-        stars.push("*")
+        ptr_count += 1
+        if ptr_count > max_declarator_depth() {
+            return .Err(ctype_error("declarator nesting too deep", p.pos))
+        }
         p.skip()
-        if p.peek_word() is .Some(w) {
-            if w == "const" || w == "volatile" || w == "restrict" {
-                let _ = p.ident()
-                p.skip()
+        let scanning = true
+        while scanning {
+            p.skip()
+            if p.peek_word() is .Some(w) {
+                if is_qualifier(w) {
+                    let _ = p.ident()
+                } else {
+                    scanning = false
+                }
+            } else {
+                scanning = false
             }
         }
     }
     let name = ""
-    if p.peek_word() is .Some(w) {
-        if !is_base_keyword(w) {
-            name = p.ident() ?? ""
+    let ops: Vec<DeclOp> = Vec.new()
+    p.skip()
+    if p.peek() == '(' {
+        p.pos += 1
+        let inner = parse_declarator_raw(mut p, mut out, depth + 1)?
+        let (iname, iops) = inner
+        name = iname
+        ops = iops
+        p.skip()
+        if p.peek() != ')' {
+            return .Err(ctype_error("expected ')' in declarator", p.pos))
+        }
+        p.pos += 1
+    } else if is_ident_start(p.peek()) {
+        name = p.ident() ?? ""
+    }
+    let op_count = ptr_count
+    let scanning = true
+    while scanning {
+        p.skip()
+        if p.peek() == '[' {
+            p.pos += 1
+            op_count += 1
+            if op_count > max_declarator_depth() {
+                return .Err(ctype_error("declarator nesting too deep", p.pos))
+            }
             p.skip()
+            let dim: u64 = if p.peek() == ']' {
+                0
+            } else {
+                let .Some(n) = p.number() else {
+                    return .Err(ctype_error("invalid array size", p.pos))
+                }
+                n
+            }
+            p.skip()
+            if p.peek() != ']' {
+                return .Err(ctype_error("expected ']'", p.pos))
+            }
+            p.pos += 1
+            ops.push(DeclOp { kind: .Array, dim: dim, params: "" })
+        } else if p.peek() == '(' {
+            op_count += 1
+            if op_count > max_declarator_depth() {
+                return .Err(ctype_error("declarator nesting too deep", p.pos))
+            }
+            let params = parse_params(mut p, mut out, depth + 1)?
+            ops.push(DeclOp { kind: .Function, dim: 0, params: params })
+        } else {
+            scanning = false
         }
     }
-    if p.peek() != ')' {
-        return .Err(ctype_error("expected ')' in function pointer declarator", p.pos))
+    let pi: u64 = 0
+    while pi < ptr_count {
+        ops.push(DeclOp { kind: .Pointer, dim: 0, params: "" })
+        pi += 1
     }
-    p.pos += 1
-    p.skip()
-    if p.peek() != '(' {
-        return .Err(ctype_error("expected '(' in function pointer declarator", p.pos))
+    .Ok((name, ops))
+}
+
+/// Parses a declarator after the base type and applies it to the base layout.
+priv fn parse_declarator_ty(mut p: CParser, mut out: Vec<TypeDef>, base_ty: str, base_size: u64, base_align: u64, depth: u64) -> Result<ParsedDeclarator, TypeParseError> {
+    let raw = parse_declarator_raw(mut p, mut out, depth)?
+    let (name, ops) = raw
+    let is_function = false
+    if ops.len() > 0 {
+        if ops[0].kind is .Function {
+            is_function = true
+        }
     }
-    let params = parse_params(mut p, mut out, depth + 1)?
-    .Ok((name, "${base_ty} (${stars})(${params})", 8, 8))
+    let computed = compute_decl_type(base_ty, base_size, base_align, ops, p.pos)?
+    .Ok(ParsedDeclarator {
+        name: name.clone(),
+        ty: computed.0.clone(),
+        size: computed.1,
+        align: computed.2,
+        is_function: is_function,
+    })
 }
 
 /// Parses a parenthesized parameter list into normalized type text (names dropped).
 priv fn parse_params(mut p: CParser, mut out: Vec<TypeDef>, depth: u64) -> Result<str, TypeParseError> {
+    if depth > max_type_depth() {
+        return .Err(ctype_error("parameter nesting too deep", p.pos))
+    }
+    if p.peek() != '(' {
+        return .Err(ctype_error("expected '(' in parameter list", p.pos))
+    }
     p.pos += 1
     p.skip()
     if p.peek() == ')' {
@@ -486,14 +630,22 @@ priv fn parse_params(mut p: CParser, mut out: Vec<TypeDef>, depth: u64) -> Resul
                 return .Err(ctype_error("expected '...'", p.pos))
             }
             text.push("...")
+            p.skip()
+            if p.peek() != ')' {
+                return .Err(ctype_error("expected ')' after '...'", p.pos))
+            }
         } else {
             let base = parse_base(mut p, mut out, depth)?
-            let decl = parse_declarator(mut p, mut out, base.0, base.1, base.2, depth)?
-            text.push(decl.1)
+            let decl = parse_declarator_ty(mut p, mut out, base.0, base.1, base.2, depth)?
+            text.push(decl.ty)
         }
         p.skip()
         if p.peek() == ',' {
             p.pos += 1
+            p.skip()
+            if p.peek() == ')' || p.eof() {
+                return .Err(ctype_error("expected parameter after ','", p.pos))
+            }
         } else if p.peek() == ')' {
             p.pos += 1
             break
@@ -505,6 +657,9 @@ priv fn parse_params(mut p: CParser, mut out: Vec<TypeDef>, depth: u64) -> Resul
 }
 
 pub fn parse_c_types(src: str) -> Result<Vec<TypeDef>, TypeParseError> {
+    if src.len() > max_input_bytes() {
+        return .Err(ctype_error("input too large", max_input_bytes()))
+    }
     let p = CParser { src: src.clone(), pos: 0 }
     let out: Vec<TypeDef> = Vec.new()
     while true {
@@ -522,12 +677,13 @@ pub fn parse_c_types(src: str) -> Result<Vec<TypeDef>, TypeParseError> {
 
 priv fn parse_top(mut p: CParser, mut out: Vec<TypeDef>) -> Result<(), TypeParseError> {
     p.skip()
+    let decl_start = p.pos
     let .Some(first) = p.ident() else {
         return .Err(ctype_error("expected declaration", p.pos))
     }
     let is_typedef = first == "typedef"
     p.skip()
-    let head_start = p.pos
+    let head_start = if is_typedef { p.pos } else { decl_start }
     let head: str = if is_typedef {
         let .Some(h) = p.ident() else {
             return .Err(ctype_error("expected type after typedef", p.pos))
@@ -544,26 +700,43 @@ priv fn parse_top(mut p: CParser, mut out: Vec<TypeDef>) -> Result<(), TypeParse
     }
     p.pos = head_start
     let base = parse_base(mut p, mut out, 0)?
-    let decl = parse_declarator(mut p, mut out, base.0, base.1, base.2, 0)?
+    let count: u64 = 0
+    while true {
+        let decl = parse_declarator_ty(mut p, mut out, base.0, base.1, base.2, 0)?
+        if decl.name.is_empty() {
+            if is_typedef {
+                return .Err(ctype_error("expected typedef name", p.pos))
+            }
+            return .Err(ctype_error("expected declarator name", p.pos))
+        }
+        count += 1
+        if count > max_declarators() {
+            return .Err(ctype_error("too many declarators", p.pos))
+        }
+        if is_typedef {
+            out.push(TypeDef {
+                name: decl.name.clone(),
+                kind: .Alias,
+                size: decl.size,
+                align: decl.align,
+                fields: Vec.new(),
+            })
+        }
+        p.skip()
+        if p.peek() == ',' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
     if !p.eat(';') {
         return .Err(ctype_error("expected ';'", p.pos))
-    }
-    if is_typedef {
-        if decl.0.is_empty() {
-            return .Err(ctype_error("expected typedef name", p.pos))
-        }
-        out.push(TypeDef {
-            name: decl.0.clone(),
-            kind: .Alias,
-            size: decl.2,
-            align: decl.3,
-            fields: Vec.new(),
-        })
     }
     .Ok(())
 }
 
 /// Parses `{ field; ... }` with LP64 offsets. Returns (fields, size, align).
+/// Bitfields validate width against the declared type but occupy a full field of that type.
 priv fn parse_struct_body(mut p: CParser, mut out: Vec<TypeDef>, kind_word: str, depth: u64) -> Result<(Vec<TypeField>, u64, u64), TypeParseError> {
     p.skip()
     if p.peek() != '{' {
@@ -585,41 +758,71 @@ priv fn parse_struct_body(mut p: CParser, mut out: Vec<TypeDef>, kind_word: str,
             break
         }
         let base = parse_base(mut p, mut out, depth)?
-        let decl = parse_declarator(mut p, mut out, base.0, base.1, base.2, depth)?
-        if decl.0.is_empty() {
-            return .Err(ctype_error("expected field name", p.pos))
-        }
-        p.skip()
-        if p.peek() == ':' {
-            p.pos += 1
-            let .Some(_) = p.number() else {
-                return .Err(ctype_error("expected bitfield width", p.pos))
+        let more = true
+        while more {
+            let decl = parse_declarator_ty(mut p, mut out, base.0, base.1, base.2, depth)?
+            if decl.is_function {
+                return .Err(ctype_error("function type not allowed in field", p.pos))
+            }
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected field name", p.pos))
+            }
+            p.skip()
+            if p.peek() == ':' {
+                p.pos += 1
+                p.skip()
+                let .Some(width) = p.number() else {
+                    return .Err(ctype_error("expected bitfield width", p.pos))
+                }
+                if width == 0 {
+                    return .Err(ctype_error("bitfield width must be positive", p.pos))
+                }
+                if decl.size == 0 || decl.ty.contains("*") || decl.ty.contains("[") || decl.ty.contains("(") || decl.ty == "float" || decl.ty == "double" || decl.ty == "void" {
+                    return .Err(ctype_error("invalid bitfield type", p.pos))
+                }
+                if decl.size > std.u64.MAX / 8 {
+                    return .Err(ctype_error("bitfield type too large", p.pos))
+                }
+                if width > decl.size * 8 {
+                    return .Err(ctype_error("bitfield width exceeds type", p.pos))
+                }
+            }
+            if decl.align > max_align {
+                max_align = decl.align
+            }
+            let offset: u64 = if is_union {
+                0
+            } else {
+                let .Some(off) = align_up_checked(cur_off, decl.align) else {
+                    return .Err(ctype_error("field offset overflow", p.pos))
+                }
+                off
+            }
+            fields.push(TypeField { name: decl.name.clone(), ty: decl.ty.clone(), offset })
+            if is_union {
+                if decl.size > max_size {
+                    max_size = decl.size
+                }
+            } else {
+                if decl.size > std.u64.MAX - offset {
+                    return .Err(ctype_error("aggregate size overflow", p.pos))
+                }
+                cur_off = offset + decl.size
+            }
+            p.skip()
+            if p.peek() == ',' {
+                p.pos += 1
+            } else {
+                more = false
             }
         }
         if !p.eat(';') {
             return .Err(ctype_error("expected ';' after field", p.pos))
         }
-        if decl.3 > max_align {
-            max_align = decl.3
-        }
-        let offset: u64 = if is_union {
-            0
-        } else {
-            align_up(cur_off, decl.3)
-        }
-        fields.push(TypeField { name: decl.0.clone(), ty: decl.1.clone(), offset })
-        if is_union {
-            if decl.2 > max_size {
-                max_size = decl.2
-            }
-        } else {
-            cur_off = offset + decl.2
-        }
     }
-    let size = if is_union {
-        align_up(max_size, max_align)
-    } else {
-        align_up(cur_off, max_align)
+    let final_size = if is_union { max_size } else { cur_off }
+    let .Some(size) = align_up_checked(final_size, max_align) else {
+        return .Err(ctype_error("aggregate size overflow", p.pos))
     }
     .Ok((fields, size, max_align))
 }
@@ -638,54 +841,127 @@ priv fn parse_struct(mut p: CParser, mut out: Vec<TypeDef>, kind_word: str, is_t
         let size = body.1
         let align = body.2
         p.skip()
-        let alias = if is_typedef && p.peek() != ';' {
-            p.ident() ?? ""
-        } else {
-            ""
+        if is_typedef {
+            let raw = parse_declarator_raw(mut p, mut out, 0)?
+            let (name, ops) = raw
+            if name.is_empty() {
+                return .Err(ctype_error("expected typedef name", p.pos))
+            }
+            if ops.len() > 0 {
+                return .Err(ctype_error("aggregate typedef requires a plain name", p.pos))
+            }
+            out.push(TypeDef { name: name.clone(), kind, size, align, fields: body.0 })
+            let base_ty = "${kind_word} ${name}"
+            let count: u64 = 1
+            while p.eat(',') {
+                count += 1
+                if count > max_declarators() {
+                    return .Err(ctype_error("too many declarators", p.pos))
+                }
+                let decl = parse_declarator_ty(mut p, mut out, base_ty, size, align, 0)?
+                if decl.is_function {
+                    return .Err(ctype_error("function type not allowed in typedef", p.pos))
+                }
+                if decl.name.is_empty() {
+                    return .Err(ctype_error("expected typedef name", p.pos))
+                }
+                out.push(TypeDef { name: decl.name.clone(), kind: .Alias, size: decl.size, align: decl.align, fields: Vec.new() })
+            }
+            if !p.eat(';') {
+                return .Err(ctype_error("expected ';' after ${kind_word}", p.pos))
+            }
+            return .Ok(())
         }
-        if !p.eat(';') {
-            return .Err(ctype_error("expected ';' after ${kind_word}", p.pos))
-        }
-        let name = if !alias.is_empty() {
-            alias
-        } else if !tag.is_empty() {
-            tag
-        } else {
+        if tag.is_empty() {
             return .Err(ctype_error("anonymous ${kind_word} needs a typedef name", p.pos))
         }
-        out.push(TypeDef { name, kind, size, align, fields: body.0 })
+        out.push(TypeDef { name: tag.clone(), kind, size, align, fields: body.0 })
+        let base_ty = "${kind_word} ${tag}"
+        let count: u64 = 0
+        while !p.eat(';') {
+            let decl = parse_declarator_ty(mut p, mut out, base_ty, size, align, 0)?
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected declarator name", p.pos))
+            }
+            count += 1
+            if count > max_declarators() {
+                return .Err(ctype_error("too many declarators", p.pos))
+            }
+            if p.eat(',') {
+                continue
+            }
+            if !p.eat(';') {
+                return .Err(ctype_error("expected ';' after ${kind_word}", p.pos))
+            }
+            break
+        }
         return .Ok(())
     }
     if tag.is_empty() {
         return .Err(ctype_error("expected '{'", p.pos))
     }
+    let base_size: u64 = if kind is .Enum { 4 } else { 0 }
+    let base_align: u64 = if kind is .Enum { 4 } else { 1 }
+    if lookup_type(out, tag) is .Some(info) {
+        base_size = info.0
+        base_align = info.1
+    }
+    let base_ty = "${kind_word} ${tag}"
     p.skip()
-    let alias = if is_typedef && p.peek() != ';' {
-        p.ident() ?? ""
-    } else {
-        ""
+    if is_typedef {
+        let count: u64 = 0
+        while true {
+            let decl = parse_declarator_ty(mut p, mut out, base_ty, base_size, base_align, 0)?
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected typedef name", p.pos))
+            }
+            if decl.is_function {
+                return .Err(ctype_error("function type not allowed in typedef", p.pos))
+            }
+            out.push(TypeDef { name: decl.name.clone(), kind: .Alias, size: decl.size, align: decl.align, fields: Vec.new() })
+            count += 1
+            if count > max_declarators() {
+                return .Err(ctype_error("too many declarators", p.pos))
+            }
+            if p.eat(',') {
+                continue
+            }
+            break
+        }
+        if !p.eat(';') {
+            return .Err(ctype_error("expected ';' after ${kind_word} ${tag}", p.pos))
+        }
+        return .Ok(())
+    }
+    if p.peek() != ';' {
+        let count: u64 = 0
+        while true {
+            let decl = parse_declarator_ty(mut p, mut out, base_ty, base_size, base_align, 0)?
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected declarator name", p.pos))
+            }
+            count += 1
+            if count > max_declarators() {
+                return .Err(ctype_error("too many declarators", p.pos))
+            }
+            if p.eat(',') {
+                continue
+            }
+            break
+        }
     }
     if !p.eat(';') {
         return .Err(ctype_error("expected ';' after ${kind_word} ${tag}", p.pos))
     }
-    if !alias.is_empty() {
-        let size: u64 = 0
-        let align: u64 = 1
-        if lookup_type(out, tag) is .Some(info) {
-            size = info.0
-            align = info.1
-        }
-        out.push(TypeDef { name: alias, kind: .Alias, size, align, fields: Vec.new() })
-    } else if is_typedef {
-        return .Err(ctype_error("expected typedef name", p.pos))
-    } else {
+    if lookup_type(out, tag) is .None {
         // Forward declaration: usable behind a pointer until a body is seen.
-        out.push(TypeDef { name: tag, kind, size: 0, align: 1, fields: Vec.new() })
+        out.push(TypeDef { name: tag.clone(), kind, size: base_size, align: base_align, fields: Vec.new() })
     }
     .Ok(())
 }
 
 /// Parses `{ ENUM, ENUM = 5, }` into constant fields (offset = constant value).
+/// Negative values are stored as two's-complement u64 and auto-increment wraps like C.
 priv fn parse_enum_body(mut p: CParser) -> Result<Vec<TypeField>, TypeParseError> {
     p.skip()
     if p.peek() != '{' {
@@ -710,16 +986,43 @@ priv fn parse_enum_body(mut p: CParser) -> Result<Vec<TypeField>, TypeParseError
         p.skip()
         if p.peek() == '=' {
             p.pos += 1
-            let .Some(n) = p.number() else {
+            p.skip()
+            let neg = false
+            if p.peek() == '-' {
+                p.pos += 1
+                neg = true
+                p.skip()
+            } else if p.peek() == '+' {
+                p.pos += 1
+                p.skip()
+            }
+            let .Some(mag) = p.number() else {
                 return .Err(ctype_error("expected enum value", p.pos))
             }
-            value = n
+            if neg {
+                if mag == 0 {
+                    value = 0
+                } else {
+                    value = (std.u64.MAX - mag) + 1
+                }
+            } else {
+                value = mag
+            }
         }
         fields.push(TypeField { name: ename, ty: "int", offset: value })
-        value += 1
+        if value == std.u64.MAX {
+            value = 0
+        } else {
+            value += 1
+        }
         p.skip()
         if p.peek() == ',' {
             p.pos += 1
+        } else if p.peek() == '}' {
+            p.pos += 1
+            break
+        } else {
+            return .Err(ctype_error("expected ',' or '}' in enum", p.pos))
         }
     }
     .Ok(fields)
@@ -736,42 +1039,112 @@ priv fn parse_enum(mut p: CParser, mut out: Vec<TypeDef>, is_typedef: bool) -> R
     if p.peek() == '{' {
         let fields = parse_enum_body(mut p)?
         p.skip()
-        let alias = if is_typedef && p.peek() != ';' {
-            p.ident() ?? ""
-        } else {
-            ""
+        if is_typedef {
+            let raw = parse_declarator_raw(mut p, mut out, 0)?
+            let (name, ops) = raw
+            if name.is_empty() {
+                return .Err(ctype_error("expected typedef name", p.pos))
+            }
+            if ops.len() > 0 {
+                return .Err(ctype_error("enum typedef requires a plain name", p.pos))
+            }
+            out.push(TypeDef { name: name.clone(), kind: .Enum, size: 4, align: 4, fields })
+            let base_ty = "enum ${name}"
+            let count: u64 = 1
+            while p.eat(',') {
+                count += 1
+                if count > max_declarators() {
+                    return .Err(ctype_error("too many declarators", p.pos))
+                }
+                let decl = parse_declarator_ty(mut p, mut out, base_ty, 4, 4, 0)?
+                if decl.is_function {
+                    return .Err(ctype_error("function type not allowed in typedef", p.pos))
+                }
+                if decl.name.is_empty() {
+                    return .Err(ctype_error("expected typedef name", p.pos))
+                }
+                out.push(TypeDef { name: decl.name.clone(), kind: .Alias, size: decl.size, align: decl.align, fields: Vec.new() })
+            }
+            if !p.eat(';') {
+                return .Err(ctype_error("expected ';' after enum", p.pos))
+            }
+            return .Ok(())
         }
-        if !p.eat(';') {
-            return .Err(ctype_error("expected ';' after enum", p.pos))
-        }
-        let name = if !alias.is_empty() {
-            alias
-        } else if !tag.is_empty() {
-            tag
-        } else {
+        if tag.is_empty() {
             return .Err(ctype_error("anonymous enum needs a typedef name", p.pos))
         }
-        out.push(TypeDef { name, kind: .Enum, size: 4, align: 4, fields })
+        out.push(TypeDef { name: tag.clone(), kind: .Enum, size: 4, align: 4, fields })
+        let base_ty = "enum ${tag}"
+        let count: u64 = 0
+        while !p.eat(';') {
+            let decl = parse_declarator_ty(mut p, mut out, base_ty, 4, 4, 0)?
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected declarator name", p.pos))
+            }
+            count += 1
+            if count > max_declarators() {
+                return .Err(ctype_error("too many declarators", p.pos))
+            }
+            if p.eat(',') {
+                continue
+            }
+            if !p.eat(';') {
+                return .Err(ctype_error("expected ';' after enum", p.pos))
+            }
+            break
+        }
         return .Ok(())
     }
     if tag.is_empty() {
         return .Err(ctype_error("expected '{'", p.pos))
     }
+    let base_ty = "enum ${tag}"
     p.skip()
-    let alias = if is_typedef && p.peek() != ';' {
-        p.ident() ?? ""
-    } else {
-        ""
+    if is_typedef {
+        let count: u64 = 0
+        while true {
+            let decl = parse_declarator_ty(mut p, mut out, base_ty, 4, 4, 0)?
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected typedef name", p.pos))
+            }
+            if decl.is_function {
+                return .Err(ctype_error("function type not allowed in typedef", p.pos))
+            }
+            out.push(TypeDef { name: decl.name.clone(), kind: .Alias, size: decl.size, align: decl.align, fields: Vec.new() })
+            count += 1
+            if count > max_declarators() {
+                return .Err(ctype_error("too many declarators", p.pos))
+            }
+            if p.eat(',') {
+                continue
+            }
+            break
+        }
+        if !p.eat(';') {
+            return .Err(ctype_error("expected ';' after enum ${tag}", p.pos))
+        }
+        return .Ok(())
+    }
+    if p.peek() != ';' {
+        let count: u64 = 0
+        while true {
+            let decl = parse_declarator_ty(mut p, mut out, base_ty, 4, 4, 0)?
+            if decl.name.is_empty() {
+                return .Err(ctype_error("expected declarator name", p.pos))
+            }
+            count += 1
+            if count > max_declarators() {
+                return .Err(ctype_error("too many declarators", p.pos))
+            }
+            if p.eat(',') {
+                continue
+            }
+            break
+        }
     }
     if !p.eat(';') {
         return .Err(ctype_error("expected ';' after enum ${tag}", p.pos))
     }
-    if !alias.is_empty() {
-        out.push(TypeDef { name: alias, kind: .Alias, size: 4, align: 4, fields: Vec.new() })
-    } else if is_typedef {
-        return .Err(ctype_error("expected typedef name", p.pos))
-    } else {
-        out.push(TypeDef { name: tag, kind: .Enum, size: 4, align: 4, fields: Vec.new() })
-    }
+    out.push(TypeDef { name: tag.clone(), kind: .Enum, size: 4, align: 4, fields: Vec.new() })
     .Ok(())
 }
