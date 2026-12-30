@@ -1,0 +1,2380 @@
+/// Expression, width/cast, call and stack-type helpers for the RISC-V structured decompiler.
+///
+/// Tracks a bounded per-block symbolic environment for temporary registers (t0-t6) so
+/// single-use temporaries fold into their consumer without duplicating memory reads or
+/// changing values across dependency writes. Pure ALU/load expressions are simplified with
+/// exact constants, parenthesized by precedence, and rendered with RV32/RV64 width casts
+/// (`int32_t`/`uint32_t` word operations, sign/zero-extended narrow loads). Calls read
+/// arguments from ABI a0-a7, assign the return value to a0, and resolve direct/constant
+/// targets through image symbols and analysis function names. A bounded linear scan recovers
+/// stack-local widths (and pointer hints for arguments/address-taken locals) into a comment
+/// section identical in shape to the x86 decompiler's type hints.
+///
+/// shortcut: temporaries are only folded inside one basic block and never across calls,
+/// stores, control flow or dependency writes; upgrade if cross-block SSA expression
+/// propagation is needed.
+namespace engine
+
+priv const DRX_MAX_EXPR: u64 = 160
+priv const DRX_ARG_MASK: u64 = 0x3FC00
+priv const DRX_CALLER_SAVED: u64 = 0xF003FCE2
+
+priv const DRX_REG: [str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
+    "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+]
+
+priv struct DRXExpr {
+    key: str
+    key_idx: u64
+    text: str
+    width: u16
+    deps: u64
+    has_load: bool
+    has_const: bool
+    const_val: u64
+    use_idx: u64
+}
+
+priv struct DRXEnv {
+    exprs: Vec<DRXExpr>
+    defined_args: u64
+}
+
+@derive(Copy)
+priv struct DRXRW {
+    reads: u64
+    multi: u64
+    writes: u64
+    arg_writes: u64
+    is_call: bool
+    is_store: bool
+    is_barrier: bool
+}
+
+priv struct DRXPlan {
+    skip: Vec<bool>
+    exprs: Vec<DRXExpr>
+}
+
+priv struct DRXDef {
+    dst_idx: u64
+    dst_key: str
+    expr: DRXExpr
+}
+
+@derive(Copy)
+priv struct DRXLocalState {
+    base_idx: u16
+    offset: i64
+    width: u16
+    has_signed: bool
+    has_unsigned: bool
+    saved: bool
+    pointer: bool
+}
+
+priv struct DRXLocal {
+    base_idx: u16
+    offset: i64
+    name: str
+    ty: InferredType
+}
+
+priv struct DRXCtx {
+    is64: bool
+    xlen: u16
+    call_names: Vec<(u64, str)>
+    locals: Vec<DRXLocal>
+    params: Vec<(u64, InferredType)>
+    param_mask: u64
+    has_return: bool
+    return_type: InferredType
+}
+
+priv struct DRXScan {
+    locals: Vec<DRXLocalState>
+    written_mask: u64
+    param_seen: u64
+    param_ptr: u64
+    ret_ty: InferredType
+    has_ret: bool
+    budget: u64
+}
+
+priv fn drx_bit(idx: u64) -> u64 {
+    let b: u64 = 1
+    b << idx
+}
+
+priv fn drx_is_temp(idx: u64) -> bool {
+    idx == 5 || idx == 6 || idx == 7 || idx == 28 || idx == 29 || idx == 30 || idx == 31
+}
+
+priv fn drx_is_saved(idx: u64) -> bool {
+    idx == 1 || idx == 8 || idx == 9 || (idx >= 18 && idx <= 27)
+}
+
+priv fn drx_arg_index(idx: u64) -> Option<u64> {
+    if idx >= 10 && idx <= 17 {
+        return .Some(idx - 10)
+    }
+    .None
+}
+
+priv fn drx_reg_name(idx: u64) -> str {
+    if idx < 32 {
+        return DRX_REG[idx].clone()
+    }
+    "x${idx}"
+}
+
+priv fn drx_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Parses an ABI register name or `xN` to its canonical index.
+priv fn drx_reg_idx(op: str) -> Option<u64> {
+    let t = op.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t == "fp" {
+        return .Some(8)
+    }
+    if t.byte(0) == 'x' && t.len() >= 2 && t.len() <= 3 {
+        let v: u64 = 0
+        let ok = true
+        for i in 1..t.len() {
+            let c = t.byte(i)
+            if !drx_is_digit(c) {
+                ok = false
+            } else {
+                v = v * 10 + (c - '0').to_u64()
+            }
+        }
+        if ok && v < 32 {
+            return .Some(v)
+        }
+        return .None
+    }
+    for i in 0..32 {
+        if DRX_REG[i] == t {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn drx_is_zero_reg(op: str) -> bool {
+    drx_reg_idx(op) is .Some(0)
+}
+
+priv fn drx_expr_new(
+    text: str,
+    width: u16,
+    deps: u64,
+    has_load: bool,
+    has_const: bool,
+    const_val: u64,
+) -> DRXExpr {
+    DRXExpr {
+        key: "",
+        key_idx: 0,
+        text: text.clone(),
+        width,
+        deps,
+        has_load,
+        has_const,
+        const_val,
+        use_idx: 0,
+    }
+}
+
+priv fn drx_clone_expr(e: DRXExpr) -> DRXExpr {
+    DRXExpr {
+        key: e.key.clone(),
+        key_idx: e.key_idx,
+        text: e.text.clone(),
+        width: e.width,
+        deps: e.deps,
+        has_load: e.has_load,
+        has_const: e.has_const,
+        const_val: e.const_val,
+        use_idx: e.use_idx,
+    }
+}
+
+priv fn drx_fmt_const(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    "0x${hex_u64(v)}"
+}
+
+priv fn drx_mk_const(v: u64, width: u16) -> DRXExpr {
+    drx_expr_new(drx_fmt_const(v), width, 0, false, true, v)
+}
+
+priv fn drx_mk_atom(text: str, deps: u64, width: u16) -> DRXExpr {
+    drx_expr_new(text, width, deps, false, false, 0)
+}
+
+priv fn drx_is_atom(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let depth: u64 = 0
+    let local_name = s.starts_with("local_")
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == ' ' || c == '(' || c == ')' || c == '+' || c == '*' || c == '/' || c == '%'
+                || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '?' || c == ':'
+                || c == '!' || c == '~' || c == ',' {
+                return false
+            }
+            if c == '-' && i > 0 && !local_name {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn drx_paren(s: str) -> str {
+    if drx_is_atom(s) {
+        return s.clone()
+    }
+    let out = "("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn drx_combine(a: str, op: str, b: str) -> str {
+    let out = ""
+    out.push(drx_paren(a))
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(drx_paren(b))
+    out
+}
+
+priv fn drx_cast_text(ty: str, expr: str) -> str {
+    let out = "("
+    out.push(ty)
+    out.push(")")
+    if drx_is_atom(expr) {
+        out.push(expr)
+    } else {
+        out.push("(")
+        out.push(expr)
+        out.push(")")
+    }
+    out
+}
+
+priv fn drx_mask_bits(bits: u64) -> u64 {
+    if bits >= 64 {
+        return std.u64.MAX
+    }
+    let b: u64 = 1
+    (b << bits) - 1
+}
+
+priv fn drx_sext_bits(v: u64, bits: u64) -> u64 {
+    if bits >= 64 || bits == 0 {
+        return v
+    }
+    let m = drx_mask_bits(bits)
+    let x = v & m
+    let sign: u64 = 1 << (bits - 1)
+    if (x & sign) != 0 {
+        return x | (std.u64.MAX ^ m)
+    }
+    x
+}
+
+priv fn drx_zext_bits(v: u64, bits: u64) -> u64 {
+    if bits >= 64 {
+        return v
+    }
+    v & drx_mask_bits(bits)
+}
+
+/// Applies a C cast type, folding constants at the cast width.
+priv fn drx_apply_cast(ty: str, x: DRXExpr, width: u16) -> DRXExpr {
+    if ty.is_empty() {
+        let out = drx_clone_expr(x)
+        out.width = width
+        return out
+    }
+    if x.has_const {
+        let v = x.const_val
+        let out_v = if ty == "int8_t" {
+            drx_sext_bits(v, 8)
+        } else if ty == "uint8_t" {
+            drx_zext_bits(v, 8)
+        } else if ty == "int16_t" {
+            drx_sext_bits(v, 16)
+        } else if ty == "uint16_t" {
+            drx_zext_bits(v, 16)
+        } else if ty == "int32_t" {
+            drx_sext_bits(v, 32)
+        } else if ty == "uint32_t" {
+            drx_zext_bits(v, 32)
+        } else {
+            v
+        }
+        return drx_mk_const(out_v, width)
+    }
+    drx_expr_new(drx_cast_text(ty, x.text), width, x.deps, x.has_load, false, 0)
+}
+
+priv fn drx_word_finish(x: DRXExpr, width: u16) -> DRXExpr {
+    drx_apply_cast("int32_t", x, width)
+}
+
+priv fn drx_not_expr(x: DRXExpr, width: u16) -> DRXExpr {
+    if x.has_const {
+        return drx_mk_const(~x.const_val, width)
+    }
+    drx_expr_new("~${drx_paren(x.text)}", width, x.deps, x.has_load, false, 0)
+}
+
+priv fn drx_neg_expr(x: DRXExpr, width: u16) -> DRXExpr {
+    if x.has_const {
+        return drx_mk_const(0u64.wrapping_sub(x.const_val), width)
+    }
+    drx_expr_new("-${drx_paren(x.text)}", width, x.deps, x.has_load, false, 0)
+}
+
+priv fn drx_add_imm(base: DRXExpr, imm: i64, width: u16) -> DRXExpr {
+    if imm == 0 {
+        return drx_clone_expr(base)
+    }
+    let neg = imm < 0
+    let mag = drv_abs_i64(imm)
+    if base.has_const {
+        let res = if neg {
+            base.const_val.wrapping_sub(mag)
+        } else {
+            base.const_val.wrapping_add(mag)
+        }
+        return drx_mk_const(res, width)
+    }
+    let op = if neg { "-" } else { "+" }
+    let text = drx_combine(base.text, op, drx_fmt_const(mag))
+    drx_expr_new(text, width, base.deps, base.has_load, false, 0)
+}
+
+priv fn drx_unsigned_name(xlen: u16) -> str {
+    if xlen == 32 {
+        "uint32_t"
+    } else {
+        "uint64_t"
+    }
+}
+
+priv fn drx_signed_name(xlen: u16) -> str {
+    if xlen == 32 {
+        "int32_t"
+    } else {
+        "int64_t"
+    }
+}
+
+priv fn drx_compare_expr(a: DRXExpr, b: DRXExpr, op: str, unsigned: bool, xlen: u16) -> DRXExpr {
+    if a.has_const && b.has_const {
+        let r = if unsigned {
+            let av = drx_zext_bits(a.const_val, xlen.to_u64())
+            let bv = drx_zext_bits(b.const_val, xlen.to_u64())
+            if op == "<" {
+                av < bv
+            } else if op == ">=" {
+                av >= bv
+            } else if op == "==" {
+                av == bv
+            } else if op == "!=" {
+                av != bv
+            } else {
+                false
+            }
+        } else {
+            let ai = drx_sext_bits(a.const_val, xlen.to_u64()).to_i64()
+            let bi = drx_sext_bits(b.const_val, xlen.to_u64()).to_i64()
+            if op == "<" {
+                ai < bi
+            } else if op == ">=" {
+                ai >= bi
+            } else if op == "==" {
+                ai == bi
+            } else if op == "!=" {
+                ai != bi
+            } else {
+                false
+            }
+        }
+        if r {
+            return drx_mk_const(1, xlen)
+        }
+        return drx_mk_const(0, xlen)
+    }
+    if a.text == b.text {
+        let r = if unsigned {
+            op == ">=" || op == "=="
+        } else {
+            op == ">=" || op == "=="
+        }
+        if r {
+            return drx_mk_const(1, xlen)
+        }
+        return drx_mk_const(0, xlen)
+    }
+    let lhs = if unsigned && !a.has_const {
+        drx_cast_text(drx_unsigned_name(xlen), a.text)
+    } else {
+        drx_paren(a.text)
+    }
+    let rhs = if unsigned && !b.has_const {
+        drx_cast_text(drx_unsigned_name(xlen), b.text)
+    } else {
+        drx_paren(b.text)
+    }
+    let text = "${lhs} ${op} ${rhs}"
+    drx_expr_new(text, xlen, a.deps | b.deps, a.has_load || b.has_load, false, 0)
+}
+
+/// Builds a normalized ALU expression. `op` is one of add/sub/and/or/xor/shift/cmp/mul/div/rem;
+/// `word` marks the RV64 W-suffix forms that sign-extend a 32-bit result.
+priv fn drx_alu_expr(
+    op: str,
+    word: bool,
+    a: DRXExpr,
+    b: DRXExpr,
+    is64: bool,
+) -> DRXExpr {
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    let width: u16 = if word { 32 } else { xlen }
+    let deps = a.deps | b.deps
+    let load = a.has_load || b.has_load
+    if op == "slt" || op == "sltu" {
+        return drx_compare_expr(a, b, "<", op == "sltu", xlen)
+    }
+    if op == "sltge" || op == "sltgeu" {
+        return drx_compare_expr(a, b, ">=", op == "sltgeu", xlen)
+    }
+    if op == "add" || op == "sub" {
+        if b.has_const && b.const_val == 0 {
+            return if word { drx_word_finish(a, width) } else { a }
+        }
+        if op == "add" && a.has_const && a.const_val == 0 {
+            return if word { drx_word_finish(b, width) } else { b }
+        }
+        if op == "sub" && a.text == b.text && !word {
+            return drx_mk_const(0, xlen)
+        }
+        if a.has_const && b.has_const {
+            let v = if op == "add" {
+                a.const_val.wrapping_add(b.const_val)
+            } else {
+                a.const_val.wrapping_sub(b.const_val)
+            }
+            let inner = drx_mk_const(v, width)
+            return if word { drx_word_finish(inner, width) } else { inner }
+        }
+        let sym = if op == "add" { "+" } else { "-" }
+        let text = drx_combine(a.text, sym, b.text)
+        let inner = drx_expr_new(text, width, deps, load, false, 0)
+        return if word { drx_word_finish(inner, width) } else { inner }
+    }
+    if op == "and" || op == "or" || op == "xor" {
+        let same = a.text == b.text
+        if op == "and" {
+            if same {
+                return if word { drx_word_finish(a, width) } else { a }
+            }
+            if (a.has_const && a.const_val == 0) || (b.has_const && b.const_val == 0) {
+                return drx_mk_const(0, width)
+            }
+        }
+        if op == "or" && same {
+            return if word { drx_word_finish(a, width) } else { a }
+        }
+        if op == "xor" && same {
+            return drx_mk_const(0, width)
+        }
+        if op == "or" || op == "xor" {
+            if b.has_const && b.const_val == 0 {
+                return if word { drx_word_finish(a, width) } else { a }
+            }
+            if op == "or" && a.has_const && a.const_val == 0 {
+                return if word { drx_word_finish(b, width) } else { b }
+            }
+        }
+        if a.has_const && b.has_const {
+            let v = if op == "and" {
+                a.const_val & b.const_val
+            } else if op == "or" {
+                a.const_val | b.const_val
+            } else {
+                a.const_val ^ b.const_val
+            }
+            let inner = drx_mk_const(v, width)
+            return if word { drx_word_finish(inner, width) } else { inner }
+        }
+        let sym = if op == "and" {
+            "&"
+        } else if op == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        let text = drx_combine(a.text, sym, b.text)
+        let inner = drx_expr_new(text, width, deps, load, false, 0)
+        return if word { drx_word_finish(inner, width) } else { inner }
+    }
+    if op == "mul" {
+        if (a.has_const && a.const_val == 0) || (b.has_const && b.const_val == 0) {
+            return drx_mk_const(0, width)
+        }
+        if b.has_const && b.const_val == 1 {
+            return if word { drx_word_finish(a, width) } else { a }
+        }
+        if a.has_const && a.const_val == 1 {
+            return if word { drx_word_finish(b, width) } else { b }
+        }
+        if a.has_const && b.has_const {
+            let inner = drx_mk_const(a.const_val.wrapping_mul(b.const_val), width)
+            return if word { drx_word_finish(inner, width) } else { inner }
+        }
+        let text = drx_combine(a.text, "*", b.text)
+        let inner = drx_expr_new(text, width, deps, load, false, 0)
+        return if word { drx_word_finish(inner, width) } else { inner }
+    }
+    if op == "div" || op == "divu" || op == "rem" || op == "remu" {
+        let unsigned = op == "divu" || op == "remu"
+        let is_mod = op == "rem" || op == "remu"
+        if b.has_const && b.const_val == 0 {
+            let sym = if is_mod { "%" } else { "/" }
+            let text = drx_combine(a.text, sym, b.text)
+            let inner = drx_expr_new(text, width, deps, load, false, 0)
+            return if word { drx_word_finish(inner, width) } else { inner }
+        }
+        if !is_mod && b.has_const && b.const_val == 1 {
+            return if word { drx_word_finish(a, width) } else { a }
+        }
+        if is_mod && b.has_const && b.const_val == 1 {
+            return drx_mk_const(0, width)
+        }
+        if unsigned && a.has_const && b.has_const {
+            let mask: u64 = if word { 0xffffffff } else { drx_mask_bits(xlen.to_u64()) }
+            let av = a.const_val & mask
+            let bv = b.const_val & mask
+            let v = if is_mod { av % bv } else { av / bv }
+            let inner = drx_mk_const(v, width)
+            return if word { drx_word_finish(inner, width) } else { inner }
+        }
+        let sym = if is_mod { "%" } else { "/" }
+        let atext = if unsigned {
+            if word {
+                drx_cast_text("uint32_t", a.text)
+            } else {
+                drx_cast_text(drx_unsigned_name(xlen), a.text)
+            }
+        } else if word {
+            drx_cast_text("int32_t", a.text)
+        } else {
+            drx_paren(a.text)
+        }
+        let btext = if unsigned {
+            if word {
+                drx_cast_text("uint32_t", b.text)
+            } else {
+                drx_cast_text(drx_unsigned_name(xlen), b.text)
+            }
+        } else if word {
+            drx_cast_text("int32_t", b.text)
+        } else {
+            drx_paren(b.text)
+        }
+        let text = "${atext} ${sym} ${btext}"
+        let inner = drx_expr_new(text, width, deps, load, false, 0)
+        return if word { drx_word_finish(inner, width) } else { inner }
+    }
+    if op == "sll" || op == "srl" || op == "sra" {
+        if b.has_const && b.const_val == 0 {
+            return if word { drx_word_finish(a, width) } else { a }
+        }
+        let shift_bits: u64 = if word || !is64 { 32 } else { 64 }
+        let mask = shift_bits - 1
+        let is_arith = op == "sra"
+        let is_right = op == "srl" || op == "sra"
+        if a.has_const && b.has_const && !is_arith {
+            let amt = b.const_val & mask
+            let av = drx_zext_bits(a.const_val, shift_bits)
+            let v = if is_right { av >> amt } else { drx_zext_bits(av << amt, shift_bits) }
+            let inner = drx_mk_const(v, width)
+            return if word { drx_word_finish(inner, width) } else { inner }
+        }
+        let atext = if op == "srl" || op == "sll" {
+            if word {
+                drx_cast_text("uint32_t", a.text)
+            } else {
+                drx_cast_text(drx_unsigned_name(xlen), a.text)
+            }
+        } else if is_arith {
+            if word {
+                drx_cast_text("int32_t", a.text)
+            } else {
+                drx_cast_text(drx_signed_name(xlen), a.text)
+            }
+        } else {
+            drx_paren(a.text)
+        }
+        let sym = if is_right { ">>" } else { "<<" }
+        let btext = drx_paren(b.text)
+        let text = "${atext} ${sym} ${btext}"
+        let inner = drx_expr_new(text, width, deps, load, false, 0)
+        return if word { drx_word_finish(inner, width) } else { inner }
+    }
+    drx_expr_new(a.text, width, deps, load, false, 0)
+}
+
+// ── register read/write classification ────────────────────────────────────────────────────
+
+priv fn drx_track_read(reads: u64, multi: u64, op: str) -> (u64, u64) {
+    if drx_reg_idx(op) is .Some(idx) {
+        if idx != 0 {
+            let bit = drx_bit(idx)
+            if (reads & bit) != 0 {
+                return (reads, multi | bit)
+            }
+            return (reads | bit, multi)
+        }
+    }
+    (reads, multi)
+}
+
+priv fn drx_write_op(mask: u64, op: str) -> u64 {
+    if drx_reg_idx(op) is .Some(idx) {
+        if idx != 0 {
+            return mask | drx_bit(idx)
+        }
+    }
+    mask
+}
+
+priv fn drx_is_load_m(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "ld" || m == "lbu" || m == "lhu" || m == "lwu"
+        || m == "c.lw" || m == "c.ld" || m == "c.lwsp" || m == "c.ldsp"
+}
+
+priv fn drx_is_store_m(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd" || m == "c.sw" || m == "c.sd"
+        || m == "c.swsp" || m == "c.sdsp"
+}
+
+priv fn drx_is_imm_alu(m: str) -> bool {
+    m == "addi" || m == "addiw" || m == "andi" || m == "ori" || m == "xori" || m == "slti"
+        || m == "sltiu" || m == "slli" || m == "srli" || m == "srai" || m == "slliw"
+        || m == "srliw" || m == "sraiw"
+}
+
+priv fn drx_is_reg_alu(m: str) -> bool {
+    m == "add" || m == "sub" || m == "and" || m == "or" || m == "xor" || m == "sll"
+        || m == "srl" || m == "sra" || m == "slt" || m == "sltu" || m == "addw"
+        || m == "subw" || m == "sllw" || m == "srlw" || m == "sraw" || m == "mul"
+        || m == "mulw" || m == "div" || m == "divu" || m == "rem" || m == "remu"
+        || m == "divw" || m == "divuw" || m == "remw" || m == "remuw"
+}
+
+priv fn drx_is_c_alu(m: str) -> bool {
+    m == "c.addi" || m == "c.addiw" || m == "c.andi" || m == "c.addw" || m == "c.subw"
+        || m == "c.add" || m == "c.sub" || m == "c.xor" || m == "c.or" || m == "c.and"
+        || m == "c.slli" || m == "c.srli" || m == "c.srai"
+}
+
+priv fn drx_is_pseudo_unary(m: str) -> bool {
+    m == "neg" || m == "not" || m == "seqz" || m == "snez" || m == "sext.w"
+}
+
+/// Returns register read/write masks plus call/store/barrier classification for one instruction.
+priv fn drx_rw(insn: Instruction, m: str, is64: bool) -> DRXRW {
+    let reads: u64 = 0
+    let multi: u64 = 0
+    let writes: u64 = 0
+    let arg_writes: u64 = 0
+    let is_call = false
+    let is_store = false
+    let is_barrier = false
+    let ops = drv_ops(insn.operands)
+    if m == "ret" {
+        return DRXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if drx_is_load_m(m) {
+        if ops.len() >= 2 {
+            let w = drx_write_op(0, ops[0])
+            writes = writes | w
+            if drx_arg_index(drx_reg_idx(ops[0]) ?? 0) is .Some(_) {
+                arg_writes = arg_writes | w
+            }
+            if drv_parse_mem(ops[1]) is .Some(mem) {
+                let (r2, m2) = drx_track_read(reads, multi, mem.0)
+                reads = r2
+                multi = m2
+            }
+        }
+        return DRXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier }
+    }
+    if drx_is_store_m(m) {
+        let mut_reads: u64 = 0
+        let mut_mu: u64 = 0
+        if ops.len() >= 1 {
+            let (r2, m2) = drx_track_read(mut_reads, mut_mu, ops[0])
+            mut_reads = r2
+            mut_mu = m2
+        }
+        if ops.len() >= 2 {
+            if drv_parse_mem(ops[1]) is .Some(mem) {
+                let (r2, m2) = drx_track_read(mut_reads, mut_mu, mem.0)
+                mut_reads = r2
+                mut_mu = m2
+            }
+        }
+        return DRXRW {
+            reads: mut_reads,
+            multi: mut_mu,
+            writes,
+            arg_writes,
+            is_call,
+            is_store: true,
+            is_barrier: true,
+        }
+    }
+    if drv_is_branch(m) || m == "j" || m == "c.j" {
+        let mut_r: u64 = 0
+        let mut_mu: u64 = 0
+        for i in 0..ops.len() {
+            let (r2, m2) = drx_track_read(mut_r, mut_mu, ops[i])
+            mut_r = r2
+            mut_mu = m2
+        }
+        return DRXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "jal" || m == "c.jal" {
+        let rd = if m == "jal" && ops.len() >= 1 {
+            ops[0].trim()
+        } else {
+            "ra"
+        }
+        if drx_is_zero_reg(rd) && m == "jal" {
+            return DRXRW {
+                reads,
+                multi,
+                writes,
+                arg_writes,
+                is_call: false,
+                is_store,
+                is_barrier: true,
+            }
+        }
+        return DRXRW {
+            reads,
+            multi,
+            writes: DRX_CALLER_SAVED,
+            arg_writes: drx_bit(10),
+            is_call: true,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "jalr" || m == "c.jalr" || m == "call" || m == "c.jr" {
+        let mut_r = reads
+        let mut_mu = multi
+        if m != "jalr" && ops.len() >= 1 {
+            let (r2, m2) = drx_track_read(mut_r, mut_mu, ops[0])
+            mut_r = r2
+            mut_mu = m2
+        }
+        if m == "jalr" && ops.len() >= 2 {
+            if drv_parse_mem(ops[1]) is .Some(mem) {
+                let (r4, m4) = drx_track_read(mut_r, mut_mu, mem.0)
+                mut_r = r4
+                mut_mu = m4
+            }
+        }
+        if m == "c.jr" && ops.len() >= 1 && ops[0].trim() == "ra" {
+            return DRXRW {
+                reads: mut_r,
+                multi: mut_mu,
+                writes,
+                arg_writes,
+                is_call: false,
+                is_store,
+                is_barrier: true,
+            }
+        }
+        if m == "jalr" && ops.len() >= 1 && drx_is_zero_reg(ops[0]) {
+            return DRXRW {
+                reads: mut_r,
+                multi: mut_mu,
+                writes,
+                arg_writes,
+                is_call: false,
+                is_store,
+                is_barrier: true,
+            }
+        }
+        return DRXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes: DRX_CALLER_SAVED,
+            arg_writes: drx_bit(10),
+            is_call: true,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "mv" || m == "c.mv" || m == "la" || m == "li" || m == "c.li" {
+        if ops.len() >= 1 {
+            let w = drx_write_op(writes, ops[0])
+            writes = w
+            if drx_arg_index(drx_reg_idx(ops[0]) ?? 0) is .Some(_) {
+                arg_writes = arg_writes | w
+            }
+        }
+        if ops.len() >= 2 && (m == "mv" || m == "c.mv") {
+            let (r2, m2) = drx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        return DRXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier }
+    }
+    if m == "lui" || m == "auipc" {
+        if ops.len() >= 1 {
+            let w = drx_write_op(writes, ops[0])
+            writes = w
+            if drx_arg_index(drx_reg_idx(ops[0]) ?? 0) is .Some(_) {
+                arg_writes = arg_writes | w
+            }
+        }
+        return DRXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier }
+    }
+    if drx_is_pseudo_unary(m) {
+        if ops.len() >= 1 {
+            let w = drx_write_op(writes, ops[0])
+            writes = w
+            if drx_arg_index(drx_reg_idx(ops[0]) ?? 0) is .Some(_) {
+                arg_writes = arg_writes | w
+            }
+            let src = if ops.len() >= 2 { ops[1] } else { ops[0] }
+            let (r2, m2) = drx_track_read(reads, multi, src)
+            reads = r2
+            multi = m2
+        }
+        return DRXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier }
+    }
+    if drx_is_imm_alu(m) || drx_is_reg_alu(m) {
+        let mut_r = reads
+        let mut_mu = multi
+        let mut_w = writes
+        let mut_aw = arg_writes
+        if ops.len() >= 1 {
+            mut_w = drx_write_op(mut_w, ops[0])
+            if drx_arg_index(drx_reg_idx(ops[0]) ?? 0) is .Some(_) {
+                mut_aw = mut_aw | mut_w
+            }
+        }
+        if ops.len() >= 2 {
+            let (r2, m2) = drx_track_read(mut_r, mut_mu, ops[1])
+            mut_r = r2
+            mut_mu = m2
+        }
+        if ops.len() >= 3 {
+            let (r2, m2) = drx_track_read(mut_r, mut_mu, ops[2])
+            mut_r = r2
+            mut_mu = m2
+        }
+        return DRXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes: mut_w,
+            arg_writes: mut_aw,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if drx_is_c_alu(m) {
+        let mut_r = reads
+        let mut_mu = multi
+        let mut_w = writes
+        let mut_aw = arg_writes
+        if ops.len() >= 1 {
+            let (r2, m2) = drx_track_read(mut_r, mut_mu, ops[0])
+            mut_r = r2
+            mut_mu = m2
+            mut_w = drx_write_op(mut_w, ops[0])
+            if drx_arg_index(drx_reg_idx(ops[0]) ?? 0) is .Some(_) {
+                mut_aw = mut_aw | mut_w
+            }
+        }
+        if ops.len() >= 2 {
+            let (r2, m2) = drx_track_read(mut_r, mut_mu, ops[1])
+            mut_r = r2
+            mut_mu = m2
+        }
+        return DRXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes: mut_w,
+            arg_writes: mut_aw,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if m == "c.addi16sp" {
+        return DRXRW {
+            reads: drx_bit(2),
+            multi,
+            writes: drx_bit(2),
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if m == "c.addi4spn" {
+        let mut_w = writes
+        if ops.len() >= 1 {
+            mut_w = drx_write_op(mut_w, ops[0])
+        }
+        return DRXRW {
+            reads: drx_bit(2),
+            multi,
+            writes: mut_w,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    DRXRW {
+        reads,
+        multi,
+        writes,
+        arg_writes,
+        is_call,
+        is_store,
+        is_barrier: true,
+    }
+}
+
+// ── expression environment and block plan ─────────────────────────────────────────────────
+
+priv fn drx_env_new() -> DRXEnv {
+    DRXEnv { exprs: Vec.new(), defined_args: 0 }
+}
+
+priv fn drx_env_lookup(env: DRXEnv, idx: u64) -> Option<DRXExpr> {
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key_idx == idx {
+            return .Some(drx_clone_expr(env.exprs[i]))
+        }
+    }
+    .None
+}
+
+priv fn drx_env_set(mut env: DRXEnv, e: DRXExpr) {
+    let kept: Vec<DRXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key_idx != e.key_idx {
+            kept.push(drx_clone_expr(env.exprs[i]))
+        }
+    }
+    kept.push(drx_clone_expr(e))
+    env.exprs = kept
+}
+
+priv fn drx_env_expire(mut env: DRXEnv, at: u64) {
+    let kept: Vec<DRXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if e.use_idx > at {
+            kept.push(drx_clone_expr(e))
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn drx_env_apply(mut env: DRXEnv, rw: DRXRW) {
+    let kept: Vec<DRXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if (rw.writes & drx_bit(e.key_idx)) == 0 {
+            kept.push(drx_clone_expr(e))
+        }
+    }
+    env.exprs = kept
+    if rw.is_call {
+        env.defined_args = 0
+    } else {
+        env.defined_args = env.defined_args | rw.arg_writes
+    }
+}
+
+/// Finds the single read of `idx` after `def_i` before its next write; `.None` if zero/multi-use.
+priv fn drx_find_single_use(insns: [Instruction], def_i: u64, idx: u64, is64: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    let bit = drx_bit(idx)
+    for k in (def_i + 1)..insns.len() {
+        let m = pc_sanitize(insns[k].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let rw = drx_rw(insns[k], m, is64)
+        if (rw.reads & bit) != 0 {
+            if (rw.multi & bit) != 0 {
+                return .None
+            }
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(k)
+        }
+        if (rw.writes & bit) != 0 {
+            return found
+        }
+    }
+    found
+}
+
+priv fn drx_defer_safe(
+    insns: [Instruction],
+    def_i: u64,
+    use_i: u64,
+    expr: DRXExpr,
+    is64: bool,
+) -> bool {
+    if expr.text.len() > DRX_MAX_EXPR || expr.text.is_empty() {
+        return false
+    }
+    for k in (def_i + 1)..use_i {
+        let m = pc_sanitize(insns[k].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let rw = drx_rw(insns[k], m, is64)
+        if rw.is_barrier {
+            return false
+        }
+        if (rw.writes & expr.deps) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn drx_dummy_expr() -> DRXExpr {
+    DRXExpr {
+        key: "",
+        key_idx: 0,
+        text: "",
+        width: 0,
+        deps: 0,
+        has_load: false,
+        has_const: false,
+        const_val: 0,
+        use_idx: 0,
+    }
+}
+
+/// Decides which single-use temporary definitions fold into their consumer.
+priv fn drx_plan(insns: [Instruction], xctx: DRXCtx, is64: bool) -> DRXPlan {
+    let n = insns.len()
+    let skip: Vec<bool> = Vec.new()
+    let exprs: Vec<DRXExpr> = Vec.new()
+    for i in 0..n {
+        skip.push(false)
+        exprs.push(drx_dummy_expr())
+    }
+    let env = drx_env_new()
+    for i in 0..n {
+        let insn = insns[i]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let rw = drx_rw(insn, m, is64)
+        let def_opt = drx_build_pure(insn, m, env, xctx, is64)
+        if def_opt is .Some(def) {
+            if def.dst_idx != 0 && drx_is_temp(def.dst_idx) {
+                let use_opt = drx_find_single_use(insns, i, def.dst_idx, is64)
+                if use_opt is .Some(use_i) && drx_defer_safe(insns, i, use_i, def.expr, is64) {
+                    skip[i] = true
+                    let e = drx_clone_expr(def.expr)
+                    e.key = drx_reg_name(def.dst_idx)
+                    e.key_idx = def.dst_idx
+                    e.use_idx = use_i
+                    exprs[i] = drx_clone_expr(e)
+                    drx_env_expire(mut env, i)
+                    drx_env_set(mut env, e)
+                    continue
+                }
+            }
+        }
+        drx_env_expire(mut env, i)
+        drx_env_apply(mut env, rw)
+    }
+    DRXPlan { skip, exprs }
+}
+
+/// Replays skipped definitions to recover the deferred environment just before `stop_at`.
+priv fn drx_env_before(
+    insns: [Instruction],
+    plan: DRXPlan,
+    stop_at: u64,
+    is64: bool,
+) -> DRXEnv {
+    let env = drx_env_new()
+    let n = insns.len()
+    let limit = if stop_at < n { stop_at } else { n }
+    for i in 0..limit {
+        if plan.skip[i] {
+            drx_env_expire(mut env, i)
+            drx_env_set(mut env, plan.exprs[i])
+        } else {
+            let m = pc_sanitize(insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+            let rw = drx_rw(insns[i], m, is64)
+            drx_env_expire(mut env, i)
+            drx_env_apply(mut env, rw)
+        }
+    }
+    env
+}
+
+// ── context: symbols, stack locals, parameter/return hints ────────────────────────────────
+
+priv fn drx_call_name(addr: u64, xctx: DRXCtx) -> Option<str> {
+    for i in 0..xctx.call_names.len() {
+        if xctx.call_names[i].0 == addr {
+            return .Some(xctx.call_names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn drx_i64_hex(v: i64) -> str {
+    if v < 0 {
+        let mag = drv_abs_i64(v)
+        "-0x${hex_u64(mag)}"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+priv fn drx_local_name(base_idx: u16, offset: i64) -> str {
+    if base_idx == 2 {
+        "local_${drx_i64_hex(offset)}"
+    } else if base_idx == 8 {
+        "local_s0_${drx_i64_hex(offset)}"
+    } else {
+        "local_${base_idx}_${drx_i64_hex(offset)}"
+    }
+}
+
+priv fn drx_local_lookup(xctx: DRXCtx, base_idx: u16, disp: i64) -> Option<DRXLocal> {
+    for i in 0..xctx.locals.len() {
+        let l = xctx.locals[i]
+        if l.base_idx == base_idx && l.offset == disp {
+            return .Some(DRXLocal {
+                base_idx: l.base_idx,
+                offset: l.offset,
+                name: l.name.clone(),
+                ty: l.ty,
+            })
+        }
+    }
+    .None
+}
+
+priv fn drx_load_bits(m: str, is64: bool) -> u16 {
+    if m == "lb" || m == "lbu" || m == "sb" {
+        return 8
+    }
+    if m == "lh" || m == "lhu" || m == "sh" {
+        return 16
+    }
+    if m == "lw" || m == "lwu" || m == "sw" || m == "c.lw" || m == "c.lwsp" || m == "c.sw"
+        || m == "c.swsp" {
+        return 32
+    }
+    if is64 {
+        return 64
+    }
+    32
+}
+
+priv fn drx_load_signed(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "c.lw" || m == "c.lwsp"
+}
+
+priv fn drx_load_unsigned(m: str) -> bool {
+    m == "lbu" || m == "lhu" || m == "lwu"
+}
+
+priv fn drx_load_type(m: str, is64: bool) -> InferredType {
+    if m == "lbu" || m == "lhu" || m == "lwu" {
+        return .UInt(drx_load_bits(m, is64))
+    }
+    .Int(drx_load_bits(m, is64))
+}
+
+priv fn drx_load_cast_ty(m: str, is64: bool) -> str {
+    if m == "lb" {
+        return "int8_t"
+    }
+    if m == "lbu" {
+        return "uint8_t"
+    }
+    if m == "lh" {
+        return "int16_t"
+    }
+    if m == "lhu" {
+        return "uint16_t"
+    }
+    if m == "lw" || m == "c.lw" || m == "c.lwsp" {
+        if is64 {
+            return "int32_t"
+        }
+        return ""
+    }
+    if m == "lwu" {
+        return "uint32_t"
+    }
+    ""
+}
+
+priv fn drx_store_cast_ty(m: str, is64: bool) -> str {
+    if m == "sb" {
+        return "uint8_t"
+    }
+    if m == "sh" {
+        return "uint16_t"
+    }
+    if m == "sw" || m == "c.sw" || m == "c.swsp" {
+        if is64 {
+            return "uint32_t"
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn drx_local_update(
+    mut st: DRXScan,
+    base_idx: u16,
+    offset: i64,
+    width: u16,
+    signed_seen: bool,
+    unsigned_seen: bool,
+    saved: bool,
+) {
+    let found: Option<u64> = .None
+    for i in 0..st.locals.len() {
+        if st.locals[i].base_idx == base_idx && st.locals[i].offset == offset {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(idx) {
+        let s = st.locals[idx]
+        if width > s.width {
+            s.width = width
+        }
+        if signed_seen {
+            s.has_signed = true
+        }
+        if unsigned_seen {
+            s.has_unsigned = true
+        }
+        if saved {
+            s.saved = true
+        }
+        st.locals[idx] = s
+    } else {
+        st.locals.push(DRXLocalState {
+            base_idx,
+            offset,
+            width,
+            has_signed: signed_seen,
+            has_unsigned: unsigned_seen,
+            saved,
+            pointer: false,
+        })
+    }
+}
+
+priv fn drx_local_mark_pointer(mut st: DRXScan, base_idx: u16, offset: i64) {
+    let found: Option<u64> = .None
+    for i in 0..st.locals.len() {
+        if st.locals[i].base_idx == base_idx && st.locals[i].offset == offset {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(idx) {
+        let s = st.locals[idx]
+        s.pointer = true
+        st.locals[idx] = s
+    } else {
+        st.locals.push(DRXLocalState {
+            base_idx,
+            offset,
+            width: 0,
+            has_signed: false,
+            has_unsigned: false,
+            saved: false,
+            pointer: true,
+        })
+    }
+}
+
+priv fn drx_dest_ty(m: str, is64: bool) -> InferredType {
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    if drx_is_load_m(m) {
+        return drx_load_type(m, is64)
+    }
+    if m == "addiw" || m == "addw" || m == "subw" || m == "sllw" || m == "srlw" || m == "sraw"
+        || m == "mulw" || m == "divw" || m == "remw" || m == "slliw" || m == "srliw"
+        || m == "sraiw" || m == "c.addiw" || m == "c.addw" || m == "c.subw" {
+        return .Int(32)
+    }
+    if m == "divuw" || m == "remuw" {
+        return .UInt(32)
+    }
+    .Int(xlen)
+}
+
+priv fn drx_scan_block(img: Image, start: u64, size: u64, is64: bool, mut st: DRXScan) {
+    let cur = start
+    let end = if size > std.u64.MAX - start { std.u64.MAX } else { start + size }
+    while cur < end && st.budget > 0 {
+        let .Some(buf) = img.read_upto(cur, 4) else { break }
+        let decoded: Option<Instruction> = if is64 {
+            decode_riscv64(buf.view_of(), cur)
+        } else {
+            decode_riscv32(buf.view_of(), cur)
+        }
+        let .Some(insn) = decoded else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        st.budget -= 1
+        drx_scan_insn(insn, is64, mut st)
+        cur += insn.size
+    }
+}
+
+priv fn drx_scan_insn(insn: Instruction, is64: bool, mut st: DRXScan) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = drv_ops(insn.operands)
+    let rw = drx_rw(insn, m, is64)
+    // Parameters: argument registers read before first write.
+    for i in 0..8 {
+        let idx = 10 + i
+        let bit = drx_bit(idx)
+        if (rw.reads & bit) != 0 && (st.written_mask & bit) == 0 {
+            st.param_seen = st.param_seen | bit
+        }
+    }
+    if drx_is_load_m(m) && ops.len() >= 2 {
+        if drv_parse_mem(ops[1]) is .Some(mem) {
+            if drx_reg_idx(mem.0) is .Some(base_idx) {
+                let base = base_idx.to_u16()
+                if base == 2 || base == 8 {
+                    let dest = drx_reg_idx(ops[0]) ?? 0
+                    let saved = drx_is_saved(dest)
+                    let width = drx_load_bits(m, is64)
+                    let sg = drx_load_signed(m)
+                    let ug = drx_load_unsigned(m)
+                    drx_local_update(mut st, base, mem.1, width, sg, ug, saved)
+                } else if base_idx >= 10 && base_idx <= 17 {
+                    let bit = drx_bit(base_idx)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            }
+        }
+    }
+    if drx_is_store_m(m) && ops.len() >= 2 {
+        if drv_parse_mem(ops[1]) is .Some(mem) {
+            if drx_reg_idx(mem.0) is .Some(base_idx) {
+                let base = base_idx.to_u16()
+                if base == 2 || base == 8 {
+                    let val = drx_reg_idx(ops[0]) ?? 0
+                    let saved = drx_is_saved(val)
+                    let width = drx_load_bits(m, is64)
+                    drx_local_update(mut st, base, mem.1, width, false, false, saved)
+                } else if base_idx >= 10 && base_idx <= 17 {
+                    let bit = drx_bit(base_idx)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            }
+        }
+    }
+    if m == "addi" && ops.len() == 3 && drx_reg_idx(ops[1]) is .Some(base_idx) {
+        if base_idx == 2 || base_idx == 8 {
+            let dest_ok = if drx_reg_idx(ops[0]) is .Some(didx) {
+                drx_is_temp(didx) || drx_arg_index(didx) is .Some(_)
+            } else {
+                false
+            }
+            if dest_ok && drv_parse_signed(ops[2]) is .Some(off) {
+                drx_local_mark_pointer(mut st, base_idx.to_u16(), off)
+            }
+        }
+    }
+    if m == "c.addi4spn" && ops.len() == 2 {
+        let dest_ok = if drx_reg_idx(ops[0]) is .Some(didx) {
+            didx != 8 && didx != 2 && didx != 1
+        } else {
+            false
+        }
+        if dest_ok && drv_parse_signed(ops[1]) is .Some(off) {
+            drx_local_mark_pointer(mut st, 2, off)
+        }
+    }
+    if (rw.arg_writes & drx_bit(10)) != 0 {
+        st.ret_ty = drx_dest_ty(m, is64)
+        st.has_ret = true
+    }
+    st.written_mask = st.written_mask | rw.writes
+}
+
+priv fn drx_build_ctx(img: Image, analysis: Analysis, g: FlowGraph) -> DRXCtx {
+    let is64 = img.info.arch is .Riscv64
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    let names: Vec<(u64, str)> = Vec.new()
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if s.addr != 0 && !s.import && !s.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == s.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(s.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((s.addr, clean))
+            }
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        let func = analysis.functions[i]
+        if func.addr != 0 && !func.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == func.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(func.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((func.addr, clean))
+            }
+        }
+    }
+    let st = DRXScan {
+        locals: Vec.new(),
+        written_mask: 0,
+        param_seen: 0,
+        param_ptr: 0,
+        ret_ty: InferredType.Unknown,
+        has_ret: false,
+        budget: 4096,
+    }
+    for i in 0..g.blocks.len() {
+        if st.budget == 0 {
+            break
+        }
+        let b = g.blocks[i]
+        drx_scan_block(img, b.addr, b.size, is64, mut st)
+    }
+    let sp_locals: Vec<DRXLocal> = Vec.new()
+    let s0_locals: Vec<DRXLocal> = Vec.new()
+    for i in 0..st.locals.len() {
+        let l = st.locals[i]
+        if l.saved || (l.width == 0 && !l.pointer) {
+            continue
+        }
+        let ty: InferredType = if l.pointer {
+            .Pointer(xlen)
+        } else if l.has_unsigned && !l.has_signed {
+            .UInt(l.width)
+        } else {
+            .Int(l.width)
+        }
+        let rec = DRXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: drx_local_name(l.base_idx, l.offset),
+            ty,
+        }
+        if l.base_idx == 2 {
+            sp_locals.push(rec)
+        } else {
+            s0_locals.push(rec)
+        }
+    }
+    sp_locals.sort_by_key { l => l.offset }
+    s0_locals.sort_by_key { l => l.offset }
+    let locals: Vec<DRXLocal> = Vec.new()
+    for i in 0..sp_locals.len() {
+        let l = sp_locals[i]
+        locals.push(DRXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    for i in 0..s0_locals.len() {
+        let l = s0_locals[i]
+        locals.push(DRXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..8 {
+        let bit = drx_bit(10 + i)
+        if (st.param_seen & bit) != 0 {
+            let ty: InferredType = if (st.param_ptr & bit) != 0 {
+                .Pointer(xlen)
+            } else {
+                .Int(xlen)
+            }
+            params.push((i, ty))
+        }
+    }
+    DRXCtx {
+        is64,
+        xlen,
+        call_names: names,
+        locals,
+        params,
+        param_mask: st.param_seen & DRX_ARG_MASK,
+        has_return: st.has_ret,
+        return_type: st.ret_ty,
+    }
+}
+
+priv fn drx_type_section(xctx: DRXCtx) -> str {
+    let out = ""
+    if xctx.has_return {
+        out.push("    // return: ")
+        out.push(dc_type_name(xctx.return_type))
+        out.push("\n")
+    }
+    for i in 0..xctx.params.len() {
+        let p = xctx.params[i]
+        out.push("    // param a")
+        out.push("${p.0}")
+        out.push(": ")
+        out.push(dc_type_name(p.1))
+        out.push("\n")
+    }
+    let count: u64 = 0
+    for i in 0..xctx.locals.len() {
+        if count >= DC_MAX_TYPEDECLS {
+            break
+        }
+        let l = xctx.locals[i]
+        let tname = dc_type_name(l.ty)
+        out.push("    ")
+        out.push(tname)
+        if !tname.ends_with("*") {
+            out.push(" ")
+        }
+        out.push(l.name)
+        out.push(";\n")
+        count += 1
+    }
+    out
+}
+
+// ── pure expression builders ──────────────────────────────────────────────────────────────
+
+priv fn drx_ty_bits(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+priv fn drx_imm_expr(op: str, xlen: u16) -> Option<DRXExpr> {
+    let .Some(v) = drv_parse_signed(op) else { return .None }
+    let cv = if v < 0 {
+        let twos = 0u64.wrapping_sub(drv_abs_i64(v))
+        if xlen == 32 {
+            drx_zext_bits(twos, 32)
+        } else {
+            twos
+        }
+    } else {
+        v.to_u64()
+    }
+    .Some(drx_expr_new(drv_imm_text(op), xlen, 0, false, true, cv))
+}
+
+priv fn drx_resolve_op(env: DRXEnv, op: str, xlen: u16) -> DRXExpr {
+    let t = op.trim()
+    if drx_reg_idx(t) is .Some(idx) {
+        if idx == 0 {
+            return drx_mk_const(0, xlen)
+        }
+        if drx_env_lookup(env, idx) is .Some(e) {
+            return e
+        }
+        return drx_mk_atom(drx_reg_name(idx), drx_bit(idx), xlen)
+    }
+    if drx_imm_expr(t, xlen) is .Some(e) {
+        return e
+    }
+    drx_mk_atom(drv_op_text(t), 0, xlen)
+}
+
+priv fn drx_resolve_text(env: DRXEnv, op: str, xlen: u16) -> str {
+    drx_resolve_op(env, op, xlen).text
+}
+
+/// Renders `mem[base + disp]`, substituting declared stack locals when the base is untouched sp/s0.
+priv fn drx_resolve_mem(env: DRXEnv, op: str, xctx: DRXCtx) -> Option<DRXExpr> {
+    let .Some(mem) = drv_parse_mem(op) else { return .None }
+    let xlen = xctx.xlen
+    if drx_reg_idx(mem.0) is .Some(base_idx) {
+        if (base_idx == 2 || base_idx == 8) && drx_env_lookup(env, base_idx) is .None {
+            if drx_local_lookup(xctx, base_idx.to_u16(), mem.1) is .Some(loc) {
+                let lw = drx_ty_bits(loc.ty)
+                let w: u16 = if lw == 0 { xlen } else { lw }
+                return .Some(drx_mk_atom(loc.name, 0, w))
+            }
+        }
+    }
+    let base = drx_resolve_op(env, mem.0, xlen)
+    let addr = if mem.1 == 0 {
+        base.text.clone()
+    } else if mem.1 < 0 {
+        drx_combine(base.text, "-", drx_fmt_const(drv_abs_i64(mem.1)))
+    } else {
+        drx_combine(base.text, "+", drx_fmt_const(mem.1.to_u64()))
+    }
+    let text = "mem[${addr}]"
+    .Some(drx_expr_new(text, xlen, base.deps, false, false, 0))
+}
+
+priv fn drx_make_def(dst_idx: u64, expr: DRXExpr) -> DRXDef {
+    DRXDef { dst_idx, dst_key: drx_reg_name(dst_idx), expr: drx_clone_expr(expr) }
+}
+
+/// Builds the destination expression for a pure register-defining instruction.
+priv fn drx_build_pure(
+    insn: Instruction,
+    m: str,
+    env: DRXEnv,
+    xctx: DRXCtx,
+    is64: bool,
+) -> Option<DRXDef> {
+    let xlen = xctx.xlen
+    let ops = drv_ops(insn.operands)
+    if m == "mv" || m == "c.mv" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let src = drx_resolve_op(env, ops[1], xlen)
+        return .Some(drx_make_def(dst, src))
+    }
+    if m == "li" || m == "c.li" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let src = drx_resolve_op(env, ops[1], xlen)
+        return .Some(drx_make_def(dst, src))
+    }
+    if m == "la" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let src = drx_mk_atom(drv_op_text(ops[1]), 0, xlen)
+        return .Some(drx_make_def(dst, src))
+    }
+    if drx_is_pseudo_unary(m) {
+        if ops.len() < 1 || ops.len() > 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let src_op = if ops.len() >= 2 { ops[1] } else { ops[0] }
+        let a = drx_resolve_op(env, src_op, xlen)
+        let expr = if m == "neg" {
+            drx_neg_expr(a, xlen)
+        } else if m == "not" {
+            drx_not_expr(a, xlen)
+        } else if m == "seqz" {
+            drx_compare_expr(a, drx_mk_const(0, xlen), "==", false, xlen)
+        } else if m == "snez" {
+            drx_compare_expr(a, drx_mk_const(0, xlen), "!=", false, xlen)
+        } else {
+            drx_apply_cast("int32_t", a, 32)
+        }
+        return .Some(drx_make_def(dst, expr))
+    }
+    if m == "lui" || m == "auipc" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = drv_parse_signed(ops[1]) else { return .None }
+        if imm < 0 || imm > 0xfffff {
+            return .None
+        }
+        let high = imm.to_u64() << 12
+        let val = if m == "auipc" {
+            insn.addr.wrapping_add(high)
+        } else {
+            high
+        }
+        return .Some(drx_make_def(dst, drx_mk_const(val, xlen)))
+    }
+    if m == "addi" || m == "addiw" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = drv_parse_signed(ops[2]) else { return .None }
+        let src = drx_resolve_op(env, ops[1], xlen)
+        let inner = if drx_is_zero_reg(ops[1]) {
+            drx_imm_expr(ops[2], xlen) ?? drx_mk_const(0, xlen)
+        } else {
+            drx_add_imm(src, imm, xlen)
+        }
+        let expr = if m == "addiw" && is64 {
+            drx_word_finish(inner, 32)
+        } else {
+            inner
+        }
+        return .Some(drx_make_def(dst, expr))
+    }
+    if m == "andi" || m == "ori" || m == "xori" || m == "slti" || m == "sltiu" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = drv_parse_signed(ops[2]) else { return .None }
+        let src = drx_resolve_op(env, ops[1], xlen)
+        let .Some(imm_e) = drx_imm_expr(ops[2], xlen) else { return .None }
+        let expr = if m == "andi" {
+            if imm == 0 {
+                drx_mk_const(0, xlen)
+            } else if imm == -1 {
+                src
+            } else {
+                drx_alu_expr("and", false, src, imm_e, is64)
+            }
+        } else if m == "ori" {
+            if imm == 0 {
+                src
+            } else {
+                drx_alu_expr("or", false, src, imm_e, is64)
+            }
+        } else if m == "xori" {
+            if imm == 0 {
+                src
+            } else if imm == -1 {
+                drx_not_expr(src, xlen)
+            } else {
+                drx_alu_expr("xor", false, src, imm_e, is64)
+            }
+        } else if m == "slti" {
+            drx_compare_expr(src, imm_e, "<", false, xlen)
+        } else if imm == 1 {
+            drx_compare_expr(src, drx_mk_const(0, xlen), "==", false, xlen)
+        } else {
+            drx_compare_expr(src, imm_e, "<", true, xlen)
+        }
+        return .Some(drx_make_def(dst, expr))
+    }
+    if m == "slli" || m == "srli" || m == "srai" || m == "slliw" || m == "srliw" || m == "sraiw" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let .Some(amt) = dc_parse_imm(ops[2]) else { return .None }
+        let a = drx_resolve_op(env, ops[1], xlen)
+        let b = drx_expr_new(drv_op_text(ops[2]), xlen, 0, false, true, amt)
+        let word = m == "slliw" || m == "srliw" || m == "sraiw"
+        let op = if m == "slli" || m == "slliw" {
+            "sll"
+        } else if m == "srai" || m == "sraiw" {
+            "sra"
+        } else {
+            "srl"
+        }
+        return .Some(drx_make_def(dst, drx_alu_expr(op, word, a, b, is64)))
+    }
+    if drx_is_reg_alu(m) {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let a = drx_resolve_op(env, ops[1], xlen)
+        let b = drx_resolve_op(env, ops[2], xlen)
+        if (m == "sub" || m == "subw") && drx_is_zero_reg(ops[1]) {
+            let inner = drx_neg_expr(b, xlen)
+            let expr = if m == "subw" && is64 { drx_word_finish(inner, 32) } else { inner }
+            return .Some(drx_make_def(dst, expr))
+        }
+        if m == "sltu" && drx_is_zero_reg(ops[1]) {
+            let expr = drx_compare_expr(b, drx_mk_const(0, xlen), "!=", false, xlen)
+            return .Some(drx_make_def(dst, expr))
+        }
+        let word = m == "addw" || m == "subw" || m == "sllw" || m == "srlw" || m == "sraw"
+            || m == "mulw" || m == "divw" || m == "divuw" || m == "remw" || m == "remuw"
+        let op = if m == "add" || m == "addw" {
+            "add"
+        } else if m == "sub" || m == "subw" {
+            "sub"
+        } else if m == "and" {
+            "and"
+        } else if m == "or" {
+            "or"
+        } else if m == "xor" {
+            "xor"
+        } else if m == "sll" || m == "sllw" {
+            "sll"
+        } else if m == "srl" || m == "srlw" {
+            "srl"
+        } else if m == "sra" || m == "sraw" {
+            "sra"
+        } else if m == "slt" {
+            "slt"
+        } else if m == "sltu" {
+            "sltu"
+        } else if m == "mul" || m == "mulw" {
+            "mul"
+        } else if m == "div" || m == "divw" {
+            "div"
+        } else if m == "divu" || m == "divuw" {
+            "divu"
+        } else if m == "rem" || m == "remw" {
+            "rem"
+        } else {
+            "remu"
+        }
+        return .Some(drx_make_def(dst, drx_alu_expr(op, word, a, b, is64)))
+    }
+    if drx_is_c_alu(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let a = drx_resolve_op(env, ops[0], xlen)
+        if m == "c.addi" || m == "c.addiw" || m == "c.andi" {
+            let .Some(imm) = drv_parse_signed(ops[1]) else { return .None }
+            let .Some(imm_e) = drx_imm_expr(ops[1], xlen) else { return .None }
+            let expr = if m == "c.addi" {
+                drx_add_imm(a, imm, xlen)
+            } else if m == "c.addiw" {
+                let inner = drx_add_imm(a, imm, xlen)
+                if is64 {
+                    drx_word_finish(inner, 32)
+                } else {
+                    inner
+                }
+            } else if imm == 0 {
+                drx_mk_const(0, xlen)
+            } else if imm == -1 {
+                a
+            } else {
+                drx_alu_expr("and", false, a, imm_e, is64)
+            }
+            return .Some(drx_make_def(dst, expr))
+        }
+        if m == "c.slli" || m == "c.srli" || m == "c.srai" {
+            let .Some(amt) = dc_parse_imm(ops[1]) else { return .None }
+            let b = drx_expr_new(drv_op_text(ops[1]), xlen, 0, false, true, amt)
+            let op = if m == "c.slli" {
+                "sll"
+            } else if m == "c.srai" {
+                "sra"
+            } else {
+                "srl"
+            }
+            return .Some(drx_make_def(dst, drx_alu_expr(op, false, a, b, is64)))
+        }
+        let b = drx_resolve_op(env, ops[1], xlen)
+        let word = m == "c.addw" || m == "c.subw"
+        let op = if m == "c.add" || m == "c.addw" {
+            "add"
+        } else if m == "c.sub" || m == "c.subw" {
+            "sub"
+        } else if m == "c.and" {
+            "and"
+        } else if m == "c.or" {
+            "or"
+        } else {
+            "xor"
+        }
+        return .Some(drx_make_def(dst, drx_alu_expr(op, word, a, b, is64)))
+    }
+    if m == "c.addi4spn" || m == "c.addi16sp" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = drv_parse_signed(ops[1]) else { return .None }
+        let sp = drx_resolve_op(env, "sp", xlen)
+        return .Some(drx_make_def(dst, drx_add_imm(sp, imm, xlen)))
+    }
+    if drx_is_load_m(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = drx_reg_idx(ops[0]) else { return .None }
+        let mem = drx_resolve_mem(env, ops[1], xctx) ?? return .None
+        let width = drx_load_bits(m, is64)
+        let ty = drx_load_cast_ty(m, is64)
+        let mut_e = if mem.text.starts_with("local_") && mem.width >= width {
+            let e = drx_clone_expr(mem)
+            e.width = width
+            e
+        } else {
+            drx_apply_cast(ty, mem, width)
+        }
+        mut_e.has_load = true
+        return .Some(drx_make_def(dst, mut_e))
+    }
+    .None
+}
+
+// ── branch conditions, calls and statement emission ───────────────────────────────────────
+
+priv fn drx_cmp_text(a: DRXExpr, b: DRXExpr, op: str, unsigned: bool, xlen: u16) -> str {
+    drx_compare_expr(a, b, op, unsigned, xlen).text
+}
+
+priv fn drx_branch_cond(
+    m: str,
+    ops: [str],
+    env: DRXEnv,
+    xctx: DRXCtx,
+) -> Option<(str, str)> {
+    let xlen = xctx.xlen
+    if m == "beqz" || m == "c.beqz" || m == "bnez" || m == "c.bnez" {
+        if ops.len() < 1 {
+            return .None
+        }
+        let a = drx_resolve_op(env, ops[0], xlen)
+        if a.has_const {
+            let isz = a.const_val == 0
+            let eq_zero = m == "beqz" || m == "c.beqz"
+            let truth = if eq_zero { isz } else { !isz }
+            if truth {
+                return .Some(("1", "0"))
+            }
+            return .Some(("0", "1"))
+        }
+        let lhs = drx_paren(a.text)
+        if m == "beqz" || m == "c.beqz" {
+            return .Some(("${lhs} == 0", "${lhs} != 0"))
+        }
+        return .Some(("${lhs} != 0", "${lhs} == 0"))
+    }
+    if ops.len() < 2 {
+        return .None
+    }
+    let a = drx_resolve_op(env, ops[0], xlen)
+    let b = drx_resolve_op(env, ops[1], xlen)
+    if m == "beq" {
+        return .Some((
+            drx_cmp_text(a, b, "==", false, xlen),
+            drx_cmp_text(a, b, "!=", false, xlen),
+        ))
+    }
+    if m == "bne" {
+        return .Some((
+            drx_cmp_text(a, b, "!=", false, xlen),
+            drx_cmp_text(a, b, "==", false, xlen),
+        ))
+    }
+    if m == "blt" {
+        return .Some((drx_cmp_text(a, b, "<", false, xlen), drx_cmp_text(a, b, ">=", false, xlen)))
+    }
+    if m == "bge" {
+        return .Some((drx_cmp_text(a, b, ">=", false, xlen), drx_cmp_text(a, b, "<", false, xlen)))
+    }
+    if m == "bltu" {
+        return .Some((drx_cmp_text(a, b, "<", true, xlen), drx_cmp_text(a, b, ">=", true, xlen)))
+    }
+    if m == "bgeu" {
+        return .Some((drx_cmp_text(a, b, ">=", true, xlen), drx_cmp_text(a, b, "<", true, xlen)))
+    }
+    .None
+}
+
+priv fn drx_call_args(env: DRXEnv, xctx: DRXCtx) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let stop = false
+    for i in 0..8 {
+        if stop {
+            break
+        }
+        let idx = 10 + i
+        let bit = drx_bit(idx)
+        let defined = ((env.defined_args | xctx.param_mask) & bit) != 0
+        if !defined {
+            stop = true
+        } else {
+            let txt = drx_resolve_text(env, drx_reg_name(idx), xctx.xlen)
+            args.push(txt)
+        }
+    }
+    args
+}
+
+priv fn drx_join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+priv fn drx_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn drx_emit_call(mut st: DCState, name: str, env: DRXEnv, xctx: DRXCtx, indent: u64) {
+    let args = drx_call_args(env, xctx)
+    let text = "a0 = ${name}(${drx_join_args(args)});"
+    drx_line(mut st, indent, text)
+}
+
+priv fn drx_indirect_target(addr_expr: DRXExpr, xctx: DRXCtx) -> str {
+    if addr_expr.has_const {
+        if drx_call_name(addr_expr.const_val, xctx) is .Some(n) {
+            return n
+        }
+        return "sub_${hex_u64(addr_expr.const_val)}"
+    }
+    if drx_is_atom(addr_expr.text) {
+        return addr_expr.text.clone()
+    }
+    "(*${drx_paren(addr_expr.text)})"
+}
+
+priv fn drx_emit_store(
+    mut st: DCState,
+    insn: Instruction,
+    m: str,
+    ops: Vec<str>,
+    indent: u64,
+    env: DRXEnv,
+    xctx: DRXCtx,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(mem) = drx_resolve_mem(env, ops[1], xctx) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let src = drx_resolve_op(env, ops[0], xctx.xlen)
+    let ty = drx_store_cast_ty(m, xctx.is64)
+    let width = drx_load_bits(m, xctx.is64)
+    let val = if mem.text.starts_with("local_") && mem.width >= width {
+        src
+    } else {
+        drx_apply_cast(ty, src, width)
+    }
+    dc_emit_assign(mut st, mem.text, val.text, indent)
+}
+
+priv fn drx_emit_pure(
+    mut st: DCState,
+    insn: Instruction,
+    m: str,
+    ops: Vec<str>,
+    indent: u64,
+    env: DRXEnv,
+    xctx: DRXCtx,
+) -> bool {
+    let def_opt = drx_build_pure(insn, m, env, xctx, xctx.is64)
+    let .Some(def) = def_opt else { return false }
+    if def.dst_idx == 0 {
+        return true
+    }
+    let dst = def.dst_key.clone()
+    let xlen = xctx.xlen
+    if m == "mv" || m == "c.mv" {
+        if def.expr.text != dst {
+            dc_emit_assign(mut st, dst, def.expr.text, indent)
+        }
+        return true
+    }
+    if m == "addi" || m == "c.addi" {
+        if ops.len() == 3 || ops.len() == 2 {
+            let src_op = ops[1]
+            if drx_reg_idx(src_op) is .Some(dst_idx) && dst_idx == def.dst_idx {
+                let imm_op = if m == "addi" { ops[2] } else { ops[1] }
+                if drv_parse_signed(imm_op) is .Some(v) {
+                    if v == 0 {
+                        return true
+                    }
+                    if v < 0 {
+                        drx_line(mut st, indent, "${dst} -= 0x${hex_u64(drv_abs_i64(v))};")
+                    } else {
+                        drx_line(mut st, indent, "${dst} += 0x${hex_u64(v.to_u64())};")
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    if m == "c.addi16sp" && ops.len() == 2 {
+        if drv_parse_signed(ops[1]) is .Some(v) {
+            if v < 0 {
+                drx_line(mut st, indent, "${dst} -= 0x${hex_u64(drv_abs_i64(v))};")
+            } else {
+                drx_line(mut st, indent, "${dst} += 0x${hex_u64(v.to_u64())};")
+            }
+            return true
+        }
+    }
+    if (m == "add" || m == "sub" || m == "and" || m == "or" || m == "xor") && ops.len() == 3 {
+        if drx_reg_idx(ops[1]) is .Some(dst_idx) && dst_idx == def.dst_idx {
+            if def.expr.text == dst {
+                return true
+            }
+            let rhs = drx_resolve_op(env, ops[2], xlen)
+            let rtxt = drx_paren(rhs.text)
+            let opc = if m == "add" {
+                "+="
+            } else if m == "sub" {
+                "-="
+            } else if m == "and" {
+                "&="
+            } else if m == "or" {
+                "|="
+            } else {
+                "^="
+            }
+            drx_line(mut st, indent, "${dst} ${opc} ${rtxt};")
+            return true
+        }
+    }
+    if (m == "c.add" || m == "c.sub" || m == "c.and" || m == "c.or" || m == "c.xor")
+        && ops.len() == 2 {
+        if def.expr.text == dst {
+            return true
+        }
+        let rhs = drx_resolve_op(env, ops[1], xlen)
+        let rtxt = drx_paren(rhs.text)
+        let opc = if m == "c.add" {
+            "+="
+        } else if m == "c.sub" {
+            "-="
+        } else if m == "c.and" {
+            "&="
+        } else if m == "c.or" {
+            "|="
+        } else {
+            "^="
+        }
+        drx_line(mut st, indent, "${dst} ${opc} ${rtxt};")
+        return true
+    }
+    if def.expr.text == dst {
+        return true
+    }
+    dc_emit_assign(mut st, dst, def.expr.text, indent)
+    true
+}
+
+priv fn drx_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    env: DRXEnv,
+    xctx: DRXCtx,
+) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "nop" || m == "c.nop" {
+        return
+    }
+    let ops = drv_ops(insn.operands)
+    if m == "ret" {
+        drx_line(mut st, indent, "return;")
+        return
+    }
+    if m == "c.jr" && ops.len() >= 1 && drx_reg_idx(ops[0]) is .Some(1) {
+        drx_line(mut st, indent, "return;")
+        return
+    }
+    if drx_is_store_m(m) {
+        drx_emit_store(mut st, insn, m, ops, indent, env, xctx)
+        return
+    }
+    if m == "j" || m == "c.j" {
+        if drv_target(insn) is .Some(t) {
+            dc_emit_goto(mut st, indent, t)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "jal" {
+        if ops.len() >= 1 && drx_is_zero_reg(ops[0]) {
+            if drv_target(insn) is .Some(t) {
+                dc_emit_goto(mut st, indent, t)
+            } else {
+                dc_comment_insn(mut st, insn, m, indent)
+            }
+            return
+        }
+        if drv_target(insn) is .Some(t) {
+            let name = drx_call_name(t, xctx) ?? "sub_${hex_u64(t)}"
+            drx_emit_call(mut st, name, env, xctx, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "c.jal" {
+        if drv_target(insn) is .Some(t) {
+            let name = drx_call_name(t, xctx) ?? "sub_${hex_u64(t)}"
+            drx_emit_call(mut st, name, env, xctx, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "call" {
+        if drv_target(insn) is .Some(t) {
+            let name = drx_call_name(t, xctx) ?? "sub_${hex_u64(t)}"
+            drx_emit_call(mut st, name, env, xctx, indent)
+        } else if ops.len() >= 1 {
+            let e = drx_resolve_op(env, ops[0], xctx.xlen)
+            let name = drx_indirect_target(e, xctx)
+            drx_emit_call(mut st, name, env, xctx, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "jalr" {
+        if ops.len() < 2 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let rd_zero = drx_is_zero_reg(ops[0])
+        let .Some(mem) = drv_parse_mem(ops[1]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if rd_zero {
+            if drx_reg_idx(mem.0) is .Some(1) && mem.1 == 0 {
+                drx_line(mut st, indent, "return;")
+                return
+            }
+            let base = drx_resolve_op(env, mem.0, xctx.xlen)
+            let addr = drx_add_imm(base, mem.1, xctx.xlen)
+            let text = "goto *${drx_paren(addr.text)};"
+            drx_line(mut st, indent, text)
+            st.structured = false
+            return
+        }
+        let base = drx_resolve_op(env, mem.0, xctx.xlen)
+        let addr = drx_add_imm(base, mem.1, xctx.xlen)
+        let name = drx_indirect_target(addr, xctx)
+        drx_emit_call(mut st, name, env, xctx, indent)
+        return
+    }
+    if m == "c.jalr" || (m == "c.jr" && ops.len() >= 1) {
+        if ops.len() < 1 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let base = drx_resolve_op(env, ops[0], xctx.xlen)
+        let name = drx_indirect_target(base, xctx)
+        drx_emit_call(mut st, name, env, xctx, indent)
+        return
+    }
+    if drv_is_branch(m) {
+        if drv_target(insn) is .Some(t) {
+            let cond = if drx_branch_cond(m, ops.view_of(), env, xctx) is .Some(pair) {
+                pair.0
+            } else {
+                m.clone()
+            }
+            let text = "if (${cond}) goto loc_${hex_u64(t)};"
+            drx_line(mut st, indent, text)
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if drx_emit_pure(mut st, insn, m, ops, indent, env, xctx) {
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
