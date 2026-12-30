@@ -232,6 +232,19 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-29.7 | `WS-29.7-plugin-json.md` | plugin manifest JSON/file/registry loader (`engine/plugin_io.blood`) | DONE |
 | WS-29.8 | `WS-29.8-avr-decoder.md` | AVR disassembler (`engine/avr.blood`) | DONE |
 
+### Wave 30 — Integration II, TUI remote debug, m68k/AVR lifters, AArch64 decompile/crypto, PE Rich, corpus expansion (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-30.1 | `WS-30.1-integration-ii.md` | `Arch.Avr` dispatch/ABI; 6502/Z80 lift+emulate; MCP `dwarf_cfi`, `macho_unwind` (152 tools) | DONE |
+| WS-30.2 | `WS-30.2-tui-remote-debug.md` | TUI remote Debug pane/`:dbg` over `/rpc/debug/*` + remote checks | DONE |
+| WS-30.3 | `WS-30.3-m68k-lift.md` | Motorola 68000 → ESIL lifter (`engine/m68k_lift.blood`) | DONE |
+| WS-30.4 | `WS-30.4-avr-lift.md` | AVR → ESIL lifter (`engine/avr_lift.blood`) | DONE |
+| WS-30.5 | `WS-30.5-decompile-aarch64.md` | AArch64 structured pseudo-C decompiler (`engine/decompile_aarch64.blood`) | DONE |
+| WS-30.6 | `WS-30.6-aarch64-crypto.md` | AArch64 crypto (AES/SHA/PMULL/CRC32) decoder (`engine/aarch64_crypto.blood`) | DONE |
+| WS-30.7 | `WS-30.7-pe-rich-header.md` | PE Rich header parser (`engine/pe_rich.blood`) | DONE |
+| WS-30.8 | `WS-30.8-corpus-new-formats.md` | corpus 122 checks/20 fixtures, 480 fuzz mutations incl. new formats | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

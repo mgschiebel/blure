@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `9407d58`
-  `[WS 29.3] Add DWARF CFI parser for .eh_frame/.debug_frame` (waves 25-29 integrated;
+- Latest feature commit before this handoff update: `7f57268`
+  `[WS 30.3] Add Motorola 68000 ESIL lifter and tests` (waves 25-30 integrated;
   main has post-v0.3.0 commits).
 - Version: **0.3.0** in `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
@@ -22,8 +22,12 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1612 tests passing), both binaries built, both headless PTY scripts passing, corpus
-  (73 fixtures, 75 checks) + deterministic fuzz smoke (312 mutations) passing, secret scan ok.
+  (1676 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (20 fixtures, 122 checks) + deterministic fuzz smoke (480 mutations) passing, secret scan ok.
+- Wave 30 integrated: `Arch.Avr` dispatch/ABI; 6502/Z80 lift+emulate wiring; MCP
+  `dwarf_cfi`/`macho_unwind` (152 tools); TUI remote Debug pane/`:dbg` over `/rpc/debug/*`;
+  m68k/AVR ESIL lifters; AArch64 structured decompiler; AArch64 crypto
+  decoder; PE Rich header parser; expanded 20-fixture corpus/122 checks/480 fuzz mutations.
 - Wave 29 integrated: AArch64 atomics dispatch + MCP `demangle_rust`, `wasm_sections`,
   `macho_fat`, `list_objc_classes` (150 MCP tools); daemon `/rpc/debug/*` live-debug endpoints
   + protocol DTOs; DWARF CFI `.eh_frame`/`.debug_frame` parser; Mach-O compact unwind
@@ -586,3 +590,15 @@ The user asked to pick back up with **build workflows** next session. Suggested 
   `/rpc/debug/*`; more TUI parity (menus/overlays/plugin UI/debug stack/backtrace); deeper
   decompiler (non-x86, expressions); plugin Lua runtime; more arch/format coverage; 0.4.0
   release when ready.
+
+## Session milestone (2026-12-30, wave 30 complete)
+
+- Gate: 1676 tests, 0 lint findings, 152 MCP tools, 122/122 corpus checks, 480 fuzz
+  mutations, both PTYs + secret scan green.
+- Wave 30 landed: AVR arch dispatch; 6502/Z80 lifters in `emulate_any` + MCP
+  `lift_instruction`; MCP `dwarf_cfi`/`macho_unwind`; TUI remote debug over `/rpc/debug/*`;
+  m68k and AVR ESIL lifters; AArch64 structured decompiler (`decompile_aarch64.blood`);
+  AArch64 crypto decoder (`aarch64_crypto.blood`); PE Rich parser (`pe_rich.blood`);
+  corpus expanded to 20 fixtures/122 checks/480 fuzz mutations.
+- Next: wire AArch64 decompiler + crypto dispatcher, m68k/AVR lifters into `emulate_any`/MCP;
+  TUI AArch64 decompile pane; plugin Lua runtime; more parity coverage; 0.4.0 target.

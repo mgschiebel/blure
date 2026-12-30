@@ -120,10 +120,10 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (150 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (152 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`, `tools_extra.blood`,
-`tools_more.blood`, `tools_wave27.blood`, `tools_wave29.blood`, `tools_live_debug.blood` and
-`types_tools.blood`.
+`tools_more.blood`, `tools_wave27.blood`, `tools_wave29.blood`, `tools_wave30.blood`,
+`tools_live_debug.blood` and `types_tools.blood`.
 Group new tools by domain in separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...)
 to keep parallel workstreams conflict-free.
 
@@ -139,7 +139,7 @@ to keep parallel workstreams conflict-free.
 | Types | `parse_type`, `list_types`, `apply_type`, `format_type` (done; engine C parser subset, session type store/address associations, C declaration formatter) |
 | Config | `get_config`, `set_config`, `save_config`, `load_config` (done; session default sizes/counts plus JSON config file persistence via `engine.Config`) |
 | Debug | `debug_open`, `debug_close`, `debug_status`, `debug_add_breakpoint`, `debug_remove_breakpoint`, `debug_list_breakpoints`, `debug_add_thread`, `debug_select_thread`, `debug_set_register`, `debug_get_register`, `debug_read_memory`, `debug_write_memory` (done; pure debug-session model); `live_debug_launch`, `live_debug_attach`, `live_debug_detach`, `live_debug_kill`, `live_debug_status`, `live_debug_continue`, `live_debug_step`, `live_debug_registers`, `live_debug_set_register`, `live_debug_read_memory`, `live_debug_write_memory`, `live_debug_set_breakpoint`, `live_debug_clear_breakpoint` (done; Linux x86-64 ptrace via `blure.debug`); `memory_map`, `backtrace` (planned) |
-| Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done); `decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind` (done); `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` (done) |
+| Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done); `decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind` (done); `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` (done); `dwarf_cfi`, `macho_unwind` (done) |
 | Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
 
 Conventions:
