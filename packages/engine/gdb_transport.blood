@@ -1,0 +1,219 @@
+/// Sans-I/O transport buffering for the GDB Remote Serial Protocol.
+///
+/// Bytes from a socket/transport are fed in arbitrary chunks via `on_bytes`; complete frames are
+/// decoded into payload strings (using `rsp_decode`), ack/nak bytes update stats and NAK
+/// retransmits the last queued packet (capped). Junk bytes before frames are skipped and counted.
+/// Pending input and the outbox are bounded; overflowing the input buffer closes the transport.
+/// No sockets or other I/O are used.
+namespace engine
+
+/// Maximum pending input bytes before the transport is closed.
+pub const MAX_GDB_TRANSPORT_BUFFER: u64 = 1048576
+/// Maximum queued outbound framed packets.
+pub const MAX_GDB_TRANSPORT_OUTBOX: u64 = 1024
+/// Maximum retransmits of `last_sent` from consecutive NAKs before new input.
+pub const MAX_GDB_TRANSPORT_RETRANSMITS: u64 = 8
+
+/// Counters for bytes/packets/acks/naks/malformed input seen by the transport.
+@derive(Copy, Eq, Show)
+pub struct TransportStats {
+    pub bytes_in: u64
+    pub packets_in: u64
+    pub acks_in: u64
+    pub naks_in: u64
+    pub malformed: u64
+}
+
+/// Sans-I/O GDB RSP transport buffer.
+@derive(Eq, Show)
+pub struct GdbTransport {
+    pub pending: Vec<u8>
+    pub outbox: Vec<str>
+    pub last_sent: str
+    pub stats: TransportStats
+    pub closed: bool
+    pub retransmits: u64
+}
+
+/// Fresh transport with empty buffers and zero counters.
+pub fn GdbTransport.new() -> GdbTransport {
+    GdbTransport {
+        pending: Vec.new(),
+        outbox: Vec.new(),
+        last_sent: "",
+        stats: TransportStats {
+            bytes_in: 0,
+            packets_in: 0,
+            acks_in: 0,
+            naks_in: 0,
+            malformed: 0,
+        },
+        closed: false,
+        retransmits: 0,
+    }
+}
+
+/// Queues one framed `$...#cc` packet. Rejects empty/over-cap strings, invalid framing or
+/// checksum, a full outbox (`MAX_GDB_TRANSPORT_OUTBOX`), and a closed transport; returns whether
+/// the packet was queued. Sets `last_sent` for NAK retransmission.
+pub fn GdbTransport.enqueue(mut t: GdbTransport, packet: str) -> bool {
+    if t.closed || packet.is_empty() || packet.len() > MAX_GDB_TRANSPORT_BUFFER {
+        return false
+    }
+    let .Some(pkt) = rsp_decode(packet) else { return false }
+    if !pkt.checksum_ok || pkt.payload.len() > MAX_GDB_PAYLOAD {
+        return false
+    }
+    if t.outbox.len() >= MAX_GDB_TRANSPORT_OUTBOX {
+        return false
+    }
+    t.outbox.push(packet.clone())
+    t.last_sent = packet.clone()
+    t.retransmits = 0
+    true
+}
+
+/// Pops the oldest queued outbound packet, or `.None` when empty.
+pub fn GdbTransport.next_outbound(mut t: GdbTransport) -> Option<str> {
+    if t.outbox.is_empty() {
+        return .None
+    }
+    let first = t.outbox[0].clone()
+    let keep: Vec<str> = Vec.with_capacity(t.outbox.len() - 1)
+    for i in 1..t.outbox.len() {
+        keep.push(t.outbox[i].clone())
+    }
+    t.outbox = keep
+    .Some(first)
+}
+
+/// Appends `chunk` to the pending buffer and scans it for `+`/`-` acks and complete
+/// `$payload#cc` frames. Returns decoded payload strings in arrival order.
+///
+/// Escaped bytes (`}x`) are not treated as frame terminators. Partial trailing frames stay
+/// pending for the next call; bytes before `$`/acks are counted as malformed and skipped.
+/// Checksum-invalid or malformed frames are counted as malformed and dropped. On overflow
+/// (`MAX_GDB_TRANSPORT_BUFFER`) the pending buffer is cleared and `closed` is set; subsequent
+/// calls return no lines until a new transport is created. NAKs re-enqueue `last_sent` up to
+/// `MAX_GDB_TRANSPORT_RETRANSMITS`; the counter resets on enqueue or a valid received frame.
+pub fn GdbTransport.on_bytes(mut t: GdbTransport, chunk: [u8]) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    if t.closed || chunk.len() == 0 {
+        return lines
+    }
+    if chunk.len() > MAX_GDB_TRANSPORT_BUFFER
+        || t.pending.len() > MAX_GDB_TRANSPORT_BUFFER - chunk.len() {
+        t.stats.malformed += 1
+        t.closed = true
+        t.pending = Vec.new()
+        return lines
+    }
+    for i in 0..chunk.len() {
+        t.pending.push(chunk[i])
+    }
+    t.stats.bytes_in += chunk.len()
+
+    let n = t.pending.len()
+    let pos: u64 = 0
+    let done = false
+    while pos < n && !done {
+        let b = t.pending[pos]
+        if b == '+' {
+            t.stats.acks_in += 1
+            pos += 1
+        } else if b == '-' {
+            t.stats.naks_in += 1
+            gdbt_retransmit(mut t)
+            pos += 1
+        } else if b != '$' {
+            t.stats.malformed += 1
+            pos += 1
+        } else {
+            let frame_start = pos
+            let j = pos + 1
+            let escaped = false
+            let hash: Option<u64> = .None
+            let restart = false
+            while j < n {
+                let c = t.pending[j]
+                if escaped {
+                    escaped = false
+                    j += 1
+                } else if c == '}' {
+                    escaped = true
+                    j += 1
+                } else if c == '#' {
+                    hash = .Some(j)
+                    break
+                } else if c == '$' {
+                    t.stats.malformed += 1
+                    restart = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if restart {
+                pos = j
+            } else if hash is .None {
+                pos = frame_start
+                done = true
+            } else {
+                let h = hash ?? 0
+                if h + 2 >= n {
+                    pos = frame_start
+                    done = true
+                } else {
+                    let wire = std.bytes.Bytes.new()
+                    let k = frame_start
+                    while k < h + 3 {
+                        wire.push_byte(t.pending[k])
+                        k += 1
+                    }
+                    let line = wire.into_str_lossy()
+                    let next = h + 3
+                    let parsed = rsp_decode(line)
+                    if parsed is .Some(pkt) && pkt.checksum_ok && pkt.payload.len() <= MAX_GDB_PAYLOAD {
+                        t.stats.packets_in += 1
+                        t.retransmits = 0
+                        lines.push(pkt.payload.clone())
+                    } else {
+                        t.stats.malformed += 1
+                    }
+                    pos = next
+                }
+            }
+        }
+    }
+    if pos > 0 {
+        t.pending = t.pending.slice(pos, n)
+    }
+    lines
+}
+
+/// Feeds `chunk` through the transport and passes each decoded payload to `GdbClient.on_packet`.
+/// Returns the number of payload lines delivered; propagates client errors.
+pub fn GdbTransport.feed_client(
+    mut t: GdbTransport,
+    mut c: GdbClient,
+    chunk: [u8],
+) -> Result<u64, str> {
+    let lines = GdbTransport.on_bytes(mut t, chunk)
+    let count: u64 = 0
+    for line in lines {
+        let _ = GdbClient.on_packet(mut c, line)?
+        count += 1
+    }
+    .Ok(count)
+}
+
+priv fn gdbt_retransmit(mut t: GdbTransport) {
+    if t.last_sent.is_empty() || t.retransmits >= MAX_GDB_TRANSPORT_RETRANSMITS {
+        return
+    }
+    if t.outbox.len() >= MAX_GDB_TRANSPORT_OUTBOX {
+        return
+    }
+    t.outbox.push(t.last_sent.clone())
+    t.retransmits += 1
+}
