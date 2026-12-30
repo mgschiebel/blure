@@ -1,5 +1,16 @@
 # Release checklist
 
+## v0.3.0 highlights (2026-12-30)
+
+Waves 25-28: 6502/Z80/m68k decoders; big-endian ELF and Java/Intel-HEX/S-record loaders;
+PDB/MSF parser; GDB RSP codec/client/transport buffer; Linux syscall tables; glibc heap chunks;
+x86-64 assembler + AVX2/BMI; Rust legacy/v0 demangler; Mach-O fat/code-signature/Objective-C
+metadata; AArch64 atomics; WASM data sections; ELF core notes/basefind/ELF debuglink;
+structured decompiler with CFG/type/expression passes and TUI Pane; runtime TUI themes/keymaps
+and live Debug pane/commands; 12+ MCP tools (146 total) plus live ptrace `live_debug_*`; SSE
+POST responses + session isolation; plugin manifest/registry foundation; expanded 73-fixture
+corpus + fuzz smoke in CI.
+
 Pre-1.0 releases follow `0.x.y` semver. **1.0.0 is blocked** until Blood reaches GA and its
 TLS/crypto stack is GA/audited (see `docs/DECISIONS.md`); the release workflow rejects `v1.*`
 tags for that reason.

@@ -9,20 +9,25 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `f0aaf3b`
-  `[WS 27.5] Add Motorola 68000 disassembler` (waves 25-27 integrated).
-- Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity
-  (`blure.debug` is 0.1.0).
+- Latest feature commit before this handoff update: `26a6f48`
+  `[WS 28.7] Add bounded Rust legacy and v0 symbol demangler` (waves 25-28 integrated).
+- Version: **0.3.0** in `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
   - **1.0.0 is blocked** until Blood language reaches GA and TLS is GA/audited.
-  - Existing tags: `v0.1.0` (initial pre-alpha), `v0.2.0` (multi-arch/format/MCP/TUI waves).
+  - Existing tags: `v0.1.0` (initial pre-alpha), `v0.2.0` (multi-arch/format/MCP/TUI waves),
+    `v0.3.0` (waves 25-28: debugger/MCP/TUI/format/decompiler breadth).
 - Working directory is still `/home/mike/projects/blood-cutter`; repo/package/binary names are
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1479 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (1537 tests passing), both binaries built, both headless PTY scripts passing, corpus
   (73 fixtures, 75 checks) + deterministic fuzz smoke (312 mutations) passing, secret scan ok.
+- Wave 28 integrated: `Image.from_bytes` detects big-endian ELF, Java `.class`, Intel HEX and
+  S-record; `Arch.M68k` dispatch/analysis; TUI Pseudo pane structured decompiler + flat
+  fallback (`:pseudo structured|flat`); GDB RSP transport buffer; AArch64 atomics decoder;
+  Mach-O Objective-C metadata parser; typed locals/expression simplification in decompiler;
+  Rust legacy+v0 demangler; Mach-O fat32/fat64 parser.
 - Wave 27 integrated: engine dispatch for `Arch.M6502`/`Arch.Z80` + AVX2 fallback; 12 new
   MCP tools (`decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`,
   `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`;

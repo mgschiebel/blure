@@ -206,6 +206,19 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-27.6 | `WS-27.6-wasm-data.md` | WASM data/element/global/memory/table sections (`engine/wasm_data.blood`) | DONE |
 | WS-27.7 | `WS-27.7-plugin-registry.md` | plugin manifest/registry model (`engine/plugins.blood`) | DONE |
 
+### Wave 28 — Loader wiring, TUI decompile pane, GDB transport, AArch64 atomics, ObjC, typed decompile, Rust demangle, Mach-O fat (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-28.1 | `WS-28.1-format-loader-wiring.md` | ELF BE / Java class / IHEX + SREC detection in `Image.from_bytes`, `Arch.M68k` dispatch, magic updates | DONE |
+| WS-28.2 | `WS-28.2-tui-decompile-pane.md` | TUI Pseudo pane uses structured decompiler + flat fallback, `:pseudo structured\|flat` | DONE |
+| WS-28.3 | `WS-28.3-gdb-transport-buffer.md` | chunked GDB RSP transport buffer + ack/NAK retransmit (`engine/gdb_transport.blood`) | DONE |
+| WS-28.4 | `WS-28.4-aarch64-atomics.md` | AArch64 exclusives/LSE atomics decoder (`engine/aarch64_atomics.blood`) | DONE |
+| WS-28.5 | `WS-28.5-macho-objc.md` | Mach-O Objective-C class metadata parser (`engine/macho_objc.blood`) | DONE |
+| WS-28.6 | `WS-28.6-decompile-typed-expr.md` | typed locals/params/return hints + expression simplification in decompiler | DONE |
+| WS-28.7 | `WS-28.7-rust-demangler.md` | Rust legacy + v0 symbol demangler (`engine/rust_demangle.blood`) | DONE |
+| WS-28.8 | `WS-28.8-macho-fat-parser.md` | Mach-O fat32/fat64 parser + slice selection (`engine/macho_fat.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

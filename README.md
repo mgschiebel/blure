@@ -12,21 +12,30 @@ This is an independent port of [Cutter](https://github.com/rizinorg/cutter) (C++
 a structured Model Context Protocol interface added. See [`docs/PORT_PLAN.md`](docs/PORT_PLAN.md)
 for the full scope, phases, and workstreams.
 
-> **Status: pre-alpha foundation.** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
-> currently ships ELF64/ELF32/PE/Mach-O/COFF/DEX/WASM loaders,
-> x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V
-> decoders and a static analysis core, an MCP stdio/remote server with 111 structured tools,
-> resources and prompts, and a multi-pane TUI shell. The rest is planned in `docs/`.
+> **Status: pre-alpha foundation (v0.3.0).** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
+> currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/Intel-HEX/
+> S-record loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/m68k decoders with ESIL
+> lifters and emulation, a static analysis/decompiler foundation, an MCP stdio/remote server
+> with 146 structured tools, resources and prompts, and a multi-pane TUI with themes, keymaps,
+> decompiler and live-debug panes. The rest is planned in `docs/`.
 
 ## What works today
 
-- `packages/engine` — binary image model; ELF64 (sections, segments, symbols, imports/exports,
-  strings, relocations, dynamic libraries, interpreter, soname), PE32+ (sections, imports,
-  exports, strings) and Mach-O 64 (thin + fat: segments, sections, symbols, dylibs) loaders built
-  on Blood's `binfmt`; x86-64 decoder (integer/SSE with AVX and x87 fallback); AArch64 decoder
-  (integer with FP/SIMD and memory/atomic fallback); ARM/Thumb (16-bit + Thumb-2) and RISC-V
-  (32-bit + RVC) decoders; generic arch-aware disassembly; static analysis (function discovery,
-  basic blocks, xrefs); byte search, hexdump and formatting helpers.
+- `packages/engine` — binary image model; ELF64/ELF32 (sections, segments, symbols,
+  imports/exports, strings, relocations, dynamic libraries, interpreter, soname, versioning,
+  RELR, TLS, GNU properties, notes, build-id, debuglink; big-endian support), PE32+ (sections,
+  imports, exports, resources, debug/PDB, TLS, load-config, delay/bound imports, base relocs,
+  .NET/CLR metadata), Mach-O 64 (thin + fat slices, segments, sections, symbols, dylibs, bind/
+  rebase/lazy-weak, chained fixups, export trie, code signature, Objective-C metadata), COFF,
+  DEX (header/checksum, map, class defs, code/try/debug/values/annotations), WASM (types/names/
+  data/elements/globals/memories/tables, bytecode), Java `.class`, Intel HEX and S-record
+  loaders; x86-64 decoder (integer/SSE/AVX/AVX2/BMI/x87 and assembler), AArch64 decoder
+  (integer/FP/SIMD/memory/atomics/system), ARM/Thumb (16-bit + Thumb-2), RISC-V (32/64 + RVC),
+  MIPS/PPC (LE+BE), 6502, Z80, m68k decoders; ESIL lifters and bounded emulation; pseudo-C
+  decompiler with CFG structuring, type recovery and expression simplification; static
+  analysis (function discovery, blocks, xrefs, callgraph, CFG, dataflow, stack vars, switch
+  tables, noreturn, RTTI/vtables/classes, ABI); FLIRT/signatures, magic/inquiry, diff, ROP
+  gadget search, glibc heap chunks, basefind; byte search, hexdump and formatting helpers.
 - `packages/blure.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
   `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
   `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`,
@@ -48,22 +57,29 @@ for the full scope, phases, and workstreams.
   `pe_delay_imports`, `pe_bound_imports`, `elf_gnu_properties`, `elf_relr`, `dwarf_ranges`,
   `dwarf_locations`, `list_msvc_rtti`, `pseudocode`, `dwarf_addr`, `format_type`, `x86_flags`,
   `wasm_names`, `list_archive`, `verify_dex`, `wasm_types`, `list_versioned_symbols`,
-  `elf_tls`, `dex_map_list`.
+  `elf_tls`, `dex_map_list`, `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`,
+  `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`,
+  `dwarf_expr_eval`, `live_debug_launch`/`attach`/`detach`/`kill`/`status`/`continue`/`step`/
+  `registers`/`set_register`/`read_memory`/`write_memory`/`set_breakpoint`/`clear_breakpoint`,
+  `decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`,
+  `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
   `--tls-cert/--tls-key`, auto-generated CA written to `--tls-ca-out`) exposing `/mcp` (MCP
-  handshake-era sessions) and `/rpc/*` (daemon) endpoints.
+  handshake-era sessions, optional one-shot SSE responses) and `/rpc/*` (daemon) endpoints.
 - `packages/blure.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
   fetches a protocol snapshot and disassembly/bytes over the authenticated TLS daemon API.
 - `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
-  functions, imports, exports, strings), xrefs and types panes, hexdump and disassembly panes with cursor
-  scrolling, selection, Enter-to-seek, status bar. Mouse: click tabs to switch panes, click a
-  row to select it, click the selected row again to jump to it, click an instruction/hexdump
-  line to seek there, wheel to scroll. `:` opens the Blood-native command console (`seek
-  <addr>`, `pane <name>`, `search [text]`, `type <C decl>`, `save <path>`, `load <path>`,
-  `entry`, `help`, `quit`); `Tab` cycles panes.
-  Headless `tui.TestApp` tests.
+  functions, imports, exports, strings), xrefs/types/graph/annotations/structured-decompiler/
+  vtables/debug panes, hexdump and disassembly panes with cursor scrolling, selection,
+  Enter-to-seek, status bar; runtime themes/keymaps (`:theme`, `:keymap`), live local debug
+  commands (`:dbg launch|attach|cont|step|bp|regs|mem|...`). Mouse: click tabs to switch panes,
+  click a row to select it, click the selected row again to jump to it, click an
+  instruction/hexdump line to seek there, wheel to scroll. `:` opens the Blood-native command
+  console (`seek <addr>`, `pane <name>`, `search [text]`, `type <C decl>`, `save <path>`,
+  `load <path>`, `pseudo [structured|flat]`, `theme`, `keymap`, `dbg ...`, `entry`, `help`,
+  `quit`); `Tab` cycles panes. Headless `tui.TestApp` tests.
 
 ### Screenshots
 
