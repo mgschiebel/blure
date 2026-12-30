@@ -1,0 +1,871 @@
+/// DWARF CFI instruction evaluator and single-frame unwinder.
+///
+/// Builds on the record parser in `dwarf_cfi.blood`: `eval_cfa_row` runs the CIE initial
+/// instructions and then the FDE instructions up to a target PC, producing the CFA definition
+/// and per-register rules. `unwind_with_memory` / `unwind_frame` apply one row to a register
+/// state and memory to recover the caller's CFA and return address.
+///
+/// Evaluation contract:
+/// - The row starts from the CIE initial instructions and an undefined CFA. FDE instruction
+///   locations start at `fde.pc_begin`; `advance_loc*`/`set_loc` move the location and stop the
+///   walk as soon as it passes the target PC (instructions at the new location are not run).
+///   PCs below `pc_begin`, or at least `pc_range` past it when `pc_range` is nonzero, return
+///   `.None`.
+/// - `DW_CFA_restore`/`restore_extended` restore the register rule established by the CIE
+///   initial instructions (`.Undefined` when the CIE did not set that register).
+/// - Supported opcodes: nop, set_loc, advance_loc/1/2/4, offset, restore, offset_extended,
+///   restore_extended, undefined, same_value, register, remember_state, restore_state,
+///   def_cfa, def_cfa_register, def_cfa_offset, offset_extended_sf, def_cfa_sf,
+///   def_cfa_offset_sf, val_offset, val_offset_sf, GNU_args_size, GNU_negative_offset_extended
+///   and the operand-less GNU_window_save/negate_ra_state. Expression opcodes
+///   (def_cfa_expression, expression, val_expression) are length-checked and recorded as
+///   `.Expression`; expression bytes are not evaluated.
+/// - Operands that are addresses or widths (`set_loc`, advance_loc1/2/4) assume little-endian,
+///   matching `parse_cfi`. Unknown opcodes, truncated operands, invalid LEB128, register
+///   numbers above 65535, overflowing arithmetic, more than `UW_MAX_STEPS` instructions or more
+///   than `UW_MAX_STACK` remembered states return `.None`.
+/// - Memory reads are bounds-checked against `[mem_base, mem_base + mem.len())` and read the
+///   CIE address size (4 or 8 bytes). The memory-only entry points assume little-endian memory;
+///   `unwind_frame` uses `img.info.little_endian` and `Image.read_at`.
+/// - `.Undefined`, `.Expression` and missing rules make a register value unknown: unknown
+///   non-return registers are omitted from `UnwindedFrame.registers`, while an unknown CFA or
+///   return address makes unwinding return `.None`.
+namespace engine
+
+/// How one register's caller value is recovered from the current frame.
+@derive(Copy, Eq, Show)
+pub enum CfaRule {
+    /// Value unknown / not saved.
+    Undefined
+    /// Caller value is the same as the current value.
+    SameValue
+    /// Caller value is read from memory at `CFA + offset`.
+    Offset(i64)
+    /// Caller value is the address `CFA + offset`.
+    ValOffset(i64)
+    /// Caller value is the current value of another register.
+    Register(u16)
+    /// DWARF location expression; recorded but not evaluated here.
+    Expression
+}
+
+/// Evaluated CFI rules at one PC.
+@derive(Eq, Show)
+pub struct CfaRow {
+    /// CFA definition kind: `.Register(cfa_register)` for the def_cfa family,
+    /// `.Expression` for `def_cfa_expression`, `.Undefined` before a CFA rule is defined.
+    pub cfa_rule: CfaRule
+    pub cfa_register: u16
+    /// Offset added to `cfa_register` (non-factored). Signed because *_sf forms can be negative.
+    pub cfa_offset: i64
+    /// Rules set by the row, in insertion order (unique register numbers).
+    pub rules: Vec<(u16, CfaRule)>
+}
+
+/// Evaluated CFA value plus the return-address rule at a PC.
+@derive(Copy, Eq, Show)
+pub struct CfaLocation {
+    pub pc: u64
+    pub cfa: u64
+    pub cfa_register: u16
+    pub cfa_offset: i64
+    pub ra_register: u16
+    pub ra_rule: CfaRule
+}
+
+/// Result of unwinding one frame: caller CFA, return address and known caller registers.
+@derive(Eq, Show)
+pub struct UnwindedFrame {
+    pub cfa: u64
+    pub ra: u64
+    pub cfa_register: u16
+    pub cfa_offset: i64
+    /// Recovered caller register values; `ra_register` is included when unwinding succeeds.
+    pub registers: Vec<(u16, u64)>
+}
+
+// shortcut: fixed caps keep hostile instruction streams from running or stacking without bound;
+// raise them if a real binary needs more.
+priv const UW_MAX_STEPS: u64 = 4096
+priv const UW_MAX_STACK: u64 = 64
+priv const UW_MAX_I64: u64 = 0x7FFF_FFFF_FFFF_FFFF
+priv const UW_MIN_I64_MAG: u64 = 0x8000_0000_0000_0000
+
+/// Mutable CFI row state while walking instructions.
+priv struct UwState {
+    cfa_rule: CfaRule
+    cfa_register: u16
+    cfa_offset: i64
+    rules: Vec<(u16, CfaRule)>
+}
+
+/// Evaluates the CIE initial instructions and the FDE instructions up to `pc`.
+/// See the module comment for the exact opcode and failure contract.
+pub fn eval_cfa_row(cie: CfiCie, fde: CfiFde, pc: u64) -> Option<CfaRow> {
+    if pc < fde.pc_begin {
+        return .None
+    }
+    if fde.pc_range != 0 && pc - fde.pc_begin >= fde.pc_range {
+        return .None
+    }
+    let addr_size = cie.address_size.to_u64()
+    let st = UwState {
+        cfa_rule: CfaRule.Undefined,
+        cfa_register: 0,
+        cfa_offset: 0,
+        rules: Vec.new(),
+    }
+    let stack: Vec<UwState> = Vec.new()
+    let empty: Vec<(u16, CfaRule)> = Vec.new()
+    if !uw_exec(
+        cie.initial_instructions.view_of(),
+        mut st,
+        empty.view_of(),
+        cie.code_align,
+        cie.data_align,
+        addr_size,
+        0,
+        0,
+        false,
+        mut stack,
+    ) {
+        return .None
+    }
+    let init: Vec<(u16, CfaRule)> = st.rules.clone()
+    if !uw_exec(
+        fde.instructions.view_of(),
+        mut st,
+        init.view_of(),
+        cie.code_align,
+        cie.data_align,
+        addr_size,
+        fde.pc_begin,
+        pc,
+        true,
+        mut stack,
+    ) {
+        return .None
+    }
+    .Some(CfaRow {
+        cfa_rule: st.cfa_rule,
+        cfa_register: st.cfa_register,
+        cfa_offset: st.cfa_offset,
+        rules: st.rules,
+    })
+}
+
+/// Returns the rule for `reg`, or `.Undefined` when the row has no entry for it.
+pub fn CfaRow.rule(row: CfaRow, reg: u16) -> CfaRule {
+    for i in 0..row.rules.len() {
+        if row.rules[i].0 == reg {
+            return row.rules[i].1
+        }
+    }
+    CfaRule.Undefined
+}
+
+/// Evaluates the CFA value and return-address rule at `pc` using the current register values.
+pub fn eval_cfa_location(
+    cie: CfiCie,
+    fde: CfiFde,
+    pc: u64,
+    regs: Vec<(u16, u64)>,
+) -> Option<CfaLocation> {
+    let row = eval_cfa_row(cie, fde, pc)?
+    match row.cfa_rule {
+        .Expression => return .None,
+        .Undefined => return .None,
+        _ => {}
+    }
+    let base = uw_find_reg(regs.view_of(), row.cfa_register)?
+    let cfa = uw_add_signed(base, row.cfa_offset)?
+    let .Some(ra_reg) = uw_reg_u16(cie.return_reg) else { return .None }
+    let ra_rule = CfaRow.rule(row, ra_reg)
+    .Some(CfaLocation {
+        pc,
+        cfa,
+        cfa_register: row.cfa_register,
+        cfa_offset: row.cfa_offset,
+        ra_register: ra_reg,
+        ra_rule,
+    })
+}
+
+/// Applies an already evaluated row using `mem` mapped at `mem_base` (little-endian memory).
+pub fn apply_cfa_row(
+    cie: CfiCie,
+    row: CfaRow,
+    regs: Vec<(u16, u64)>,
+    mem_base: u64,
+    mem: [u8],
+) -> Option<UnwindedFrame> {
+    let .Some(ra_reg) = uw_reg_u16(cie.return_reg) else { return .None }
+    uw_apply_slice(row, cie.address_size.to_u64(), true, regs, mem_base, mem, ra_reg)
+}
+
+/// Evaluates the row at `pc` and unwinds one frame using `mem` mapped at `mem_base`.
+/// Memory is read little-endian; use `unwind_frame` for image endianness and `Image.read_at`.
+pub fn unwind_with_memory(
+    cie: CfiCie,
+    fde: CfiFde,
+    regs: Vec<(u16, u64)>,
+    pc: u64,
+    mem_base: u64,
+    mem: [u8],
+) -> Option<UnwindedFrame> {
+    let row = eval_cfa_row(cie, fde, pc)?
+    apply_cfa_row(cie, row, regs, mem_base, mem)
+}
+
+/// Evaluates the row at `pc` and unwinds one frame, reading memory through `Image.read_at`.
+pub fn unwind_frame(
+    img: Image,
+    fde: CfiFde,
+    cie: CfiCie,
+    regs: Vec<(u16, u64)>,
+    pc: u64,
+) -> Option<UnwindedFrame> {
+    let row = eval_cfa_row(cie, fde, pc)?
+    let .Some(ra_reg) = uw_reg_u16(cie.return_reg) else { return .None }
+    uw_apply_image(
+        img,
+        row,
+        cie.address_size.to_u64(),
+        img.info.little_endian,
+        regs,
+        ra_reg,
+    )
+}
+
+priv fn uw_snapshot(st: UwState) -> UwState {
+    UwState {
+        cfa_rule: st.cfa_rule,
+        cfa_register: st.cfa_register,
+        cfa_offset: st.cfa_offset,
+        rules: st.rules.clone(),
+    }
+}
+
+priv fn uw_set_rule(mut st: UwState, reg: u16, rule: CfaRule) {
+    for i in 0..st.rules.len() {
+        if st.rules[i].0 == reg {
+            st.rules[i] = (reg, rule)
+            return
+        }
+    }
+    st.rules.push((reg, rule))
+}
+
+priv fn uw_restore(mut st: UwState, reg: u16, init: [(u16, CfaRule)]) {
+    let rule = uw_lookup_init(init, reg)
+    uw_set_rule(mut st, reg, rule)
+}
+
+priv fn uw_lookup_init(init: [(u16, CfaRule)], reg: u16) -> CfaRule {
+    for i in 0..init.len() {
+        if init[i].0 == reg {
+            return init[i].1
+        }
+    }
+    CfaRule.Undefined
+}
+
+priv fn uw_find_reg(regs: [(u16, u64)], reg: u16) -> Option<u64> {
+    for i in 0..regs.len() {
+        if regs[i].0 == reg {
+            return .Some(regs[i].1)
+        }
+    }
+    .None
+}
+
+priv fn uw_has_reg(regs: [(u16, u64)], reg: u16) -> bool {
+    for i in 0..regs.len() {
+        if regs[i].0 == reg {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uw_reg_u16(v: u64) -> Option<u16> {
+    if v > 0xFFFF {
+        .None
+    } else {
+        .Some(v.to_u16())
+    }
+}
+
+/// Executes one instruction sequence into `st`. Returns false on malformed input.
+priv fn uw_exec(
+    insns: [u8],
+    mut st: UwState,
+    init: [(u16, CfaRule)],
+    code_align: u64,
+    data_align: i64,
+    addr_size: u64,
+    start_loc: u64,
+    target_pc: u64,
+    check_pc: bool,
+    mut stack: Vec<UwState>,
+) -> bool {
+    let len = insns.len()
+    let pos: u64 = 0
+    let loc: u64 = start_loc
+    let steps: u64 = 0
+    while pos < len {
+        if steps >= UW_MAX_STEPS {
+            return false
+        }
+        steps += 1
+        let op = insns[pos]
+        pos += 1
+        let high = op & 0xC0
+        if high == 0x40 {
+            let .Some(nl) = uw_advance(loc, (op & 0x3F).to_u64(), code_align) else {
+                return false
+            }
+            loc = nl
+            if check_pc && loc > target_pc {
+                return true
+            }
+        } else if high == 0x80 {
+            let .Some(reg) = uw_reg_u16((op & 0x3F).to_u64()) else { return false }
+            let .Some(up) = uw_uleb(insns, pos, len) else { return false }
+            pos = up.1
+            let .Some(off) = uw_mul_factor(up.0, data_align) else { return false }
+            uw_set_rule(mut st, reg, CfaRule.Offset(off))
+        } else if high == 0xC0 {
+            let .Some(reg) = uw_reg_u16((op & 0x3F).to_u64()) else { return false }
+            uw_restore(mut st, reg, init)
+        } else {
+            if op != 0x00 || pos >= len {
+                return false
+            }
+            let op2 = insns[pos]
+            pos += 1
+            if op2 == 0x00 {
+                // nop
+            } else if op2 == 0x01 {
+                if (addr_size != 4 && addr_size != 8) || addr_size > len - pos {
+                    return false
+                }
+                let .Some(addr) = uw_load_le(insns, pos, addr_size, true) else { return false }
+                loc = addr
+                pos += addr_size
+                if check_pc && loc > target_pc {
+                    return true
+                }
+            } else if op2 == 0x02 {
+                if pos >= len {
+                    return false
+                }
+                let factor = insns[pos].to_u64()
+                pos += 1
+                let .Some(nl) = uw_advance(loc, factor, code_align) else { return false }
+                loc = nl
+                if check_pc && loc > target_pc {
+                    return true
+                }
+            } else if op2 == 0x03 {
+                if len - pos < 2 {
+                    return false
+                }
+                let .Some(factor) = uw_load_le(insns, pos, 2, true) else { return false }
+                pos += 2
+                let .Some(nl) = uw_advance(loc, factor, code_align) else { return false }
+                loc = nl
+                if check_pc && loc > target_pc {
+                    return true
+                }
+            } else if op2 == 0x04 {
+                if len - pos < 4 {
+                    return false
+                }
+                let .Some(factor) = uw_load_le(insns, pos, 4, true) else { return false }
+                pos += 4
+                let .Some(nl) = uw_advance(loc, factor, code_align) else { return false }
+                loc = nl
+                if check_pc && loc > target_pc {
+                    return true
+                }
+            } else if op2 == 0x05 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(factor) = uw_read_uleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_factor(factor, data_align) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.Offset(off))
+            } else if op2 == 0x06 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                uw_restore(mut st, reg, init)
+            } else if op2 == 0x07 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.Undefined)
+            } else if op2 == 0x08 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.SameValue)
+            } else if op2 == 0x09 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(reg2) = uw_read_reg(insns, mut pos, len) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.Register(reg2))
+            } else if op2 == 0x0a {
+                if stack.len() >= UW_MAX_STACK {
+                    return false
+                }
+                stack.push(uw_snapshot(st))
+            } else if op2 == 0x0b {
+                if stack.len() == 0 {
+                    return false
+                }
+                let snap: UwState = stack.pop() ?? UwState {
+                    cfa_rule: CfaRule.Undefined,
+                    cfa_register: 0,
+                    cfa_offset: 0,
+                    rules: Vec.new(),
+                }
+                st.cfa_rule = snap.cfa_rule
+                st.cfa_register = snap.cfa_register
+                st.cfa_offset = snap.cfa_offset
+                st.rules = snap.rules.clone()
+            } else if op2 == 0x0c {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_read_off(insns, mut pos, len) else { return false }
+                st.cfa_rule = CfaRule.Register(reg)
+                st.cfa_register = reg
+                st.cfa_offset = off
+            } else if op2 == 0x0d {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                st.cfa_rule = CfaRule.Register(reg)
+                st.cfa_register = reg
+            } else if op2 == 0x0e {
+                let .Some(off) = uw_read_off(insns, mut pos, len) else { return false }
+                st.cfa_offset = off
+                match st.cfa_rule {
+                    .Expression => {}
+                    _ => {
+                        st.cfa_rule = CfaRule.Register(st.cfa_register)
+                    }
+                }
+            } else if op2 == 0x0f {
+                let .Some(n) = uw_read_uleb(insns, mut pos, len) else { return false }
+                if n > len - pos {
+                    return false
+                }
+                pos += n
+                st.cfa_rule = CfaRule.Expression
+            } else if op2 == 0x10 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(n) = uw_read_uleb(insns, mut pos, len) else { return false }
+                if n > len - pos {
+                    return false
+                }
+                pos += n
+                uw_set_rule(mut st, reg, CfaRule.Expression)
+            } else if op2 == 0x11 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(f) = uw_read_sleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_i64(f, data_align) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.Offset(off))
+            } else if op2 == 0x12 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(f) = uw_read_sleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_i64(f, data_align) else { return false }
+                st.cfa_rule = CfaRule.Register(reg)
+                st.cfa_register = reg
+                st.cfa_offset = off
+            } else if op2 == 0x13 {
+                let .Some(f) = uw_read_sleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_i64(f, data_align) else { return false }
+                st.cfa_offset = off
+                match st.cfa_rule {
+                    .Expression => {}
+                    _ => {
+                        st.cfa_rule = CfaRule.Register(st.cfa_register)
+                    }
+                }
+            } else if op2 == 0x14 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(factor) = uw_read_uleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_factor(factor, data_align) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.ValOffset(off))
+            } else if op2 == 0x15 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(f) = uw_read_sleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_i64(f, data_align) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.ValOffset(off))
+            } else if op2 == 0x16 {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(n) = uw_read_uleb(insns, mut pos, len) else { return false }
+                if n > len - pos {
+                    return false
+                }
+                pos += n
+                uw_set_rule(mut st, reg, CfaRule.Expression)
+            } else if op2 == 0x2d {
+                // GNU_window_save / AArch64 negate_ra_state: no operands, no rule change here.
+            } else if op2 == 0x2e {
+                let .Some(_) = uw_read_uleb(insns, mut pos, len) else { return false }
+            } else if op2 == 0x2f {
+                let .Some(reg) = uw_read_reg(insns, mut pos, len) else { return false }
+                let .Some(factor) = uw_read_uleb(insns, mut pos, len) else { return false }
+                let .Some(off) = uw_mul_factor(factor, data_align) else { return false }
+                let .Some(neg) = uw_neg_i64(off) else { return false }
+                uw_set_rule(mut st, reg, CfaRule.Offset(neg))
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn uw_read_uleb(insns: [u8], mut pos: u64, len: u64) -> Option<u64> {
+    let .Some(p) = uw_uleb(insns, pos, len) else { return .None }
+    pos = p.1
+    .Some(p.0)
+}
+
+priv fn uw_read_sleb(insns: [u8], mut pos: u64, len: u64) -> Option<i64> {
+    let .Some(p) = uw_sleb(insns, pos, len) else { return .None }
+    pos = p.1
+    .Some(p.0)
+}
+
+priv fn uw_read_reg(insns: [u8], mut pos: u64, len: u64) -> Option<u16> {
+    let .Some(v) = uw_read_uleb(insns, mut pos, len) else { return .None }
+    uw_reg_u16(v)
+}
+
+priv fn uw_read_off(insns: [u8], mut pos: u64, len: u64) -> Option<i64> {
+    let .Some(v) = uw_read_uleb(insns, mut pos, len) else { return .None }
+    if v > UW_MAX_I64 {
+        return .None
+    }
+    .Some(v.to_i64())
+}
+
+priv fn uw_uleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    while pos < limit {
+        if shift >= 64 {
+            return .None
+        }
+        let byte = b[pos]
+        pos += 1
+        if shift == 63 && (byte & 0xFE) != 0 {
+            return .None
+        }
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            return .Some((result, pos))
+        }
+        shift += 7
+    }
+    .None
+}
+
+priv fn uw_sleb(b: [u8], at: u64, limit: u64) -> Option<(i64, u64)> {
+    let pos = at
+    let raw: u64 = 0
+    let shift: u64 = 0
+    let last: u8 = 0
+    let done = false
+    let count: u64 = 0
+    while count < 10 && pos < limit && !done {
+        let byte = b[pos]
+        pos += 1
+        if shift < 64 {
+            raw = raw | ((byte & 0x7f).to_u64() << shift)
+        }
+        last = byte
+        shift += 7
+        count += 1
+        if (byte & 0x80) == 0 {
+            done = true
+        }
+    }
+    if !done {
+        return .None
+    }
+    if shift < 64 && (last & 0x40) != 0 {
+        raw = raw | (std.u64.MAX << shift)
+    }
+    .Some((raw.to_i64(), pos))
+}
+
+priv fn uw_advance(loc: u64, factor: u64, code_align: u64) -> Option<u64> {
+    if factor == 0 || code_align == 0 {
+        return .Some(loc)
+    }
+    if factor > std.u64.MAX / code_align {
+        return .None
+    }
+    let delta = factor * code_align
+    if delta > std.u64.MAX - loc {
+        return .None
+    }
+    .Some(loc + delta)
+}
+
+priv fn uw_abs_u64(v: i64) -> u64 {
+    if v < 0 {
+        (0 - (v + 1)).to_u64() + 1
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn uw_mul_i64(a: i64, b: i64) -> Option<i64> {
+    if a == 0 || b == 0 {
+        return .Some(0)
+    }
+    let neg = (a < 0) != (b < 0)
+    let am = uw_abs_u64(a)
+    let bm = uw_abs_u64(b)
+    let max_mag = if neg { UW_MIN_I64_MAG } else { UW_MAX_I64 }
+    if am > max_mag / bm {
+        return .None
+    }
+    let mag = am * bm
+    if neg {
+        if mag == UW_MIN_I64_MAG {
+            .Some(0 - 0x7FFF_FFFF_FFFF_FFFF - 1)
+        } else {
+            .Some(0 - mag.to_i64())
+        }
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn uw_mul_factor(factor: u64, align: i64) -> Option<i64> {
+    if factor > UW_MAX_I64 {
+        return .None
+    }
+    uw_mul_i64(factor.to_i64(), align)
+}
+
+priv fn uw_neg_i64(v: i64) -> Option<i64> {
+    if v == (0 - 0x7FFF_FFFF_FFFF_FFFF - 1) {
+        .None
+    } else {
+        .Some(0 - v)
+    }
+}
+
+priv fn uw_add_signed(base: u64, off: i64) -> Option<u64> {
+    if off < 0 {
+        let mag = uw_abs_u64(off)
+        if base < mag {
+            .None
+        } else {
+            .Some(base - mag)
+        }
+    } else {
+        let delta = off.to_u64()
+        if delta > std.u64.MAX - base {
+            .None
+        } else {
+            .Some(base + delta)
+        }
+    }
+}
+
+priv fn uw_load_le(b: [u8], off: u64, width: u64, le: bool) -> Option<u64> {
+    if width == 0 || width > 8 || off > b.len() || width > b.len() - off {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    if le {
+        while i < width {
+            v = v | (b[off + i].to_u64() << (i * 8))
+            i += 1
+        }
+    } else {
+        while i < width {
+            v = (v << 8) | b[off + i].to_u64()
+            i += 1
+        }
+    }
+    .Some(v)
+}
+
+priv fn uw_mem_read(
+    mem: [u8],
+    mem_base: u64,
+    addr: u64,
+    width: u64,
+    le: bool,
+) -> Option<u64> {
+    if width != 4 && width != 8 {
+        return .None
+    }
+    if addr < mem_base {
+        return .None
+    }
+    uw_load_le(mem, addr - mem_base, width, le)
+}
+
+priv fn uw_resolve_slice(
+    rule: CfaRule,
+    reg: u16,
+    cfa: u64,
+    addr_size: u64,
+    le: bool,
+    regs: [(u16, u64)],
+    mem_base: u64,
+    mem: [u8],
+) -> Option<u64> {
+    match rule {
+        .Undefined => .None,
+        .Expression => .None,
+        .SameValue => uw_find_reg(regs, reg),
+        .Register(r) => uw_find_reg(regs, r),
+        .ValOffset(n) => uw_add_signed(cfa, n),
+        .Offset(n) => {
+            let addr = uw_add_signed(cfa, n)?
+            uw_mem_read(mem, mem_base, addr, addr_size, le)
+        }
+    }
+}
+
+priv fn uw_apply_slice(
+    row: CfaRow,
+    addr_size: u64,
+    le: bool,
+    regs: Vec<(u16, u64)>,
+    mem_base: u64,
+    mem: [u8],
+    ra_reg: u16,
+) -> Option<UnwindedFrame> {
+    if addr_size != 4 && addr_size != 8 {
+        return .None
+    }
+    match row.cfa_rule {
+        .Expression => return .None,
+        .Undefined => return .None,
+        _ => {}
+    }
+    let base = uw_find_reg(regs.view_of(), row.cfa_register)?
+    let cfa = uw_add_signed(base, row.cfa_offset)?
+    let out_regs: Vec<(u16, u64)> = Vec.new()
+    for i in 0..row.rules.len() {
+        let reg = row.rules[i].0
+        let rule = row.rules[i].1
+        let .Some(v) = uw_resolve_slice(
+            rule,
+            reg,
+            cfa,
+            addr_size,
+            le,
+            regs.view_of(),
+            mem_base,
+            mem,
+        ) else {
+            continue
+        }
+        out_regs.push((reg, v))
+    }
+    let ra_rule = CfaRow.rule(row, ra_reg)
+    let ra = uw_resolve_slice(
+        ra_rule,
+        ra_reg,
+        cfa,
+        addr_size,
+        le,
+        regs.view_of(),
+        mem_base,
+        mem,
+    )?
+    if !uw_has_reg(out_regs.view_of(), ra_reg) {
+        out_regs.push((ra_reg, ra))
+    }
+    .Some(UnwindedFrame {
+        cfa,
+        ra,
+        cfa_register: row.cfa_register,
+        cfa_offset: row.cfa_offset,
+        registers: out_regs,
+    })
+}
+
+priv fn uw_mem_read_image(img: Image, addr: u64, width: u64, le: bool) -> Option<u64> {
+    if width != 4 && width != 8 {
+        return .None
+    }
+    let bytes = img.read_at(addr, width)?
+    uw_load_le(bytes.view_of(), 0, width, le)
+}
+
+priv fn uw_resolve_image(
+    img: Image,
+    rule: CfaRule,
+    reg: u16,
+    cfa: u64,
+    addr_size: u64,
+    le: bool,
+    regs: [(u16, u64)],
+) -> Option<u64> {
+    match rule {
+        .Undefined => .None,
+        .Expression => .None,
+        .SameValue => uw_find_reg(regs, reg),
+        .Register(r) => uw_find_reg(regs, r),
+        .ValOffset(n) => uw_add_signed(cfa, n),
+        .Offset(n) => {
+            let addr = uw_add_signed(cfa, n)?
+            uw_mem_read_image(img, addr, addr_size, le)
+        }
+    }
+}
+
+priv fn uw_apply_image(
+    img: Image,
+    row: CfaRow,
+    addr_size: u64,
+    le: bool,
+    regs: Vec<(u16, u64)>,
+    ra_reg: u16,
+) -> Option<UnwindedFrame> {
+    if addr_size != 4 && addr_size != 8 {
+        return .None
+    }
+    match row.cfa_rule {
+        .Expression => return .None,
+        .Undefined => return .None,
+        _ => {}
+    }
+    let base = uw_find_reg(regs.view_of(), row.cfa_register)?
+    let cfa = uw_add_signed(base, row.cfa_offset)?
+    let out_regs: Vec<(u16, u64)> = Vec.new()
+    for i in 0..row.rules.len() {
+        let reg = row.rules[i].0
+        let rule = row.rules[i].1
+        let .Some(v) = uw_resolve_image(
+            img,
+            rule,
+            reg,
+            cfa,
+            addr_size,
+            le,
+            regs.view_of(),
+        ) else {
+            continue
+        }
+        out_regs.push((reg, v))
+    }
+    let ra_rule = CfaRow.rule(row, ra_reg)
+    let ra = uw_resolve_image(img, ra_rule, ra_reg, cfa, addr_size, le, regs.view_of())?
+    if !uw_has_reg(out_regs.view_of(), ra_reg) {
+        out_regs.push((ra_reg, ra))
+    }
+    .Some(UnwindedFrame {
+        cfa,
+        ra,
+        cfa_register: row.cfa_register,
+        cfa_offset: row.cfa_offset,
+        registers: out_regs,
+    })
+}
