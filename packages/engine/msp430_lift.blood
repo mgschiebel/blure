@@ -1,0 +1,1338 @@
+/// TI MSP430 → ESIL lifter: turns one decoded `Instruction` from `msp430.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `pc`/`r0`, `sp`/`r1`, `sr`/`r2` and `r4`-`r15` are 16-bit registers (reads mask with
+///   `0xffff`, writes store masked 16-bit values). `r0`-`r2` are accepted as operand aliases.
+/// - `r2`/`sr` is the status register: `0x0001` C, `0x0002` Z, `0x0004` N, `0x0008` GIE and
+///   `0x0100` V. Other `sr` bits (CPUOFF/OSCOFF/SCG0/SCG1) are preserved by flag updates.
+///   Comparisons and arithmetic update C/Z/N/V; logic updates N/Z, sets C = !Z and V as
+///   documented per operation; MOV/BIC/BIS/stack/SWPB/BR/CALL/RET leave flags unchanged.
+///   `DADD` updates C/Z/N and leaves V unchanged (architecturally undefined). RETI restores
+///   the full popped `sr`. The VM's own `carry`/`zero`/`sign` booleans are not authoritative
+///   MSP430 flags.
+/// - Byte operations (`.b`) read/write 8-bit values, clear the high byte when writing a
+///   register, and set N/C/V from bit 7 / the bit-7 carry. Word operations use 16 bits.
+/// - Constant generator encodings are decoded by `msp430.blood` into immediates `#0`, `#1`,
+///   `#2`, `#4`, `#8`, `#-1` (or `#$XXXX` extension words). The text `cg`/`r3` is not a real
+///   writable register, so an explicit constant-generator operand is `.None`.
+///
+/// Memory is byte-addressed little-endian: word accesses assemble the low byte at the
+/// effective address and the high byte at `(ea + 1) & 0xffff`. Effective addresses are
+/// 16-bit wrapped: `@Rn` = Rn, `@Rn+` = Rn then Rn += step, `-Rn` = Rn -= step then use Rn,
+/// `X(Rn)` = (Rn + X) & 0xffff, `&X` = X, `#imm` = immediate value, and symbolic `X(pc)` =
+/// (extension-word address + X) & 0xffff. The autoincrement/predecrement step is 1 for byte
+/// operations and 2 for words, except `sp` (r1), which always steps by 2. `push`/`call`
+/// decrement SP before evaluating their operand; `push.b` stores one byte but still moves SP
+/// by 2; `pop.b` loads one byte and moves SP by 2. `pull`/`pop` precede destination address
+/// evaluation like the hardware MOV @SP+,dst order.
+///
+/// Supported subset (everything else returns `.None`):
+/// - Format I `mov`, `add`, `addc`, `sub`, `subc`, `cmp`, `dadd`, `bit`, `bic`, `bis`,
+///   `xor`, `and` with `.b`/word widths.
+/// - Format II `rrc`, `swpb`, `rra`, `sxt`, `push`, `call`, `reti` (plus `ret`).
+/// - Format III `jmp`, `jnz`, `jz`, `jc`, `jnc`, `jn`, `jge`, `jl` using the decoded absolute
+///   target; taken conditional branches set `pc` to the target and untaken ones to the
+///   fallthrough (`addr + size`).
+/// - Emulated aliases `nop`, `ret`, `br`, `clr`, `inc`, `incd`, `dec`, `decd`, `tst`, `inv`,
+///   `rla`, `rlc`, `adc`, `dadc`, `sbc`, `pop`, `setc`, `clrc`, `setz`, `clrz`, `setn`,
+///   `clrn`, `eint`, `dint`.
+///
+/// Scratch registers `__a`, `__b`, `__r`, `__t`, `__lo`, `__hi`, `__c`, `__ci`, `__v`,
+/// `__sea`, `__dea` are written by lifts and stay in the resulting `IlState.regs`. Every
+/// expression consumes its operands and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const MSL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const MSL_MAX_TEXT: u64 = 96
+/// Longest single operand accepted.
+priv const MSL_MAX_OPERAND: u64 = 32
+/// Longest decimal literal scanned.
+priv const MSL_MAX_DIGITS: u64 = 6
+
+priv const MSL_C: u64 = 0x0001
+priv const MSL_Z: u64 = 0x0002
+priv const MSL_N: u64 = 0x0004
+priv const MSL_GIE: u64 = 0x0008
+priv const MSL_V: u64 = 0x0100
+
+@derive(Copy, Eq)
+priv enum MslKind {
+    Reg
+    Imm
+    Ind
+    PostInc
+    PreDec
+    Disp
+    Abs
+}
+
+/// One parsed MSP430 operand.
+@derive(Copy)
+priv struct MslOp {
+    kind: MslKind
+    /// Register number 0..15 for Reg/Ind/PostInc/PreDec/Disp (0 is pc).
+    reg: u64
+    /// Immediate value, wrapped displacement or absolute address.
+    value: u64
+    /// True when the operand consumed an extension word.
+    ext: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn msl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn msl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn msl_set(out: str, dst: str, src: str) -> str {
+    let b = msl_add(out, dst)
+    b = msl_add(b, src)
+    msl_add(b, "=")
+}
+
+priv fn msl_set_imm(out: str, dst: str, v: u64) -> str {
+    msl_set(out, dst, msl_imm_tok(v))
+}
+
+priv fn msl_assign_masked(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = msl_add(out, dst)
+    b = msl_add(b, src)
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, "&")
+    msl_add(b, "=")
+}
+
+/// Canonical ESIL register name for MSP430 register number 0..15.
+priv fn msl_reg_name(r: u64) -> str {
+    if r == 0 {
+        "pc"
+    } else if r == 1 {
+        "sp"
+    } else if r == 2 {
+        "sr"
+    } else if r == 3 {
+        "cg"
+    } else {
+        "r${r}"
+    }
+}
+
+priv fn msl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parses exactly four hexadecimal digits (no prefix).
+priv fn msl_parse_hex4(text: str) -> Option<u64> {
+    if text.len() != 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn msl_parse_dec(text: str, maxv: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > MSL_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !msl_is_digit(b) {
+            return .None
+        }
+        let dig = (b - '0').to_u64()
+        if val > (std.u64.MAX - dig) / 10 {
+            return .None
+        }
+        val = val * 10 + dig
+        i += 1
+    }
+    if val > maxv {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses decoder register names: `pc`, `sp`, `sr`, `r0`-`r2`, `r4`-`r15`.
+/// `cg`/`r3` is the constant generator pseudo-register and is rejected as an explicit operand.
+priv fn msl_parse_reg(text: str) -> Option<u64> {
+    let n = text.len()
+    if n == 2 {
+        if text == "pc" {
+            return .Some(0)
+        }
+        if text == "sp" {
+            return .Some(1)
+        }
+        if text == "sr" {
+            return .Some(2)
+        }
+        if text.byte(0) == 'r' {
+            let b = text.byte(1)
+            if b == '0' {
+                return .Some(0)
+            }
+            if b == '1' {
+                return .Some(1)
+            }
+            if b == '2' {
+                return .Some(2)
+            }
+            if b >= '4' && b <= '9' {
+                return .Some((b - '0').to_u64())
+            }
+        }
+        return .None
+    }
+    if n == 3 && text.byte(0) == 'r' && text.byte(1) == '1' {
+        let b = text.byte(2)
+        if b >= '0' && b <= '5' {
+            return .Some(10 + (b - '0').to_u64())
+        }
+    }
+    .None
+}
+
+priv fn msl_parse_op(text: str) -> Option<MslOp> {
+    let n = text.len()
+    if n == 0 || n > MSL_MAX_OPERAND {
+        return .None
+    }
+    let c = text.byte(0)
+    if c == '#' {
+        if text == "#-1" {
+            return .Some(MslOp { kind: .Imm, reg: 0, value: 0xffff, ext: false })
+        }
+        if n >= 2 && text.byte(1) == '$' {
+            if n != 6 {
+                return .None
+            }
+            let .Some(v) = msl_parse_hex4(text[2..6]) else { return .None }
+            return .Some(MslOp { kind: .Imm, reg: 0, value: v, ext: true })
+        }
+        let neg = n >= 2 && text.byte(1) == '-'
+        let start: u64 = if neg { 2 } else { 1 }
+        if start >= n {
+            return .None
+        }
+        let .Some(mag) = msl_parse_dec(text[start..n], 0xffff) else { return .None }
+        let v = if neg {
+            if mag > 0x8000 {
+                return .None
+            }
+            (0x10000 - mag) & 0xffff
+        } else {
+            mag
+        }
+        let is_const = text == "#0" || text == "#1" || text == "#2" || text == "#4"
+            || text == "#8"
+        return .Some(MslOp { kind: .Imm, reg: 0, value: v, ext: !is_const })
+    }
+    if c == '@' {
+        if n < 2 {
+            return .None
+        }
+        if text.byte(n - 1) == '+' {
+            if n < 3 {
+                return .None
+            }
+            let .Some(r) = msl_parse_reg(text[1..n - 1]) else { return .None }
+            return .Some(MslOp { kind: .PostInc, reg: r, value: 0, ext: false })
+        }
+        let .Some(r) = msl_parse_reg(text[1..n]) else { return .None }
+        return .Some(MslOp { kind: .Ind, reg: r, value: 0, ext: false })
+    }
+    if c == '-' {
+        if n < 2 {
+            return .None
+        }
+        let .Some(r) = msl_parse_reg(text[1..n]) else { return .None }
+        return .Some(MslOp { kind: .PreDec, reg: r, value: 0, ext: false })
+    }
+    if c == '&' {
+        if n != 6 || text.byte(1) != '$' {
+            return .None
+        }
+        let .Some(v) = msl_parse_hex4(text[2..6]) else { return .None }
+        return .Some(MslOp { kind: .Abs, reg: 0, value: v, ext: true })
+    }
+    if c == '$' {
+        if n < 9 || text.byte(5) != '(' || text.byte(n - 1) != ')' {
+            return .None
+        }
+        let .Some(v) = msl_parse_hex4(text[1..5]) else { return .None }
+        let .Some(r) = msl_parse_reg(text[6..n - 1]) else { return .None }
+        return .Some(MslOp { kind: .Disp, reg: r, value: v, ext: true })
+    }
+    let .Some(r) = msl_parse_reg(text) else { return .None }
+    .Some(MslOp { kind: .Reg, reg: r, value: 0, ext: false })
+}
+
+/// Splits operand text on commas into at most two trimmed non-empty parts.
+priv fn msl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > MSL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn msl_split_bw(m: str) -> (str, bool) {
+    let n = m.len()
+    if n >= 3 && m.byte(n - 2) == '.' && m.byte(n - 1) == 'b' {
+        return (m[0..n - 2].clone(), true)
+    }
+    (m.clone(), false)
+}
+
+/// Emits tokens computing the operand's effective address into `ea`, applying any
+/// predecrement/postincrement side effect to the base register.
+priv fn msl_emit_ea(out: str, op: MslOp, byte: bool, ext_addr: u64, ea: str) -> Option<str> {
+    let b = out.clone()
+    if op.kind is .Ind {
+        b = msl_add(b, ea)
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        return .Some(msl_add(b, "="))
+    }
+    if op.kind is .PostInc {
+        let step: u64 = if op.reg == 1 || !byte { 2 } else { 1 }
+        b = msl_add(b, ea)
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, msl_imm_tok(step))
+        b = msl_add(b, "+")
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        return .Some(msl_add(b, "="))
+    }
+    if op.kind is .PreDec {
+        let step: u64 = if op.reg == 1 || !byte { 2 } else { 1 }
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, msl_imm_tok(step))
+        b = msl_add(b, "-")
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, ea)
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        return .Some(msl_add(b, "="))
+    }
+    if op.kind is .Disp {
+        if op.reg == 0 {
+            b = msl_add(b, ea)
+            b = msl_add(b, msl_imm_tok(ext_addr))
+            b = msl_add(b, msl_imm_tok(op.value))
+            b = msl_add(b, "+")
+            b = msl_add(b, "0xffff")
+            b = msl_add(b, "&")
+            return .Some(msl_add(b, "="))
+        }
+        b = msl_add(b, ea)
+        b = msl_add(b, msl_reg_name(op.reg))
+        b = msl_add(b, msl_imm_tok(op.value))
+        b = msl_add(b, "+")
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        return .Some(msl_add(b, "="))
+    }
+    if op.kind is .Abs {
+        return .Some(msl_set_imm(b, ea, op.value & 0xffff))
+    }
+    .None
+}
+
+/// Loads one byte or one little-endian word at `ea` into `dst`.
+priv fn msl_load_mem(out: str, ea: str, dst: str, byte: bool) -> str {
+    let b = out.clone()
+    let load = "[${ea}]"
+    if byte {
+        b = msl_add(b, dst)
+        b = msl_add(b, load)
+        return msl_add(b, "=")
+    }
+    b = msl_add(b, "__lo")
+    b = msl_add(b, load)
+    b = msl_add(b, "=")
+    b = msl_add(b, "__t")
+    b = msl_add(b, ea)
+    b = msl_add(b, "0x1")
+    b = msl_add(b, "+")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__hi")
+    b = msl_add(b, "[__t]")
+    b = msl_add(b, "=")
+    b = msl_add(b, dst)
+    b = msl_add(b, "__hi")
+    b = msl_add(b, "0x8")
+    b = msl_add(b, "<<")
+    b = msl_add(b, "__lo")
+    b = msl_add(b, "|")
+    msl_add(b, "=")
+}
+
+/// Stores one byte or one little-endian word from `src` at `ea`.
+priv fn msl_store_mem(out: str, ea: str, src: str, byte: bool) -> str {
+    let b = out.clone()
+    let store = "=[${ea}]"
+    if byte {
+        b = msl_add(b, src)
+        return msl_add(b, store)
+    }
+    // Compute both bytes before clobbering the __lo/__hi temporaries.
+    b = msl_add(b, "__lo")
+    b = msl_add(b, src)
+    b = msl_add(b, "0xff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__hi")
+    b = msl_add(b, src)
+    b = msl_add(b, "0x8")
+    b = msl_add(b, ">>")
+    b = msl_add(b, "0xff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__t")
+    b = msl_add(b, ea)
+    b = msl_add(b, "0x1")
+    b = msl_add(b, "+")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__lo")
+    b = msl_add(b, store)
+    b = msl_add(b, "__hi")
+    msl_add(b, "=[__t]")
+}
+
+/// Reads a register masked to the operation width into `dst`.
+priv fn msl_read_reg(out: str, dst: str, reg: str, byte: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    msl_assign_masked(out, dst, reg, mask)
+}
+
+/// Writes `src` masked to the operation width into `reg`.
+priv fn msl_write_reg(out: str, reg: str, src: str, byte: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    msl_assign_masked(out, reg, src, mask)
+}
+
+/// Reads an operand's value into `dst`, masked to the operation width.
+priv fn msl_read_op(out: str, op: MslOp, dst: str, byte: bool, ext_addr: u64, ea: str) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(msl_read_reg(out, dst, msl_reg_name(op.reg), byte))
+    }
+    if op.kind is .Imm {
+        let mask: u64 = if byte { 0xff } else { 0xffff }
+        return .Some(msl_set_imm(out, dst, op.value & mask))
+    }
+    let b = msl_emit_ea(out, op, byte, ext_addr, ea)?
+    .Some(msl_load_mem(b, ea, dst, byte))
+}
+
+/// Writes `src` to a destination operand whose memory EA (if any) is in `__dea`.
+priv fn msl_write_prepared(out: str, op: MslOp, src: str, byte: bool) -> str {
+    if op.kind is .Reg {
+        return msl_write_reg(out, msl_reg_name(op.reg), src, byte)
+    }
+    msl_store_mem(out, "__dea", src, byte)
+}
+
+/// `sr = (sr & ~mask) | (tmp * mask)` where `tmp` is 0 or 1.
+priv fn msl_flag_from(out: str, mask: u64, tmp: str) -> str {
+    let b = msl_add(out, "sr")
+    b = msl_add(b, "sr")
+    b = msl_add(b, msl_imm_tok(0xffff ^ mask))
+    b = msl_add(b, "&")
+    b = msl_add(b, tmp)
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, "*")
+    b = msl_add(b, "|")
+    msl_add(b, "=")
+}
+
+priv fn msl_clear_flag(out: str, mask: u64) -> str {
+    let b = msl_add(out, "sr")
+    b = msl_add(b, "sr")
+    b = msl_add(b, msl_imm_tok(0xffff ^ mask))
+    b = msl_add(b, "&")
+    msl_add(b, "=")
+}
+
+priv fn msl_set_flag(out: str, mask: u64) -> str {
+    let b = msl_add(out, "sr")
+    b = msl_add(b, "sr")
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, "|")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    msl_add(b, "=")
+}
+
+/// Sets N and Z from `src` (already masked to width). Uses `__v` as scratch.
+priv fn msl_nz_from(out: str, src: str, byte: bool) -> str {
+    let bitpos: u64 = if byte { 7 } else { 15 }
+    let b = msl_add(out, "__v")
+    b = msl_add(b, src)
+    b = msl_add(b, msl_imm_tok(bitpos))
+    b = msl_add(b, ">>")
+    b = msl_add(b, "0x1")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_flag_from(b, MSL_N, "__v")
+    b = msl_add(b, "__v")
+    b = msl_add(b, src)
+    b = msl_add(b, "0")
+    b = msl_add(b, "==")
+    b = msl_add(b, "=")
+    msl_flag_from(b, MSL_Z, "__v")
+}
+
+/// Emits `dst = dst + src (+ carry)` with C/Z/N/V flags; operands are in `__a`/`__b`.
+priv fn msl_emit_add(out: str, byte: bool, with_carry: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let sign: u64 = if byte { 0x80 } else { 0x8000 }
+    let b = msl_add(out, "__t")
+    b = msl_add(b, "__a")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "+")
+    if with_carry {
+        b = msl_add(b, "sr")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, "&")
+        b = msl_add(b, "+")
+    }
+    b = msl_add(b, "=")
+    b = msl_assign_masked(b, "__r", "__t", mask)
+    b = msl_add(b, "__c")
+    b = msl_add(b, "__t")
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, ">")
+    b = msl_add(b, "=")
+    b = msl_nz_from(b, "__r", byte)
+    b = msl_flag_from(b, MSL_C, "__c")
+    b = msl_add(b, "__v")
+    b = msl_add(b, "__a")
+    b = msl_add(b, "__r")
+    b = msl_add(b, "^")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "__r")
+    b = msl_add(b, "^")
+    b = msl_add(b, "&")
+    b = msl_add(b, msl_imm_tok(sign))
+    b = msl_add(b, "&")
+    b = msl_add(b, "0")
+    b = msl_add(b, "!=")
+    b = msl_add(b, "=")
+    msl_flag_from(b, MSL_V, "__v")
+}
+
+/// Emits `dst = dst + ~src + carry_in` with C/Z/N/V flags; operands in `__a`/`__b`.
+/// `use_carry` selects C as carry-in (SUBC); otherwise carry-in is 1 (SUB/CMP).
+priv fn msl_emit_sub(out: str, byte: bool, use_carry: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let sign: u64 = if byte { 0x80 } else { 0x8000 }
+    let b = msl_add(out, "__t")
+    b = msl_add(b, "__a")
+    b = msl_add(b, "__b")
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, "^")
+    b = msl_add(b, "+")
+    if use_carry {
+        b = msl_add(b, "sr")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, "&")
+    } else {
+        b = msl_add(b, "0x1")
+    }
+    b = msl_add(b, "+")
+    b = msl_add(b, "=")
+    b = msl_assign_masked(b, "__r", "__t", mask)
+    b = msl_add(b, "__c")
+    b = msl_add(b, "__t")
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, ">")
+    b = msl_add(b, "=")
+    b = msl_nz_from(b, "__r", byte)
+    b = msl_flag_from(b, MSL_C, "__c")
+    b = msl_add(b, "__v")
+    b = msl_add(b, "__a")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "^")
+    b = msl_add(b, "__a")
+    b = msl_add(b, "__r")
+    b = msl_add(b, "^")
+    b = msl_add(b, "&")
+    b = msl_add(b, msl_imm_tok(sign))
+    b = msl_add(b, "&")
+    b = msl_add(b, "0")
+    b = msl_add(b, "!=")
+    b = msl_add(b, "=")
+    msl_flag_from(b, MSL_V, "__v")
+}
+
+/// Emits BCD add with carry (`__a` + `__b` + C) into `__r`, updating C/Z/N.
+priv fn msl_emit_dadd(out: str, byte: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let digits: u64 = if byte { 2 } else { 4 }
+    let b = msl_add(out, "__ci")
+    b = msl_add(b, "sr")
+    b = msl_add(b, "0x1")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_set_imm(b, "__r", 0)
+    let i: u64 = 0
+    while i < digits {
+        let shift = i * 4
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__a")
+        b = msl_add(b, msl_imm_tok(shift))
+        b = msl_add(b, ">>")
+        b = msl_add(b, "0xf")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__lo")
+        b = msl_add(b, "__b")
+        b = msl_add(b, msl_imm_tok(shift))
+        b = msl_add(b, ">>")
+        b = msl_add(b, "0xf")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__lo")
+        b = msl_add(b, "+")
+        b = msl_add(b, "__ci")
+        b = msl_add(b, "+")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__c")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "9")
+        b = msl_add(b, ">")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__c")
+        b = msl_add(b, "6")
+        b = msl_add(b, "*")
+        b = msl_add(b, "+")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "0xf")
+        b = msl_add(b, "&")
+        if shift != 0 {
+            b = msl_add(b, msl_imm_tok(shift))
+            b = msl_add(b, "<<")
+        }
+        b = msl_add(b, "=")
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "|")
+        b = msl_add(b, "=")
+        b = msl_set(b, "__ci", "__c")
+        i += 1
+    }
+    b = msl_assign_masked(b, "__r", "__r", mask)
+    b = msl_nz_from(b, "__r", byte)
+    msl_flag_from(b, MSL_C, "__c")
+}
+
+/// Emits logic flags: operation `op` is `and`, `xor` or `bit`.
+priv fn msl_emit_logic(out: str, op: str, byte: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let sign: u64 = if byte { 0x80 } else { 0x8000 }
+    let b = msl_add(out, "__r")
+    b = msl_add(b, "__a")
+    b = msl_add(b, "__b")
+    if op == "xor" {
+        b = msl_add(b, "^")
+    } else {
+        b = msl_add(b, "&")
+    }
+    b = msl_add(b, msl_imm_tok(mask))
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_nz_from(b, "__r", byte)
+    // C = !Z (result != 0).
+    b = msl_add(b, "__v")
+    b = msl_add(b, "__r")
+    b = msl_add(b, "0")
+    b = msl_add(b, "!=")
+    b = msl_add(b, "=")
+    b = msl_flag_from(b, MSL_C, "__v")
+    if op == "xor" {
+        // V = both operands have their sign bit set.
+        b = msl_add(b, "__v")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "__b")
+        b = msl_add(b, "&")
+        b = msl_add(b, msl_imm_tok(sign))
+        b = msl_add(b, "&")
+        b = msl_add(b, "0")
+        b = msl_add(b, "!=")
+        b = msl_add(b, "=")
+        b = msl_flag_from(b, MSL_V, "__v")
+    } else {
+        b = msl_clear_flag(b, MSL_V)
+    }
+    b
+}
+
+/// Lifts a parsed two-operand operation with both operands already parsed.
+priv fn msl_lift_binary(insn: Instruction, base: str, byte: bool, src: MslOp, dst: MslOp) -> Option<str> {
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = ""
+    let dst_ext = if src.ext {
+        insn.addr.wrapping_add(4) & 0xffff
+    } else {
+        insn.addr.wrapping_add(2) & 0xffff
+    }
+    if !(dst.kind is .Reg) {
+        b = msl_emit_ea(b, dst, byte, dst_ext, "__dea")?
+    }
+    let src_ext = insn.addr.wrapping_add(2) & 0xffff
+    b = msl_read_op(b, src, "__b", byte, src_ext, "__sea")?
+    if base == "mov" {
+        return .Some(msl_write_prepared(b, dst, "__b", byte))
+    }
+    if dst.kind is .Reg {
+        b = msl_read_reg(b, "__a", msl_reg_name(dst.reg), byte)
+    } else {
+        b = msl_load_mem(b, "__dea", "__a", byte)
+    }
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    if base == "add" {
+        b = msl_emit_add(b, byte, false)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "addc" {
+        b = msl_emit_add(b, byte, true)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "sub" {
+        b = msl_emit_sub(b, byte, false)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "subc" {
+        b = msl_emit_sub(b, byte, true)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "cmp" {
+        return .Some(msl_emit_sub(b, byte, false))
+    }
+    if base == "dadd" {
+        b = msl_emit_dadd(b, byte)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "bit" {
+        return .Some(msl_emit_logic(b, "bit", byte))
+    }
+    if base == "and" {
+        b = msl_emit_logic(b, "and", byte)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "xor" {
+        b = msl_emit_logic(b, "xor", byte)
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "bic" {
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "__b")
+        b = msl_add(b, msl_imm_tok(mask))
+        b = msl_add(b, "^")
+        b = msl_add(b, "&")
+        b = msl_add(b, msl_imm_tok(mask))
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    if base == "bis" {
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "__b")
+        b = msl_add(b, "|")
+        b = msl_add(b, msl_imm_tok(mask))
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        return .Some(msl_write_prepared(b, dst, "__r", byte))
+    }
+    .None
+}
+
+priv fn msl_imm_op(v: u64) -> MslOp {
+    MslOp { kind: .Imm, reg: 0, value: v, ext: false }
+}
+
+/// Lifts one-operand read-modify-write format II instructions.
+priv fn msl_lift_rmw(insn: Instruction, raw: [str], base: str, byte: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    if (base == "swpb" || base == "sxt") && byte {
+        return .None
+    }
+    let op = msl_parse_op(raw[0])?
+    if op.kind is .Imm {
+        return .None
+    }
+    let b = ""
+    let ext_addr = insn.addr.wrapping_add(2) & 0xffff
+    if op.kind is .Reg {
+        b = msl_read_reg(b, "__a", msl_reg_name(op.reg), byte)
+    } else {
+        b = msl_emit_ea(b, op, byte, ext_addr, "__dea")?
+        b = msl_load_mem(b, "__dea", "__a", byte)
+    }
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let sign: u64 = if byte { 0x80 } else { 0x8000 }
+    let top: u64 = if byte { 7 } else { 15 }
+    if base == "rrc" {
+        b = msl_add(b, "__ci")
+        b = msl_add(b, "sr")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__c")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, ">>")
+        b = msl_add(b, "__ci")
+        b = msl_add(b, msl_imm_tok(top))
+        b = msl_add(b, "<<")
+        b = msl_add(b, "|")
+        b = msl_add(b, msl_imm_tok(mask))
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_nz_from(b, "__r", byte)
+        b = msl_flag_from(b, MSL_C, "__c")
+        b = msl_clear_flag(b, MSL_V)
+    } else if base == "rra" {
+        b = msl_add(b, "__c")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0x1")
+        b = msl_add(b, ">>")
+        b = msl_add(b, "__a")
+        b = msl_add(b, msl_imm_tok(sign))
+        b = msl_add(b, "&")
+        b = msl_add(b, "|")
+        b = msl_add(b, msl_imm_tok(mask))
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_nz_from(b, "__r", byte)
+        b = msl_flag_from(b, MSL_C, "__c")
+        b = msl_clear_flag(b, MSL_V)
+    } else if base == "swpb" {
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0xff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "0x8")
+        b = msl_add(b, "<<")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0x8")
+        b = msl_add(b, ">>")
+        b = msl_add(b, "0xff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "|")
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+    } else if base == "sxt" {
+        b = msl_set_imm(b, "__v", 0)
+        b = msl_add(b, "__v")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0x80")
+        b = msl_add(b, "&")
+        b = msl_add(b, "0")
+        b = msl_add(b, "!=")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "__v")
+        b = msl_add(b, "0xff00")
+        b = msl_add(b, "*")
+        b = msl_add(b, "=")
+        b = msl_add(b, "__r")
+        b = msl_add(b, "__a")
+        b = msl_add(b, "0xff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "__t")
+        b = msl_add(b, "|")
+        b = msl_add(b, "0xffff")
+        b = msl_add(b, "&")
+        b = msl_add(b, "=")
+        b = msl_nz_from(b, "__r", false)
+        b = msl_add(b, "__v")
+        b = msl_add(b, "__r")
+        b = msl_add(b, "0")
+        b = msl_add(b, "!=")
+        b = msl_add(b, "=")
+        b = msl_flag_from(b, MSL_C, "__v")
+        b = msl_clear_flag(b, MSL_V)
+    } else {
+        return .None
+    }
+    if op.kind is .Reg {
+        b = msl_write_reg(b, msl_reg_name(op.reg), "__r", byte)
+    } else {
+        b = msl_store_mem(b, "__dea", "__r", byte)
+    }
+    .Some(b)
+}
+
+priv fn msl_lift_push(insn: Instruction, raw: [str], byte: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = msl_parse_op(raw[0])?
+    let b = msl_add("", "sp")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0x2")
+    b = msl_add(b, "-")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__dea")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    let ext_addr = insn.addr.wrapping_add(2) & 0xffff
+    let b = msl_read_op(b, op, "__b", byte, ext_addr, "__sea")?
+    let b = msl_store_mem(b, "__dea", "__b", byte)
+    .Some(b)
+}
+
+priv fn msl_lift_call(insn: Instruction, raw: [str], byte: bool) -> Option<str> {
+    if byte || raw.len() != 1 {
+        return .None
+    }
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    let ret = (insn.addr + insn.size) & 0xffff
+    let op = msl_parse_op(raw[0])?
+    let b = msl_add("", "sp")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0x2")
+    b = msl_add(b, "-")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__dea")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    let ext_addr = insn.addr.wrapping_add(2) & 0xffff
+    b = msl_read_op(b, op, "__b", false, ext_addr, "__sea")?
+    b = msl_set_imm(b, "__r", ret)
+    b = msl_store_mem(b, "__dea", "__r", false)
+    b = msl_add(b, "pc")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    .Some(msl_add(b, "="))
+}
+
+priv fn msl_lift_ret(raw: [str], byte: bool) -> Option<str> {
+    if byte || raw.len() != 0 {
+        return .None
+    }
+    let b = msl_add("", "__sea")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_load_mem(b, "__sea", "__b", false)
+    b = msl_add(b, "sp")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0x2")
+    b = msl_add(b, "+")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "pc")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    .Some(msl_add(b, "="))
+}
+
+priv fn msl_lift_reti(raw: [str], byte: bool) -> Option<str> {
+    if byte || raw.len() != 0 {
+        return .None
+    }
+    let b = msl_add("", "__sea")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_load_mem(b, "__sea", "__b", false)
+    b = msl_add(b, "sp")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0x2")
+    b = msl_add(b, "+")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "__sea")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_load_mem(b, "__sea", "__r", false)
+    b = msl_add(b, "sp")
+    b = msl_add(b, "sp")
+    b = msl_add(b, "0x2")
+    b = msl_add(b, "+")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "sr")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    b = msl_add(b, "=")
+    b = msl_add(b, "pc")
+    b = msl_add(b, "__r")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    .Some(msl_add(b, "="))
+}
+
+priv fn msl_lift_br(insn: Instruction, raw: [str], byte: bool) -> Option<str> {
+    if byte || raw.len() != 1 {
+        return .None
+    }
+    let op = msl_parse_op(raw[0])?
+    let ext_addr = insn.addr.wrapping_add(2) & 0xffff
+    let b = msl_read_op("", op, "__b", false, ext_addr, "__sea")?
+    b = msl_add(b, "pc")
+    b = msl_add(b, "__b")
+    b = msl_add(b, "0xffff")
+    b = msl_add(b, "&")
+    .Some(msl_add(b, "="))
+}
+
+priv fn msl_jump_target(insn: Instruction, raw: [str]) -> Option<u64> {
+    if insn.target is .Some(_) {
+        if raw.len() > 1 {
+            return .None
+        }
+        if raw.len() == 1 {
+            let text = raw[0]
+            if text.len() != 5 || text.byte(0) != '$' {
+                return .None
+            }
+            let .Some(_) = msl_parse_hex4(text[1..5]) else { return .None }
+        }
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & 0xffff)
+    }
+    if raw.len() != 1 {
+        return .None
+    }
+    let text = raw[0]
+    if text.len() != 5 || text.byte(0) != '$' {
+        return .None
+    }
+    msl_parse_hex4(text[1..5])
+}
+
+/// Lifts a format III jump/branch using the decoded absolute target.
+priv fn msl_lift_branch(insn: Instruction, raw: [str], base: str) -> Option<str> {
+    let target = msl_jump_target(insn, raw)?
+    if base == "jmp" {
+        return .Some(msl_set_imm("", "pc", target))
+    }
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    let next = (insn.addr + insn.size) & 0xffff
+    let start_b = msl_set_imm("", "pc", next)
+    let b = if base == "jnz" {
+        msl_add(start_b, "sr")
+    } else if base == "jz" {
+        msl_add(start_b, "sr")
+    } else if base == "jnc" {
+        msl_add(start_b, "sr")
+    } else if base == "jc" {
+        msl_add(start_b, "sr")
+    } else if base == "jn" {
+        msl_add(start_b, "sr")
+    } else if base == "jge" || base == "jl" {
+        // __v = N xor V; jge jumps when zero, jl when nonzero.
+        let c = msl_add(start_b, "__v")
+        let c = msl_add(c, "sr")
+        let c = msl_add(c, "0x4")
+        let c = msl_add(c, "&")
+        let c = msl_add(c, "0")
+        let c = msl_add(c, "!=")
+        let c = msl_add(c, "=")
+        let c = msl_add(c, "__t")
+        let c = msl_add(c, "sr")
+        let c = msl_add(c, "0x100")
+        let c = msl_add(c, "&")
+        let c = msl_add(c, "0")
+        let c = msl_add(c, "!=")
+        let c = msl_add(c, "=")
+        let c = msl_add(c, "__v")
+        let c = msl_add(c, "__v")
+        let c = msl_add(c, "__t")
+        let c = msl_add(c, "^")
+        let c = msl_add(c, "=")
+        msl_add(c, "__v")
+    } else {
+        return .None
+    }
+    let b = if base == "jnz" {
+        let c = msl_add(b, "0x2")
+        let c = msl_add(c, "&")
+        msl_add(c, "!")
+    } else if base == "jz" {
+        let c = msl_add(b, "0x2")
+        msl_add(c, "&")
+    } else if base == "jnc" {
+        let c = msl_add(b, "0x1")
+        let c = msl_add(c, "&")
+        msl_add(c, "!")
+    } else if base == "jc" {
+        let c = msl_add(b, "0x1")
+        msl_add(c, "&")
+    } else if base == "jn" {
+        let c = msl_add(b, "0x4")
+        msl_add(c, "&")
+    } else if base == "jge" {
+        msl_add(b, "!")
+    } else {
+        b
+    }
+    let b = msl_add(b, "?{")
+    let b = msl_add(b, "pc")
+    let b = msl_add(b, msl_imm_tok(target))
+    let b = msl_add(b, "=")
+    .Some(msl_add(b, "}"))
+}
+
+/// Lifts one decoded MSP430 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_msp430(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > MSL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > MSL_MAX_TEXT {
+        return .None
+    }
+    let (base, byte) = msl_split_bw(m)
+    if base.len() == 0 {
+        return .None
+    }
+    let raw = msl_split_ops(insn.operands)?
+    if base == "nop" {
+        if byte || raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if base == "reti" {
+        return msl_lift_reti(raw, byte)
+    }
+    if base == "ret" {
+        return msl_lift_ret(raw, byte)
+    }
+    if base == "jmp" || base == "jnz" || base == "jz" || base == "jc" || base == "jnc"
+        || base == "jn" || base == "jge" || base == "jl" {
+        if byte {
+            return .None
+        }
+        return msl_lift_branch(insn, raw, base)
+    }
+    if base == "br" {
+        return msl_lift_br(insn, raw, byte)
+    }
+    if base == "push" {
+        return msl_lift_push(insn, raw, byte)
+    }
+    if base == "call" {
+        return msl_lift_call(insn, raw, byte)
+    }
+    if base == "rrc" || base == "rra" || base == "swpb" || base == "sxt" {
+        return msl_lift_rmw(insn, raw, base, byte)
+    }
+    if base == "setc" || base == "clrc" || base == "setz" || base == "clrz" || base == "setn"
+        || base == "clrn" || base == "eint" || base == "dint" {
+        if byte || raw.len() != 0 {
+            return .None
+        }
+        if base == "setc" {
+            return .Some(msl_set_flag("", MSL_C))
+        }
+        if base == "clrc" {
+            return .Some(msl_clear_flag("", MSL_C))
+        }
+        if base == "setz" {
+            return .Some(msl_set_flag("", MSL_Z))
+        }
+        if base == "clrz" {
+            return .Some(msl_clear_flag("", MSL_Z))
+        }
+        if base == "setn" {
+            return .Some(msl_set_flag("", MSL_N))
+        }
+        if base == "clrn" {
+            return .Some(msl_clear_flag("", MSL_N))
+        }
+        if base == "eint" {
+            return .Some(msl_set_flag("", MSL_GIE))
+        }
+        return .Some(msl_clear_flag("", MSL_GIE))
+    }
+    if base == "pop" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let dst = msl_parse_op(raw[0])?
+        let src = MslOp { kind: .PostInc, reg: 1, value: 0, ext: false }
+        return msl_lift_binary(insn, "mov", byte, src, dst)
+    }
+    if base == "clr" || base == "inc" || base == "incd" || base == "dec" || base == "decd"
+        || base == "tst" || base == "inv" || base == "rla" || base == "rlc" || base == "adc"
+        || base == "dadc" || base == "sbc" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let dst = msl_parse_op(raw[0])?
+        if base == "clr" {
+            return msl_lift_binary(insn, "mov", byte, msl_imm_op(0), dst)
+        }
+        if base == "inc" {
+            return msl_lift_binary(insn, "add", byte, msl_imm_op(1), dst)
+        }
+        if base == "incd" {
+            return msl_lift_binary(insn, "add", byte, msl_imm_op(2), dst)
+        }
+        if base == "dec" {
+            return msl_lift_binary(insn, "sub", byte, msl_imm_op(1), dst)
+        }
+        if base == "decd" {
+            return msl_lift_binary(insn, "sub", byte, msl_imm_op(2), dst)
+        }
+        if base == "tst" {
+            return msl_lift_binary(insn, "cmp", byte, msl_imm_op(0), dst)
+        }
+        if base == "inv" {
+            return msl_lift_binary(insn, "xor", byte, msl_imm_op(0xffff), dst)
+        }
+        if base == "adc" {
+            return msl_lift_binary(insn, "addc", byte, msl_imm_op(0), dst)
+        }
+        if base == "dadc" {
+            return msl_lift_binary(insn, "dadd", byte, msl_imm_op(0), dst)
+        }
+        if base == "sbc" {
+            return msl_lift_binary(insn, "subc", byte, msl_imm_op(0), dst)
+        }
+        // rla/rlc: ADD/ADDC dst, dst (register destination only).
+        if !(dst.kind is .Reg) {
+            return .None
+        }
+        if base == "rla" {
+            return msl_lift_binary(insn, "add", byte, dst, dst)
+        }
+        return msl_lift_binary(insn, "addc", byte, dst, dst)
+    }
+    let is_two = base == "mov" || base == "add" || base == "addc" || base == "sub"
+        || base == "subc" || base == "cmp" || base == "dadd" || base == "bit"
+        || base == "bic" || base == "bis" || base == "xor" || base == "and"
+    if !is_two {
+        return .None
+    }
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = msl_parse_op(raw[0])?
+    let dst = msl_parse_op(raw[1])?
+    msl_lift_binary(insn, base, byte, src, dst)
+}
+
+/// Decodes and lifts one MSP430 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_msp430_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 6) else { return .None }
+    let .Some(insn) = decode_msp430(buf.view_of(), addr) else { return .None }
+    lift_msp430(insn)
+}
