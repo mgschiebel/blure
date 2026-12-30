@@ -1,0 +1,1899 @@
+/// Motorola 68000 → ESIL lifter: turns one decoded `Instruction` from `m68k.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized operand text is rejected before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `d0`-`d7` are 32-bit data registers; `.b`/`.w` writes preserve the upper bits, reads are
+///   masked to the operand width.
+/// - `a0`-`a7` are 32-bit address registers; `a7` is the stack pointer (`(a7)`/`-(a7)`/`(a7)+`).
+///   Word writes to an address register sign-extend bit 15 to 32 bits.
+/// - `pc` is the 32-bit program counter (written by branches/jumps/returns).
+/// - `sr` holds the status register; CCR bits follow 68k convention: X `0x10`, N `0x08`,
+///   Z `0x04`, V `0x02`, C `0x01`. Upper `sr` bits are preserved. Arithmetic updates
+///   X/N/Z/V/C, compares update N/Z/V/C and preserve X, and moves/logic update N/Z and clear
+///   V/C while preserving X. Branches test `sr`; the VM's own carry/zero/sign booleans are not
+///   the authoritative 68k flags.
+///
+/// Memory is big-endian byte-addressed: a 2/4-byte access is assembled/stored most-significant
+/// byte at the lowest address. Postincrement/predecrement on `a7` uses the architectural
+/// 2-byte step for byte operands; elsewhere the step is the operand width.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `move` (.b/.w/.l), `movea` (.w/.l), `moveq`.
+/// - `add`/`addi`/`sub`/`subi`/`and`/`andi`/`or`/`ori`/`eor`/`eori`, and
+///   `cmp`/`cmpi`/`cmpa` (.b/.w/.l), operands `src,dst` with `dst = dst op src`.
+/// - `addq`/`subq` (#1..#8), `clr`, `neg`, `not`, `tst`.
+/// - `lea`, `pea`, `link`, `unlk`.
+/// - `bra`/`bsr`/`bhi`/`bls`/`bcc`/`bcs`/`bne`/`beq`/`bvc`/`bvs`/`bpl`/`bmi`/`bge`/`blt`/
+///   `bgt`/`ble`, `jmp`, `jsr`, `rts`. Conditional branches write `pc` only when taken;
+///   callers advance `pc` on fallthrough.
+/// - `lsl`/`lsr`/`asl`/`asr` (.b/.w/.l register forms and `.w` memory form); rotate forms
+///   are `.None`. Shift counts from a data register are masked to 6 bits; V is cleared.
+/// - `nop` → `Some("")`.
+///
+/// Addressing modes parsed: `dN`, `aN`, `(aN)`, `(aN)+`, `-(aN)`, `$d16(aN)`,
+/// `($d8,aN,dX.w|.l)`, `$d16.w`, `$d32`, `$d16(pc)`, `($d8,pc,dX.w|.l)`, `#imm`. PC-relative
+/// addresses use `insn.addr + 2` as the extension-word base because the decoded Instruction
+/// does not carry each operand's extension-word offset.
+///
+/// Scratch registers `__e` (effective address), `__m` (saved effective address for
+/// read-modify-write), `__x` (destination/left), `__y` (source/right), `__r` (result), `__t`
+/// (temp), `__b` (byte temp), `__i` (index value), `__c` (shift count), and `__f` (flags temp)
+/// stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const MKL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const MKL_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const MKL_MAX_OPERAND: u64 = 64
+/// Longest numeric literal accepted.
+priv const MKL_MAX_NUM: u64 = 24
+
+@derive(Copy, Eq)
+priv enum MkKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum MkMem {
+    Indirect
+    PostInc
+    PreDec
+    Disp
+    Indexed
+    AbsW
+    AbsL
+    PcDisp
+    PcIndexed
+}
+
+/// One parsed 68k operand.
+priv struct MkOp {
+    kind: MkKind
+    /// Register name for `.Reg`; base address register or `"pc"` for memory operands.
+    reg: str
+    mem: MkMem
+    /// Immediate (raw two's-complement for negatives) or absolute address for `.Mem`.
+    value: u64
+    /// Signed displacement for `Disp`/`Indexed`/`Pc*`.
+    disp: i64
+    /// Index register name (`d2`/`a2`) for indexed memory.
+    idx: str
+    idx_long: bool
+}
+
+priv fn mkl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn mkl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn mkl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > MKL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if mkl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses unsigned `$hex`, `0xhex` or decimal.
+priv fn mkl_parse_unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > MKL_MAX_NUM {
+        return .None
+    }
+    if text.byte(0) == '$' {
+        return mkl_parse_digits(text[1..], 16)
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return mkl_parse_digits(text[2..], 16)
+    }
+    mkl_parse_digits(text, 10)
+}
+
+/// Wrapping negation of an unsigned magnitude, without underflow traps.
+priv fn mkl_negate_raw(mag: u64) -> u64 {
+    if mag == 0 {
+        0
+    } else {
+        (std.u64.MAX - mag) + 1
+    }
+}
+
+/// Parses a signed decimal/hex immediate after `#`; magnitudes are limited to 32 bits.
+priv fn mkl_parse_imm_text(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > MKL_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > MKL_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = mkl_parse_unsigned(t) else { return .None }
+    if mag > 0xffffffff {
+        return .None
+    }
+    if neg {
+        return .Some(mkl_negate_raw(mag))
+    }
+    .Some(mag)
+}
+
+/// Parses a displacement literal (signed 8/16-bit); non-negative hex text sign-extends.
+priv fn mkl_parse_disp(text: str, bits: u64) -> Option<i64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > MKL_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > MKL_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = mkl_parse_unsigned(t) else { return .None }
+    let limit: u64 = if bits == 16 { 0x10000 } else { 0x100 }
+    let half: u64 = limit / 2
+    if neg {
+        if mag > half {
+            return .None
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    if mag >= limit {
+        return .None
+    }
+    if mag >= half {
+        return .Some(mag.to_i64() - limit.to_i64())
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn mkl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn mkl_i64_tok(d: i64) -> str {
+    if d < 0 {
+        let mag = (0 - (d + 1)).to_u64() + 1
+        return mkl_imm_tok(mkl_negate_raw(mag))
+    }
+    mkl_imm_tok(d.to_u64())
+}
+
+priv fn mkl_is_reg(text: str, kind: u8) -> bool {
+    if text.len() != 2 || text.byte(0) != kind {
+        return false
+    }
+    let d = text.byte(1)
+    d >= '0' && d <= '7'
+}
+
+priv fn mkl_is_data_reg(text: str) -> bool {
+    mkl_is_reg(text, 'd')
+}
+
+priv fn mkl_is_addr_reg(text: str) -> bool {
+    mkl_is_reg(text, 'a')
+}
+
+priv fn mkl_is_index(text: str) -> bool {
+    if text.len() != 4 || text.byte(2) != '.' {
+        return false
+    }
+    let suffix = text.byte(3)
+    if suffix != 'w' && suffix != 'l' {
+        return false
+    }
+    mkl_is_data_reg(text[0..2]) || mkl_is_addr_reg(text[0..2])
+}
+
+priv fn mkl_imm_op(v: u64) -> MkOp {
+    MkOp {
+        kind: .Imm,
+        reg: "",
+        mem: .Indirect,
+        value: v,
+        disp: 0,
+        idx: "",
+        idx_long: false,
+    }
+}
+
+priv fn mkl_reg_op(name: str) -> MkOp {
+    MkOp {
+        kind: .Reg,
+        reg: name.clone(),
+        mem: .Indirect,
+        value: 0,
+        disp: 0,
+        idx: "",
+        idx_long: false,
+    }
+}
+
+priv fn mkl_mem_op(mem: MkMem, reg: str, disp: i64, value: u64, idx: str, idx_long: bool) -> MkOp {
+    MkOp {
+        kind: .Mem,
+        reg: reg.clone(),
+        mem,
+        value,
+        disp,
+        idx: idx.clone(),
+        idx_long,
+    }
+}
+
+/// Splits top-level comma-separated operand text, respecting parentheses.
+priv fn mkl_split_top(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > MKL_MAX_TEXT {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses one operand in the textual forms `decode_m68k` emits.
+priv fn mkl_parse_op(text: str) -> Option<MkOp> {
+    let n = text.len()
+    if n == 0 || n > MKL_MAX_OPERAND {
+        return .None
+    }
+    let first = text.byte(0)
+    if first == '#' {
+        let rest = text[1..n].trim().clone()
+        let .Some(v) = mkl_parse_imm_text(rest) else { return .None }
+        return .Some(mkl_imm_op(v))
+    }
+    if first == '-' {
+        if n >= 5 {
+            if text.byte(1) == '(' && text.byte(n - 1) == ')' {
+                let inner = text[2..n - 1].trim().clone()
+                if mkl_is_addr_reg(inner) {
+                    return .Some(mkl_mem_op(.PreDec, inner, 0, 0, "", false))
+                }
+            }
+        }
+        return .None
+    }
+    if first == '(' {
+        if text.byte(n - 1) == '+' {
+            if n >= 5 {
+                if text.byte(n - 2) == ')' {
+                    let inner = text[1..n - 2].trim().clone()
+                    if mkl_is_addr_reg(inner) {
+                        return .Some(mkl_mem_op(.PostInc, inner, 0, 0, "", false))
+                    }
+                }
+            }
+            return .None
+        }
+        if text.byte(n - 1) != ')' {
+            return .None
+        }
+        let inner = text[1..n - 1].trim().clone()
+        if inner.is_empty() {
+            return .None
+        }
+        let .Some(parts) = mkl_split_top(inner, 3) else { return .None }
+        if parts.len() == 1 {
+            if mkl_is_addr_reg(parts[0]) {
+                return .Some(mkl_mem_op(.Indirect, parts[0], 0, 0, "", false))
+            }
+            return .None
+        }
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(disp) = mkl_parse_disp(parts[0], 8) else { return .None }
+        let base = parts[1]
+        let is_pc = base == "pc"
+        if !is_pc && !mkl_is_addr_reg(base) {
+            return .None
+        }
+        let index = parts[2]
+        if !mkl_is_index(index) {
+            return .None
+        }
+        let idx_name = index[0..2].clone()
+        let idx_long = index.byte(3) == 'l'
+        if is_pc {
+            return .Some(mkl_mem_op(.PcIndexed, "pc", disp, 0, idx_name, idx_long))
+        }
+        return .Some(mkl_mem_op(.Indexed, base, disp, 0, idx_name, idx_long))
+    }
+    let open: u64 = 0
+    let has_open = false
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '(' {
+            if has_open {
+                return .None
+            }
+            open = i
+            has_open = true
+        } else if b == ')' {
+            if i != n - 1 {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if has_open {
+        if text.byte(n - 1) != ')' {
+            return .None
+        }
+        let prefix = text[0..open].trim().clone()
+        let inner = text[open + 1..n - 1].trim().clone()
+        if prefix.is_empty() || inner.is_empty() {
+            return .None
+        }
+        let .Some(disp) = mkl_parse_disp(prefix, 16) else { return .None }
+        if inner == "pc" {
+            return .Some(mkl_mem_op(.PcDisp, "pc", disp, 0, "", false))
+        }
+        if mkl_is_addr_reg(inner) {
+            return .Some(mkl_mem_op(.Disp, inner, disp, 0, "", false))
+        }
+        return .None
+    }
+    if first == '$' {
+        if n > 3 && text.ends_with(".w") {
+            let head = text[0..n - 2].trim().clone()
+            if head.len() < 2 || head.byte(0) != '$' {
+                return .None
+            }
+            let .Some(v) = mkl_parse_unsigned(head) else { return .None }
+            if v > 0xffff {
+                return .None
+            }
+            let se = if v >= 0x8000 { 0xffff0000 | v } else { v }
+            return .Some(mkl_mem_op(.AbsW, "", 0, se, "", false))
+        }
+        let .Some(v) = mkl_parse_unsigned(text) else { return .None }
+        if v > 0xffffffff {
+            return .None
+        }
+        return .Some(mkl_mem_op(.AbsL, "", 0, v, "", false))
+    }
+    if mkl_is_data_reg(text) || mkl_is_addr_reg(text) {
+        return .Some(mkl_reg_op(text))
+    }
+    .None
+}
+
+priv fn mkl_parse_target(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.byte(0) == '-' || t.byte(0) == '#' {
+        return .None
+    }
+    let .Some(v) = mkl_parse_unsigned(t) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn mkl_suffix_size(m: str) -> (str, u64) {
+    let n = m.len()
+    if n >= 2 && m.ends_with(".b") {
+        return (m[0..n - 2].clone(), 0)
+    }
+    if n >= 2 && m.ends_with(".w") {
+        return (m[0..n - 2].clone(), 1)
+    }
+    if n >= 2 && m.ends_with(".l") {
+        return (m[0..n - 2].clone(), 2)
+    }
+    (m.clone(), 3)
+}
+
+priv fn mkl_mask_tok(size: u64) -> str {
+    if size == 0 {
+        "0xff"
+    } else if size == 1 {
+        "0xffff"
+    } else {
+        "0xffffffff"
+    }
+}
+
+priv fn mkl_sign_tok(size: u64) -> str {
+    if size == 0 {
+        "0x80"
+    } else if size == 1 {
+        "0x8000"
+    } else {
+        "0x80000000"
+    }
+}
+
+priv fn mkl_sign_shift_tok(size: u64) -> str {
+    if size == 0 {
+        "0x7"
+    } else if size == 1 {
+        "0xf"
+    } else {
+        "0x1f"
+    }
+}
+
+priv fn mkl_inc_e(out: str) -> str {
+    let b = mkl_add(out, "__e")
+    b = mkl_add(b, "__e")
+    b = mkl_add(b, "0x1")
+    b = mkl_add(b, "+")
+    b = mkl_add(b, "0xffffffff")
+    b = mkl_add(b, "&")
+    mkl_add(b, "=")
+}
+
+/// Loads big-endian bytes at `__e` into `dst`; advances `__e` past the access.
+priv fn mkl_load_mem(out: str, dst: str, size: u64) -> str {
+    if size == 0 {
+        let b = mkl_add(out, dst)
+        b = mkl_add(b, "[__e]")
+        b = mkl_add(b, "=")
+        return mkl_inc_e(b)
+    }
+    let b = mkl_add(out, dst)
+    b = mkl_add(b, "[__e]")
+    b = mkl_add(b, "=")
+    let c = mkl_inc_e(b)
+    if size == 1 {
+        let d = mkl_add(c, "__b")
+        d = mkl_add(d, "[__e]")
+        d = mkl_add(d, "=")
+        let e = mkl_inc_e(d)
+        let f = mkl_add(e, dst)
+        f = mkl_add(f, dst)
+        f = mkl_add(f, "0x8")
+        f = mkl_add(f, "<<")
+        f = mkl_add(f, "__b")
+        f = mkl_add(f, "|")
+        return mkl_add(f, "=")
+    }
+    let i: u64 = 0
+    let d = c
+    while i < 3 {
+        d = mkl_add(d, "__b")
+        d = mkl_add(d, "[__e]")
+        d = mkl_add(d, "=")
+        d = mkl_inc_e(d)
+        d = mkl_add(d, dst)
+        d = mkl_add(d, dst)
+        d = mkl_add(d, "0x8")
+        d = mkl_add(d, "<<")
+        d = mkl_add(d, "__b")
+        d = mkl_add(d, "|")
+        d = mkl_add(d, "=")
+        i += 1
+    }
+    d
+}
+
+priv fn mkl_store_shift_byte(out: str, src: str, shift_tok: str) -> str {
+    let b = mkl_add(out, "__b")
+    b = mkl_add(b, src)
+    b = mkl_add(b, shift_tok)
+    b = mkl_add(b, ">>")
+    b = mkl_add(b, "0xff")
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "=")
+    b = mkl_add(b, "__b")
+    b = mkl_add(b, "=[__e]")
+    mkl_inc_e(b)
+}
+
+/// Stores big-endian bytes from `src` at `__e`; advances `__e` past the access.
+priv fn mkl_store_mem(out: str, size: u64, src: str) -> str {
+    if size == 0 {
+        let b = mkl_add(out, src)
+        b = mkl_add(b, "=[__e]")
+        return mkl_inc_e(b)
+    }
+    if size == 1 {
+        let b = mkl_store_shift_byte(out, src, "0x8")
+        b = mkl_add(b, src)
+        b = mkl_add(b, "=[__e]")
+        return mkl_inc_e(b)
+    }
+    let b = mkl_store_shift_byte(out, src, "0x18")
+    b = mkl_store_shift_byte(b, src, "0x10")
+    b = mkl_store_shift_byte(b, src, "0x8")
+    b = mkl_add(b, src)
+    b = mkl_add(b, "=[__e]")
+    mkl_inc_e(b)
+}
+
+/// Emits the index register value (word indices sign-extend to 32 bits) into `__i`.
+priv fn mkl_emit_index(out: str, op: MkOp) -> str {
+    let b = mkl_add(out, "__i")
+    b = mkl_add(b, op.idx)
+    if op.idx_long {
+        b = mkl_add(b, "0xffffffff")
+        b = mkl_add(b, "&")
+        return mkl_add(b, "=")
+    }
+    b = mkl_add(b, "0xffff")
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "=")
+    b = mkl_add(b, "__i")
+    b = mkl_add(b, "__i")
+    b = mkl_add(b, "0x8000")
+    b = mkl_add(b, "^")
+    b = mkl_add(b, "0x8000")
+    b = mkl_add(b, "-")
+    b = mkl_add(b, "0xffffffff")
+    b = mkl_add(b, "&")
+    mkl_add(b, "=")
+}
+
+/// Emits tokens computing the effective address of a memory operand into `__e`.
+priv fn mkl_emit_ea(out: str, op: MkOp, insn: Instruction, size: u64) -> Option<str> {
+    if op.kind != .Mem {
+        return .None
+    }
+    let bytes: u64 = if size == 0 {
+        1
+    } else if size == 1 {
+        2
+    } else {
+        4
+    }
+    let step: u64 = if size == 0 && op.reg == "a7" { 2 } else { bytes }
+    let b = out.clone()
+    if op.mem is .Indirect {
+        let c = mkl_add(b, "__e")
+        let c = mkl_add(c, op.reg)
+        let c = mkl_add(c, "0xffffffff")
+        let c = mkl_add(c, "&")
+        return .Some(mkl_add(c, "="))
+    }
+    if op.mem is .PostInc {
+        let c = mkl_add(b, "__e")
+        let c = mkl_add(c, op.reg)
+        let c = mkl_add(c, "0xffffffff")
+        let c = mkl_add(c, "&")
+        let c = mkl_add(c, "=")
+        let d = mkl_add(c, op.reg)
+        let d = mkl_add(d, op.reg)
+        let d = mkl_add(d, mkl_imm_tok(step))
+        let d = mkl_add(d, "+")
+        let d = mkl_add(d, "0xffffffff")
+        let d = mkl_add(d, "&")
+        return .Some(mkl_add(d, "="))
+    }
+    if op.mem is .PreDec {
+        let c = mkl_add(b, op.reg)
+        let c = mkl_add(c, op.reg)
+        let c = mkl_add(c, mkl_imm_tok(step))
+        let c = mkl_add(c, "-")
+        let c = mkl_add(c, "0xffffffff")
+        let c = mkl_add(c, "&")
+        let c = mkl_add(c, "=")
+        let d = mkl_add(c, "__e")
+        let d = mkl_add(d, op.reg)
+        let d = mkl_add(d, "0xffffffff")
+        let d = mkl_add(d, "&")
+        return .Some(mkl_add(d, "="))
+    }
+    if op.mem is .Disp {
+        let c = mkl_add(b, "__e")
+        let c = mkl_add(c, op.reg)
+        let c = mkl_add(c, mkl_i64_tok(op.disp))
+        let c = mkl_add(c, "+")
+        let c = mkl_add(c, "0xffffffff")
+        let c = mkl_add(c, "&")
+        return .Some(mkl_add(c, "="))
+    }
+    if op.mem is .Indexed {
+        let c = mkl_emit_index(b, op)
+        let d = mkl_add(c, "__e")
+        let d = mkl_add(d, op.reg)
+        let d = mkl_add(d, mkl_i64_tok(op.disp))
+        let d = mkl_add(d, "+")
+        let d = mkl_add(d, "__i")
+        let d = mkl_add(d, "+")
+        let d = mkl_add(d, "0xffffffff")
+        let d = mkl_add(d, "&")
+        return .Some(mkl_add(d, "="))
+    }
+    if op.mem is .AbsW || op.mem is .AbsL {
+        let c = mkl_add(b, "__e")
+        let c = mkl_add(c, mkl_imm_tok(op.value & 0xffffffff))
+        return .Some(mkl_add(c, "="))
+    }
+    if op.mem is .PcDisp || op.mem is .PcIndexed {
+        let base = ((insn.addr & 0xffffffff) + 2) & 0xffffffff
+        let c = b
+        if op.mem is .PcIndexed {
+            c = mkl_emit_index(c, op)
+        }
+        let d = mkl_add(c, "__e")
+        let d = mkl_add(d, mkl_imm_tok(base))
+        let d = mkl_add(d, mkl_i64_tok(op.disp))
+        let d = mkl_add(d, "+")
+        if op.mem is .PcIndexed {
+            d = mkl_add(d, "__i")
+            d = mkl_add(d, "+")
+        }
+        let d = mkl_add(d, "0xffffffff")
+        let d = mkl_add(d, "&")
+        return .Some(mkl_add(d, "="))
+    }
+    .None
+}
+
+/// Reads an operand's value into `dst`, masked to the operand width.
+priv fn mkl_read_op(out: str, op: MkOp, dst: str, size: u64, insn: Instruction) -> Option<str> {
+    if op.kind is .Reg {
+        let b = mkl_add(out, dst)
+        let b = mkl_add(b, op.reg)
+        let b = mkl_add(b, mkl_mask_tok(size))
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "="))
+    }
+    if op.kind is .Imm {
+        let b = mkl_add(out, dst)
+        let b = mkl_add(b, mkl_imm_tok(op.value & mkl_mask_val(size)))
+        return .Some(mkl_add(b, "="))
+    }
+    if op.kind is .Mem {
+        let b = mkl_emit_ea(out, op, insn, size)?
+        return .Some(mkl_load_mem(b, dst, size))
+    }
+    .None
+}
+
+priv fn mkl_mask_val(size: u64) -> u64 {
+    if size == 0 {
+        0xff
+    } else if size == 1 {
+        0xffff
+    } else {
+        0xffffffff
+    }
+}
+
+/// Writes `src` to a destination operand (register or memory).
+priv fn mkl_write_op(out: str, op: MkOp, size: u64, insn: Instruction, src: str) -> Option<str> {
+    if op.kind is .Reg {
+        let b = out.clone()
+        if mkl_is_data_reg(op.reg) {
+            if size == 2 {
+                let c = mkl_add(b, op.reg)
+                let c = mkl_add(c, src)
+                let c = mkl_add(c, "0xffffffff")
+                let c = mkl_add(c, "&")
+                return .Some(mkl_add(c, "="))
+            }
+            if size == 1 {
+                let c = mkl_add(b, op.reg)
+                let c = mkl_add(c, op.reg)
+                let c = mkl_add(c, "0xffff0000")
+                let c = mkl_add(c, "&")
+                let c = mkl_add(c, src)
+                let c = mkl_add(c, "0xffff")
+                let c = mkl_add(c, "&")
+                let c = mkl_add(c, "|")
+                return .Some(mkl_add(c, "="))
+            }
+            let c = mkl_add(b, op.reg)
+            let c = mkl_add(c, op.reg)
+            let c = mkl_add(c, "0xffffff00")
+            let c = mkl_add(c, "&")
+            let c = mkl_add(c, src)
+            let c = mkl_add(c, "0xff")
+            let c = mkl_add(c, "&")
+            let c = mkl_add(c, "|")
+            return .Some(mkl_add(c, "="))
+        }
+        if mkl_is_addr_reg(op.reg) {
+            if size == 0 {
+                return .None
+            }
+            if size == 2 {
+                let c = mkl_add(b, op.reg)
+                let c = mkl_add(c, src)
+                let c = mkl_add(c, "0xffffffff")
+                let c = mkl_add(c, "&")
+                return .Some(mkl_add(c, "="))
+            }
+            let c = mkl_add(b, "__t")
+            let c = mkl_add(c, src)
+            let c = mkl_add(c, "0xffff")
+            let c = mkl_add(c, "&")
+            let c = mkl_add(c, "=")
+            let c = mkl_add(c, "__t")
+            let c = mkl_add(c, "__t")
+            let c = mkl_add(c, "0x8000")
+            let c = mkl_add(c, "^")
+            let c = mkl_add(c, "0x8000")
+            let c = mkl_add(c, "-")
+            let c = mkl_add(c, "0xffffffff")
+            let c = mkl_add(c, "&")
+            let c = mkl_add(c, "=")
+            let c = mkl_add(c, op.reg)
+            let c = mkl_add(c, "__t")
+            let c = mkl_add(c, "0xffffffff")
+            let c = mkl_add(c, "&")
+            return .Some(mkl_add(c, "="))
+        }
+        return .None
+    }
+    if op.kind is .Mem {
+        let b = mkl_emit_ea(out, op, insn, size)?
+        return .Some(mkl_store_mem(b, size, src))
+    }
+    .None
+}
+
+/// Reads a destination operand for read-modify-write, saving a single EA evaluation in `__m`.
+priv fn mkl_read_dst(out: str, op: MkOp, dst: str, size: u64, insn: Instruction) -> Option<str> {
+    if op.kind is .Mem {
+        let b = mkl_emit_ea(out, op, insn, size)?
+        let b = mkl_add(b, "__m")
+        let b = mkl_add(b, "__e")
+        let b = mkl_add(b, "0xffffffff")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "=")
+        return .Some(mkl_load_mem(b, dst, size))
+    }
+    mkl_read_op(out, op, dst, size, insn)
+}
+
+/// Writes back a read-modify-write destination using the saved `__m` address.
+priv fn mkl_write_dst(out: str, op: MkOp, size: u64, insn: Instruction, src: str) -> Option<str> {
+    if op.kind is .Mem {
+        let b = mkl_add(out, "__e")
+        let b = mkl_add(b, "__m")
+        let b = mkl_add(b, "0xffffffff")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "=")
+        return .Some(mkl_store_mem(b, size, src))
+    }
+    mkl_write_op(out, op, size, insn, src)
+}
+
+priv fn mkl_set_nz(out: str, sign_tok: str) -> str {
+    let b = mkl_add(out, "__f")
+    b = mkl_add(b, "__r")
+    b = mkl_add(b, "0")
+    b = mkl_add(b, "==")
+    b = mkl_add(b, "0x04")
+    b = mkl_add(b, "*")
+    b = mkl_add(b, "=")
+    b = mkl_add(b, "__f")
+    b = mkl_add(b, "__f")
+    b = mkl_add(b, "__r")
+    b = mkl_add(b, sign_tok)
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "0")
+    b = mkl_add(b, "!=")
+    b = mkl_add(b, "0x08")
+    b = mkl_add(b, "*")
+    b = mkl_add(b, "|")
+    mkl_add(b, "=")
+}
+
+/// Merges `__f` into CCR bits N/Z/V/C, preserving X and upper `sr` bits.
+priv fn mkl_commit_nzvc(out: str) -> str {
+    let b = mkl_add(out, "sr")
+    b = mkl_add(b, "sr")
+    b = mkl_add(b, "0xfffffff0")
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "__f")
+    b = mkl_add(b, "0x0f")
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "|")
+    mkl_add(b, "=")
+}
+
+/// Merges `__f` into CCR bits X/N/Z/V/C, preserving upper `sr` bits.
+priv fn mkl_commit_xnzvc(out: str) -> str {
+    let b = mkl_add(out, "sr")
+    b = mkl_add(b, "sr")
+    b = mkl_add(b, "0xffffffe0")
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "__f")
+    b = mkl_add(b, "0x1f")
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "|")
+    mkl_add(b, "=")
+}
+
+/// Computes `__r = (__x + __y) & mask` and N/Z/V/C/X in `__f`.
+priv fn mkl_compute_add(out: str, size: u64) -> str {
+    let mask = mkl_mask_tok(size)
+    let sign = mkl_sign_tok(size)
+    let b = mkl_add(out, "__t")
+    b = mkl_add(b, "__x")
+    b = mkl_add(b, "__y")
+    b = mkl_add(b, "+")
+    b = mkl_add(b, "=")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, mask)
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    // C = wide sum > mask
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, mask)
+    let b = mkl_add(b, ">")
+    let b = mkl_add(b, "0x01")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "=")
+    // V = ((x ^ r) & (y ^ r) & sign) != 0
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "^")
+    let b = mkl_add(b, "__y")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "^")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, sign)
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "!=")
+    let b = mkl_add(b, "0x02")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    // Z
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "==")
+    let b = mkl_add(b, "0x04")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    // N
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, sign)
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "!=")
+    let b = mkl_add(b, "0x08")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    // X = C
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "0x01")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "0x10")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    mkl_add(b, "=")
+}
+
+/// Computes `__r = (__x - __y) & mask` and N/Z/V/C/X in `__f`.
+priv fn mkl_compute_sub(out: str, size: u64) -> str {
+    let mask = mkl_mask_tok(size)
+    let sign = mkl_sign_tok(size)
+    let b = mkl_add(out, "__r")
+    b = mkl_add(b, "__x")
+    b = mkl_add(b, "__y")
+    b = mkl_add(b, "-")
+    b = mkl_add(b, mask)
+    b = mkl_add(b, "&")
+    b = mkl_add(b, "=")
+    // C = borrow (x < y)
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "__y")
+    let b = mkl_add(b, "<")
+    let b = mkl_add(b, "0x01")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "=")
+    // V = ((x ^ y) & (x ^ r) & sign) != 0
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "__y")
+    let b = mkl_add(b, "^")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "^")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, sign)
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "!=")
+    let b = mkl_add(b, "0x02")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    // Z
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "==")
+    let b = mkl_add(b, "0x04")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    // N
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, sign)
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "!=")
+    let b = mkl_add(b, "0x08")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    // X = C
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "0x01")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "0x10")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    mkl_add(b, "=")
+}
+
+priv fn mkl_lift_move(insn: Instruction, raw: [str], size: u64) -> Option<str> {
+    if size == 3 || raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = mkl_read_op("", src, "__x", size, insn)?
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "=")
+    let b = mkl_write_op(b, dst, size, insn, "__r")?
+    if dst.kind is .Reg && mkl_is_addr_reg(dst.reg) {
+        return .Some(b)
+    }
+    let b = mkl_set_nz(b, mkl_sign_tok(size))
+    .Some(mkl_commit_nzvc(b))
+}
+
+priv fn mkl_lift_movea(insn: Instruction, raw: [str], size: u64) -> Option<str> {
+    if size != 1 && size != 2 {
+        return .None
+    }
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if dst.kind != .Reg || !mkl_is_addr_reg(dst.reg) {
+        return .None
+    }
+    let b = mkl_read_op("", src, "__r", size, insn)?
+    mkl_write_op(b, dst, size, insn, "__r")
+}
+
+priv fn mkl_lift_moveq(insn: Instruction, raw: [str], size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if src.kind != .Imm || dst.kind != .Reg || !mkl_is_data_reg(dst.reg) {
+        return .None
+    }
+    let byte_val = src.value & 0xff
+    let extended: u64 = if (byte_val & 0x80) != 0 {
+        0xffffff00 | byte_val
+    } else {
+        byte_val
+    }
+    let b = mkl_add("", "__r")
+    let b = mkl_add(b, mkl_imm_tok(extended))
+    let b = mkl_add(b, "=")
+    let b = mkl_write_op(b, dst, 2, insn, "__r")?
+    let b = mkl_set_nz(b, "0x80000000")
+    .Some(mkl_commit_nzvc(b))
+}
+
+/// Emits `name = sign_extend16(name)` within 32 bits.
+priv fn mkl_sext16_in_place(out: str, name: str) -> str {
+    let b = mkl_add(out, name)
+    b = mkl_add(b, name)
+    b = mkl_add(b, "0x8000")
+    b = mkl_add(b, "^")
+    b = mkl_add(b, "0x8000")
+    b = mkl_add(b, "-")
+    b = mkl_add(b, "0xffffffff")
+    b = mkl_add(b, "&")
+    mkl_add(b, "=")
+}
+
+priv fn mkl_lift_addsub_a(insn: Instruction, raw: [str], base: str, size: u64) -> Option<str> {
+    if size != 1 && size != 2 {
+        return .None
+    }
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if dst.kind != .Reg || !mkl_is_addr_reg(dst.reg) {
+        return .None
+    }
+    let b = mkl_read_op("", src, "__y", size, insn)?
+    let b = if size == 1 {
+        mkl_sext16_in_place(b, "__y")
+    } else {
+        b
+    }
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, dst.reg)
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "__y")
+    let b = if base == "adda" {
+        mkl_add(b, "+")
+    } else {
+        mkl_add(b, "-")
+    }
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, dst.reg)
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    .Some(mkl_add(b, "="))
+}
+
+priv fn mkl_lift_cmpa(insn: Instruction, raw: [str], size: u64) -> Option<str> {
+    if size != 1 && size != 2 {
+        return .None
+    }
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if dst.kind != .Reg || !mkl_is_addr_reg(dst.reg) {
+        return .None
+    }
+    let b = mkl_read_op("", src, "__y", size, insn)?
+    let b = if size == 1 {
+        mkl_sext16_in_place(b, "__y")
+    } else {
+        b
+    }
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, dst.reg)
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_compute_sub(b, 2)
+    .Some(mkl_commit_nzvc(b))
+}
+
+priv fn mkl_lift_binary(insn: Instruction, raw: [str], base: str, size: u64, is_cmp: bool) -> Option<str> {
+    if size == 3 || raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = mkl_read_op("", src, "__y", size, insn)?
+    if is_cmp {
+        let b = mkl_read_op(b, dst, "__x", size, insn)?
+        let b = mkl_compute_sub(b, size)
+        return .Some(mkl_commit_nzvc(b))
+    }
+    let b = mkl_read_dst(b, dst, "__x", size, insn)?
+    if base == "add" || base == "addi" {
+        let b = mkl_compute_add(b, size)
+        let b = mkl_write_dst(b, dst, size, insn, "__r")?
+        return .Some(mkl_commit_xnzvc(b))
+    }
+    if base == "sub" || base == "subi" {
+        let b = mkl_compute_sub(b, size)
+        let b = mkl_write_dst(b, dst, size, insn, "__r")?
+        return .Some(mkl_commit_xnzvc(b))
+    }
+    let op: str = if base == "and" || base == "andi" {
+        "&"
+    } else if base == "or" || base == "ori" {
+        "|"
+    } else {
+        "^"
+    }
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "__y")
+    let b = mkl_add(b, op)
+    let b = mkl_add(b, mkl_mask_tok(size))
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_write_dst(b, dst, size, insn, "__r")?
+    let b = mkl_set_nz(b, mkl_sign_tok(size))
+    .Some(mkl_commit_nzvc(b))
+}
+
+priv fn mkl_lift_addq(insn: Instruction, raw: [str], base: str, size: u64) -> Option<str> {
+    if size == 3 || raw.len() != 2 {
+        return .None
+    }
+    let count_op = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if count_op.kind != .Imm || dst.kind is .Imm {
+        return .None
+    }
+    if count_op.value < 1 || count_op.value > 8 {
+        return .None
+    }
+    if dst.kind is .Reg && mkl_is_addr_reg(dst.reg) {
+        if size == 0 {
+            return .None
+        }
+        let b = mkl_add("", "__x")
+        let b = mkl_add(b, dst.reg)
+        let b = mkl_add(b, "0xffffffff")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "=")
+        let b = mkl_add(b, "__y")
+        let b = mkl_add(b, mkl_imm_tok(count_op.value))
+        let b = mkl_add(b, "=")
+        let b = mkl_add(b, "__r")
+        let b = mkl_add(b, "__x")
+        let b = mkl_add(b, "__y")
+        let b = if base == "addq" {
+            mkl_add(b, "+")
+        } else {
+            mkl_add(b, "-")
+        }
+        let b = mkl_add(b, "0xffffffff")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "=")
+        let b = mkl_add(b, dst.reg)
+        let b = mkl_add(b, "__r")
+        let b = mkl_add(b, "0xffffffff")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "="))
+    }
+    let b = mkl_read_dst("", dst, "__x", size, insn)?
+    let b = mkl_add(b, "__y")
+    let b = mkl_add(b, mkl_imm_tok(count_op.value))
+    let b = mkl_add(b, "=")
+    if base == "addq" {
+        let b = mkl_compute_add(b, size)
+        let b = mkl_write_dst(b, dst, size, insn, "__r")?
+        return .Some(mkl_commit_xnzvc(b))
+    }
+    let b = mkl_compute_sub(b, size)
+    let b = mkl_write_dst(b, dst, size, insn, "__r")?
+    .Some(mkl_commit_xnzvc(b))
+}
+
+priv fn mkl_lift_unary(insn: Instruction, raw: [str], base: str, size: u64) -> Option<str> {
+    if size == 3 || raw.len() != 1 {
+        return .None
+    }
+    let op = mkl_parse_op(raw[0])?
+    if op.kind is .Imm {
+        return .None
+    }
+    if base == "clr" {
+        let b = mkl_add("", "__r")
+        let b = mkl_add(b, "0")
+        let b = mkl_add(b, "=")
+        let b = mkl_write_op(b, op, size, insn, "__r")?
+        let b = mkl_add(b, "__f")
+        let b = mkl_add(b, "0x04")
+        let b = mkl_add(b, "=")
+        return .Some(mkl_commit_nzvc(b))
+    }
+    if base == "tst" {
+        let b = mkl_read_op("", op, "__r", size, insn)?
+        let b = mkl_set_nz(b, mkl_sign_tok(size))
+        return .Some(mkl_commit_nzvc(b))
+    }
+    if base == "not" {
+        let b = mkl_read_dst("", op, "__x", size, insn)?
+        let b = mkl_add(b, "__r")
+        let b = mkl_add(b, "__x")
+        let b = mkl_add(b, mkl_mask_tok(size))
+        let b = mkl_add(b, "^")
+        let b = mkl_add(b, "=")
+        let b = mkl_write_dst(b, op, size, insn, "__r")?
+        let b = mkl_set_nz(b, mkl_sign_tok(size))
+        return .Some(mkl_commit_nzvc(b))
+    }
+    // neg
+    let b = mkl_read_dst("", op, "__y", size, insn)?
+    let b = mkl_add(b, "__x")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "=")
+    let b = mkl_compute_sub(b, size)
+    let b = mkl_write_dst(b, op, size, insn, "__r")?
+    .Some(mkl_commit_xnzvc(b))
+}
+
+priv fn mkl_lift_lea(insn: Instruction, raw: [str], size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 2 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    let dst = mkl_parse_op(raw[1])?
+    if src.kind != .Mem || dst.kind != .Reg || !mkl_is_addr_reg(dst.reg) {
+        return .None
+    }
+    let b = mkl_emit_ea("", src, insn, 2)?
+    let b = mkl_add(b, dst.reg)
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    .Some(mkl_add(b, "="))
+}
+
+priv fn mkl_push_long(out: str, src: str) -> str {
+    let b = mkl_add(out, "a7")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "0x4")
+    let b = mkl_add(b, "-")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, src)
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    mkl_store_mem(b, 2, "__r")
+}
+
+priv fn mkl_lift_pea(insn: Instruction, raw: [str], size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 1 {
+        return .None
+    }
+    let src = mkl_parse_op(raw[0])?
+    if src.kind != .Mem {
+        return .None
+    }
+    let b = mkl_emit_ea("", src, insn, 2)?
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    .Some(mkl_push_long(b, "__t"))
+}
+
+priv fn mkl_ret_addr(insn: Instruction) -> u64 {
+    let a = insn.addr & 0xffffffff
+    let s = insn.size & 0xffffffff
+    (a + s) & 0xffffffff
+}
+
+priv fn mkl_cond(out: str, base: str) -> Option<str> {
+    if base == "bhi" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x05")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "!"))
+    }
+    if base == "bls" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x05")
+        return .Some(mkl_add(b, "&"))
+    }
+    if base == "bcc" || base == "bhs" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x01")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "!"))
+    }
+    if base == "bcs" || base == "blo" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x01")
+        return .Some(mkl_add(b, "&"))
+    }
+    if base == "bne" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x04")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "!"))
+    }
+    if base == "beq" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x04")
+        return .Some(mkl_add(b, "&"))
+    }
+    if base == "bvc" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x02")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "!"))
+    }
+    if base == "bvs" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x02")
+        return .Some(mkl_add(b, "&"))
+    }
+    if base == "bpl" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x08")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "!"))
+    }
+    if base == "bmi" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x08")
+        return .Some(mkl_add(b, "&"))
+    }
+    if base == "bge" || base == "blt" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x08")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "0x02")
+        let b = mkl_add(b, ">>")
+        let b = mkl_add(b, "sr")
+        let b = mkl_add(b, "0x02")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "^")
+        if base == "bge" {
+            return .Some(mkl_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    if base == "bgt" || base == "ble" {
+        let b = mkl_add(out, "sr")
+        let b = mkl_add(b, "0x04")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "sr")
+        let b = mkl_add(b, "0x08")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "0x02")
+        let b = mkl_add(b, ">>")
+        let b = mkl_add(b, "sr")
+        let b = mkl_add(b, "0x02")
+        let b = mkl_add(b, "&")
+        let b = mkl_add(b, "^")
+        let b = mkl_add(b, "|")
+        if base == "bgt" {
+            return .Some(mkl_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn mkl_lift_branch(insn: Instruction, raw: [str], base: str, size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 1 {
+        return .None
+    }
+    let target = mkl_parse_target(raw[0])?
+    if base == "bra" {
+        let b = mkl_add("", "pc")
+        let b = mkl_add(b, mkl_imm_tok(target))
+        return .Some(mkl_add(b, "="))
+    }
+    if base == "bsr" {
+        let b = mkl_add("", "__r")
+        let b = mkl_add(b, mkl_imm_tok(mkl_ret_addr(insn)))
+        let b = mkl_add(b, "=")
+        let b = mkl_push_long(b, "__r")
+        let b = mkl_add(b, "pc")
+        let b = mkl_add(b, mkl_imm_tok(target))
+        return .Some(mkl_add(b, "="))
+    }
+    let b = mkl_cond("", base)?
+    let b = mkl_add(b, "?{")
+    let b = mkl_add(b, "pc")
+    let b = mkl_add(b, mkl_imm_tok(target))
+    let b = mkl_add(b, "=")
+    .Some(mkl_add(b, "}"))
+}
+
+priv fn mkl_lift_jump(insn: Instruction, raw: [str], base: str, size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 1 {
+        return .None
+    }
+    let target = mkl_parse_op(raw[0])?
+    if target.kind != .Mem {
+        return .None
+    }
+    let b = mkl_emit_ea("", target, insn, 2)?
+    if base == "jmp" {
+        let b = mkl_add(b, "pc")
+        let b = mkl_add(b, "__e")
+        let b = mkl_add(b, "0xffffffff")
+        let b = mkl_add(b, "&")
+        return .Some(mkl_add(b, "="))
+    }
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, mkl_imm_tok(mkl_ret_addr(insn)))
+    let b = mkl_add(b, "=")
+    let b = mkl_push_long(b, "__r")
+    let b = mkl_add(b, "pc")
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    .Some(mkl_add(b, "="))
+}
+
+priv fn mkl_lift_rts(raw: [str], size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 0 {
+        return .None
+    }
+    let b = mkl_add("", "__e")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_load_mem(b, "__r", 2)
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "pc")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    .Some(mkl_add(b, "="))
+}
+
+priv fn mkl_lift_link(raw: [str], size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 2 {
+        return .None
+    }
+    let frame = mkl_parse_op(raw[0])?
+    let disp_op = mkl_parse_op(raw[1])?
+    if frame.kind != .Reg || !mkl_is_addr_reg(frame.reg) || disp_op.kind != .Imm {
+        return .None
+    }
+    let v = disp_op.value
+    let ok_pos = v <= 0x7fff
+    let ok_neg = v >= std.u64.MAX - 0x7fff
+    if !ok_pos && !ok_neg {
+        return .None
+    }
+    let b = mkl_add("", "a7")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "0x4")
+    let b = mkl_add(b, "-")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, frame.reg)
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_store_mem(b, 2, "__r")
+    let b = mkl_add(b, frame.reg)
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, mkl_imm_tok(v & 0xffffffff))
+    let b = mkl_add(b, "+")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    .Some(mkl_add(b, "="))
+}
+
+priv fn mkl_lift_unlk(raw: [str], size: u64) -> Option<str> {
+    if size != 3 || raw.len() != 1 {
+        return .None
+    }
+    let frame = mkl_parse_op(raw[0])?
+    if frame.kind != .Reg || !mkl_is_addr_reg(frame.reg) {
+        return .None
+    }
+    let b = mkl_add("", "__e")
+    let b = mkl_add(b, frame.reg)
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_load_mem(b, "__r", 2)
+    let b = mkl_add(b, "a7")
+    let b = mkl_add(b, "__e")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, frame.reg)
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "0xffffffff")
+    let b = mkl_add(b, "&")
+    .Some(mkl_add(b, "="))
+}
+
+priv fn mkl_lift_shift(insn: Instruction, raw: [str], base: str, size: u64) -> Option<str> {
+    if size == 3 {
+        return .None
+    }
+    if base != "lsl" && base != "lsr" && base != "asl" && base != "asr" {
+        return .None
+    }
+    if raw.len() == 2 {
+        let count_op = mkl_parse_op(raw[0])?
+        let dst_op = mkl_parse_op(raw[1])?
+        if dst_op.kind != .Reg || !mkl_is_data_reg(dst_op.reg) {
+            return .None
+        }
+        let b = ""
+        if count_op.kind is .Imm {
+            if count_op.value < 1 || count_op.value > 8 {
+                return .None
+            }
+            b = mkl_add(b, "__c")
+            b = mkl_add(b, mkl_imm_tok(count_op.value))
+            b = mkl_add(b, "=")
+        } else if count_op.kind is .Reg && mkl_is_data_reg(count_op.reg) {
+            b = mkl_add(b, "__c")
+            b = mkl_add(b, count_op.reg)
+            b = mkl_add(b, "0x3f")
+            b = mkl_add(b, "&")
+            b = mkl_add(b, "=")
+        } else {
+            return .None
+        }
+        let x = mkl_read_op(b, dst_op, "__x", size, insn)?
+        return mkl_emit_shift(x, dst_op, base, size, insn, true)
+    }
+    if raw.len() != 1 {
+        return .None
+    }
+    if size != 1 {
+        return .None
+    }
+    let dst_op = mkl_parse_op(raw[0])?
+    if dst_op.kind != .Mem {
+        return .None
+    }
+    let b = mkl_add("", "__c")
+    let b = mkl_add(b, "0x1")
+    let b = mkl_add(b, "=")
+    let b = mkl_read_dst(b, dst_op, "__x", size, insn)?
+    mkl_emit_shift(b, dst_op, base, size, insn, false)
+}
+
+/// Emits shift computation, flags and writeback; `dst` operand is only used to select writeback.
+priv fn mkl_emit_shift(out: str, dst_op: MkOp, base: str, size: u64, insn: Instruction, is_register: bool) -> Option<str> {
+    let mask = mkl_mask_tok(size)
+    let sign = mkl_sign_tok(size)
+    let b = out.clone()
+    if base == "lsl" || base == "asl" {
+        b = mkl_add(b, "__r")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, "<<")
+        b = mkl_add(b, mask)
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, "0x1")
+        b = mkl_add(b, "-")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "<<")
+        b = mkl_add(b, mask)
+        b = mkl_add(b, "&")
+        b = mkl_add(b, mkl_sign_shift_tok(size))
+        b = mkl_add(b, ">>")
+        b = mkl_add(b, "0x1")
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+    } else if base == "lsr" {
+        b = mkl_add(b, "__r")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, ">>")
+        b = mkl_add(b, mask)
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, "0x1")
+        b = mkl_add(b, "-")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, ">>")
+        b = mkl_add(b, "0x1")
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+    } else {
+        // asr
+        b = mkl_add(b, "__r")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, ">>")
+        b = mkl_add(b, mask)
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, sign)
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "?{")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, mask)
+        b = mkl_add(b, mask)
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, ">>")
+        b = mkl_add(b, "^")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__r")
+        b = mkl_add(b, "__r")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "|")
+        b = mkl_add(b, mask)
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "}")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "__c")
+        b = mkl_add(b, "0x1")
+        b = mkl_add(b, "-")
+        b = mkl_add(b, "=")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, "__x")
+        b = mkl_add(b, "__t")
+        b = mkl_add(b, ">>")
+        b = mkl_add(b, "0x1")
+        b = mkl_add(b, "&")
+        b = mkl_add(b, "=")
+    }
+    // __f = X|C from __t, then OR in Z and N.
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__t")
+    let b = mkl_add(b, "0x11")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "==")
+    let b = mkl_add(b, "0x04")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__f")
+    let b = mkl_add(b, "__r")
+    let b = mkl_add(b, sign)
+    let b = mkl_add(b, "&")
+    let b = mkl_add(b, "0")
+    let b = mkl_add(b, "!=")
+    let b = mkl_add(b, "0x08")
+    let b = mkl_add(b, "*")
+    let b = mkl_add(b, "|")
+    let b = mkl_add(b, "=")
+    let b = if is_register {
+        mkl_write_op(b, dst_op, size, insn, "__r")?
+    } else {
+        mkl_write_dst(b, dst_op, size, insn, "__r")?
+    }
+    .Some(mkl_commit_xnzvc(b))
+}
+
+/// Lifts one decoded 68k instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_m68k(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > MKL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > MKL_MAX_TEXT {
+        return .None
+    }
+    let .Some(raw) = mkl_split_top(insn.operands, 2) else { return .None }
+    let (base, size) = mkl_suffix_size(m)
+    if base == "nop" {
+        if size != 3 || raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if base == "move" {
+        return mkl_lift_move(insn, raw, size)
+    }
+    if base == "movea" {
+        return mkl_lift_movea(insn, raw, size)
+    }
+    if base == "moveq" {
+        return mkl_lift_moveq(insn, raw, size)
+    }
+    if base == "add" || base == "addi" || base == "sub" || base == "subi"
+        || base == "and" || base == "andi" || base == "or" || base == "ori"
+        || base == "eor" || base == "eori" {
+        return mkl_lift_binary(insn, raw, base, size, false)
+    }
+    if base == "cmp" || base == "cmpi" {
+        return mkl_lift_binary(insn, raw, base, size, true)
+    }
+    if base == "cmpa" {
+        return mkl_lift_cmpa(insn, raw, size)
+    }
+    if base == "adda" || base == "suba" {
+        return mkl_lift_addsub_a(insn, raw, base, size)
+    }
+    if base == "addq" || base == "subq" {
+        return mkl_lift_addq(insn, raw, base, size)
+    }
+    if base == "clr" || base == "neg" || base == "not" || base == "tst" {
+        return mkl_lift_unary(insn, raw, base, size)
+    }
+    if base == "lea" {
+        return mkl_lift_lea(insn, raw, size)
+    }
+    if base == "pea" {
+        return mkl_lift_pea(insn, raw, size)
+    }
+    if base == "bra" || base == "bsr" || base == "bhi" || base == "bls"
+        || base == "bcc" || base == "bcs" || base == "bhs" || base == "blo"
+        || base == "bne" || base == "beq" || base == "bvc" || base == "bvs"
+        || base == "bpl" || base == "bmi" || base == "bge" || base == "blt"
+        || base == "bgt" || base == "ble" {
+        return mkl_lift_branch(insn, raw, base, size)
+    }
+    if base == "jmp" || base == "jsr" {
+        return mkl_lift_jump(insn, raw, base, size)
+    }
+    if base == "rts" {
+        return mkl_lift_rts(raw, size)
+    }
+    if base == "link" {
+        return mkl_lift_link(raw, size)
+    }
+    if base == "unlk" {
+        return mkl_lift_unlk(raw, size)
+    }
+    if base == "lsl" || base == "lsr" || base == "asl" || base == "asr" {
+        return mkl_lift_shift(insn, raw, base, size)
+    }
+    .None
+}
+
+/// Decodes and lifts one 68k instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_m68k_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 10) else { return .None }
+    let .Some(insn) = decode_m68k(buf.view_of(), addr) else { return .None }
+    lift_m68k(insn)
+}
