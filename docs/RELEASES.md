@@ -1,5 +1,14 @@
 # Release checklist
 
+## v0.5.0 highlights (2026-12-30)
+
+Waves 33-34: MCP wave32 tools (`list_data_xrefs`, `pdb_types`, `search_rop_aarch64`,
+`backtrace`) + `firmware_hints`/`dex_class_data` (161 tools); TUI signatures/data xrefs/
+`:dbg bt` local+remote via new `/rpc/debug/backtrace` + `/rpc/data_xrefs`; AArch64 dataflow;
+RISC-V/ARM/MIPS/WASM decompilers; ARM/SPARC dispatch; x86-64 EVEX/AVX-512 subset; raw firmware
+builder/hints; JVM bytecode disassembler; DEX class_data parser; SPARC decoder/lifter; DWARF
+type DIE parser; remote/PTY/corpus/fuzz gates green.
+
 ## v0.4.0 highlights (2026-12-30)
 
 Waves 29-32: daemon `/rpc/debug/*` endpoints + TUI remote debug; 6502/Z80/AVR/m68k ESIL

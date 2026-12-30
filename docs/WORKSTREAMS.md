@@ -282,6 +282,19 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-33.7 | `WS-33.7-dex-class-data.md` | DEX class_data_item parser (`engine/dex_class_data.blood`) | DONE |
 | WS-33.8 | `WS-33.8-sparc-decoder.md` | SPARC V8/V9 disassembler subset (`engine/sparc.blood`) | DONE |
 
+### Wave 34 — Integration V, remote backtrace/xrefs, ARM/MIPS decompilers, JVM bytecode, SPARC lift, WASM decompile, DWARF types (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-34.1 | `WS-34.1-integration-v.md` | SPARC dispatch, AVX-512 fallback; MCP `firmware_hints`, `dex_class_data` (161 tools) | DONE |
+| WS-34.2 | `WS-34.2-remote-backtrace-xrefs.md` | `/rpc/debug/backtrace` + `/rpc/data_xrefs` + TUI remote `:dbg bt`/data xrefs | DONE |
+| WS-34.3 | `WS-34.3-decompile-arm.md` | ARM/Thumb structured pseudo-C decompiler (`engine/decompile_arm.blood`) | DONE |
+| WS-34.4 | `WS-34.4-decompile-mips.md` | MIPS structured pseudo-C decompiler (`engine/decompile_mips.blood`) | DONE |
+| WS-34.5 | `WS-34.5-java-bytecode.md` | JVM bytecode disassembler (`engine/java_code.blood`) | DONE |
+| WS-34.6 | `WS-34.6-sparc-lift.md` | SPARC → ESIL lifter (`engine/sparc_lift.blood`) | DONE |
+| WS-34.7 | `WS-34.7-wasm-decompile.md` | WASM function pseudo-C decompiler (`engine/wasm_decompile.blood`) | DONE |
+| WS-34.8 | `WS-34.8-dwarf-types.md` | DWARF type DIE parser (`engine/dwarf_types.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
