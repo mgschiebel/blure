@@ -1,0 +1,337 @@
+/// Pure Linux AArch64 debugger primitives: register layout/name mapping, software breakpoint
+/// (`BRK #0`) encoding, ptrace `user_pt_regs` serialization and signal-name helpers.
+///
+/// Linux AArch64 layout assumptions (verified against `struct user_pt_regs` in the kernel's
+/// `arch/arm64/include/uapi/asm/ptrace.h`):
+/// - `x0..x30` are 31 little-endian `u64` registers, followed by `sp`, `pc` and `pstate`
+///   (3 more `u64`s): **34 words = 272 bytes** in `NT_PRSTATUS` / `PTRACE_GETREGSET` order.
+///   The workstream brief's parenthetical `33 * 8 = 264` is an arithmetic slip; the listed
+///   fields themselves total 34 words.
+/// - `PTRACE_GETREGSET`/`SETREGSET` use `NT_PRSTATUS = 1`; the tracee's instruction pointer is
+///   `pc`, and SIGTRAP (5) reports debug/breakpoint stops. A live backend must rewind `pc` by
+///   the 4-byte BRK instruction when reporting a breakpoint hit (AArch64 saves the next PC).
+/// - The ptrace peek/poke word is treated as 4 bytes as specified by WS-26.1; a live backend
+///   should read-modify-write around aligned 4-byte instruction words.
+/// - `BRK #0` is `0xd4200000` (little-endian bytes `00 00 20 d4`). The BRK opcode mask is
+///   `0xffe0001f` with base `0xd4200000`, which matches any `BRK #imm16`; an exact `BRK #0`
+///   check is `word == 0xd4200000`.
+///
+/// Everything here is pure (no FFI/syscalls) so it can be unit-tested on any host and wired
+/// into an AArch64 live backend later without changing the shared debug package FFI.
+namespace blure.debug
+
+/// AArch64 Linux `struct user_pt_regs` in kernel field order: `x[0]..x[30]`, `sp`, `pc`,
+/// `pstate`. Owned plain values (no references) and `Copy`/`Eq`/`Show` for snapshots.
+@derive(Copy, Eq, Show)
+pub struct Aarch64Regs {
+    pub x: [u64; 31]
+    pub sp: u64
+    pub pc: u64
+    pub pstate: u64
+}
+
+/// 31 GPRs + sp + pc + pstate; `user_pt_regs` is 34 little-endian u64 words.
+priv const AARCH64_REGS_BYTES: u64 = 272
+/// `BRK #0` instruction word.
+priv const AARCH64_BREAKPOINT: u32 = 0xd4200000
+/// `BRK #imm16` opcode mask: keeps the fixed opcode bits and drops the 16-bit immediate.
+priv const AARCH64_BRK_MASK: u32 = 0xffe0001f
+
+/// A zeroed register set.
+pub fn aarch64_regs_zero() -> Aarch64Regs {
+    Aarch64Regs { x: [0u64; 31], sp: 0, pc: 0, pstate: 0 }
+}
+
+/// Strict decimal register index `0..=30` from the suffix of `xN`/`wN`; rejects empty, leading
+/// zeros, non-digits, extra characters and out-of-range values.
+priv fn reg_index(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 2 {
+        return .None
+    }
+    if text.len() > 1 && text.byte(0) == '0' {
+        return .None
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        n = n * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if n > 30 {
+        return .None
+    }
+    .Some(n)
+}
+
+/// Reads an AArch64 register by name: `x0..x30`, `w0..w30` (low 32 bits, zero-extended),
+/// `sp`, `pc`, `pstate`, `lr` (`x30`), `fp` (`x29`), and `xzr`/`wzr` (always `Some(0)`).
+/// Unknown names and malformed names return `.None`; matching is case-sensitive and exact.
+pub fn aarch64_reg_by_name(r: Aarch64Regs, name: str) -> Option<u64> {
+    if name == "sp" {
+        return .Some(r.sp)
+    }
+    if name == "pc" {
+        return .Some(r.pc)
+    }
+    if name == "pstate" {
+        return .Some(r.pstate)
+    }
+    if name == "lr" {
+        return .Some(r.x[30])
+    }
+    if name == "fp" {
+        return .Some(r.x[29])
+    }
+    if name == "xzr" || name == "wzr" {
+        return .Some(0)
+    }
+    if name.len() < 2 {
+        return .None
+    }
+    let first = name.byte(0)
+    if first != 'x' && first != 'w' {
+        return .None
+    }
+    let .Some(n) = reg_index(name[1..name.len()]) else { return .None }
+    let value = r.x[n]
+    if first == 'w' {
+        return .Some(value & 0xffffffff)
+    }
+    .Some(value)
+}
+
+/// Returns a copy of `r` with the named register set. `wN` masks `value` to its low 32 bits and
+/// zeroes the upper half (AArch64 W-register write semantics); `xN`, `sp`, `pc`, `pstate`,
+/// `lr` (`x30`) and `fp` (`x29`) take the full value. Writing `xzr`/`wzr` and unknown or
+/// malformed names are rejected with an error; the caller's input is untouched.
+pub fn aarch64_set_reg(r: Aarch64Regs, name: str, value: u64) -> Result<Aarch64Regs, str> {
+    if name == "xzr" || name == "wzr" {
+        return .Err("cannot write AArch64 zero register: ${name}")
+    }
+    let out = r
+    if name == "sp" {
+        out.sp = value
+        return .Ok(out)
+    }
+    if name == "pc" {
+        out.pc = value
+        return .Ok(out)
+    }
+    if name == "pstate" {
+        out.pstate = value
+        return .Ok(out)
+    }
+    if name == "lr" {
+        out.x[30] = value
+        return .Ok(out)
+    }
+    if name == "fp" {
+        out.x[29] = value
+        return .Ok(out)
+    }
+    if name.len() < 2 {
+        return .Err("unknown AArch64 register: ${name}")
+    }
+    let first = name.byte(0)
+    if first != 'x' && first != 'w' {
+        return .Err("unknown AArch64 register: ${name}")
+    }
+    let .Some(n) = reg_index(name[1..name.len()]) else {
+        return .Err("unknown AArch64 register: ${name}")
+    }
+    if first == 'w' {
+        out.x[n] = value & 0xffffffff
+    } else {
+        out.x[n] = value
+    }
+    .Ok(out)
+}
+
+/// Stable canonical register names: `x0..x30`, then `sp`, `pc`, `pstate` (34 entries).
+pub fn aarch64_reg_names() -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(34)
+    let i: u64 = 0
+    while i < 31 {
+        names.push("x${i}")
+        i += 1
+    }
+    names.push("sp")
+    names.push("pc")
+    names.push("pstate")
+    names
+}
+
+/// `BRK #0` = `0xd4200000`.
+pub fn aarch64_breakpoint_word() -> u32 {
+    AARCH64_BREAKPOINT
+}
+
+/// True for any `BRK #imm16` encoding (`(word & 0xffe0001f) == 0xd4200000`). For exact `BRK #0`
+/// compare `word == aarch64_breakpoint_word()` (`0xd4200000`).
+pub fn aarch64_is_breakpoint_word(word: u32) -> bool {
+    (word & AARCH64_BRK_MASK) == AARCH64_BREAKPOINT
+}
+
+/// Four little-endian bytes for a 32-bit instruction word.
+priv fn word_le_bytes(word: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4)
+    let k: u64 = 0
+    while k < 4 {
+        out.push(((word >> (k * 8).to_u32()) & 0xff).to_u8())
+        k += 1
+    }
+    out
+}
+
+/// Four little-endian bytes to write at a breakpoint site (`BRK #0`: `00 00 20 d4`).
+/// `orig` is accepted so patch/restore calls read symmetrically; `BRK #0` does not depend on the
+/// replaced instruction. Use `aarch64_restore_breakpoint(orig)` to rebuild the original bytes.
+pub fn aarch64_encode_breakpoint(orig: u32) -> Vec<u8> {
+    let _ = orig
+    word_le_bytes(AARCH64_BREAKPOINT)
+}
+
+/// Four little-endian bytes that restore the original instruction word `orig`.
+pub fn aarch64_restore_breakpoint(orig: u32) -> Vec<u8> {
+    word_le_bytes(orig)
+}
+
+/// Decodes exactly four little-endian bytes into an instruction word; `.None` for any other
+/// length (empty, short, extra).
+pub fn aarch64_decode_word(bytes: [u8]) -> Option<u32> {
+    if bytes.len() != 4 {
+        return .None
+    }
+    let word: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        word = word | (bytes[k].to_u32() << (k * 8).to_u32())
+        k += 1
+    }
+    .Some(word)
+}
+
+/// Eight little-endian bytes appended to `out`.
+priv fn push_u64_le(mut out: Vec<u8>, value: u64) {
+    let k: u64 = 0
+    while k < 8 {
+        out.push(((value >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+/// Reads eight little-endian bytes at `at`; the caller guarantees the bounds.
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        value = value | (bytes[at + k].to_u64() << (k * 8))
+        k += 1
+    }
+    value
+}
+
+/// Serializes `r` as the 272-byte Linux AArch64 `user_pt_regs` (`NT_PRSTATUS`) image:
+/// `x0..x30`, `sp`, `pc`, `pstate`, each little-endian `u64`.
+pub fn aarch64_serialize_regs(r: Aarch64Regs) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(AARCH64_REGS_BYTES)
+    let i: u64 = 0
+    while i < 31 {
+        push_u64_le(mut out, r.x[i])
+        i += 1
+    }
+    push_u64_le(mut out, r.sp)
+    push_u64_le(mut out, r.pc)
+    push_u64_le(mut out, r.pstate)
+    out
+}
+
+/// Deserializes a Linux AArch64 `user_pt_regs` (`NT_PRSTATUS`) image. Requires exactly 272
+/// bytes; empty, short and extra-length inputs return `.None` without reading out of bounds.
+pub fn aarch64_deserialize_regs(bytes: [u8]) -> Option<Aarch64Regs> {
+    if bytes.len() != AARCH64_REGS_BYTES {
+        return .None
+    }
+    let r = aarch64_regs_zero()
+    let i: u64 = 0
+    while i < 31 {
+        r.x[i] = read_u64_le(bytes, i * 8)
+        i += 1
+    }
+    r.sp = read_u64_le(bytes, 31 * 8)
+    r.pc = read_u64_le(bytes, 32 * 8)
+    r.pstate = read_u64_le(bytes, 33 * 8)
+    .Some(r)
+}
+
+/// Linux AArch64 signal name for common signals (same numbering as generic Linux on arm64).
+/// Unknown or non-positive numbers return `"UNKNOWN"`.
+pub fn aarch64_signal_name(sig: i32) -> str {
+    if sig == 1 {
+        "SIGHUP"
+    } else if sig == 2 {
+        "SIGINT"
+    } else if sig == 3 {
+        "SIGQUIT"
+    } else if sig == 4 {
+        "SIGILL"
+    } else if sig == 5 {
+        "SIGTRAP"
+    } else if sig == 6 {
+        "SIGABRT"
+    } else if sig == 7 {
+        "SIGBUS"
+    } else if sig == 8 {
+        "SIGFPE"
+    } else if sig == 9 {
+        "SIGKILL"
+    } else if sig == 10 {
+        "SIGUSR1"
+    } else if sig == 11 {
+        "SIGSEGV"
+    } else if sig == 12 {
+        "SIGUSR2"
+    } else if sig == 13 {
+        "SIGPIPE"
+    } else if sig == 14 {
+        "SIGALRM"
+    } else if sig == 15 {
+        "SIGTERM"
+    } else if sig == 17 {
+        "SIGCHLD"
+    } else if sig == 18 {
+        "SIGCONT"
+    } else if sig == 19 {
+        "SIGSTOP"
+    } else if sig == 20 {
+        "SIGTSTP"
+    } else if sig == 21 {
+        "SIGTTIN"
+    } else if sig == 22 {
+        "SIGTTOU"
+    } else if sig == 23 {
+        "SIGURG"
+    } else if sig == 24 {
+        "SIGXCPU"
+    } else if sig == 25 {
+        "SIGXFSZ"
+    } else if sig == 26 {
+        "SIGVTALRM"
+    } else if sig == 27 {
+        "SIGPROF"
+    } else if sig == 28 {
+        "SIGWINCH"
+    } else if sig == 29 {
+        "SIGIO"
+    } else if sig == 30 {
+        "SIGPWR"
+    } else if sig == 31 {
+        "SIGSYS"
+    } else {
+        "UNKNOWN"
+    }
+}
