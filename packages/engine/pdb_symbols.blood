@@ -1,0 +1,713 @@
+/// Microsoft PDB DBI module/module-info and CodeView symbol-record parser.
+///
+/// Self-contained bounded MSF 7.0 stream reader (standard and compact magic) plus DBI header,
+/// module info substream and symbol record stream parsing. DBI layout assumptions: the 64-byte
+/// header is followed by the module info substream at offset 64; each module entry has a
+/// 28-byte section contribution, u16 flags, u16 stream, u32 symbol byte size, two u32 line-info
+/// sizes, u16 source file count, u16 padding, u32 unused, u32[sourceFileCount] indices, then
+/// NUL-terminated module and object names padded to a 4-byte boundary. Symbol records use a
+/// u16 length (type + payload, excluding the length field), a u16 kind, then kind-specific
+/// fields and a NUL-terminated name. All reads are bounds-checked; malformed input returns an
+/// invalid table and partial/empty owned vectors, never trapping.
+namespace engine
+
+/// One DBI module info entry.
+@derive(Eq, Show)
+pub struct PdbModule {
+    pub name: str
+    pub obj_name: str
+    pub stream: u16
+    pub sym_byte_size: u32
+}
+
+/// One parsed CodeView symbol record.
+@derive(Eq, Show)
+pub struct PdbSymbol {
+    pub kind: u16
+    pub kind_name: str
+    pub name: str
+    pub type_index: u32
+    pub segment: u16
+    pub offset: u32
+}
+
+/// Parsed PDB module table and symbol list.
+@derive(Eq, Show)
+pub struct PdbSymbolTable {
+    pub valid: bool
+    pub modules: Vec<PdbModule>
+    pub symbols: Vec<PdbSymbol>
+}
+
+priv const PS_PDB_HEADER_STD: u64 = 0x38
+priv const PS_PDB_HEADER_COMPACT: u64 = 20
+priv const PS_MAX_STREAMS: u64 = 4096
+priv const PS_NIL_STREAM: u32 = 0xFFFF_FFFF
+priv const PS_PAGE_MIN: u32 = 512
+priv const PS_PAGE_MAX: u32 = 8192
+priv const PS_DBI_HEADER: u64 = 64
+priv const PS_DBI_SIGNATURE: u32 = 0xFFFF_FFFF
+priv const PS_MODULE_HEADER: u64 = 52
+priv const PS_MAX_MODULES: u64 = 1024
+priv const PS_MAX_SYMBOLS: u64 = 16384
+priv const PS_MAX_NAME: u64 = 4096
+priv const PS_MAX_DBI_STREAM: u64 = 16 * 1024 * 1024
+priv const PS_MAX_SYM_STREAM: u64 = 32 * 1024 * 1024
+priv const PS_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024
+priv const PS_SYMBOL_STREAM_NONE: u16 = 0xFFFF
+priv const PS_S_GPROC32: u16 = 0x1110
+priv const PS_S_LPROC32: u16 = 0x110F
+priv const PS_S_GDATA32: u16 = 0x110D
+priv const PS_S_LDATA32: u16 = 0x110C
+priv const PS_S_UDT: u16 = 0x1108
+priv const PS_S_PUB32: u16 = 0x110E
+
+priv struct PdbSymMsf {
+    block_size: u64
+    num_blocks: u64
+    map_pages: u64
+    compact: bool
+    block_map_addr: u32
+    dir_bytes: u64
+    sizes: Vec<u32>
+}
+
+priv fn pdb_sym_empty() -> PdbSymbolTable {
+    PdbSymbolTable { valid: false, modules: Vec.new(), symbols: Vec.new() }
+}
+
+priv fn pdb_sym_u16(b: [u8], at: u64) -> Option<u16> {
+    if at > b.len() || b.len() - at < 2 {
+        return .None
+    }
+    .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+}
+
+priv fn pdb_sym_u32(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4 {
+        return .None
+    }
+    .Some(
+        b[at].to_u32()
+            | (b[at + 1].to_u32() << 8)
+            | (b[at + 2].to_u32() << 16)
+            | (b[at + 3].to_u32() << 24),
+    )
+}
+
+priv fn pdb_sym_magic_at(data: [u8], at: u64, pat: [u8]) -> bool {
+    if at > data.len() || pat.len() > data.len() - at {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[at + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pdb_sym_pages(size: u32, block_size: u64) -> u64 {
+    if size == 0 || size == PS_NIL_STREAM {
+        return 0
+    }
+    let n = size.to_u64()
+    (n + block_size - 1) / block_size
+}
+
+priv fn pdb_sym_map_page(
+    data: [u8],
+    compact: bool,
+    block_map_addr: u32,
+    map_index: u64,
+) -> Option<u32> {
+    if compact {
+        if map_index != 0 {
+            return .None
+        }
+        return .Some(block_map_addr)
+    }
+    pdb_sym_u32(data, 0x34 + map_index * 4)
+}
+
+priv fn pdb_sym_dir_page(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_block: u64,
+) -> Option<u32> {
+    let entries = block_size / 4
+    if entries == 0 {
+        return .None
+    }
+    let map_index = dir_block / entries
+    let slot = dir_block % entries
+    if map_index >= map_pages {
+        return .None
+    }
+    let .Some(map_page_raw) = pdb_sym_map_page(data, compact, block_map_addr, map_index) else {
+        return .None
+    }
+    let map_page = map_page_raw.to_u64()
+    if map_page >= num_blocks {
+        return .None
+    }
+    let map_off = map_page * block_size
+    if map_off > data.len() || block_size > data.len() - map_off {
+        return .None
+    }
+    let .Some(dir_page_raw) = pdb_sym_u32(data, map_off + slot * 4) else {
+        return .None
+    }
+    if dir_page_raw.to_u64() >= num_blocks {
+        return .None
+    }
+    .Some(dir_page_raw)
+}
+
+priv fn pdb_sym_dir_u32(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_bytes: u64,
+    off: u64,
+) -> Option<u32> {
+    if off > dir_bytes || dir_bytes - off < 4 {
+        return .None
+    }
+    let dir_block = off / block_size
+    let in_block = off % block_size
+    if block_size - in_block < 4 {
+        return .None
+    }
+    let .Some(page_raw) = pdb_sym_dir_page(
+        data,
+        block_size,
+        num_blocks,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_block,
+    ) else {
+        return .None
+    }
+    let at = page_raw.to_u64() * block_size + in_block
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    pdb_sym_u32(data, at)
+}
+
+priv fn pdb_sym_msf_parse(data: [u8]) -> Option<PdbSymMsf> {
+    let standard = pdb_sym_magic_at(
+        data,
+        0,
+        b"Microsoft C/C++ MSF 7.00\x0d\x0a\x1aDS\x00\x00\x00",
+    )
+    let compact = !standard && pdb_sym_magic_at(data, 0, b"MSF\x00")
+    if !standard && !compact {
+        return .None
+    }
+    if standard && data.len() < PS_PDB_HEADER_STD {
+        return .None
+    }
+    if compact && data.len() < PS_PDB_HEADER_COMPACT {
+        return .None
+    }
+    let block_size: u32 = 0
+    let num_blocks: u32 = 0
+    let dir_bytes_raw: u32 = 0
+    let block_map_addr: u32 = 0
+    if standard {
+        block_size = pdb_sym_u32(data, 0x20) ?? 0
+        num_blocks = pdb_sym_u32(data, 0x28) ?? 0
+        dir_bytes_raw = pdb_sym_u32(data, 0x2C) ?? 0
+        block_map_addr = pdb_sym_u32(data, 0x34) ?? 0
+    } else {
+        block_size = pdb_sym_u32(data, 4) ?? 0
+        num_blocks = pdb_sym_u32(data, 8) ?? 0
+        dir_bytes_raw = pdb_sym_u32(data, 12) ?? 0
+        block_map_addr = pdb_sym_u32(data, 16) ?? 0
+    }
+    if block_size < PS_PAGE_MIN || block_size > PS_PAGE_MAX
+        || (block_size & (block_size - 1)) != 0 {
+        return .None
+    }
+    let bs = block_size.to_u64()
+    let nb = num_blocks.to_u64()
+    if nb == 0 {
+        return .None
+    }
+    let total = nb * bs
+    if total > data.len() {
+        return .None
+    }
+    if block_map_addr.to_u64() >= nb {
+        return .None
+    }
+    let dir_bytes = dir_bytes_raw.to_u64()
+    if dir_bytes < 4 || (dir_bytes & 3) != 0 || dir_bytes > total {
+        return .None
+    }
+    let dir_blocks = (dir_bytes + bs - 1) / bs
+    let entries_per_map = bs / 4
+    let map_pages = (dir_blocks + entries_per_map - 1) / entries_per_map
+    if compact && map_pages > 1 {
+        return .None
+    }
+    if !compact {
+        let map_header_end = 0x34 + map_pages * 4
+        if map_header_end > bs || map_header_end > data.len() {
+            return .None
+        }
+    }
+    let .Some(num_streams_raw) = pdb_sym_dir_u32(
+        data,
+        bs,
+        nb,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_bytes,
+        0,
+    ) else {
+        return .None
+    }
+    let num_streams = num_streams_raw.to_u64()
+    if num_streams == 0 || num_streams > PS_MAX_STREAMS {
+        return .None
+    }
+    if 4 + num_streams * 4 > dir_bytes {
+        return .None
+    }
+    let sizes: Vec<u32> = Vec.new()
+    let total_pages: u64 = 0
+    for i in 0..num_streams {
+        let .Some(sz) = pdb_sym_dir_u32(
+            data,
+            bs,
+            nb,
+            map_pages,
+            compact,
+            block_map_addr,
+            dir_bytes,
+            4 + i * 4,
+        ) else {
+            return .None
+        }
+        sizes.push(sz)
+        total_pages += pdb_sym_pages(sz, bs)
+    }
+    if 4 * (1 + num_streams + total_pages) > dir_bytes {
+        return .None
+    }
+    .Some(PdbSymMsf {
+        block_size: bs,
+        num_blocks: nb,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_bytes,
+        sizes,
+    })
+}
+
+priv fn pdb_sym_stream_read(
+    data: [u8],
+    msf: PdbSymMsf,
+    index: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if index >= msf.sizes.len() {
+        return .None
+    }
+    let size = msf.sizes[index]
+    if size == PS_NIL_STREAM {
+        return .None
+    }
+    if size == 0 {
+        return .Some(Vec.new())
+    }
+    let size_u64 = size.to_u64()
+    if size_u64 > max_bytes {
+        return .None
+    }
+    let pages_before: u64 = 0
+    let j: u64 = 0
+    while j < index {
+        pages_before += pdb_sym_pages(msf.sizes[j], msf.block_size)
+        j += 1
+    }
+    let page_list_at = 4 + 4 * msf.sizes.len() + 4 * pages_before
+    let out = std.bytes.Bytes.with_capacity(size_u64)
+    let taken: u64 = 0
+    let p: u64 = 0
+    while taken < size_u64 {
+        let .Some(page_raw) = pdb_sym_dir_u32(
+            data,
+            msf.block_size,
+            msf.num_blocks,
+            msf.map_pages,
+            msf.compact,
+            msf.block_map_addr,
+            msf.dir_bytes,
+            page_list_at + p * 4,
+        ) else {
+            return .None
+        }
+        let page = page_raw.to_u64()
+        if page >= msf.num_blocks {
+            return .None
+        }
+        let page_off = page * msf.block_size
+        if page_off > data.len() || msf.block_size > data.len() - page_off {
+            return .None
+        }
+        let remaining = size_u64 - taken
+        let take = if remaining < msf.block_size { remaining } else { msf.block_size }
+        out.push_bytes(data[page_off..page_off + take])
+        taken += take
+        p += 1
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads a NUL-terminated bounded name, returning the lossy UTF-8 string and the byte after NUL.
+priv fn pdb_sym_cstr(raw: [u8], start: u64, limit: u64) -> Option<(str, u64)> {
+    let end_limit = if limit < raw.len() { limit } else { raw.len() }
+    if start >= end_limit {
+        return .None
+    }
+    let i = start
+    while i < end_limit && i - start <= PS_MAX_NAME {
+        if raw[i] == 0 {
+            let text = std.text.from_utf8_lossy(raw[start..i])
+            return .Some((text, i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pdb_sym_all_zero(raw: [u8], start: u64, end: u64) -> bool {
+    if start > end || end > raw.len() {
+        return false
+    }
+    let i = start
+    while i < end {
+        if raw[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pdb_sym_align4(x: u64) -> u64 {
+    let r = x % 4
+    if r == 0 { x } else { x + (4 - r) }
+}
+
+priv fn pdb_sym_module_ok(raw: [u8], at: u64, end: u64) -> bool {
+    if at >= end || end - at < PS_MODULE_HEADER {
+        return false
+    }
+    let source_count = pdb_sym_u16(raw, at + 44) ?? 0
+    let need = PS_MODULE_HEADER + source_count.to_u64() * 4
+    if end - at < need {
+        return false
+    }
+    let .Some(p1) = pdb_sym_cstr(raw, at + need, end) else {
+        return false
+    }
+    let (_, after_mod) = p1
+    let .Some(p2) = pdb_sym_cstr(raw, after_mod, end) else {
+        return false
+    }
+    true
+}
+
+priv fn pdb_sym_parse_modules(raw: [u8], mod_info_size: u32) -> (Vec<PdbModule>, bool) {
+    let modules: Vec<PdbModule> = Vec.new()
+    let ok = true
+    let module_start: u64 = PS_DBI_HEADER
+    let module_end = module_start + mod_info_size.to_u64()
+    if module_end > raw.len() {
+        return (modules, false)
+    }
+    let pos = module_start
+    while pos < module_end {
+        if modules.len() >= PS_MAX_MODULES {
+            break
+        }
+        if module_end - pos < PS_MODULE_HEADER {
+            ok = false
+            break
+        }
+        let stream = pdb_sym_u16(raw, pos + 30) ?? 0
+        let sym_byte_size = pdb_sym_u32(raw, pos + 32) ?? 0
+        let source_count = pdb_sym_u16(raw, pos + 44) ?? 0
+        let need = PS_MODULE_HEADER + source_count.to_u64() * 4
+        if module_end - pos < need {
+            ok = false
+            break
+        }
+        let names_at = pos + need
+        let .Some(p_mod) = pdb_sym_cstr(raw, names_at, module_end) else {
+            ok = false
+            break
+        }
+        let (name, after_mod) = p_mod
+        let .Some(p_obj) = pdb_sym_cstr(raw, after_mod, module_end) else {
+            ok = false
+            break
+        }
+        let (obj_name, after_obj) = p_obj
+        modules.push(PdbModule { name, obj_name, stream, sym_byte_size })
+        if after_obj >= module_end {
+            pos = module_end
+            continue
+        }
+        let aligned = pdb_sym_align4(after_obj)
+        if aligned == after_obj {
+            pos = after_obj
+            continue
+        }
+        let aligned_ok = aligned <= module_end && pdb_sym_module_ok(raw, aligned, module_end)
+        let raw_ok = pdb_sym_module_ok(raw, after_obj, module_end)
+        if aligned_ok && raw_ok {
+            if pdb_sym_all_zero(raw, after_obj, aligned) {
+                pos = aligned
+            } else {
+                pos = after_obj
+            }
+        } else if aligned_ok {
+            pos = aligned
+        } else if raw_ok {
+            pos = after_obj
+        } else if pdb_sym_all_zero(raw, after_obj, module_end) {
+            pos = module_end
+        } else {
+            ok = false
+            break
+        }
+    }
+    (modules, ok)
+}
+
+priv fn pdb_sym_parse_proc(
+    raw: [u8],
+    ps: u64,
+    pe: u64,
+    kind: u16,
+) -> Option<PdbSymbol> {
+    if pe < ps || pe - ps < 36 {
+        return .None
+    }
+    let type_index = pdb_sym_u32(raw, ps + 24) ?? 0
+    let offset = pdb_sym_u32(raw, ps + 28) ?? 0
+    let segment = pdb_sym_u16(raw, ps + 32) ?? 0
+    let .Some(p_name) = pdb_sym_cstr(raw, ps + 36, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    let kind_name = if kind == PS_S_GPROC32 { "S_GPROC32" } else { "S_LPROC32" }
+    .Some(PdbSymbol { kind, kind_name, name, type_index, segment, offset })
+}
+
+priv fn pdb_sym_parse_data(
+    raw: [u8],
+    ps: u64,
+    pe: u64,
+    kind: u16,
+) -> Option<PdbSymbol> {
+    if pe < ps || pe - ps < 10 {
+        return .None
+    }
+    let type_index = pdb_sym_u32(raw, ps) ?? 0
+    let offset = pdb_sym_u32(raw, ps + 4) ?? 0
+    let segment = pdb_sym_u16(raw, ps + 8) ?? 0
+    let .Some(p_name) = pdb_sym_cstr(raw, ps + 10, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    // Some producers include a u16 flags field before the data symbol name.
+    if pe - ps > 12 && raw[ps + 10] < 32 && raw[ps + 11] == 0 && raw[ps + 12] != 0 {
+        let .Some(p_alt) = pdb_sym_cstr(raw, ps + 12, pe) else {
+            return .None
+        }
+        let (alt, _) = p_alt
+        name = alt
+    }
+    let kind_name = if kind == PS_S_GDATA32 { "S_GDATA32" } else { "S_LDATA32" }
+    .Some(PdbSymbol { kind, kind_name, name, type_index, segment, offset })
+}
+
+priv fn pdb_sym_parse_udt(raw: [u8], ps: u64, pe: u64) -> Option<PdbSymbol> {
+    if pe < ps || pe - ps < 4 {
+        return .None
+    }
+    let type_index = pdb_sym_u32(raw, ps) ?? 0
+    let .Some(p_name) = pdb_sym_cstr(raw, ps + 4, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    .Some(PdbSymbol {
+        kind: PS_S_UDT,
+        kind_name: "S_UDT",
+        name,
+        type_index,
+        segment: 0,
+        offset: 0,
+    })
+}
+
+priv fn pdb_sym_parse_pub(raw: [u8], ps: u64, pe: u64) -> Option<PdbSymbol> {
+    if pe < ps || pe - ps < 10 {
+        return .None
+    }
+    let offset = pdb_sym_u32(raw, ps + 4) ?? 0
+    let segment = pdb_sym_u16(raw, ps + 8) ?? 0
+    let .Some(p_name) = pdb_sym_cstr(raw, ps + 10, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    .Some(PdbSymbol {
+        kind: PS_S_PUB32,
+        kind_name: "S_PUB32",
+        name,
+        type_index: 0,
+        segment,
+        offset,
+    })
+}
+
+priv fn pdb_sym_parse_records(raw: [u8]) -> (Vec<PdbSymbol>, bool) {
+    let symbols: Vec<PdbSymbol> = Vec.new()
+    let ok = true
+    let pos: u64 = 0
+    while pos < raw.len() && symbols.len() < PS_MAX_SYMBOLS {
+        let remaining = raw.len() - pos
+        if remaining < 2 {
+            ok = false
+            break
+        }
+        let rec_len_raw = pdb_sym_u16(raw, pos) ?? 0
+        let rec_len = rec_len_raw.to_u64()
+        if rec_len == 0 {
+            if pdb_sym_all_zero(raw, pos, raw.len()) {
+                break
+            }
+            ok = false
+            break
+        }
+        if rec_len < 2 {
+            ok = false
+            break
+        }
+        if remaining - 2 < rec_len {
+            ok = false
+            break
+        }
+        let kind = pdb_sym_u16(raw, pos + 2) ?? 0
+        let ps = pos + 4
+        let pe = ps + (rec_len - 2)
+        if kind == PS_S_GPROC32 || kind == PS_S_LPROC32 {
+            let .Some(sym) = pdb_sym_parse_proc(raw, ps, pe, kind) else {
+                ok = false
+                break
+            }
+            symbols.push(sym)
+        } else if kind == PS_S_GDATA32 || kind == PS_S_LDATA32 {
+            let .Some(sym) = pdb_sym_parse_data(raw, ps, pe, kind) else {
+                ok = false
+                break
+            }
+            symbols.push(sym)
+        } else if kind == PS_S_UDT {
+            let .Some(sym) = pdb_sym_parse_udt(raw, ps, pe) else {
+                ok = false
+                break
+            }
+            symbols.push(sym)
+        } else if kind == PS_S_PUB32 {
+            let .Some(sym) = pdb_sym_parse_pub(raw, ps, pe) else {
+                ok = false
+                break
+            }
+            symbols.push(sym)
+        }
+        pos += 2 + rec_len
+    }
+    (symbols, ok)
+}
+
+/// Parses a PDB/MSF 7.0 image's DBI module table and CodeView symbol records. Never traps.
+pub fn parse_pdb_symbols(data: [u8]) -> PdbSymbolTable {
+    let .Some(msf) = pdb_sym_msf_parse(data) else {
+        return pdb_sym_empty()
+    }
+    let .Some(dbi_raw) = pdb_sym_stream_read(data, msf, 3, PS_MAX_DBI_STREAM) else {
+        return pdb_sym_empty()
+    }
+    if dbi_raw.len() < PS_DBI_HEADER {
+        return pdb_sym_empty()
+    }
+    let signature = pdb_sym_u32(dbi_raw, 0) ?? 0
+    if signature != PS_DBI_SIGNATURE {
+        return pdb_sym_empty()
+    }
+    let sym_stream = pdb_sym_u16(dbi_raw, 20) ?? PS_SYMBOL_STREAM_NONE
+    let mod_info_size = pdb_sym_u32(dbi_raw, 24) ?? 0
+    let section_contrib = pdb_sym_u32(dbi_raw, 28) ?? 0
+    let section_map = pdb_sym_u32(dbi_raw, 32) ?? 0
+    let source_info = pdb_sym_u32(dbi_raw, 36) ?? 0
+    let type_server = pdb_sym_u32(dbi_raw, 40) ?? 0
+    let optional_dbg = pdb_sym_u32(dbi_raw, 48) ?? 0
+    let ec_sub = pdb_sym_u32(dbi_raw, 52) ?? 0
+    let substreams = mod_info_size.to_u64()
+        + section_contrib.to_u64()
+        + section_map.to_u64()
+        + source_info.to_u64()
+        + type_server.to_u64()
+        + optional_dbg.to_u64()
+        + ec_sub.to_u64()
+    if PS_DBI_HEADER + substreams > dbi_raw.len() {
+        return pdb_sym_empty()
+    }
+    let (modules, modules_ok) = pdb_sym_parse_modules(dbi_raw, mod_info_size)
+    if sym_stream == PS_SYMBOL_STREAM_NONE {
+        return PdbSymbolTable { valid: false, modules, symbols: Vec.new() }
+    }
+    let .Some(sym_raw) = pdb_sym_stream_read(
+        data,
+        msf,
+        sym_stream.to_u64(),
+        PS_MAX_SYM_STREAM,
+    ) else {
+        return PdbSymbolTable { valid: false, modules, symbols: Vec.new() }
+    }
+    let (symbols, symbols_ok) = pdb_sym_parse_records(sym_raw)
+    PdbSymbolTable { valid: modules_ok && symbols_ok, modules, symbols }
+}
+
+/// Reads a bounded PDB file from the host filesystem and parses its symbols.
+pub fn pdb_symbols_file(path: str) -> Result<PdbSymbolTable, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_regular_bounded(path, PS_MAX_FILE_BYTES + 1)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("pdb_symbols: cannot read ${path}: ${kind.message()}"),
+    }
+    if data.len() > PS_MAX_FILE_BYTES {
+        return .Err("pdb_symbols: ${path}: file exceeds cap")
+    }
+    let table = parse_pdb_symbols(data.view_of())
+    if !table.valid {
+        return .Err("pdb_symbols: ${path}: invalid or malformed PDB")
+    }
+    .Ok(table)
+}
