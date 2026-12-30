@@ -1,0 +1,1007 @@
+/// Cambridge Consultants XAP (XAP4/XAP2-compatible subset from `xap.blood`) → ESIL lifter:
+/// turns one decoded `Instruction` into a comma-separated expression that `engine.eval_esil`
+/// (il.blood) can run. Pure and deterministic: the same instruction always lifts to the same
+/// string. Unsupported, truncated or malformed instructions return `.None`; oversized
+/// mnemonic/operand text is rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `ah`, `al`, `x`, `y`, `ux`, `uy`, `xh` and `flags` are 8-bit registers. Reads are masked
+///   with `0xff` and every write is masked with `0xff` (so seeded values above `0xff` behave as
+///   their low byte). The decoder names are used unchanged; no `r0`-style aliases are invented.
+/// - `pc` is the 16-bit byte program counter (masked with `0xffff`), matching the decoder's byte
+///   addresses. Fixed instructions are 2 bytes, so fallthrough/branch-return addresses wrap as
+///   `(addr + size) & 0xffff`.
+/// - `sp` is a 16-bit stack pointer (masked with `0xffff`), unwritten registers read 0. The
+///   stack lives in byte-addressed memory and grows downward: `bsr` decrements `sp` and stores
+///   the return address high byte then low byte, and `rts`/`rti` pop low then high.
+/// - `flags` layout: bit 0 `C` carry/borrow, bit 1 `Z` zero, bit 2 `N` negative, bit 3 `V`
+///   signed overflow, bit 4 `I` interrupt enable (set by `rti`); bits 5-7 are preserved.
+///   ALU operations update only `C/Z/N/V` and preserve the upper nibble. Addition sets `C` on
+///   unsigned carry out; subtraction/comparison sets `C` on unsigned borrow. `blt` tests
+///   `N != V`; `bpl`/`bmi` test `N`; `bne`/`beq` test `Z`; `bcc`/`bcs` test `C`.
+/// - Memory is a flat 16-bit byte-addressed space via il.blood byte cells. Direct operands use
+///   the decoded 16-bit address; indexed operands compute `(offset + index) & 0xffff` where the
+///   index register value is masked with `0xff` first. Loaded bytes are masked with `0xff`;
+///   stores write the low byte.
+/// - Immediate/address operands are parsed in the decoder's exact syntax (`#`/`@`/`@(..., x|y)`
+///   with `$` + 4 lowercase/uppercase hex digits). The decoder already sign-extends the 8-bit
+///   field to 16 bits, so register destinations mask the parsed value with `0xff` while memory
+///   addresses use all 16 bits.
+/// - Single-operand ALU mnemonics (`tst`, `smult`, `sdiv`, `asl`, `asr`, `rol`, `ror`) operate
+///   on the implicit accumulator `al`; `tst` computes `al & operand` without writing `al`.
+///   `smult`/`sdiv` keep the low 8 bits of the signed product/quotient (`sdiv` by zero yields 0
+///   without failing evaluation). Shifts rotate/shift `al` by the operand value; `rol`/`ror`
+///   rotate through `C`. `nadd` computes `dst = src - dst` (reverse subtract).
+///
+/// Supported decoder mnemonics (everything else returns `.None`):
+/// - `nop` → `Some("")` with no operands.
+/// - `ld`/`st` for `ah`, `al`, `x`, `y`, `flags`, `ux`, `uy`, `xh` with immediate, direct,
+///   indexed-x and indexed-y data operands (`st` requires a memory destination; an immediate
+///   store form is unsupported).
+/// - `add`, `addc`, `sub`, `subc`, `nadd`, `cmp`, `and`, `or`, `xor` with a general register
+///   destination and data source.
+/// - `tst`, `smult`, `sdiv`, `asl`, `asr`, `rol`, `ror`.
+/// - `bra`, `blt`, `bpl`, `bmi`, `bne`, `beq`, `bcc`, `bcs`, `bsr` using the decoder's absolute
+///   `.target` (mode-0 relative branches/calls); direct/indexed `@` branch forms are
+///   unsupported. `rts` and `rti` (which also sets the `I` flag).
+///
+/// Not lifted (`.None`): `print`, `brk`, `sleep`, `sif`, `brxl`, `bc`, `bc2`, unknown/`???`
+/// mnemonics, empty mnemonics, malformed or oversized operands, and branch/call forms without
+/// a decoded absolute target. The decoder has no `mov`, `inc`, `dec`, `shl`, `shr`, `mul`,
+/// `div`, `push`, `pop`, `jmp`, `br`, `call` or `ret` mnemonics: those classes are represented
+/// by `ld`/`st`, `add`/`sub`, `asl`/`asr`/`rol`/`ror`, `smult`/`sdiv`, `bra`, `bsr` and
+/// `rts`/`rti`, and aliases are deliberately not accepted. Scratch registers `__a`, `__b`,
+/// `__r`, `__c`, `__v`, `__t`, `__x`, `__s`, `__ea` are written by lifts and stay in the
+/// resulting `IlState.regs`. Every expression consumes its operands and stays well inside
+/// `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const XAPL_MAX_MNEMONIC: u64 = 8
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const XAPL_MAX_TEXT: u64 = 64
+
+@derive(Copy, Eq)
+priv enum XaplKind {
+    XaplImm
+    XaplDirect
+    XaplIdxX
+    XaplIdxY
+}
+
+/// One parsed XAP data operand: addressing mode plus its 16-bit literal/address value.
+@derive(Copy)
+priv struct XaplOperand {
+    kind: XaplKind
+    value: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn xapl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn xapl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn xapl_mem_tok(addr: u64) -> str {
+    "[0x${hex_u64(addr)}]"
+}
+
+priv fn xapl_store_tok(addr: u64) -> str {
+    "=[0x${hex_u64(addr)}]"
+}
+
+/// Emits `dst,value,=` for a single-token value.
+priv fn xapl_set(out: str, dst: str, value: str) -> str {
+    let b = xapl_add(out, dst)
+    b = xapl_add(b, value)
+    xapl_add(b, "=")
+}
+
+/// Emits `dst,src,0xff,&,=` (8-bit register masked assignment).
+priv fn xapl_load_masked(out: str, dst: str, src: str) -> str {
+    let b = xapl_add(out, dst)
+    b = xapl_add(b, src)
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    xapl_add(b, "=")
+}
+
+/// Parses exactly `n` hexadecimal digits (no prefix) into a value.
+priv fn xapl_parse_hex_n(text: str, n: u64) -> Option<u64> {
+    if text.len() != n || n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses the decoder's exact data operand syntax:
+/// `#$xxxx`, `@$xxxx`, `@($xxxx, x)` or `@($xxxx, y)`.
+priv fn xapl_parse_data(text: str) -> Option<XaplOperand> {
+    let n = text.len()
+    if n < 6 || n > XAPL_MAX_TEXT {
+        return .None
+    }
+    let first = text.byte(0)
+    if first == '#' {
+        if n != 6 || text.byte(1) != '$' {
+            return .None
+        }
+        let .Some(v) = xapl_parse_hex_n(text[2..6], 4) else { return .None }
+        return .Some(XaplOperand { kind: .XaplImm, value: v })
+    }
+    if first == '@' {
+        if n == 6 {
+            if text.byte(1) != '$' {
+                return .None
+            }
+            let .Some(v) = xapl_parse_hex_n(text[2..6], 4) else { return .None }
+            return .Some(XaplOperand { kind: .XaplDirect, value: v })
+        }
+        if n != 11 {
+            return .None
+        }
+        if text.byte(1) != '(' || text.byte(2) != '$' || text.byte(7) != ','
+            || text.byte(8) != ' ' || text.byte(10) != ')' {
+            return .None
+        }
+        let idx = text.byte(9)
+        if idx != 'x' && idx != 'y' {
+            return .None
+        }
+        let .Some(v) = xapl_parse_hex_n(text[3..7], 4) else { return .None }
+        if idx == 'x' {
+            return .Some(XaplOperand { kind: .XaplIdxX, value: v })
+        }
+        return .Some(XaplOperand { kind: .XaplIdxY, value: v })
+    }
+    .None
+}
+
+/// Splits operand text on commas into at most two trimmed parts.
+priv fn xapl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > XAPL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn xapl_is_gp_reg(text: str) -> bool {
+    text == "ah" || text == "al" || text == "x" || text == "y"
+}
+
+priv fn xapl_is_any_reg(text: str) -> bool {
+    xapl_is_gp_reg(text) || text == "flags" || text == "ux" || text == "uy" || text == "xh"
+}
+
+/// Emits tokens computing `op`'s effective address into `__ea` (indexed forms only).
+priv fn xapl_emit_indexed_addr(out: str, op: XaplOperand) -> str {
+    let idx = if op.kind is .XaplIdxX { "x" } else { "y" }
+    let b = xapl_add(out, "__ea")
+    b = xapl_add(b, xapl_imm_tok(op.value & 0xffff))
+    b = xapl_add(b, idx)
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "+")
+    b = xapl_add(b, "0xffff")
+    b = xapl_add(b, "&")
+    xapl_add(b, "=")
+}
+
+/// Emits tokens loading `op`'s 8-bit value into `dst`.
+priv fn xapl_load_operand(out: str, dst: str, op: XaplOperand) -> str {
+    if op.kind is .XaplImm {
+        return xapl_set(out, dst, xapl_imm_tok(op.value & 0xff))
+    }
+    if op.kind is .XaplDirect {
+        let b = xapl_add(out, dst)
+        b = xapl_add(b, xapl_mem_tok(op.value & 0xffff))
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        return xapl_add(b, "=")
+    }
+    let b = xapl_emit_indexed_addr(out, op)
+    b = xapl_add(b, dst)
+    b = xapl_add(b, "[__ea]")
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    xapl_add(b, "=")
+}
+
+/// Emits a store of register `src` through memory destination `op` (immediate -> None).
+priv fn xapl_emit_store(out: str, src: str, op: XaplOperand) -> Option<str> {
+    if op.kind is .XaplImm {
+        return .None
+    }
+    if op.kind is .XaplDirect {
+        let b = xapl_add(out, src)
+        return .Some(xapl_add(b, xapl_store_tok(op.value & 0xffff)))
+    }
+    let b = xapl_emit_indexed_addr(out, op)
+    b = xapl_add(b, src)
+    .Some(xapl_add(b, "=[__ea]"))
+}
+
+/// Updates `flags` bits 0-3 from `__r` (8-bit result), `__c` (carry/borrow 0/1) and `__v`
+/// (overflow 0/1), preserving bits 4-7.
+priv fn xapl_flags_from_r(out: str) -> str {
+    let b = xapl_add(out, "flags")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "0xf0")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "0")
+    b = xapl_add(b, "==")
+    b = xapl_add(b, "2")
+    b = xapl_add(b, "*")
+    b = xapl_add(b, "|")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "5")
+    b = xapl_add(b, ">>")
+    b = xapl_add(b, "4")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "|")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "__c")
+    b = xapl_add(b, "|")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "flags")
+    b = xapl_add(b, "__v")
+    b = xapl_add(b, "8")
+    b = xapl_add(b, "*")
+    b = xapl_add(b, "|")
+    xapl_add(b, "=")
+}
+
+/// Emits `__v = ((__a ^ __r) & (__b ^ __r) & 0x80) != 0` (signed add overflow).
+priv fn xapl_overflow_add(out: str) -> str {
+    let b = xapl_add(out, "__v")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "^")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "^")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "0x80")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "0")
+    b = xapl_add(b, "!=")
+    xapl_add(b, "=")
+}
+
+/// Emits signed sub overflow from `left`/`subtrahend`/`__r`: `(l ^ s) & (l ^ r) & 0x80`.
+priv fn xapl_overflow_sub(out: str, left: str, subtrahend: str) -> str {
+    let b = xapl_add(out, "__v")
+    b = xapl_add(b, left)
+    b = xapl_add(b, subtrahend)
+    b = xapl_add(b, "^")
+    b = xapl_add(b, left)
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "^")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "0x80")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "0")
+    b = xapl_add(b, "!=")
+    xapl_add(b, "=")
+}
+
+/// Lifts two-operand ALU instructions with a general-register destination.
+priv fn xapl_lift_alu(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let dst = parts[0]
+    if !xapl_is_gp_reg(dst) {
+        return .None
+    }
+    let src = xapl_parse_data(parts[1])?
+    let b = xapl_load_masked("", "__a", dst)
+    b = xapl_load_operand(b, "__b", src)
+
+    if m == "add" || m == "addc" {
+        if m == "addc" {
+            b = xapl_add(b, "__x")
+            b = xapl_add(b, "flags")
+            b = xapl_add(b, "1")
+            b = xapl_add(b, "&")
+            b = xapl_add(b, "=")
+        } else {
+            b = xapl_set(b, "__x", "0")
+        }
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "+")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "+")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__c")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, ">")
+        b = xapl_add(b, "=")
+        b = xapl_overflow_add(b)
+        b = xapl_add(b, dst)
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "=")
+        return .Some(xapl_flags_from_r(b))
+    }
+    if m == "sub" || m == "subc" || m == "cmp" {
+        if m == "subc" {
+            b = xapl_add(b, "__x")
+            b = xapl_add(b, "flags")
+            b = xapl_add(b, "1")
+            b = xapl_add(b, "&")
+            b = xapl_add(b, "=")
+        } else {
+            b = xapl_set(b, "__x", "0")
+        }
+        // __x = subtrahend + carry-in
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "+")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "-")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__c")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "<")
+        b = xapl_add(b, "=")
+        b = xapl_overflow_sub(b, "__a", "__b")
+        if m != "cmp" {
+            b = xapl_add(b, dst)
+            b = xapl_add(b, "__r")
+            b = xapl_add(b, "=")
+        }
+        return .Some(xapl_flags_from_r(b))
+    }
+    if m == "nadd" {
+        // dst = src - dst
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "-")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__c")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "<")
+        b = xapl_add(b, "=")
+        b = xapl_overflow_sub(b, "__b", "__a")
+        b = xapl_add(b, dst)
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "=")
+        return .Some(xapl_flags_from_r(b))
+    }
+    if m == "and" || m == "or" || m == "xor" {
+        let op_tok = if m == "and" {
+            "&"
+        } else if m == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, op_tok)
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_set(b, "__c", "0")
+        b = xapl_set(b, "__v", "0")
+        b = xapl_add(b, dst)
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "=")
+        return .Some(xapl_flags_from_r(b))
+    }
+    .None
+}
+
+/// Lifts `tst`: flags from `al & operand`, no register write.
+priv fn xapl_lift_tst(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let src = xapl_parse_data(parts[0])?
+    let b = xapl_load_masked("", "__a", "al")
+    b = xapl_load_operand(b, "__b", src)
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_set(b, "__c", "0")
+    b = xapl_set(b, "__v", "0")
+    .Some(xapl_flags_from_r(b))
+}
+
+/// Lifts `smult`: low 8 bits of `al * operand` into `al`.
+priv fn xapl_lift_smult(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let src = xapl_parse_data(parts[0])?
+    let b = xapl_load_masked("", "__a", "al")
+    b = xapl_load_operand(b, "__b", src)
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "*")
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_set(b, "__c", "0")
+    b = xapl_set(b, "__v", "0")
+    b = xapl_add(b, "al")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "=")
+    .Some(xapl_flags_from_r(b))
+}
+
+/// Lifts `sdiv`: signed 8-bit quotient of `al / operand` into `al` (zero divisor -> 0).
+priv fn xapl_lift_sdiv(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let src = xapl_parse_data(parts[0])?
+    let b = xapl_load_masked("", "__a", "al")
+    b = xapl_load_operand(b, "__b", src)
+    b = xapl_set(b, "__r", "0")
+    b = xapl_set(b, "__c", "0")
+    b = xapl_set(b, "__v", "0")
+    // Only divide when the divisor is non-zero.
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "0")
+    b = xapl_add(b, "!=")
+    b = xapl_add(b, "?{")
+    // Sign bit of the result.
+    b = xapl_add(b, "__s")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "^")
+    b = xapl_add(b, "7")
+    b = xapl_add(b, ">>")
+    b = xapl_add(b, "1")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    // Magnitudes.
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "0x80")
+    b = xapl_add(b, ">=")
+    b = xapl_add(b, "?{")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "0x100")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "-")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "}")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "0x80")
+    b = xapl_add(b, ">=")
+    b = xapl_add(b, "?{")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "0x100")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "-")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "}")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "__a")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "/")
+    b = xapl_add(b, "=")
+    // Negate the quotient when the operand signs differ.
+    b = xapl_add(b, "__s")
+    b = xapl_add(b, "?{")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "0")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "-")
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "}")
+    b = xapl_add(b, "}")
+    b = xapl_add(b, "al")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "0xff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    .Some(xapl_flags_from_r(b))
+}
+
+/// Lifts one-operand shifts/rotates on `al` by the operand value.
+/// `kind`: 1 ASL, 2 ASR, 3 ROL, 4 ROR.
+priv fn xapl_lift_shift(kind: u64, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let src = xapl_parse_data(parts[0])?
+    let b = xapl_load_masked("", "__a", "al")
+    b = xapl_load_operand(b, "__b", src)
+    b = xapl_set(b, "__v", "0")
+    if kind == 1 {
+        // ASL: counts 0 -> unchanged; 1..8 -> shift/carry; >8 -> 0/0.
+        b = xapl_set(b, "__r", "0")
+        b = xapl_set(b, "__c", "0")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "0")
+        b = xapl_add(b, "==")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "}")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "0")
+        b = xapl_add(b, ">")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "<=")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "<<")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__c")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "-")
+        b = xapl_add(b, ">>")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "}")
+        b = xapl_add(b, "}")
+    } else if kind == 2 {
+        // ASR: sign-extend al, counts 0 -> unchanged; 1..8 -> shift/carry; >8 -> sign
+        // fill with carry clear.
+        b = xapl_add(b, "__s")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "7")
+        b = xapl_add(b, ">>")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__s")
+        b = xapl_add(b, "0xff00")
+        b = xapl_add(b, "*")
+        b = xapl_add(b, "|")
+        b = xapl_add(b, "=")
+        b = xapl_set(b, "__r", "0")
+        b = xapl_set(b, "__c", "0")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "0")
+        b = xapl_add(b, "==")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "}")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "0")
+        b = xapl_add(b, ">")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "<=")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, ">>")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__c")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "-")
+        b = xapl_add(b, ">>")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "}")
+        b = xapl_add(b, "}")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, ">")
+        b = xapl_add(b, "?{")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__s")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "*")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "}")
+    } else {
+        // ROL/ROR: rotate the 9-bit value (C << 8) | al by count % 9.
+        b = xapl_add(b, "__s")
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "<<")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "|")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__x")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "9")
+        b = xapl_add(b, "%")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__t")
+        if kind == 3 {
+            b = xapl_add(b, "__s")
+            b = xapl_add(b, "__x")
+            b = xapl_add(b, "<<")
+            b = xapl_add(b, "__s")
+            b = xapl_add(b, "9")
+            b = xapl_add(b, "__x")
+            b = xapl_add(b, "-")
+            b = xapl_add(b, ">>")
+            b = xapl_add(b, "|")
+        } else {
+            b = xapl_add(b, "__s")
+            b = xapl_add(b, "__x")
+            b = xapl_add(b, ">>")
+            b = xapl_add(b, "__s")
+            b = xapl_add(b, "9")
+            b = xapl_add(b, "__x")
+            b = xapl_add(b, "-")
+            b = xapl_add(b, "<<")
+            b = xapl_add(b, "|")
+        }
+        b = xapl_add(b, "0x1ff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__r")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "0xff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "__c")
+        b = xapl_add(b, "__t")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, ">>")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+    }
+    b = xapl_add(b, "al")
+    b = xapl_add(b, "__r")
+    b = xapl_add(b, "=")
+    .Some(xapl_flags_from_r(b))
+}
+
+/// Next byte address after `insn` (16-bit wrap, overflow-safe).
+priv fn xapl_next_addr(insn: Instruction) -> u64 {
+    ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+}
+
+/// Absolute decoded branch/call target, or None for indirect forms.
+priv fn xapl_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & 0xffff)
+    }
+    .None
+}
+
+/// Pushes the 16-bit constant `v` (high byte at sp-1, low byte at sp-2).
+priv fn xapl_push16(out: str, v: u64) -> str {
+    let b = xapl_set(out, "__a", xapl_imm_tok(v & 0xff))
+    b = xapl_set(b, "__b", xapl_imm_tok((v >> 8) & 0xff))
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "1")
+    b = xapl_add(b, "-")
+    b = xapl_add(b, "0xffff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "__b")
+    b = xapl_add(b, "=[sp]")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "1")
+    b = xapl_add(b, "-")
+    b = xapl_add(b, "0xffff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_add(b, "__a")
+    xapl_add(b, "=[sp]")
+}
+
+/// Pops a 16-bit address from the stack into `__a` (low) and `__b` (high); `sp` advances.
+priv fn xapl_pop16(out: str) -> str {
+    let b = xapl_set(out, "__a", "[sp]")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "1")
+    b = xapl_add(b, "+")
+    b = xapl_add(b, "0xffff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b = xapl_set(b, "__b", "[sp]")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "sp")
+    b = xapl_add(b, "1")
+    b = xapl_add(b, "+")
+    b = xapl_add(b, "0xffff")
+    b = xapl_add(b, "&")
+    b = xapl_add(b, "=")
+    b
+}
+
+priv fn xapl_lift_branch(m: str, insn: Instruction) -> Option<str> {
+    let target = xapl_target(insn)?
+    if m == "bra" {
+        return .Some(xapl_set("", "pc", xapl_imm_tok(target)))
+    }
+    let next = xapl_next_addr(insn)
+    let b = xapl_set("", "pc", xapl_imm_tok(next))
+    if m == "beq" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "2")
+        b = xapl_add(b, "&")
+    } else if m == "bne" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "2")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "!")
+    } else if m == "bcs" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "&")
+    } else if m == "bcc" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "1")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "!")
+    } else if m == "bmi" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "4")
+        b = xapl_add(b, "&")
+    } else if m == "bpl" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "4")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "!")
+    } else if m == "blt" {
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "4")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "0")
+        b = xapl_add(b, "!=")
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "0")
+        b = xapl_add(b, "!=")
+        b = xapl_add(b, "^")
+    } else {
+        return .None
+    }
+    b = xapl_add(b, "?{")
+    b = xapl_add(b, "pc")
+    b = xapl_add(b, xapl_imm_tok(target))
+    b = xapl_add(b, "=")
+    .Some(xapl_add(b, "}"))
+}
+
+priv fn xapl_lift_call(insn: Instruction) -> Option<str> {
+    let target = xapl_target(insn)?
+    let ret = xapl_next_addr(insn)
+    let b = xapl_push16("", ret)
+    let b = xapl_set(b, "pc", xapl_imm_tok(target))
+    .Some(b)
+}
+
+/// Lifts one decoded XAP instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_xap(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > XAPL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > XAPL_MAX_TEXT {
+        return .None
+    }
+    let parts = xapl_split_ops(insn.operands)?
+    if m == "nop" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "ld" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let dst = parts[0]
+        if !xapl_is_any_reg(dst) {
+            return .None
+        }
+        let src = xapl_parse_data(parts[1])?
+        return .Some(xapl_load_operand("", dst, src))
+    }
+    if m == "st" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let src = parts[0]
+        if !xapl_is_any_reg(src) {
+            return .None
+        }
+        let dst = xapl_parse_data(parts[1])?
+        return xapl_emit_store("", src, dst)
+    }
+    if m == "add" || m == "addc" || m == "sub" || m == "subc" || m == "nadd" || m == "cmp"
+        || m == "and" || m == "or" || m == "xor" {
+        return xapl_lift_alu(m, parts)
+    }
+    if m == "tst" {
+        return xapl_lift_tst(parts)
+    }
+    if m == "smult" {
+        return xapl_lift_smult(parts)
+    }
+    if m == "sdiv" {
+        return xapl_lift_sdiv(parts)
+    }
+    if m == "asl" {
+        return xapl_lift_shift(1, parts)
+    }
+    if m == "asr" {
+        return xapl_lift_shift(2, parts)
+    }
+    if m == "rol" {
+        return xapl_lift_shift(3, parts)
+    }
+    if m == "ror" {
+        return xapl_lift_shift(4, parts)
+    }
+    if m == "bra" || m == "blt" || m == "bpl" || m == "bmi" || m == "bne" || m == "beq"
+        || m == "bcc" || m == "bcs" {
+        return xapl_lift_branch(m, insn)
+    }
+    if m == "bsr" {
+        return xapl_lift_call(insn)
+    }
+    if m == "rts" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let b = xapl_pop16("")
+        let b = xapl_add(b, "pc")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "<<")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "|")
+        b = xapl_add(b, "0xffff")
+        b = xapl_add(b, "&")
+        return .Some(xapl_add(b, "="))
+    }
+    if m == "rti" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let b = xapl_pop16("")
+        b = xapl_add(b, "pc")
+        b = xapl_add(b, "__b")
+        b = xapl_add(b, "8")
+        b = xapl_add(b, "<<")
+        b = xapl_add(b, "__a")
+        b = xapl_add(b, "|")
+        b = xapl_add(b, "0xffff")
+        b = xapl_add(b, "&")
+        b = xapl_add(b, "=")
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "flags")
+        b = xapl_add(b, "0x10")
+        b = xapl_add(b, "|")
+        return .Some(xapl_add(b, "="))
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_xap_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    let .Some(insn) = decode_xap(buf.view_of(), addr) else { return .None }
+    lift_xap(insn)
+}
