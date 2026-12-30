@@ -17,9 +17,9 @@ for the full scope, phases, and workstreams.
 > Intel-HEX/S-record/ROM-cartridge-header loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/
 > m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy + JVM + .NET CIL decoders with ESIL lifters and
 > emulation, x86-64/AArch64/RISC-V/MIPS mini assemblers, SSA IR and multi-arch data xrefs, a static
-> analysis/decompiler foundation, an MCP stdio/remote server with 174 structured tools, resources and
-> prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow and live-debug
-> panes. The rest is planned in `docs/`.
+> analysis/decompiler foundation, an MCP stdio/remote server with 179 structured tools, resources and
+> prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/metadata and
+> live-debug panes. The rest is planned in `docs/`.
 
 ## What works today
 
@@ -33,15 +33,18 @@ for the full scope, phases, and workstreams.
   data/elements/globals/memories/tables, bytecode), Java `.class` + JVM bytecode, Intel HEX,
   S-record and Game Boy/NES/SNES/GBA/Genesis ROM-header loaders; x86-64 decoder (integer/SSE/
   AVX/AVX2/BMI/x87 and assembler), AArch64 decoder (integer/FP/SIMD/memory/atomics/crypto),
-  ARM/Thumb (16-bit + Thumb-2), RISC-V (32/64 + RVC + atomics, mini assembler), MIPS/PPC
-  (LE+BE, MIPS mini assembler), 6502, Z80, m68k, 8051, SuperH, V850, S390, XAP, MSP430, Game
-  Boy LR35902 decoders and .NET CIL bytecode; ESIL lifters and bounded emulation; pseudo-C
+  ARM/Thumb (16-bit + Thumb-2, mini assembler), RISC-V (32/64 + RVC + atomics, mini
+  assembler), MIPS/PPC (LE+BE, mini assemblers), SPARC (mini assembler), 6502, Z80, m68k,
+  8051, SuperH, V850, S390, XAP, MSP430, Game Boy LR35902 decoders and .NET CIL bytecode;
+  SSE-group/AArch64-SVE decoder modules; ESIL lifters and bounded emulation; pseudo-C
   decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/WASM) with CFG structuring, type
-  recovery and expression simplification; static analysis (function discovery, blocks, xrefs,
-  callgraph, CFG, dataflow, SSA IR, stack vars, switch tables, noreturn, RTTI/vtables/classes,
-  ABI, DWARF types, multi-arch data xrefs); FLIRT/signatures, magic/inquiry, diff, ROP gadget
-  search, glibc heap chunks, basefind, PE certificates, raw firmware loading; byte search,
-  hexdump and formatting helpers.
+  recovery and expression simplification (plus a SPARC decompiler module); static analysis
+  (function discovery, blocks, xrefs, callgraph, CFG, dataflow, SSA IR, stack vars, switch
+  tables, noreturn, RTTI/vtables/classes, ABI, DWARF types, multi-arch data xrefs, calling
+  convention and struct recovery); FLIRT/signatures, magic/inquiry, diff, ROP gadget search
+  (x86-64/AArch64 + multi-arch module), glibc heap chunks, basefind, PE certificates, raw
+  firmware loading, hashes/entropy, archive member extraction; byte search, hexdump and
+  formatting helpers.
 - `packages/blure.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
   `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
   `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`,
@@ -73,7 +76,8 @@ for the full scope, phases, and workstreams.
   `macho_unwind`, `pe_rich`, `pdb_symbols`, `function_signature`, `list_data_xrefs`,
   `pdb_types`, `search_rop_aarch64`, `backtrace`, `firmware_hints`, `dex_class_data`,
   `dwarf_types`, `java_disassemble`, `aarch64_dataflow`, `pe_cert`, `riscv_dataflow`,
-  `assemble_aarch64`, `plugin_load`/`list`/`show`/`enable`/`disable`/`remove`, `open_raw`.
+  `assemble_aarch64`, `plugin_load`/`list`/`show`/`enable`/`disable`/`remove`, `open_raw`,
+  `open_rom`, `cil_disassemble`, `ssa`, `assemble_riscv`, `assemble_mips`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
@@ -82,17 +86,18 @@ for the full scope, phases, and workstreams.
 - `packages/blure.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
   fetches a protocol snapshot and disassembly/bytes over the authenticated TLS daemon API.
 - `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
-  functions, imports, exports, strings), xrefs/types/graph/annotations/structured-decompiler/
-  DWARF-types/dataflow/vtables/plugins/debug panes, hexdump and disassembly panes (including
-  JVM class methods via `:method`) with cursor scrolling, selection, Enter-to-seek, status bar;
-  runtime themes/keymaps (`:theme`, `:keymap`), live local debug commands
-  (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE certificate summary (`:pecert`), raw
-  firmware CLI (`--raw <arch> [--base ADDR] [--bits N] [--big-endian] FILE`). Mouse: click tabs
-  to switch panes, click a row to select it, click the selected row again to jump to it, click
-  an instruction/hexdump line to seek there, wheel to scroll. `:` opens the Blood-native
-  command console (`seek <addr>`, `pane <name>`, `search [text]`, `type <C decl>`, `save
-  <path>`, `load <path>`, `pseudo [structured|flat]`, `theme`, `keymap`, `dbg ...`, `entry`,
-  `help`, `quit`); `Tab` cycles panes. Headless `tui.TestApp` tests.
+  functions, imports, exports, strings), segments/relocs/resources/xrefs/types/graph/
+  annotations/structured-decompiler/DWARF-types/dataflow/vtables/plugins/debug panes, hexdump
+  and disassembly panes (including JVM class methods via `:method`) with cursor scrolling,
+  selection, Enter-to-seek, status bar; runtime themes/keymaps (`:theme`, `:keymap`), live
+  local debug commands (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE certificate summary
+  (`:pecert`), byte-pattern search (`:search bytes <hex>`), local `:open <path>`, config
+  updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
+  N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
+  the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel
+  to scroll. `:` opens the Blood-native command console (`seek <addr>`, `pane <name>`, `search
+  [text]`, `type <C decl>`, `save <path>`, `load <path>`, `pseudo [structured|flat]`, `theme`,
+  `keymap`, `dbg ...`, `entry`, `help`, `quit`); `Tab` cycles panes. Headless `tui.TestApp` tests.
 
 ### Screenshots
 
@@ -105,6 +110,8 @@ for the full scope, phases, and workstreams.
 ![blure-tui decompiler pane](docs/assets/tui-pseudo.png)
 
 ![blure-tui dataflow pane](docs/assets/tui-dataflow.png)
+
+![blure-tui segments pane](docs/assets/tui-segments.png)
 
 ## Quick start
 

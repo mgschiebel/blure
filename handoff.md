@@ -9,15 +9,15 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-36 integrated on `main` (post-v0.5.0); Wave 36 integrated after `798607c`.
+- Waves 25-37 integrated on `main` (post-v0.5.0); Wave 37 integrated after Wave 36.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-36 are post-v0.5.0 on main.
-- Gates passing after Wave 36: `blood check`, `blood lint` (0 findings), `blood test`
-  (**2098 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-37 are post-v0.5.0 on main.
+- Gates passing after Wave 37: `blood check`, `blood lint` (0 findings), `blood test`
+  (**2248 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (174 tools, 1073 calls, server alive/state unchanged) + secret scan (767 files) pass.
-- MCP catalog: **174 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  (179 tools, 1105 calls, server alive/state unchanged) + secret scan (814 files) pass.
+- MCP catalog: **179 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all 103 local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr
@@ -63,6 +63,13 @@ documentation.
   S390, XAP, MSP430, Game Boy decoders; RISC-V/MIPS mini assemblers; ROM/cartridge header
   parser; .NET CIL disassembler; multi-arch data xrefs; x86-64 decompiler expression/type/
   call/switch quality; SSA IR module.
+- **Wave 37**: dispatch for SH/V850/S390/XAP/MSP430/Game Boy; MCP `open_rom`,
+  `cil_disassemble`, `ssa`, `assemble_riscv`/`assemble_mips`, multi-arch `list_data_xrefs`
+  (179 tools); TUI Segments/Relocs/Resources panes, `:open`, `:search bytes`, `:config set`;
+  ARM/Thumb, PPC and SPARC mini assemblers; calling-convention and struct recovery;
+  hashes/entropy; ar/stored-ZIP extraction; AArch64/RISC-V decompiler quality; SPARC
+  decompiler; multi-arch ROP; x86 SSE-group and AArch64 SVE decoder modules (dispatch in
+  Wave 38).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -183,10 +190,11 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Known limitations / remaining work
 
-- **Integration backlog**: wave 36 finished the MCP/TUI backlog (`pe_cert`, 8051 dispatch,
-  PPC decompiler, RISC-V dataflow, AArch64/x86 asm tools, plugin MCP tools, raw firmware
-  loader/CLI, DWARF types TUI, JVM bytecode TUI). Only long-lived SSE/streaming remains
-  blocked on the http package lacking a streaming response API.
+- **Integration backlog**: waves 36-37 finished the MCP/TUI backlog (`pe_cert`, 8051/SH/V850/
+  S390/XAP/MSP430/Game Boy dispatch, PPC decompiler, RISC-V dataflow, AArch64/x86/RISC-V/
+  MIPS assemblers, plugin MCP tools, raw firmware loader/CLI, DWARF types TUI, JVM bytecode
+  TUI, ROM/CIL/SSA tools, metadata panes). Only long-lived SSE/streaming remains blocked on
+  the http package lacking a streaming response API.
 - **Phase 2 static parity (large)**: many rizin arches still absent (SH, V850, XAP, S390,
   etc.) and existing decoders/assemblers are documented subsets (x86 AVX-512/SSE groups,
   AArch64 SVE/SME, ARM/Thumb, MIPS/PPC/RISC-V depth, only x86-64/AArch64 mini assemblers);

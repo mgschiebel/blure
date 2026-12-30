@@ -328,6 +328,27 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-36.15 | `WS-36.15-decompile-x86-quality.md` | x86-64 decompiler expressions/casts/calls/switches (`decompile_expr.blood`) | DONE |
 | WS-36.16 | `WS-36.16-ssa-ir.md` | SSA-style IR construction, phi placement, verify/rename (`engine/ssa.blood`) | DONE |
 
+### Wave 37 — Integration II, Phase 2 breadth batch B (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-37.1 | `WS-37.1-engine-integration-ii.md` | Dispatch for SH/V850/S390/XAP/MSP430/Game Boy (`engine/{types,arch,anal,abi}.blood`) | DONE |
+| WS-37.2 | `WS-37.2-mcp-integration-ii.md` | MCP `open_rom`, `cil_disassemble`, `ssa`, `assemble_riscv`/`assemble_mips`, multi-arch `list_data_xrefs` (179 tools) | DONE |
+| WS-37.3 | `WS-37.3-tui-integration-ii.md` | TUI Segments/Relocs/Resources panes, `:open`, `:search bytes`, `:config set` | DONE |
+| WS-37.4 | `WS-37.4-arm-assembler.md` | ARM/Thumb mini assembler (`engine/arm_asm.blood`) | DONE |
+| WS-37.5 | `WS-37.5-ppc-assembler.md` | PowerPC mini assembler (`engine/ppc_asm.blood`) | DONE |
+| WS-37.6 | `WS-37.6-sparc-assembler.md` | SPARC mini assembler (`engine/sparc_asm.blood`) | DONE |
+| WS-37.7 | `WS-37.7-calling-convention-recovery.md` | Calling-convention/arg-usage recovery (`engine/calling_conv.blood`) | DONE |
+| WS-37.8 | `WS-37.8-struct-recovery.md` | Aggregate/struct layout recovery (`engine/struct_recover.blood`) | DONE |
+| WS-37.9 | `WS-37.9-hashes-entropy.md` | Hashes/checksums/entropy module (`engine/hashes.blood`) | DONE |
+| WS-37.10 | `WS-37.10-archive-extract.md` | ar + stored ZIP member extraction (`engine/archive.blood`) | DONE |
+| WS-37.11 | `WS-37.11-decompile-aarch64-quality.md` | AArch64 decompiler expression/type/call quality (`decompile_aarch64_expr.blood`) | DONE |
+| WS-37.12 | `WS-37.12-decompile-riscv-quality.md` | RISC-V decompiler expression/width/call quality (`decompile_riscv_expr.blood`) | DONE |
+| WS-37.13 | `WS-37.13-decompile-sparc.md` | SPARC structured pseudo-C decompiler (`engine/decompile_sparc.blood`) | DONE |
+| WS-37.14 | `WS-37.14-rop-multiarch.md` | Multi-arch ROP gadget search ARM/Thumb/MIPS/RISC-V/PPC (`engine/rop_multi.blood`) | DONE |
+| WS-37.15 | `WS-37.15-x86-sse-groups.md` | x86 SSE/SSSE3/SSE4 group decoder module (`engine/x86_sse_groups.blood`) | DONE |
+| WS-37.16 | `WS-37.16-aarch64-sve-sme.md` | AArch64 SVE/SME decoder subset module (`engine/aarch64_sve.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
