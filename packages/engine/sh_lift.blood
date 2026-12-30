@@ -1,0 +1,1549 @@
+/// SuperH (SH-2) → ESIL lifter: turns one decoded `Instruction` from `sh.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `r0`..`r15` are 32-bit general registers (every write is masked with `0xffffffff`).
+///   `r15` is the architectural stack pointer (`sp`); no separate `sp` register is synthesized.
+/// - `pc` is the 32-bit program counter (written by control-flow lifts; ordinary instructions
+///   do not advance it, matching the other lifters in this package).
+/// - `sr` holds the status register with the T bit at `0x00000001`; only T (and S for
+///   `sets`/`clrs`) is updated by this lifter, other `sr` bits are preserved. Unwritten
+///   registers read 0. Branch delay slots are not modeled: a taken branch/jump writes `pc`
+///   directly, a not-taken conditional branch writes the fallthrough address `addr + 2`, and
+///   `bsr`/`jsr`/`bsrf` store `addr + 4` in `pr`.
+/// - `pr` is the link register, `gbr`/`vbr` are base registers, `mach`/`macl` are multiply
+///   accumulators, and `ssr`/`spc` are the saved status/program counters used by `rte`.
+///   `sgr`/`dbr` and `r0_bank`..`r7_bank` are carried as named registers for `ldc`/`stc`.
+///
+/// Memory is byte-addressed little-endian: a 2/4-byte `mov.w`/`mov.l` access assembles/stores
+/// the low byte at the effective address first, one `il.blood` byte cell per byte. Effective
+/// addresses are masked to 32 bits. `mov.b`/`mov.w` loads zero-extend to 32 bits.
+///
+/// Flag rules: `add`/`sub`/`neg`/`not`/logical ops leave T unchanged; `addc`/`subc`/`negc` set
+/// T to carry-out/borrow-in; `addv`/`subv` set T to signed 32-bit overflow; `cmp/*` set T from
+/// the comparison; `tst`/`tst.b` set T when the AND is zero; `dt` sets T when the decremented
+/// register is zero; single-bit shifts/rotates set T to the shifted-out bit (`shll2/8/16` and
+/// `shlr2/8/16` leave T unchanged); `clrt`/`sett` clear/set T; `movt` copies T.
+///
+/// Supported subset (everything else returns `.None`): `nop`, `mov` (immediate/register),
+/// `mov.b`/`mov.w`/`mov.l` loads/stores (including `@rN`, `@-rN`, `@rN+`, `@(r0,rN)`,
+/// `@(disp,rN)`, `@(disp,pc)`, `@(r0,gbr)`, `@(disp,gbr)`), `movca.l`, `mova`, `movt`, `tas.b`,
+/// `add`/`addc`/`addv`/`sub`/`subc`/`subv`, `neg`/`negc`, `not`, `and`/`or`/`xor`/`tst`,
+/// `cmp/eq|hs|ge|hi|gt|str|pz|pl` (register and r0 immediate forms), shifts/rotates,
+/// `extu`/`exts`/`swap`/`xtrct`, `mul.l`/`muls`/`mulu`/`dmuls.l`/`dmulu.l`, `clrmac`,
+/// `bra`/`bsr`/`bt`/`bf`/`bt/s`/`bf/s`/`jmp`/`jsr`/`rts`/`rte`/`braf`/`bsrf`, `ldc`/`stc`/
+/// `lds`/`sts` (register and `.l` stack forms), `clrt`/`sett`/`clrs`/`sets`.
+///
+/// Scratch registers `__tmp0` (effective address/left operand), `__tmp1` (load/store value or
+/// right operand), `__tmp2`, `__tmp3`, `__tmp4`, `__tmp5`, `__tmp6`, `__tmp7` are written by
+/// lifts and stay in the resulting `IlState.regs`. Every expression consumes its operands and
+/// stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const SL_MAX_MNEMONIC: u64 = 8
+/// Longest full operand text accepted.
+priv const SL_MAX_OPERANDS: u64 = 96
+/// Longest numeric literal accepted.
+priv const SL_MAX_NUM: u64 = 8
+/// Most comma-separated operands accepted (SH instructions take at most two).
+priv const SL_MAX_PARTS: u64 = 2
+
+priv const SL_MASK32: u64 = 0xffffffff
+priv const SL_SIGN32: u64 = 0x80000000
+
+@derive(Copy, Eq)
+priv enum SlMemKind {
+    Direct
+    PreDec
+    PostInc
+    Disp
+    Indexed
+    DispPc
+    IndexedGbr
+    DispGbr
+}
+
+@derive(Copy, Eq)
+priv enum SlOpKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy)
+priv struct SlMem {
+    kind: SlMemKind
+    base: u64
+    disp: u64
+}
+
+@derive(Copy)
+priv struct SlOp {
+    kind: SlOpKind
+    reg: u64
+    imm: u64
+    mem: SlMem
+}
+
+priv fn sl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn sl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn sl_reg_name(n: u64) -> str {
+    "r${n}"
+}
+
+priv fn sl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parses 1..`maxdigits` hexadecimal digits (no prefix).
+priv fn sl_parse_hex(digits: str, maxdigits: u64) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 || n > maxdigits || n > SL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = digits.byte(i)
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses the decoder's `r0`..`r15` register names.
+priv fn sl_parse_reg(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 2 || n > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if n == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = text.byte(i)
+        if !sl_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses `#$hex` / `#-$hex` (decoder signed/unsigned immediate operand text) to a 32-bit
+/// two's-complement value.
+priv fn sl_parse_imm(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 3 || text.byte(0) != '#' {
+        return .None
+    }
+    let mut_idx: u64 = 1
+    let neg = if text.byte(mut_idx) == '-' {
+        mut_idx += 1
+        true
+    } else {
+        false
+    }
+    if mut_idx >= n || text.byte(mut_idx) != '$' {
+        return .None
+    }
+    mut_idx += 1
+    if mut_idx >= n {
+        return .None
+    }
+    let .Some(mag) = sl_parse_hex(text[mut_idx..], 8) else { return .None }
+    if mag > SL_MASK32 {
+        return .None
+    }
+    if neg {
+        if mag == 0 {
+            return .Some(0)
+        }
+        return .Some((0x100000000 - mag) & SL_MASK32)
+    }
+    .Some(mag)
+}
+
+/// Parses `$hex` address operands (branch targets).
+priv fn sl_parse_addr(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() < 2 || t.len() > 9 || t.byte(0) != '$' {
+        return .None
+    }
+    sl_parse_hex(t[1..], 8)
+}
+
+/// Parses one memory operand: `@rN`, `@-rN`, `@rN+`, `@(r0,rN)`, `@(r0,gbr)`,
+/// `@($disp,rN)`, `@($disp,pc)`, `@($disp,gbr)`.
+priv fn sl_parse_mem(text: str) -> Option<SlMem> {
+    let n = text.len()
+    if n < 2 || n > 32 || text.byte(0) != '@' {
+        return .None
+    }
+    if text.byte(1) == 'r' {
+        if text.byte(n - 1) == '+' {
+            if n < 4 {
+                return .None
+            }
+            let .Some(r) = sl_parse_reg(text[1..n - 1]) else { return .None }
+            return .Some(SlMem { kind: .PostInc, base: r, disp: 0 })
+        }
+        let .Some(r) = sl_parse_reg(text[1..]) else { return .None }
+        return .Some(SlMem { kind: .Direct, base: r, disp: 0 })
+    }
+    if text.byte(1) == '-' {
+        if n < 4 || text.byte(2) != 'r' {
+            return .None
+        }
+        let .Some(r) = sl_parse_reg(text[2..]) else { return .None }
+        return .Some(SlMem { kind: .PreDec, base: r, disp: 0 })
+    }
+    if text.byte(1) != '(' || text.byte(n - 1) != ')' {
+        return .None
+    }
+    let inner = text[2..n - 1].trim()
+    let inlen = inner.len()
+    if inlen < 3 {
+        return .None
+    }
+    let mut_comma: u64 = 0
+    let mut_found = false
+    let mut_j: u64 = 0
+    while mut_j < inlen {
+        if inner.byte(mut_j) == ',' {
+            if mut_found {
+                return .None
+            }
+            mut_comma = mut_j
+            mut_found = true
+        }
+        mut_j += 1
+    }
+    if !mut_found || mut_comma == 0 || mut_comma + 1 >= inlen {
+        return .None
+    }
+    let left = inner[0..mut_comma].trim()
+    let right = inner[mut_comma + 1..inlen].trim()
+    if right == "gbr" {
+        if left == "r0" {
+            return .Some(SlMem { kind: .IndexedGbr, base: 0, disp: 0 })
+        }
+        if left.len() >= 2 && left.byte(0) == '$' {
+            let .Some(disp) = sl_parse_hex(left[1..], 8) else { return .None }
+            return .Some(SlMem { kind: .DispGbr, base: 0, disp: disp })
+        }
+        return .None
+    }
+    if right == "pc" {
+        if left.len() >= 2 && left.byte(0) == '$' {
+            let .Some(disp) = sl_parse_hex(left[1..], 8) else { return .None }
+            return .Some(SlMem { kind: .DispPc, base: 0, disp: disp })
+        }
+        return .None
+    }
+    let .Some(base) = sl_parse_reg(right) else { return .None }
+    if left == "r0" {
+        return .Some(SlMem { kind: .Indexed, base: base, disp: 0 })
+    }
+    if left.len() >= 2 && left.byte(0) == '$' {
+        let .Some(disp) = sl_parse_hex(left[1..], 8) else { return .None }
+        return .Some(SlMem { kind: .Disp, base: base, disp: disp })
+    }
+    .None
+}
+
+/// Parses one decoder operand into a register, immediate or memory operand.
+priv fn sl_parse_op(text: str) -> Option<SlOp> {
+    let t = text.trim()
+    if t.is_empty() || t.len() > 32 {
+        return .None
+    }
+    let dflt = SlMem { kind: .Direct, base: 0, disp: 0 }
+    let c = t.byte(0)
+    if c == '#' {
+        let .Some(v) = sl_parse_imm(t) else { return .None }
+        return .Some(SlOp { kind: .Imm, reg: 0, imm: v, mem: dflt })
+    }
+    if c == '@' {
+        let .Some(m) = sl_parse_mem(t) else { return .None }
+        return .Some(SlOp { kind: .Mem, reg: 0, imm: 0, mem: m })
+    }
+    let .Some(r) = sl_parse_reg(t) else { return .None }
+    .Some(SlOp { kind: .Reg, reg: r, imm: 0, mem: dflt })
+}
+
+/// Splits operand text on top-level commas (parenthesized memory operands keep their comma).
+/// Accepts at most `SL_MAX_PARTS` parts; rejects empty parts and unbalanced parentheses.
+priv fn sl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > SL_MAX_OPERANDS {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            if out.len() >= SL_MAX_PARTS - 1 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn sl_set(out: str, dst: str, src: str) -> str {
+    let b = sl_add(out, dst)
+    b = sl_add(b, src)
+    sl_add(b, "=")
+}
+
+priv fn sl_set_imm(out: str, dst: str, v: u64) -> str {
+    sl_set(out, dst, sl_imm_tok(v))
+}
+
+priv fn sl_mask_into(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = sl_add(out, dst)
+    b = sl_add(b, src)
+    b = sl_add(b, sl_imm_tok(mask))
+    b = sl_add(b, "&")
+    sl_add(b, "=")
+}
+
+priv fn sl_bin_assign(out: str, dst: str, a: str, b_tok: str, op: str) -> str {
+    let b = sl_add(out, dst)
+    b = sl_add(b, a)
+    b = sl_add(b, b_tok)
+    b = sl_add(b, op)
+    sl_add(b, "=")
+}
+
+priv fn sl_bin_assign_mask(out: str, dst: str, a: str, b_tok: str, op: str, mask: u64) -> str {
+    let b = sl_add(out, dst)
+    b = sl_add(b, a)
+    b = sl_add(b, b_tok)
+    b = sl_add(b, op)
+    b = sl_add(b, sl_imm_tok(mask))
+    b = sl_add(b, "&")
+    sl_add(b, "=")
+}
+
+/// Sets T in `sr` from a 0/1 token without disturbing the other `sr` bits.
+priv fn sl_set_t(out: str, cond: str) -> str {
+    let b = sl_add(out, "sr")
+    b = sl_add(b, "sr")
+    b = sl_add(b, sl_imm_tok(0xfffffffe))
+    b = sl_add(b, "&")
+    b = sl_add(b, cond)
+    b = sl_add(b, "|")
+    sl_add(b, "=")
+}
+
+/// Sets or clears a status bit in `sr`.
+priv fn sl_flag_const(out: str, mask: u64, set: bool) -> str {
+    if set {
+        return sl_bin_assign_mask(out, "sr", "sr", sl_imm_tok(mask), "|", SL_MASK32)
+    }
+    sl_mask_into(out, "sr", "sr", SL_MASK32 ^ mask)
+}
+
+/// `dst = ((reg & mask) == 0)` as a 0/1 boolean.
+priv fn sl_bit_zero(out: str, dst: str, reg: str, mask: u64) -> str {
+    let b = sl_add(out, dst)
+    b = sl_add(b, reg)
+    b = sl_add(b, sl_imm_tok(mask))
+    b = sl_add(b, "&")
+    b = sl_add(b, sl_imm_tok(0))
+    b = sl_add(b, "==")
+    sl_add(b, "=")
+}
+
+/// `dst = ((reg & mask) != 0)` as a 0/1 boolean.
+priv fn sl_bit_nonzero(out: str, dst: str, reg: str, mask: u64) -> str {
+    let b = sl_add(out, dst)
+    b = sl_add(b, reg)
+    b = sl_add(b, sl_imm_tok(mask))
+    b = sl_add(b, "&")
+    b = sl_add(b, sl_imm_tok(0))
+    b = sl_add(b, "!=")
+    sl_add(b, "=")
+}
+
+priv fn sl_mask_of(bits: u64) -> u64 {
+    if bits >= 32 {
+        SL_MASK32
+    } else {
+        (1 << bits) - 1
+    }
+}
+
+/// Effective address for base/displacement/indexed/gbr memory forms into `__tmp0`.
+priv fn sl_emit_base_ea(out: str, mem: SlMem) -> Option<str> {
+    if mem.kind is .Direct {
+        return .Some(sl_mask_into(out, "__tmp0", sl_reg_name(mem.base), SL_MASK32))
+    }
+    if mem.kind is .Disp {
+        return .Some(sl_bin_assign_mask(out, "__tmp0", sl_reg_name(mem.base),
+            sl_imm_tok(mem.disp), "+", SL_MASK32))
+    }
+    if mem.kind is .Indexed {
+        return .Some(sl_bin_assign_mask(out, "__tmp0", sl_reg_name(mem.base), "r0", "+",
+            SL_MASK32))
+    }
+    if mem.kind is .DispGbr {
+        return .Some(sl_bin_assign_mask(out, "__tmp0", "gbr", sl_imm_tok(mem.disp), "+",
+            SL_MASK32))
+    }
+    if mem.kind is .IndexedGbr {
+        return .Some(sl_bin_assign_mask(out, "__tmp0", "gbr", "r0", "+", SL_MASK32))
+    }
+    .None
+}
+
+/// Emits a store effective address into `__tmp0`, applying `@-rN` predecrement by `width`.
+priv fn sl_emit_store_ea(out: str, mem: SlMem, width: u64) -> Option<str> {
+    if mem.kind is .PreDec {
+        let base = sl_reg_name(mem.base)
+        let b = sl_bin_assign_mask(out, base, base, sl_imm_tok(width), "-", SL_MASK32)
+        return .Some(sl_mask_into(b, "__tmp0", base, SL_MASK32))
+    }
+    if mem.kind is .Direct || mem.kind is .Disp || mem.kind is .Indexed || mem.kind is .DispGbr
+        || mem.kind is .IndexedGbr {
+        return sl_emit_base_ea(out, mem)
+    }
+    .None
+}
+
+/// Emits a load effective address into `__tmp0`, applying `@rN+` postincrement by `width`.
+priv fn sl_emit_load_ea(out: str, mem: SlMem, width: u64) -> Option<str> {
+    if mem.kind is .PostInc {
+        let base = sl_reg_name(mem.base)
+        let b = sl_mask_into(out, "__tmp0", base, SL_MASK32)
+        return .Some(sl_bin_assign_mask(b, base, "__tmp0", sl_imm_tok(width), "+", SL_MASK32))
+    }
+    if mem.kind is .Direct || mem.kind is .Disp || mem.kind is .Indexed || mem.kind is .DispGbr
+        || mem.kind is .IndexedGbr {
+        return sl_emit_base_ea(out, mem)
+    }
+    .None
+}
+
+/// Loads `width` little-endian bytes at `__tmp0` into `dst` (masked to 32 bits).
+priv fn sl_load_le(out: str, width: u64, dst: str) -> str {
+    let b = sl_set(out, "__tmp1", "[__tmp0]")
+    let i: u64 = 1
+    while i < width {
+        b = sl_bin_assign_mask(b, "__tmp0", "__tmp0", sl_imm_tok(1), "+", SL_MASK32)
+        let o = sl_add(b, "__tmp1")
+        o = sl_add(o, "[__tmp0]")
+        o = sl_add(o, sl_imm_tok(i * 8))
+        o = sl_add(o, "<<")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "|")
+        b = sl_add(o, "=")
+        i += 1
+    }
+    sl_mask_into(b, dst, "__tmp1", SL_MASK32)
+}
+
+/// Stores `width` little-endian bytes of `__tmp1` at `__tmp0`.
+priv fn sl_store_bytes(out: str, width: u64) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < width {
+        b = sl_add(b, "__tmp1")
+        b = sl_add(b, "=[__tmp0]")
+        if i + 1 < width {
+            b = sl_bin_assign_mask(b, "__tmp0", "__tmp0", sl_imm_tok(1), "+", SL_MASK32)
+            let o = sl_add(b, "__tmp1")
+            o = sl_add(o, "__tmp1")
+            o = sl_add(o, sl_imm_tok(8))
+            o = sl_add(o, ">>")
+            b = sl_add(o, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Computes the resolved PC-relative effective address, preferring `insn.target`.
+priv fn sl_pc_ea(insn: Instruction, disp: u64, align: u64) -> u64 {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return 0 }
+        return t & SL_MASK32
+    }
+    let base = insn.addr - (insn.addr & (align - 1))
+    base.wrapping_add(4).wrapping_add(disp) & SL_MASK32
+}
+
+priv fn sl_lift_load(out: str, width: u64, mem: SlMem, dst: str,
+    insn: Instruction) -> Option<str> {
+    if mem.kind is .DispPc {
+        if width != 2 && width != 4 {
+            return .None
+        }
+        let align: u64 = if width == 2 { 2 } else { 4 }
+        let ea = sl_pc_ea(insn, mem.disp, align)
+        let b = sl_set_imm(out, "__tmp0", ea)
+        return .Some(sl_load_le(b, width, dst))
+    }
+    let .Some(b) = sl_emit_load_ea(out, mem, width) else { return .None }
+    .Some(sl_load_le(b, width, dst))
+}
+
+priv fn sl_lift_store(out: str, width: u64, mem: SlMem, src: str) -> Option<str> {
+    let b = sl_mask_into(out, "__tmp1", src, SL_MASK32)
+    let .Some(b) = sl_emit_store_ea(b, mem, width) else { return .None }
+    .Some(sl_store_bytes(b, width))
+}
+
+/// Parses two register operands `rM, rN` as `(m, n)`.
+priv fn sl_rr(raw: [str]) -> Option<(u64, u64)> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(a) = sl_parse_op(raw[0]) else { return .None }
+    let .Some(b) = sl_parse_op(raw[1]) else { return .None }
+    if !(a.kind is .Reg) || !(b.kind is .Reg) {
+        return .None
+    }
+    .Some((a.reg, b.reg))
+}
+
+priv fn sl_one_reg(raw: [str]) -> Option<u64> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(a) = sl_parse_op(raw[0]) else { return .None }
+    if !(a.kind is .Reg) {
+        return .None
+    }
+    .Some(a.reg)
+}
+
+priv fn sl_lift_addc(src: str, dst: str) -> str {
+    let b = sl_mask_into("", "__tmp0", src, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", dst, SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp3", "sr", sl_imm_tok(1), "&", SL_MASK32)
+    let o = sl_add(b, "__tmp4")
+    let o = sl_add(o, "__tmp1")
+    let o = sl_add(o, "__tmp0")
+    let o = sl_add(o, "+")
+    let o = sl_add(o, "__tmp3")
+    let o = sl_add(o, "+")
+    let b = sl_add(o, "=")
+    let b = sl_bin_assign(b, "__tmp3", "__tmp4", sl_imm_tok(SL_MASK32), ">")
+    let b = sl_mask_into(b, "__tmp2", "__tmp4", SL_MASK32)
+    let b = sl_set(b, dst, "__tmp2")
+    sl_set_t(b, "__tmp3")
+}
+
+priv fn sl_lift_subc(src: str, dst: str) -> str {
+    let b = sl_mask_into("", "__tmp0", src, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", dst, SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp3", "sr", sl_imm_tok(1), "&", SL_MASK32)
+    let b = sl_bin_assign(b, "__tmp4", "__tmp0", "__tmp3", "+")
+    let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", "__tmp4", "-", SL_MASK32)
+    let b = sl_bin_assign(b, "__tmp3", "__tmp1", "__tmp4", "<")
+    let b = sl_set(b, dst, "__tmp2")
+    sl_set_t(b, "__tmp3")
+}
+
+priv fn sl_lift_addv(src: str, dst: str) -> str {
+    let b = sl_mask_into("", "__tmp0", src, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", dst, SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", "__tmp0", "+", SL_MASK32)
+    let o = sl_add(b, "__tmp3")
+    let o = sl_add(o, "__tmp1")
+    let o = sl_add(o, "__tmp2")
+    let o = sl_add(o, "^")
+    let o = sl_add(o, "__tmp0")
+    let o = sl_add(o, "__tmp2")
+    let o = sl_add(o, "^")
+    let o = sl_add(o, "&")
+    let o = sl_add(o, sl_imm_tok(SL_SIGN32))
+    let o = sl_add(o, "&")
+    let o = sl_add(o, sl_imm_tok(0))
+    let o = sl_add(o, "!=")
+    let b = sl_add(o, "=")
+    let b = sl_set(b, dst, "__tmp2")
+    sl_set_t(b, "__tmp3")
+}
+
+priv fn sl_lift_subv(src: str, dst: str) -> str {
+    let b = sl_mask_into("", "__tmp0", src, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", dst, SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", "__tmp0", "-", SL_MASK32)
+    let o = sl_add(b, "__tmp3")
+    let o = sl_add(o, "__tmp1")
+    let o = sl_add(o, "__tmp0")
+    let o = sl_add(o, "^")
+    let o = sl_add(o, "__tmp1")
+    let o = sl_add(o, "__tmp2")
+    let o = sl_add(o, "^")
+    let o = sl_add(o, "&")
+    let o = sl_add(o, sl_imm_tok(SL_SIGN32))
+    let o = sl_add(o, "&")
+    let o = sl_add(o, sl_imm_tok(0))
+    let o = sl_add(o, "!=")
+    let b = sl_add(o, "=")
+    let b = sl_set(b, dst, "__tmp2")
+    sl_set_t(b, "__tmp3")
+}
+
+priv fn sl_lift_cmp(mnemonic: str, src: u64, dst: u64) -> Option<str> {
+    let s = sl_reg_name(src)
+    let d = sl_reg_name(dst)
+    let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+    if mnemonic == "cmp/eq" {
+        let b = sl_bin_assign(b, "__tmp3", "__tmp1", "__tmp0", "==")
+        return .Some(sl_set_t(b, "__tmp3"))
+    }
+    if mnemonic == "cmp/hs" {
+        let b = sl_bin_assign(b, "__tmp3", "__tmp1", "__tmp0", ">=")
+        return .Some(sl_set_t(b, "__tmp3"))
+    }
+    if mnemonic == "cmp/hi" {
+        let b = sl_bin_assign(b, "__tmp3", "__tmp1", "__tmp0", ">")
+        return .Some(sl_set_t(b, "__tmp3"))
+    }
+    if mnemonic == "cmp/ge" || mnemonic == "cmp/gt" {
+        let b = sl_bin_assign(b, "__tmp4", "__tmp1", sl_imm_tok(SL_SIGN32), "^")
+        let b = sl_bin_assign(b, "__tmp5", "__tmp0", sl_imm_tok(SL_SIGN32), "^")
+        let op = if mnemonic == "cmp/ge" { ">=" } else { ">" }
+        let b = sl_bin_assign(b, "__tmp3", "__tmp4", "__tmp5", op)
+        return .Some(sl_set_t(b, "__tmp3"))
+    }
+    if mnemonic == "cmp/str" {
+        let b = sl_bin_assign_mask(b, "__tmp4", "__tmp1", "__tmp0", "^", SL_MASK32)
+        let b = sl_set_imm(b, "__tmp3", 0)
+        let mut_i: u64 = 0
+        let mut_out = b
+        while mut_i < 4 {
+            let shift = mut_i * 8
+            let o = sl_add(mut_out, "__tmp2")
+            let o = sl_add(o, "__tmp4")
+            let o = sl_add(o, sl_imm_tok(shift))
+            let o = sl_add(o, ">>")
+            let o = sl_add(o, sl_imm_tok(0xff))
+            let o = sl_add(o, "&")
+            mut_out = sl_add(o, "=")
+            let o2 = sl_add(mut_out, "__tmp5")
+            let o2 = sl_add(o2, "__tmp2")
+            let o2 = sl_add(o2, sl_imm_tok(0))
+            let o2 = sl_add(o2, "==")
+            mut_out = sl_add(o2, "=")
+            let o3 = sl_add(mut_out, "__tmp3")
+            let o3 = sl_add(o3, "__tmp3")
+            let o3 = sl_add(o3, "__tmp5")
+            let o3 = sl_add(o3, "|")
+            mut_out = sl_add(o3, "=")
+            mut_i += 1
+        }
+        return .Some(sl_set_t(mut_out, "__tmp3"))
+    }
+    .None
+}
+
+priv fn sl_lift_negc(src: u64, dst: u64) -> str {
+    let s = sl_reg_name(src)
+    let d = sl_reg_name(dst)
+    let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp3", "sr", sl_imm_tok(1), "&", SL_MASK32)
+    let b = sl_bin_assign(b, "__tmp4", "__tmp0", "__tmp3", "+")
+    let b = sl_bin_assign_mask(b, "__tmp2", "0x0", "__tmp4", "-", SL_MASK32)
+    let b = sl_bin_assign(b, "__tmp3", "__tmp4", sl_imm_tok(0), "!=")
+    let b = sl_set(b, d, "__tmp2")
+    sl_set_t(b, "__tmp3")
+}
+
+priv fn sl_lift_shift1(mnemonic: str, r: u64) -> str {
+    let name = sl_reg_name(r)
+    let b = sl_mask_into("", "__tmp0", name, SL_MASK32)
+    if mnemonic == "shll" || mnemonic == "shal" {
+        let b = sl_bit_nonzero(b, "__tmp3", "__tmp0", SL_SIGN32)
+        let b = sl_bin_assign_mask(b, "__tmp2", "__tmp0", sl_imm_tok(1), "<<", SL_MASK32)
+        let b = sl_set(b, name, "__tmp2")
+        return sl_set_t(b, "__tmp3")
+    }
+    if mnemonic == "shlr" {
+        let b = sl_bit_nonzero(b, "__tmp3", "__tmp0", 1)
+        let b = sl_bin_assign_mask(b, "__tmp2", "__tmp0", sl_imm_tok(1), ">>", SL_MASK32)
+        let b = sl_set(b, name, "__tmp2")
+        return sl_set_t(b, "__tmp3")
+    }
+    if mnemonic == "shar" {
+        let b = sl_bit_nonzero(b, "__tmp3", "__tmp0", 1)
+        let b = sl_bin_assign(b, "__tmp1", "__tmp0", sl_imm_tok(1), ">>")
+        let b = sl_bit_nonzero(b, "__tmp2", "__tmp0", SL_SIGN32)
+        let b = sl_bin_assign(b, "__tmp4", "__tmp2", sl_imm_tok(SL_SIGN32), "*")
+        let o = sl_add(b, "__tmp1")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "__tmp4")
+        o = sl_add(o, "|")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_set(b, name, "__tmp1")
+        return sl_set_t(b, "__tmp3")
+    }
+    if mnemonic == "rotl" {
+        let b = sl_bit_nonzero(b, "__tmp3", "__tmp0", SL_SIGN32)
+        let b = sl_bin_assign(b, "__tmp1", "__tmp0", sl_imm_tok(31), ">>")
+        let o = sl_add(b, "__tmp2")
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, sl_imm_tok(1))
+        o = sl_add(o, "<<")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "|")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_set(b, name, "__tmp2")
+        return sl_set_t(b, "__tmp3")
+    }
+    if mnemonic == "rotr" {
+        let b = sl_bit_nonzero(b, "__tmp3", "__tmp0", 1)
+        let b = sl_bin_assign_mask(b, "__tmp1", "__tmp0", sl_imm_tok(1), "&", SL_MASK32)
+        let b = sl_bin_assign_mask(b, "__tmp1", "__tmp1", sl_imm_tok(31), "<<", SL_MASK32)
+        let o = sl_add(b, "__tmp2")
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, sl_imm_tok(1))
+        o = sl_add(o, ">>")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "|")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_set(b, name, "__tmp2")
+        return sl_set_t(b, "__tmp3")
+    }
+    if mnemonic == "rotcl" {
+        let b = sl_bin_assign_mask(b, "__tmp3", "sr", sl_imm_tok(1), "&", SL_MASK32)
+        let b = sl_bit_nonzero(b, "__tmp4", "__tmp0", SL_SIGN32)
+        let b = sl_bin_assign(b, "__tmp1", "__tmp0", sl_imm_tok(1), "<<")
+        let o = sl_add(b, "__tmp2")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "__tmp3")
+        o = sl_add(o, "|")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_set(b, name, "__tmp2")
+        return sl_set_t(b, "__tmp4")
+    }
+    if mnemonic == "rotcr" {
+        let b = sl_bin_assign_mask(b, "__tmp3", "sr", sl_imm_tok(1), "&", SL_MASK32)
+        let b = sl_bit_nonzero(b, "__tmp4", "__tmp0", 1)
+        let b = sl_bin_assign(b, "__tmp1", "__tmp0", sl_imm_tok(1), ">>")
+        let b = sl_bin_assign(b, "__tmp5", "__tmp3", sl_imm_tok(31), "<<")
+        let o = sl_add(b, "__tmp2")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "__tmp5")
+        o = sl_add(o, "|")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_set(b, name, "__tmp2")
+        return sl_set_t(b, "__tmp4")
+    }
+    sl_set("", name, name)
+}
+
+priv fn sl_lift_dyn_shift(dst: u64, src: u64, arith: bool) -> str {
+    let d = sl_reg_name(dst)
+    let s = sl_reg_name(src)
+    let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp2", "__tmp0", sl_imm_tok(31), "&", SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp3", "0x0", "__tmp0", "-", SL_MASK32)
+    let b = sl_bin_assign_mask(b, "__tmp3", "__tmp3", sl_imm_tok(31), "&", SL_MASK32)
+    let b = sl_bit_zero(b, "__tmp4", "__tmp0", SL_SIGN32)
+    let b = sl_set_imm(b, "__tmp5", 0)
+    // Nonnegative count: shift left logically (SHAD and SHLD share this path).
+    let b = sl_add(b, "__tmp4")
+    let b = sl_add(b, "?{")
+    let b = sl_bin_assign_mask(b, "__tmp5", "__tmp1", "__tmp2", "<<", SL_MASK32)
+    let b = sl_add(b, "}")
+    // Negative count: shift right, arithmetic for shad and logical for shld.
+    let b = sl_add(b, "__tmp0")
+    let b = sl_add(b, sl_imm_tok(SL_SIGN32))
+    let b = sl_add(b, "&")
+    let b = sl_add(b, "?{")
+    if arith {
+        let b = sl_bit_nonzero(b, "__tmp6", "__tmp1", SL_SIGN32)
+        let b = sl_bin_assign_mask(b, "__tmp6", "__tmp6", sl_imm_tok(SL_MASK32), "*", SL_MASK32)
+        let o = sl_add(b, "__tmp7")
+        o = sl_add(o, "__tmp6")
+        o = sl_add(o, sl_imm_tok(32))
+        o = sl_add(o, "__tmp3")
+        o = sl_add(o, "-")
+        o = sl_add(o, "<<")
+        let b = sl_add(o, "=")
+        let o = sl_add(b, "__tmp5")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "__tmp3")
+        o = sl_add(o, ">>")
+        o = sl_add(o, "__tmp7")
+        o = sl_add(o, "|")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_add(b, "}")
+        let b = sl_set(b, d, "__tmp5")
+        return b
+    }
+    let b = sl_bin_assign_mask(b, "__tmp5", "__tmp1", "__tmp3", ">>", SL_MASK32)
+    let b = sl_add(b, "}")
+    sl_set(b, d, "__tmp5")
+}
+
+priv fn sl_lift_ext(ext: bool, bits: u64, src: u64, dst: u64) -> str {
+    let s = sl_reg_name(src)
+    let d = sl_reg_name(dst)
+    let low = sl_mask_of(bits)
+    if !ext {
+        return sl_mask_into("", d, s, low)
+    }
+    let signbit: u64 = 1 << (bits - 1)
+    let top = SL_MASK32 ^ low
+    let b = sl_mask_into("", "__tmp0", s, low)
+    let b = sl_bit_nonzero(b, "__tmp1", "__tmp0", signbit)
+    let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", sl_imm_tok(top), "*", SL_MASK32)
+    let o = sl_add(b, "__tmp0")
+    o = sl_add(o, "__tmp0")
+    o = sl_add(o, "__tmp2")
+    o = sl_add(o, "|")
+    let b = sl_add(o, "=")
+    sl_mask_into(b, d, "__tmp0", SL_MASK32)
+}
+
+priv fn sl_lift_swap(kind_b: bool, src: u64, dst: u64) -> str {
+    let s = sl_reg_name(src)
+    let d = sl_reg_name(dst)
+    let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+    if kind_b {
+        let o = sl_add(b, "__tmp1")
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, sl_imm_tok(0xff))
+        o = sl_add(o, "&")
+        o = sl_add(o, sl_imm_tok(8))
+        o = sl_add(o, "<<")
+        let b = sl_add(o, "=")
+        let o = sl_add(b, "__tmp2")
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, sl_imm_tok(8))
+        o = sl_add(o, ">>")
+        o = sl_add(o, sl_imm_tok(0xff))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        let b = sl_bin_assign_mask(b, "__tmp3", "__tmp0", sl_imm_tok(0xffff0000), "&", SL_MASK32)
+        let o = sl_add(b, "__tmp4")
+        o = sl_add(o, "__tmp1")
+        o = sl_add(o, "__tmp2")
+        o = sl_add(o, "|")
+        o = sl_add(o, "__tmp3")
+        o = sl_add(o, "|")
+        let b = sl_add(o, "=")
+        return sl_mask_into(b, d, "__tmp4", SL_MASK32)
+    }
+    let o = sl_add(b, "__tmp1")
+    o = sl_add(o, "__tmp0")
+    o = sl_add(o, sl_imm_tok(16))
+    o = sl_add(o, "<<")
+    let b = sl_add(o, "=")
+    let b = sl_bin_assign(b, "__tmp2", "__tmp0", sl_imm_tok(16), ">>")
+    let o = sl_add(b, "__tmp3")
+    o = sl_add(o, "__tmp1")
+    o = sl_add(o, "__tmp2")
+    o = sl_add(o, "|")
+    let b = sl_add(o, "=")
+    sl_mask_into(b, d, "__tmp3", SL_MASK32)
+}
+
+priv fn sl_lift_xtrct(src: u64, dst: u64) -> str {
+    let s = sl_reg_name(src)
+    let d = sl_reg_name(dst)
+    let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+    let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+    let b = sl_bin_assign(b, "__tmp2", "__tmp0", sl_imm_tok(16), "<<")
+    let b = sl_bin_assign(b, "__tmp3", "__tmp1", sl_imm_tok(16), ">>")
+    let o = sl_add(b, "__tmp4")
+    o = sl_add(o, "__tmp2")
+    o = sl_add(o, "__tmp3")
+    o = sl_add(o, "|")
+    let b = sl_add(o, "=")
+    sl_mask_into(b, d, "__tmp4", SL_MASK32)
+}
+
+priv fn sl_lift_mul(mnemonic: str, src: u64, dst: u64) -> Option<str> {
+    let s = sl_reg_name(src)
+    let d = sl_reg_name(dst)
+    if mnemonic == "mul.l" {
+        let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+        let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+        let b = sl_bin_assign(b, "__tmp2", "__tmp0", "__tmp1", "*")
+        return .Some(sl_mask_into(b, "macl", "__tmp2", SL_MASK32))
+    }
+    if mnemonic == "mulu" {
+        let b = sl_mask_into("", "__tmp0", s, 0xffff)
+        let b = sl_mask_into(b, "__tmp1", d, 0xffff)
+        let b = sl_bin_assign(b, "__tmp2", "__tmp0", "__tmp1", "*")
+        return .Some(sl_mask_into(b, "macl", "__tmp2", SL_MASK32))
+    }
+    if mnemonic == "muls" {
+        let b = sl_mask_into("", "__tmp0", s, 0xffff)
+        let b = sl_bit_nonzero(b, "__tmp1", "__tmp0", 0x8000)
+        let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", sl_imm_tok(0xffff0000), "*", SL_MASK32)
+        let o = sl_add(b, "__tmp0")
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, "__tmp2")
+        o = sl_add(o, "|")
+        let b = sl_add(o, "=")
+        let b = sl_mask_into(b, "__tmp3", d, 0xffff)
+        let b = sl_bit_nonzero(b, "__tmp4", "__tmp3", 0x8000)
+        let b = sl_bin_assign_mask(b, "__tmp5", "__tmp4", sl_imm_tok(0xffff0000), "*", SL_MASK32)
+        let o = sl_add(b, "__tmp3")
+        o = sl_add(o, "__tmp3")
+        o = sl_add(o, "__tmp5")
+        o = sl_add(o, "|")
+        let b = sl_add(o, "=")
+        let b = sl_bin_assign(b, "__tmp6", "__tmp0", "__tmp3", "*")
+        return .Some(sl_mask_into(b, "macl", "__tmp6", SL_MASK32))
+    }
+    if mnemonic == "dmulu.l" {
+        let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+        let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+        let b = sl_bin_assign(b, "__tmp2", "__tmp0", "__tmp1", "*")
+        let b = sl_mask_into(b, "macl", "__tmp2", SL_MASK32)
+        let o = sl_add(b, "mach")
+        o = sl_add(o, "__tmp2")
+        o = sl_add(o, sl_imm_tok(32))
+        o = sl_add(o, ">>")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        return .Some(sl_add(o, "="))
+    }
+    if mnemonic == "dmuls.l" {
+        // Magnitudes and sign bits, multiply in 64 bits, negate on differing signs.
+        let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+        let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+        let b = sl_mask_into(b, "__tmp2", "__tmp0", SL_MASK32)
+        let b = sl_bin_assign_mask(b, "__tmp3", "__tmp0", sl_imm_tok(31), ">>", SL_MASK32)
+        let b = sl_add(b, "__tmp3")
+        let b = sl_add(b, "?{")
+        let b = sl_bin_assign_mask(b, "__tmp2", "0x0", "__tmp0", "-", SL_MASK32)
+        let b = sl_add(b, "}")
+        let b = sl_mask_into(b, "__tmp4", "__tmp1", SL_MASK32)
+        let b = sl_bin_assign_mask(b, "__tmp5", "__tmp1", sl_imm_tok(31), ">>", SL_MASK32)
+        let b = sl_add(b, "__tmp5")
+        let b = sl_add(b, "?{")
+        let b = sl_bin_assign_mask(b, "__tmp4", "0x0", "__tmp1", "-", SL_MASK32)
+        let b = sl_add(b, "}")
+        let b = sl_bin_assign(b, "__tmp6", "__tmp2", "__tmp4", "*")
+        let b = sl_bin_assign(b, "__tmp7", "__tmp3", "__tmp5", "^")
+        let b = sl_add(b, "__tmp7")
+        let b = sl_add(b, "?{")
+        let o = sl_add(b, "__tmp6")
+        o = sl_add(o, "0x0")
+        o = sl_add(o, "__tmp6")
+        o = sl_add(o, "-")
+        let b = sl_add(o, "=")
+        let b = sl_add(b, "}")
+        let b = sl_mask_into(b, "macl", "__tmp6", SL_MASK32)
+        // mach = (__tmp6 >> 32) & mask
+        let o = sl_add(b, "mach")
+        o = sl_add(o, "__tmp6")
+        o = sl_add(o, sl_imm_tok(32))
+        o = sl_add(o, ">>")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        return .Some(sl_add(o, "="))
+    }
+    .None
+}
+
+priv fn sl_is_special(text: str) -> bool {
+    if text == "sr" || text == "gbr" || text == "vbr" || text == "ssr" || text == "spc"
+        || text == "sgr" || text == "dbr" || text == "mach" || text == "macl" || text == "pr" {
+        return true
+    }
+    if text.len() != 7 || !text.starts_with("r") || !text.ends_with("_bank") {
+        return false
+    }
+    let b = text.byte(1)
+    b >= '0' && b <= '7'
+}
+
+priv fn sl_branch_target(insn: Instruction) -> Option<u64> {
+    let .Some(parsed) = sl_parse_addr(insn.operands) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & SL_MASK32)
+    }
+    .Some(parsed & SL_MASK32)
+}
+
+priv fn sl_lift_cond_branch(insn: Instruction, invert: bool) -> Option<str> {
+    let .Some(t) = sl_branch_target(insn) else { return .None }
+    let next = insn.addr.wrapping_add(2) & SL_MASK32
+    let b = sl_set_imm("", "pc", next)
+    let b = sl_add(b, "sr")
+    let b = sl_add(b, sl_imm_tok(1))
+    let b = sl_add(b, "&")
+    if invert {
+        b = sl_add(b, "!")
+    }
+    let b = sl_add(b, "?{")
+    let b = sl_add(b, "pc")
+    let b = sl_add(b, sl_imm_tok(t))
+    let b = sl_add(b, "=")
+    .Some(sl_add(b, "}"))
+}
+
+priv fn sl_lift_branch(insn: Instruction, mnemonic: str) -> Option<str> {
+    if mnemonic == "bra" {
+        let .Some(t) = sl_branch_target(insn) else { return .None }
+        return .Some(sl_set_imm("", "pc", t))
+    }
+    if mnemonic == "bsr" {
+        let .Some(t) = sl_branch_target(insn) else { return .None }
+        let ret = insn.addr.wrapping_add(4) & SL_MASK32
+        let b = sl_set_imm("", "pr", ret)
+        return .Some(sl_set_imm(b, "pc", t))
+    }
+    if mnemonic == "bt" || mnemonic == "bt/s" {
+        return sl_lift_cond_branch(insn, false)
+    }
+    if mnemonic == "bf" || mnemonic == "bf/s" {
+        return sl_lift_cond_branch(insn, true)
+    }
+    .None
+}
+
+/// Lifts one decoded SuperH instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_sh(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.len() == 0 || insn.mnemonic.len() > SL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > SL_MAX_OPERANDS {
+        return .None
+    }
+    let raw = sl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+
+    if m == "nop" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "rts" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(sl_mask_into("", "pc", "pr", SL_MASK32))
+    }
+    if m == "rte" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = sl_mask_into("", "pc", "spc", SL_MASK32)
+        return .Some(sl_mask_into(b, "sr", "ssr", SL_MASK32))
+    }
+    if m == "clrt" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(sl_flag_const("", 1, false))
+    }
+    if m == "sett" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(sl_flag_const("", 1, true))
+    }
+    if m == "clrs" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(sl_flag_const("", 2, false))
+    }
+    if m == "sets" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(sl_flag_const("", 2, true))
+    }
+    if m == "clrmac" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = sl_set_imm("", "mach", 0)
+        return .Some(sl_set_imm(b, "macl", 0))
+    }
+    if m == "movt" {
+        let .Some(r) = sl_one_reg(raw) else { return .None }
+        return .Some(sl_bin_assign_mask("", sl_reg_name(r), "sr", sl_imm_tok(1), "&",
+            SL_MASK32))
+    }
+    if m == "mova" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+        if !(op0.kind is .Mem) || !(op1.kind is .Reg) {
+            return .None
+        }
+        if !(op0.mem.kind is .DispPc) || op1.reg != 0 {
+            return .None
+        }
+        let ea = sl_pc_ea(insn, op0.mem.disp, 4)
+        return .Some(sl_set_imm("", "r0", ea))
+    }
+    if m == "mov" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+        if !(op1.kind is .Reg) {
+            return .None
+        }
+        let dst = sl_reg_name(op1.reg)
+        if op0.kind is .Imm {
+            if op0.imm > 0x7f && op0.imm < 0xffffff80 {
+                return .None
+            }
+            return .Some(sl_set_imm("", dst, op0.imm & SL_MASK32))
+        }
+        if op0.kind is .Reg {
+            return .Some(sl_mask_into("", dst, sl_reg_name(op0.reg), SL_MASK32))
+        }
+        return .None
+    }
+    if m == "mov.b" || m == "mov.w" || m == "mov.l" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let width: u64 = if m == "mov.b" {
+            1
+        } else if m == "mov.w" {
+            2
+        } else {
+            4
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+        if op0.kind is .Mem && op1.kind is .Reg {
+            return sl_lift_load("", width, op0.mem, sl_reg_name(op1.reg), insn)
+        }
+        if op0.kind is .Reg && op1.kind is .Mem {
+            return sl_lift_store("", width, op1.mem, sl_reg_name(op0.reg))
+        }
+        return .None
+    }
+    if m == "movca.l" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+        if !(op0.kind is .Reg) || op0.reg != 0 || !(op1.kind is .Mem) {
+            return .None
+        }
+        if !(op1.mem.kind is .Direct) {
+            return .None
+        }
+        return sl_lift_store("", 4, op1.mem, "r0")
+    }
+    if m == "tas.b" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(op) = sl_parse_op(raw[0]) else { return .None }
+        if !(op.kind is .Mem) || !(op.mem.kind is .Direct) {
+            return .None
+        }
+        let base = sl_reg_name(op.mem.base)
+        let b = sl_mask_into("", "__tmp0", base, SL_MASK32)
+        let b = sl_set(b, "__tmp1", "[__tmp0]")
+        let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", sl_imm_tok(0x80), "|", 0xff)
+        let b = sl_bin_assign(b, "__tmp3", "__tmp1", sl_imm_tok(0), "==")
+        let b = sl_set_t(b, "__tmp3")
+        let b = sl_add(b, "__tmp2")
+        return .Some(sl_add(b, "=[__tmp0]"))
+    }
+    if m == "tst.b" || m == "and.b" || m == "xor.b" || m == "or.b" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+        if !(op0.kind is .Imm) || op0.imm > 0xff {
+            return .None
+        }
+        if !(op1.kind is .Mem) || !(op1.mem.kind is .IndexedGbr) {
+            return .None
+        }
+        let .Some(b) = sl_emit_base_ea("", op1.mem) else { return .None }
+        let b = sl_set(b, "__tmp1", "[__tmp0]")
+        if m == "tst.b" {
+            let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", sl_imm_tok(op0.imm), "&", 0xff)
+            let b = sl_bin_assign(b, "__tmp3", "__tmp2", sl_imm_tok(0), "==")
+            return .Some(sl_set_t(b, "__tmp3"))
+        }
+        let op = if m == "and.b" {
+            "&"
+        } else if m == "xor.b" {
+            "^"
+        } else {
+            "|"
+        }
+        let b = sl_bin_assign_mask(b, "__tmp2", "__tmp1", sl_imm_tok(op0.imm), op, 0xff)
+        let b = sl_add(b, "__tmp2")
+        return .Some(sl_add(b, "=[__tmp0]"))
+    }
+    if m == "ldc" || m == "sts" || m == "lds" || m == "stc" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let is_store = m == "stc" || m == "sts"
+        if is_store {
+            if !sl_is_special(raw[0]) {
+                return .None
+            }
+            let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+            if !(op1.kind is .Reg) {
+                return .None
+            }
+            return .Some(sl_mask_into("", sl_reg_name(op1.reg), raw[0], SL_MASK32))
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        if !(op0.kind is .Reg) || !sl_is_special(raw[1]) {
+            return .None
+        }
+        return .Some(sl_mask_into("", raw[1], sl_reg_name(op0.reg), SL_MASK32))
+    }
+    if m == "stc.l" || m == "sts.l" || m == "ldc.l" || m == "lds.l" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let is_store = m == "stc.l" || m == "sts.l"
+        if is_store {
+            if !sl_is_special(raw[0]) {
+                return .None
+            }
+            let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+            if !(op1.kind is .Mem) || !(op1.mem.kind is .PreDec) {
+                return .None
+            }
+            return sl_lift_store("", 4, op1.mem, raw[0])
+        }
+        let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+        if !(op0.kind is .Mem) || !(op0.mem.kind is .PostInc) || !sl_is_special(raw[1]) {
+            return .None
+        }
+        return sl_lift_load("", 4, op0.mem, raw[1], insn)
+    }
+    if m == "add" {
+        if raw.len() == 2 {
+            let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+            let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+            if op0.kind is .Imm && op1.kind is .Reg {
+                if op0.imm > 0x7f && op0.imm < 0xffffff80 {
+                    return .None
+                }
+                let d = sl_reg_name(op1.reg)
+                return .Some(sl_bin_assign_mask("", d, d, sl_imm_tok(op0.imm & SL_MASK32), "+",
+                    SL_MASK32))
+            }
+        }
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        let s = sl_reg_name(src)
+        let d = sl_reg_name(dst)
+        return .Some(sl_bin_assign_mask("", d, d, s, "+", SL_MASK32))
+    }
+    if m == "addc" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_addc(sl_reg_name(src), sl_reg_name(dst)))
+    }
+    if m == "addv" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_addv(sl_reg_name(src), sl_reg_name(dst)))
+    }
+    if m == "sub" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_bin_assign_mask("", sl_reg_name(dst), sl_reg_name(dst),
+            sl_reg_name(src), "-", SL_MASK32))
+    }
+    if m == "subc" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_subc(sl_reg_name(src), sl_reg_name(dst)))
+    }
+    if m == "subv" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_subv(sl_reg_name(src), sl_reg_name(dst)))
+    }
+    if m == "cmp/eq" || m == "cmp/hs" || m == "cmp/ge" || m == "cmp/hi" || m == "cmp/gt"
+        || m == "cmp/str" {
+        if raw.len() == 2 {
+            let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+            let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+            if m == "cmp/eq" && op0.kind is .Imm && op1.kind is .Reg {
+                if op1.reg != 0 {
+                    return .None
+                }
+                if op0.imm > 0x7f && op0.imm < 0xffffff80 {
+                    return .None
+                }
+                let b = sl_bin_assign("", "__tmp3", "r0", sl_imm_tok(op0.imm & SL_MASK32), "==")
+                return .Some(sl_set_t(b, "__tmp3"))
+            }
+        }
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return sl_lift_cmp(m, src, dst)
+    }
+    if m == "cmp/pz" || m == "cmp/pl" {
+        let .Some(r) = sl_one_reg(raw) else { return .None }
+        let name = sl_reg_name(r)
+        let b = sl_mask_into("", "__tmp0", name, SL_MASK32)
+        let b = sl_bit_zero(b, "__tmp3", "__tmp0", SL_SIGN32)
+        if m == "cmp/pz" {
+            return .Some(sl_set_t(b, "__tmp3"))
+        }
+        let b = sl_bin_assign(b, "__tmp4", "__tmp0", sl_imm_tok(0), "!=")
+        let b = sl_bin_assign_mask(b, "__tmp3", "__tmp3", "__tmp4", "*", 1)
+        return .Some(sl_set_t(b, "__tmp3"))
+    }
+    if m == "and" || m == "or" || m == "xor" || m == "tst" {
+        if raw.len() == 2 {
+            let .Some(op0) = sl_parse_op(raw[0]) else { return .None }
+            let .Some(op1) = sl_parse_op(raw[1]) else { return .None }
+            if op0.kind is .Imm && op1.kind is .Reg {
+                if op1.reg != 0 || op0.imm > 0xff {
+                    return .None
+                }
+                if m == "tst" {
+                    let b = sl_bin_assign_mask("", "__tmp3", "r0", sl_imm_tok(op0.imm), "&",
+                        SL_MASK32)
+                    let b = sl_bin_assign(b, "__tmp3", "__tmp3", sl_imm_tok(0), "==")
+                    return .Some(sl_set_t(b, "__tmp3"))
+                }
+                let op = if m == "and" {
+                    "&"
+                } else if m == "or" {
+                    "|"
+                } else {
+                    "^"
+                }
+                return .Some(sl_bin_assign_mask("", "r0", "r0", sl_imm_tok(op0.imm), op,
+                    SL_MASK32))
+            }
+        }
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        let s = sl_reg_name(src)
+        let d = sl_reg_name(dst)
+        if m == "tst" {
+            let b = sl_mask_into("", "__tmp0", s, SL_MASK32)
+            let b = sl_mask_into(b, "__tmp1", d, SL_MASK32)
+            let b = sl_bin_assign_mask(b, "__tmp3", "__tmp1", "__tmp0", "&", SL_MASK32)
+            let b = sl_bin_assign(b, "__tmp3", "__tmp3", sl_imm_tok(0), "==")
+            return .Some(sl_set_t(b, "__tmp3"))
+        }
+        let op = if m == "and" {
+            "&"
+        } else if m == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        return .Some(sl_bin_assign_mask("", d, d, s, op, SL_MASK32))
+    }
+    if m == "not" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        let b = sl_mask_into("", "__tmp0", sl_reg_name(src), SL_MASK32)
+        let o = sl_add(b, sl_reg_name(dst))
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "^")
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        return .Some(sl_add(o, "="))
+    }
+    if m == "neg" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_bin_assign_mask("", sl_reg_name(dst), "0x0", sl_reg_name(src), "-",
+            SL_MASK32))
+    }
+    if m == "negc" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_negc(src, dst))
+    }
+    if m == "dt" {
+        let .Some(r) = sl_one_reg(raw) else { return .None }
+        let name = sl_reg_name(r)
+        let b = sl_mask_into("", "__tmp0", name, SL_MASK32)
+        let b = sl_bin_assign_mask(b, "__tmp2", "__tmp0", sl_imm_tok(1), "-", SL_MASK32)
+        let b = sl_bin_assign(b, "__tmp3", "__tmp2", sl_imm_tok(0), "==")
+        let b = sl_set(b, name, "__tmp2")
+        return .Some(sl_set_t(b, "__tmp3"))
+    }
+    if m == "shll" || m == "shal" || m == "shlr" || m == "shar" || m == "rotl" || m == "rotr"
+        || m == "rotcl" || m == "rotcr" {
+        let .Some(r) = sl_one_reg(raw) else { return .None }
+        return .Some(sl_lift_shift1(m, r))
+    }
+    if m == "shll2" || m == "shll8" || m == "shll16" || m == "shlr2" || m == "shlr8"
+        || m == "shlr16" {
+        let .Some(r) = sl_one_reg(raw) else { return .None }
+        let n: u64 = if m == "shll2" || m == "shlr2" {
+            2
+        } else if m == "shll8" || m == "shlr8" {
+            8
+        } else {
+            16
+        }
+        let op = if m == "shll2" || m == "shll8" || m == "shll16" { "<<" } else { ">>" }
+        let name = sl_reg_name(r)
+        let b = sl_mask_into("", "__tmp0", name, SL_MASK32)
+        let o = sl_add(b, "__tmp1")
+        o = sl_add(o, "__tmp0")
+        o = sl_add(o, sl_imm_tok(n))
+        o = sl_add(o, op)
+        o = sl_add(o, sl_imm_tok(SL_MASK32))
+        o = sl_add(o, "&")
+        let b = sl_add(o, "=")
+        return .Some(sl_set(b, name, "__tmp1"))
+    }
+    if m == "shad" || m == "shld" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_dyn_shift(dst, src, m == "shad"))
+    }
+    if m == "extu.b" || m == "extu.w" || m == "exts.b" || m == "exts.w" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        let bits: u64 = if m == "extu.b" || m == "exts.b" { 8 } else { 16 }
+        let ext = m == "exts.b" || m == "exts.w"
+        return .Some(sl_lift_ext(ext, bits, src, dst))
+    }
+    if m == "swap.b" || m == "swap.w" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_swap(m == "swap.b", src, dst))
+    }
+    if m == "xtrct" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return .Some(sl_lift_xtrct(src, dst))
+    }
+    if m == "mul.l" || m == "muls" || m == "mulu" || m == "dmuls.l" || m == "dmulu.l" {
+        let .Some((src, dst)) = sl_rr(raw) else { return .None }
+        return sl_lift_mul(m, src, dst)
+    }
+    if m == "bra" || m == "bsr" || m == "bt" || m == "bf" || m == "bt/s" || m == "bf/s" {
+        if raw.len() != 1 {
+            return .None
+        }
+        return sl_lift_branch(insn, m)
+    }
+    if m == "jmp" || m == "jsr" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(op) = sl_parse_op(raw[0]) else { return .None }
+        if !(op.kind is .Mem) || !(op.mem.kind is .Direct) {
+            return .None
+        }
+        let reg = sl_reg_name(op.mem.base)
+        if m == "jmp" {
+            return .Some(sl_mask_into("", "pc", reg, SL_MASK32))
+        }
+        let ret = insn.addr.wrapping_add(4) & SL_MASK32
+        let b = sl_set_imm("", "pr", ret)
+        return .Some(sl_mask_into(b, "pc", reg, SL_MASK32))
+    }
+    if m == "braf" || m == "bsrf" {
+        let .Some(r) = sl_one_reg(raw) else { return .None }
+        let base = insn.addr.wrapping_add(4) & SL_MASK32
+        let b = if m == "bsrf" {
+            sl_set_imm("", "pr", base)
+        } else {
+            ""
+        }
+        let o = sl_add(b, "pc")
+        let o = sl_add(o, sl_reg_name(r))
+        let o = sl_add(o, sl_imm_tok(SL_MASK32))
+        let o = sl_add(o, "&")
+        let o = sl_add(o, sl_imm_tok(2))
+        let o = sl_add(o, "*")
+        let o = sl_add(o, sl_imm_tok(base))
+        let o = sl_add(o, "+")
+        let o = sl_add(o, sl_imm_tok(SL_MASK32))
+        let o = sl_add(o, "&")
+        return .Some(sl_add(o, "="))
+    }
+    .None
+}
+
+/// Decodes and lifts one SuperH instruction at `addr` from `img`. Uses
+/// `img.info.little_endian` to choose byte order (matching `disassemble_sh`); truncated or
+/// unsupported/illegal instructions return `.None`, never trapping.
+pub fn lift_sh_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    let insn = if img.info.little_endian {
+        decode_sh(buf.view_of(), addr)
+    } else {
+        decode_sh_be(buf.view_of(), addr)
+    }
+    let .Some(insn) = insn else { return .None }
+    lift_sh(insn)
+}
