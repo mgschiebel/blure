@@ -194,6 +194,18 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-26.14 | `WS-26.14-z80-decoder.md` | Z80 disassembler (`engine/z80.blood`) | DONE |
 | WS-26.15 | `WS-26.15-elf-core-notes.md` | ELF core note parser (`engine/elf_core.blood`) | DONE |
 
+### Wave 27 — Dispatch/MCP/TUI integration, ELF BE, m68k, WASM data, plugin registry (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-27.1 | `WS-27.1-engine-dispatch.md` | `Arch.M6502`/`Arch.Z80` + dispatch/analysis, AVX2 fallback (`engine/{types,arch,anal,abi}.blood`) | DONE |
+| WS-27.2 | `WS-27.2-mcp-wave26-tools.md` | 12 MCP tools: decompile, search_rop, assemble, pdb_info, parse_ihex/srec, java_class_info, dotnet_info, macho_codesign, elf_debuglink, elf_core, basefind | DONE |
+| WS-27.3 | `WS-27.3-tui-debug-pane.md` | TUI Debug pane + live `:dbg` launch/attach/step/continue/bp/mem commands (`blure.tui/debug_pane.blood`) | DONE |
+| WS-27.4 | `WS-27.4-elf-big-endian.md` | big-endian ELF32/ELF64 loader (`engine/elf_be.blood`) | DONE |
+| WS-27.5 | `WS-27.5-m68k-decoder.md` | Motorola 68000 disassembler (`engine/m68k.blood`) | DONE |
+| WS-27.6 | `WS-27.6-wasm-data.md` | WASM data/element/global/memory/table sections (`engine/wasm_data.blood`) | DONE |
+| WS-27.7 | `WS-27.7-plugin-registry.md` | plugin manifest/registry model (`engine/plugins.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

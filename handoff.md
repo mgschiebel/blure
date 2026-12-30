@@ -9,8 +9,8 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `6c03c6a`
-  `[WS 26.14] Add pure-Blood Z80 disassembler` (waves 25-26 integrated).
+- Latest feature commit before this handoff update: `f0aaf3b`
+  `[WS 27.5] Add Motorola 68000 disassembler` (waves 25-27 integrated).
 - Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity
   (`blure.debug` is 0.1.0).
 - Semver policy (recorded in `docs/DECISIONS.md`):
@@ -21,8 +21,14 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1431 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (1479 tests passing), both binaries built, both headless PTY scripts passing, corpus
   (73 fixtures, 75 checks) + deterministic fuzz smoke (312 mutations) passing, secret scan ok.
+- Wave 27 integrated: engine dispatch for `Arch.M6502`/`Arch.Z80` + AVX2 fallback; 12 new
+  MCP tools (`decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`,
+  `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`;
+  146 MCP tools total); TUI Debug pane + live `:dbg` commands; big-endian ELF loader;
+  Motorola 68000 decoder; WASM data/element/global/memory/table parser; plugin manifest/
+  registry model.
 - Waves 25-26 integrated (26 workstreams): 6502/Z80 decoders, x86-64 ROP gadget search,
   PDB/MSF parser, GDB RSP codec + client state machine, Linux syscall tables, glibc heap
   chunk/safe-linking, x86-64 mini assembler (memory operands + extended forms), AVX2/BMI
@@ -539,3 +545,16 @@ The user asked to pick back up with **build workflows** next session. Suggested 
   further structuring/expressions; TUI debug panes (registers/stack/breakpoints/threads/
   backtrace/maps); AArch64 live backend/GDB transport wiring; plugins/Lua API; remote
   long-lived streaming when http supports it; release 0.3.0 scope/tag; further parity breadth.
+
+## Session milestone (2026-12-30, wave 27 complete)
+
+- Gate: 1479 tests passing, 0 lint findings, both binaries built, both PTY scripts green,
+  73-fixture corpus check + fuzz smoke + secret scan ok; 146 MCP tools.
+- Wave 27 landed: `Arch.M6502`/`Arch.Z80` dispatch + AVX2 decode fallback in `arch.blood`;
+  `blure.mcp/tools_wave27.blood` 12 new tools; TUI Debug pane (`debug_pane.blood`) + live
+  `:dbg` commands wired to `blure.debug`; `elf_be.blood` (BE ELF32/64), `m68k.blood`,
+  `wasm_data.blood`, `plugins.blood` manifest/registry foundation.
+- Next wave candidates: engine format/loader wiring for ELF BE/ihex/srec/m68k/WASM data/
+  dotnet/java_class/elf_core; decompiler TUI pane + deeper structuring/expression/type passes;
+  remote TUI debug RPC / GDB transport; release 0.3.0 bump/tag; more arch/format parity
+  (e.g. AArch64 atomics, other formats) and plugin/Lua runtime.

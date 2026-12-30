@@ -117,11 +117,11 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (134 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (146 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`, `tools_extra.blood`,
-`tools_more.blood`, `tools_live_debug.blood` and `types_tools.blood`. Group new tools by domain in
-separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...) to keep parallel workstreams
-conflict-free.
+`tools_more.blood`, `tools_wave27.blood`, `tools_live_debug.blood` and `types_tools.blood`.
+Group new tools by domain in separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...)
+to keep parallel workstreams conflict-free.
 
 | Domain | Tools (status) |
 |---|---|
@@ -135,7 +135,7 @@ conflict-free.
 | Types | `parse_type`, `list_types`, `apply_type`, `format_type` (done; engine C parser subset, session type store/address associations, C declaration formatter) |
 | Config | `get_config`, `set_config`, `save_config`, `load_config` (done; session default sizes/counts plus JSON config file persistence via `engine.Config`) |
 | Debug | `debug_open`, `debug_close`, `debug_status`, `debug_add_breakpoint`, `debug_remove_breakpoint`, `debug_list_breakpoints`, `debug_add_thread`, `debug_select_thread`, `debug_set_register`, `debug_get_register`, `debug_read_memory`, `debug_write_memory` (done; pure debug-session model); `live_debug_launch`, `live_debug_attach`, `live_debug_detach`, `live_debug_kill`, `live_debug_status`, `live_debug_continue`, `live_debug_step`, `live_debug_registers`, `live_debug_set_register`, `live_debug_read_memory`, `live_debug_write_memory`, `live_debug_set_breakpoint`, `live_debug_clear_breakpoint` (done; Linux x86-64 ptrace via `blure.debug`); `memory_map`, `backtrace` (planned) |
-| Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done) |
+| Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done); `decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind` (done) |
 | Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
 
 Conventions:
@@ -190,11 +190,13 @@ Backend:
   `seek <addr>` (hex `0x…` or decimal; aliases `s`, `goto`), `pane <name>` (`sections`,
   `functions`, `imports`, `exports`, `strings`, `disassembly`, `hexdump`, `xrefs` + short
   aliases), `search [text]` (`find`; filters strings, empty clears), `entry`, `help` (`?`),
-  `quit` (`q`), `theme <name>`, `keymap <name>`. The Xrefs pane lists incoming xrefs to `seek`;
-  `Enter` jumps to the source. Runtime themes (`engine/theme.blood`: dark/light/solarized/mono)
-  and keymaps (`engine/keymap.blood`: default/arrows) drive rendering/keys via `s.config`.
-  `Esc` cancels, Backspace edits. Command semantics are intentionally Blood-native, not
-  rizin-compatible (per `docs/DECISIONS.md`).
+  `quit` (`q`), `theme <name>`, `keymap <name>`, `dbg launch|attach|detach|kill|cont|step|bp|bpc|regs|setreg|mem ...`.
+  The Xrefs pane lists incoming xrefs to `seek`; `Enter` jumps to the source. Runtime themes
+  (`engine/theme.blood`: dark/light/solarized/mono) and keymaps (`engine/keymap.blood`:
+  default/arrows) drive rendering/keys via `s.config`. The Debug pane (`d` / `:pane debug`)
+  shows local live-debug session status/registers/breakpoints via `packages/blure.debug`
+  (local x86-64 only; remote mode shows a local-mode-only notice). `Esc` cancels, Backspace edits.
+  Command semantics are intentionally Blood-native, not rizin-compatible (per `docs/DECISIONS.md`).
 - Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
   to select it, click the selected row again (or Enter) to seek/jump; click a disassembly or
   hexdump line to seek there; mouse wheel up/down scrolls the selection or content cursor
