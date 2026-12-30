@@ -54,7 +54,11 @@ blure-tui --connect https://HOST:PORT --token T --ca CA.pem [path]
 
 HTTP endpoints (all require `Authorization: Bearer T` except `GET /health`):
 - `POST /mcp` — MCP JSON-RPC; `initialize` allocates an `Mcp-Session-Id` session; notifications
-  return 202; other requests without an id use the shared `default` engine session.
+  return 202; other requests without an id use the shared `default` engine session. With
+  `Accept: text/event-stream`, outbound messages are returned as SSE `event: message` frames
+  (`Cache-Control: no-cache`); empty replies stay 202. Live sessions are capped at 64 (`503`
+  beyond it); unknown ids return 404. `GET /mcp` returns `405` with `Allow: POST` (buffered HTTP
+  only, no long-lived streaming).
 - `POST /rpc/open` `{path}` → protocol `Snapshot`; sets the daemon engine session.
 - `POST /rpc/snapshot` `{}` → current `Snapshot`.
 - `POST /rpc/disassemble` `{addr,count}` → `{instructions:[InstructionInfo]}` (x86-64).

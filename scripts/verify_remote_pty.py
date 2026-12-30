@@ -114,7 +114,8 @@ def main():
                                "clientInfo": {"name": "verify", "version": "1"}}}
         st, hdrs, body = https_req(ctx, port, "POST", "/mcp", json.dumps(init_msg), auth)
         sid = hdrs.get("mcp-session-id", "")
-        checks["mcp_initialize_ok"] = st == 200 and "serverInfo" in body and bool(sid)
+        checks["mcp_initialize_ok"] = (st == 200 and "serverInfo" in body and bool(sid)
+                                       and hdrs.get("content-type", "").startswith("application/json"))
 
         st, _, _ = https_req(ctx, port, "POST", "/mcp",
                              json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -126,6 +127,67 @@ def main():
         st, _, body = https_req(ctx, port, "POST", "/mcp", json.dumps(call),
                                 {**auth, "Mcp-Session-Id": sid})
         checks["mcp_tools_call_ok"] = st == 200 and "ELF64" in body
+
+        # SSE POST /mcp: initialize, state persistence, isolation, auth and errors.
+        sse_auth = {**auth, "Accept": "text/event-stream"}
+        st, hdrs, body = https_req(ctx, port, "POST", "/mcp", json.dumps(init_msg), sse_auth)
+        sse_sid = hdrs.get("mcp-session-id", "")
+        checks["mcp_sse_initialize_ok"] = (
+            st == 200
+            and hdrs.get("content-type", "").startswith("text/event-stream")
+            and "no-cache" in hdrs.get("cache-control", "")
+            and "event: message" in body
+            and "data: {" in body
+            and "serverInfo" in body
+            and bool(sse_sid)
+        )
+        sse_headers = {**auth, "Mcp-Session-Id": sse_sid, "Accept": "text/event-stream"}
+        st, _, _ = https_req(ctx, port, "POST", "/mcp",
+                             json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                             sse_headers)
+        checks["mcp_sse_initialized_ok"] = st == 202
+
+        st, hdrs, body = https_req(ctx, port, "POST", "/mcp", json.dumps(call), sse_headers)
+        checks["mcp_sse_open_ok"] = (
+            st == 200
+            and hdrs.get("content-type", "").startswith("text/event-stream")
+            and "event: message" in body
+            and "ELF64" in body
+        )
+
+        info_call = {"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                     "params": {"name": "info", "arguments": {}}}
+        st, hdrs, body = https_req(ctx, port, "POST", "/mcp", json.dumps(info_call), sse_headers)
+        checks["mcp_sse_state_persists"] = (
+            st == 200
+            and hdrs.get("content-type", "").startswith("text/event-stream")
+            and "event: message" in body
+            and "ELF64" in body
+        )
+
+        # Another initialized session must not see the first session's open binary.
+        st, hdrs, body = https_req(ctx, port, "POST", "/mcp", json.dumps(init_msg), sse_auth)
+        other_sid = hdrs.get("mcp-session-id", "")
+        other_headers = {**auth, "Mcp-Session-Id": other_sid, "Accept": "text/event-stream"}
+        https_req(ctx, port, "POST", "/mcp",
+                  json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                  other_headers)
+        st, _, body = https_req(ctx, port, "POST", "/mcp", json.dumps(info_call), other_headers)
+        checks["mcp_sse_session_isolated"] = (
+            st == 200 and "event: message" in body
+            and "no binary open" in body and "ELF64" not in body
+        )
+
+        st, _, _ = https_req(ctx, port, "POST", "/mcp", json.dumps(init_msg),
+                             {"Accept": "text/event-stream"})
+        checks["mcp_sse_requires_auth"] = st == 401
+
+        st, _, _ = https_req(ctx, port, "POST", "/mcp", json.dumps(call),
+                             {**auth, "Mcp-Session-Id": "unknown-session"})
+        checks["mcp_unknown_session_404"] = st == 404
+
+        st, hdrs, _ = https_req(ctx, port, "GET", "/mcp", None, auth)
+        checks["mcp_get_not_allowed"] = st == 405 and hdrs.get("allow", "").upper() == "POST"
 
         # Remote TUI under a PTY (headless; no display).
         master, slave = pty.openpty()
