@@ -158,6 +158,42 @@ Parallel after Wave 1 integration; briefs to be written:
   `blure://binary/{snapshot,functions,relocs}` resources and `triage`/`explain_function`/
   `find_strings` prompts over stdio + HTTP. Brief: `WS-2.16-mcp-resources-prompts.md`.
 
+### Wave 25 — Engine breadth, MCP coverage, corpus/fuzz, decompiler & TUI theme/keymap (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-25.1 | `WS-25.1-m6502-decoder.md` | MOS 6502 decoder (`engine/m6502.blood`) | DONE |
+| WS-25.2 | `WS-25.2-rop-gadgets.md` | x86-64 ROP gadget search (`engine/rop.blood`) | DONE |
+| WS-25.3 | `WS-25.3-pdb-parser.md` | PDB/MSF 7.0 parser (`engine/pdb.blood`) | DONE |
+| WS-25.4 | `WS-25.4-gdb-remote-protocol.md` | GDB RSP packet codec (`engine/gdbstub.blood`) | DONE |
+| WS-25.5 | `WS-25.5-syscall-tables.md` | Linux syscall tables + instruction helpers (`engine/syscalls.blood`) | DONE |
+| WS-25.6 | `WS-25.6-heap-chunks.md` | glibc heap chunk walker + safe-linking (`engine/heap.blood`) | DONE |
+| WS-25.7 | `WS-25.7-x86-assembler.md` | x86-64 mini assembler (`engine/x86_asm.blood`) | DONE |
+| WS-25.8 | `WS-25.8-mcp-coverage.md` | 10 more MCP tools + destructive annotations (`blure.mcp/tools_more.blood`) | DONE |
+| WS-25.9 | `WS-25.9-corpus-fuzz.md` | 73-fixture deterministic corpus, deeper checks, fuzz smoke + CI | DONE |
+| WS-25.10 | `WS-25.10-decompile-structuring.md` | structured x86-64 pseudo-C control flow (`engine/decompile.blood`) | DONE |
+| WS-25.11 | `WS-25.11-tui-theme-keymap.md` | runtime themes/keymaps + `:theme`/`:keymap` (`engine/{theme,keymap}.blood`, TUI) | DONE |
+
+### Wave 26 — Firmware/format breadth, debugger wire/MCP/primitives, decompiler types, asm/AVX2 (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-26.1 | `WS-26.1-aarch64-debug-backend.md` | AArch64 debug primitives/reg layout (`blure.debug/aarch64.blood`) | DONE |
+| WS-26.2 | `WS-26.2-type-recovery.md` | x86-64 type/expression recovery (`engine/type_recover.blood`) | DONE |
+| WS-26.3 | `WS-26.3-firmware-hex-formats.md` | Intel HEX + S-record parsers (`engine/{ihex,srec}.blood`) | DONE |
+| WS-26.4 | `WS-26.4-basefind-qword.md` | raw dump base/pointer scan (`engine/basefind.blood`) | DONE |
+| WS-26.5 | `WS-26.5-macho-codesign.md` | Mach-O code signature superblob parser (`engine/macho_codesign.blood`) | DONE |
+| WS-26.6 | `WS-26.6-gdb-remote-client.md` | GDB RSP client state machine (`engine/gdbclient.blood`) | DONE |
+| WS-26.7 | `WS-26.7-elf-debuglink.md` | ELF debuglink/altlink/CRC32 helpers (`engine/elf_debuglink.blood`) | DONE |
+| WS-26.8 | `WS-26.8-x86-asm-expand.md` | memory operands + more x86-64 asm forms (`engine/x86_asm.blood`) | DONE |
+| WS-26.9 | `WS-26.9-x86-avx2.md` | AVX2/BMI1/BMI2 VEX decoder (`engine/x86_avx2.blood`) | DONE |
+| WS-26.10 | `WS-26.10-remote-sse.md` | SSE POST responses, session cap/isolation, remote checks | DONE |
+| WS-26.11 | `WS-26.11-live-ptrace-mcp.md` | `live_debug_*` ptrace tools in MCP (launch/attach/step/regs/mem/bp) | DONE |
+| WS-26.12 | `WS-26.12-dotnet-metadata.md` | .NET/CLR metadata parser (`engine/dotnet.blood`) | DONE |
+| WS-26.13 | `WS-26.13-java-class.md` | Java class file parser (`engine/java_class.blood`) | DONE |
+| WS-26.14 | `WS-26.14-z80-decoder.md` | Z80 disassembler (`engine/z80.blood`) | DONE |
+| WS-26.15 | `WS-26.15-elf-core-notes.md` | ELF core note parser (`engine/elf_core.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

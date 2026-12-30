@@ -9,9 +9,10 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `eeff525`
-  `[WS 2.5] add DEX class_def_item parser and access-flag names` (waves 1-24 integrated).
-- Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity.
+- Latest feature commit before this handoff update: `6c03c6a`
+  `[WS 26.14] Add pure-Blood Z80 disassembler` (waves 25-26 integrated).
+- Version: **0.2.0** in all four `packages/*/package.blood` manifests and MCP server identity
+  (`blure.debug` is 0.1.0).
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
   - **1.0.0 is blocked** until Blood language reaches GA and TLS is GA/audited.
@@ -20,7 +21,18 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1211 tests passing), both binaries built, both headless PTY scripts passing.
+  (1431 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (73 fixtures, 75 checks) + deterministic fuzz smoke (312 mutations) passing, secret scan ok.
+- Waves 25-26 integrated (26 workstreams): 6502/Z80 decoders, x86-64 ROP gadget search,
+  PDB/MSF parser, GDB RSP codec + client state machine, Linux syscall tables, glibc heap
+  chunk/safe-linking, x86-64 mini assembler (memory operands + extended forms), AVX2/BMI
+  VEX decoder, MCP coverage of 10 more engine capabilities + destructive annotations, 73-fixture
+  deterministic corpus + parser fuzz smoke, structured decompiler control-flow pass + x86-64
+  type/expression recovery, runtime TUI themes/keymaps + `:theme`/`:keymap`, AArch64 debug
+  primitives, Intel HEX/S-record parsers, basefind/pointer scan, Mach-O code signature
+  superblob parser, ELF debuglink/CRC32 helpers, remote SSE POST responses + session cap/isolation,
+  live ptrace `live_debug_*` MCP tools (launch/attach/detach/kill/step/continue/registers/memory/
+  breakpoints), .NET/CLR metadata, Java class parser, ELF core notes. MCP now has 134 tools.
 - Parallel Herdr waves 1-3 integrated (15/15): `dwarf.blood`, `elf_version.blood`,
   `pe_detail.blood`, `macho_detail.blood`, `x86_lift.blood`; `x86_avx.blood`,
   `x86_x87.blood`, `aarch64_fp.blood`, `thumb2.blood`, `dalvik.blood`; extended
@@ -507,3 +519,23 @@ The user asked to pick back up with **build workflows** next session. Suggested 
   integration (effect wiring/new flows), real decompiler structuring on top of pseudocode,
   remote SSE server streaming, themes/keymap runtime rendering, release 0.3.0 tag/scope,
   further exotic arch/format/path coverage and full upstream parity.
+
+## Session milestone (2026-12-30, waves 25-26 complete)
+
+- Gate: 1431 tests passing, 0 lint findings, both binaries built, both PTY scripts green,
+  73-fixture corpus check (75/75), deterministic fuzz smoke (312 mutations), secret scan ok;
+  MCP catalog now 134 tools.
+- Wave 25-26 new engine/debug modules: `m6502`, `z80`, `rop`, `pdb`, `gdbstub`/`gdbclient`,
+  `syscalls`, `heap`, `x86_asm` (extended), `x86_avx2`, `theme`/`keymap`, `decompile`,
+  `type_recover`, `ihex`/`srec`, `basefind`, `macho_codesign`, `elf_debuglink`, `dotnet`,
+  `java_class`, `elf_core`, `blure.debug/aarch64`.
+- MCP additions: `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`,
+  `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval`, and the
+  `live_debug_*` ptrace family; `patch_bytes`/debug mutators annotated destructive.
+- Remote transport: SSE (`Accept: text/event-stream`) one-shot responses on `POST /mcp`,
+  session cap 64 + isolation checks; `GET /mcp` 405 (http package has no long-lived stream API).
+- Remaining next work: wire new engine modules (6502/Z80, AVX2, rop, pdb, dotnet, java_class,
+  elf_core, ihex/srec/basefind) into loaders/dispatch/MCP/TUI; decompiler MCP/TUI pane +
+  further structuring/expressions; TUI debug panes (registers/stack/breakpoints/threads/
+  backtrace/maps); AArch64 live backend/GDB transport wiring; plugins/Lua API; remote
+  long-lived streaming when http supports it; release 0.3.0 scope/tag; further parity breadth.
