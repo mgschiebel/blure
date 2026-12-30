@@ -39,6 +39,23 @@
 ///   checks one exit condition (`cmp/test` + `jcc` only) renders `while (<inverted exit cond>) {`.
 ///   Other natural loops render `while (true) {` with a fallback comment; if a loop exit cannot be
 ///   followed structurally it becomes a goto fallback.
+/// - Per basic block, a bounded register expression environment (exact-width keys, max 160
+///   bytes per expression) propagates simple mov/lea/arith/bitwise/load/cast expressions into
+///   later sources, conditions, stores and call arguments. Compound expressions are parenthesized
+///   when combined; dead self-copies (`mov r, r`) and identity updates are dropped. `movzx`/
+///   `movsx`/`movsxd` render `(uintN_t)`/`(intN_t)` casts from the source register or opcode
+///   width; `cdq`/`cqo`/`cwd`/`cwde`/`cdqe`/`cbw` render sign extensions and `div`/`idiv`
+///   render cast quotient/remainder assignments. Recovered stack locals replace matching
+///   `mem[rbp/rsp ...]` operands with `local_<off>`. Unsigned conditions (`jb/jbe/ja/jae`)
+///   cast narrow register operands to `uintN_t`; `setcc`/`cmovcc` fold a preceding `cmp`/`test`.
+/// - Direct `call` instructions render `rax = <name>(<args>);`, resolving `<name>` from image
+///   symbols or analysis functions (sanitized, else `sub_<hex>`), taking SysV64 register
+///   arguments from known expressions or recovered parameters plus contiguous `push` stack
+///   arguments when all six registers are known. Caller-saved expressions are invalidated.
+/// - Blocks ending in an indirect `jmp` matching `find_switch_tables` render
+///   `switch (<index>) { case 0x<slot>: ... break; }` with duplicate targets grouped; targets
+///   missing from the flow graph are decoded linearly (bounded) when readable, otherwise the
+///   indirect jump falls back to its comment form. A merge block is resumed after the switch.
 /// - Any edge that cannot be structured emits `goto loc_<hex>;`, marks the target for a
 ///   `loc_<hex>:` label, sets `structured = false`, and renders the remaining unvisited blocks
 ///   flat with labels. Blocks are rendered at most once; all traversal is cycle-safe and padded
@@ -150,11 +167,13 @@ pub fn decompile_x86_function(img: Image, analysis: Analysis, func_index: u64) -
         g0
     }
 
-    let type_text = dc_type_section(recover_function_types(img, analysis, func_index))
+    let ftypes = recover_function_types(img, analysis, func_index)
+    let type_text = dc_type_section(ftypes)
+    let xctx = dcx_build_ctx(img, analysis, f, ftypes)
     let ctx = dc_build_ctx(g)
     let seed0: Vec<u64> = Vec.new()
-    let plan = dc_render_once(img, ctx, f, seed0, type_text)
-    let res = dc_render_once(img, ctx, f, plan.labels, type_text)
+    let plan = dc_render_once(img, ctx, f, seed0, type_text, xctx)
+    let res = dc_render_once(img, ctx, f, plan.labels, type_text, xctx)
     let name = pc_fn_name(f.name, f.addr)
     let structured = res.structured
     let blocks_rendered = res.blocks_rendered
@@ -469,26 +488,7 @@ priv fn dc_not(s: str) -> str {
     out
 }
 
-/// Builds a branch condition, simplifying `test x, x` to `x == 0` / `x != 0`.
-priv fn dc_condition(m: str, is_test: bool, lhs: str, rhs: str) -> str {
-    if is_test && lhs == rhs {
-        if m == "je" || m == "jz" {
-            let out = ""
-            out.push(lhs)
-            out.push(" == 0")
-            return out
-        }
-        if m == "jne" || m == "jnz" {
-            let out = ""
-            out.push(lhs)
-            out.push(" != 0")
-            return out
-        }
-    }
-    pc_condition(m, is_test, lhs, rhs)
-}
-
-priv fn dc_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+priv fn dc_decode_block(img: Image, addr: u64, size: u64, xctx: DCXCtx) -> DCBlockCode {
     let insns: Vec<Instruction> = Vec.new()
     let undecodable: Option<u64> = .None
     let hit_block_limit = false
@@ -541,30 +541,36 @@ priv fn dc_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
                 term = DC_TERM_JCC
                 term_idx = last_i
                 target = .Some(t)
-                let has_cmp = false
-                let is_test = false
-                let lhs = ""
-                let rhs = ""
-                if last_i > 0 {
-                    let prev = insns[last_i - 1]
-                    let pm = pc_sanitize(prev.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
-                    if pm == "cmp" || pm == "test" {
-                        let (lhs_raw, rhs_raw) = pc_split2(prev.operands)
-                        if !lhs_raw.is_empty() && !rhs_raw.is_empty() {
-                            has_cmp = true
-                            is_test = pm == "test"
-                            lhs = pc_operand(lhs_raw)
-                            rhs = pc_operand(rhs_raw)
-                        }
-                    }
+                let env = dcx_env_new()
+                for k in 0..last_i {
+                    dcx_prepare(insns[k], mut env, xctx)
                 }
-                if has_cmp {
-                    cond = dc_condition(m, is_test, lhs, rhs)
+                if env.cmp_has {
+                    let is_test = env.cmp_is_test
+                    cond = dcx_condition(
+                        m,
+                        is_test,
+                        env.cmp_lhs,
+                        env.cmp_rhs,
+                        env.cmp_lhs_bits,
+                        env.cmp_rhs_bits,
+                        env.cmp_lhs_reg,
+                        env.cmp_rhs_reg,
+                    )
                     let inv_m = dc_invert_jcc(m)
                     if is_test && !(m == "je" || m == "jz" || m == "jne" || m == "jnz") {
                         inv_cond = dc_not(cond)
                     } else if !inv_m.is_empty() && (is_test || !pc_cc_op(m).is_empty()) {
-                        inv_cond = dc_condition(inv_m, is_test, lhs, rhs)
+                        inv_cond = dcx_condition(
+                            inv_m,
+                            is_test,
+                            env.cmp_lhs,
+                            env.cmp_rhs,
+                            env.cmp_lhs_bits,
+                            env.cmp_rhs_bits,
+                            env.cmp_lhs_reg,
+                            env.cmp_rhs_reg,
+                        )
                     } else {
                         inv_cond = dc_not(cond)
                     }
@@ -684,7 +690,13 @@ priv fn dc_emit_assign(mut st: DCState, dst: str, rhs: str, indent: u64) {
     st.out.push(";\n")
 }
 
-priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+priv fn dc_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    env: DCXEnv,
+    xctx: DCXCtx,
+) {
     let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
     if m == "cmp" || m == "test" {
         let (lhs_raw, rhs_raw) = pc_split2(insn.operands)
@@ -724,10 +736,14 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
     }
     if m == "call" {
         if target is .Some(t) {
+            let name = dcx_call_name(t, xctx) ?? "sub_${hex_u64(t)}"
+            let args = dcx_call_args(env, xctx)
             dc_push_indent(mut st, indent)
-            st.out.push("call 0x")
-            st.out.push(hex_u64(t))
-            st.out.push(";\n")
+            st.out.push("rax = ")
+            st.out.push(name)
+            st.out.push("(")
+            st.out.push(dcx_join_args(args))
+            st.out.push(");\n")
         } else {
             dc_comment_insn(mut st, insn, m, indent)
         }
@@ -740,15 +756,25 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
     }
 
     let (lhs, rhs) = pc_split2(insn.operands)
-    if m == "mov" || m == "movzx" || m == "movsx" || m == "movsxd" {
+    if m == "mov" || m == "movabs" || m == "movzx" || m == "movsx" || m == "movsxd" {
         if lhs.is_empty() || rhs.is_empty() {
             dc_comment_insn(mut st, insn, m, indent)
             return
         }
+        let dst = dcx_dst_text(lhs, xctx)
+        let src = if m == "mov" {
+            let base = dcx_src_text(rhs, env, xctx)
+            dcx_narrow_rhs(lhs, rhs, base, xctx)
+        } else {
+            dcx_mov_cast_rhs(insn, m, rhs, env, xctx)
+        }
+        if dst == src {
+            return
+        }
         dc_push_indent(mut st, indent)
-        st.out.push(pc_operand(lhs))
+        st.out.push(dst)
         st.out.push(" = ")
-        st.out.push(pc_operand(rhs))
+        st.out.push(src)
         st.out.push(";\n")
         return
     }
@@ -758,17 +784,17 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
             return
         }
         dc_push_indent(mut st, indent)
-        st.out.push(pc_operand(lhs))
-        st.out.push(" = &")
-        st.out.push(pc_sanitize(rhs, DC_MAX_OPERAND))
+        st.out.push(dcx_dst_text(lhs, xctx))
+        st.out.push(" = ")
+        st.out.push(dcx_lea_rhs(rhs, xctx))
         st.out.push(";\n")
         return
     }
     if m == "imul" {
         let ops = dc_split_ops(insn.operands)
         if ops.len() == 2 {
-            let dst = pc_operand(ops[0])
-            let src = pc_operand(ops[1])
+            let dst = dcx_dst_text(ops[0], xctx)
+            let src = dcx_src_text(ops[1], env, xctx)
             if dc_imm_eq(ops[1], 0) {
                 dc_emit_assign(mut st, dst, "0", indent)
                 return
@@ -779,19 +805,19 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
             dc_push_indent(mut st, indent)
             st.out.push(dst)
             st.out.push(" *= ")
-            st.out.push(src)
+            st.out.push(dcx_paren(src))
             st.out.push(";\n")
             return
         }
         if ops.len() == 3 {
-            let dst = pc_operand(ops[0])
-            let src = pc_operand(ops[1])
+            let dst = dcx_dst_text(ops[0], xctx)
+            let src = dcx_src_text(ops[1], env, xctx)
             if dc_imm_eq(ops[2], 0) {
                 dc_emit_assign(mut st, dst, "0", indent)
                 return
             }
             if dc_imm_eq(ops[2], 1) {
-                if dst == src {
+                if dst == dcx_dst_text(ops[1], xctx) {
                     return
                 }
                 dc_emit_assign(mut st, dst, src, indent)
@@ -800,7 +826,7 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
             dc_push_indent(mut st, indent)
             st.out.push(dst)
             st.out.push(" = ")
-            st.out.push(src)
+            st.out.push(dcx_paren(src))
             st.out.push(" * ")
             st.out.push(pc_operand(ops[2]))
             st.out.push(";\n")
@@ -814,14 +840,15 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
             dc_comment_insn(mut st, insn, m, indent)
             return
         }
-        let dst = pc_operand(lhs)
-        let src = pc_operand(rhs)
+        let dst = dcx_dst_text(lhs, xctx)
+        let src = dcx_src_text(rhs, env, xctx)
         let src_zero = dc_imm_eq(rhs, 0)
-        if m == "sub" && dst == src {
+        let same = dst == src || lhs.trim() == rhs.trim()
+        if m == "sub" && same {
             dc_emit_assign(mut st, dst, "0", indent)
             return
         }
-        if m == "xor" && dst == src {
+        if m == "xor" && same {
             dc_emit_assign(mut st, dst, "0", indent)
             return
         }
@@ -832,7 +859,7 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
         if (m == "add" || m == "sub" || m == "or" || m == "xor") && src_zero {
             return
         }
-        if (m == "and" || m == "or") && dst == src {
+        if (m == "and" || m == "or") && same {
             return
         }
         dc_push_indent(mut st, indent)
@@ -848,8 +875,90 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
         } else {
             st.out.push(" ^= ")
         }
-        st.out.push(src)
+        st.out.push(dcx_paren(src))
         st.out.push(";\n")
+        return
+    }
+    if m == "shl" || m == "sal" || m == "shr" || m == "sar" {
+        if lhs.is_empty() || rhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if dc_imm_eq(rhs, 0) {
+            return
+        }
+        let dst = dcx_dst_text(lhs, xctx)
+        let src = dcx_src_text(rhs, env, xctx)
+        dc_push_indent(mut st, indent)
+        st.out.push(dst)
+        if m == "shr" || m == "sar" {
+            st.out.push(" >>= ")
+        } else {
+            st.out.push(" <<= ")
+        }
+        st.out.push(dcx_paren(src))
+        st.out.push(";\n")
+        return
+    }
+    if m == "neg" || m == "not" {
+        if lhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let dst = dcx_dst_text(lhs, xctx)
+        let old = dcx_src_text(lhs, env, xctx)
+        let expr = if m == "neg" {
+            "-${dcx_paren(old)}"
+        } else {
+            "~${dcx_paren(old)}"
+        }
+        dc_emit_assign(mut st, dst, expr, indent)
+        return
+    }
+    if m == "cdq" || m == "cqo" || m == "cwd" || m == "cwde" || m == "cdqe" || m == "cbw" {
+        if dcx_sign_extend_parts(insn, m) is .Some(part) {
+            dc_emit_assign(mut st, part.0, part.1, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "div" || m == "idiv" {
+        if dcx_div_parts(insn, m, env, xctx) is .Some(p) {
+            dc_emit_assign(mut st, p.quot_reg, p.quot_expr, indent)
+            dc_emit_assign(mut st, p.rem_reg, p.rem_expr, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m.starts_with("set") {
+        if lhs.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if dcx_cmp_condition(m, env) is .Some(cond) {
+            dc_emit_assign(mut st, dcx_dst_text(lhs, xctx), cond, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m.starts_with("cmov") {
+        let ops = dc_split_ops(insn.operands)
+        if ops.len() == 2 {
+            if dcx_cmp_condition(m, env) is .Some(cond) {
+                let dst = dcx_dst_text(ops[0], xctx)
+                let src = dcx_src_text(ops[1], env, xctx)
+                let old = dcx_src_text(ops[0], env, xctx)
+                let expr = "${cond} ? ${src} : ${dcx_paren(old)}"
+                dc_emit_assign(mut st, dst, expr, indent)
+            } else {
+                dc_comment_insn(mut st, insn, m, indent)
+            }
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
         return
     }
     if m == "inc" || m == "dec" {
@@ -858,7 +967,7 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
             return
         }
         dc_push_indent(mut st, indent)
-        st.out.push(pc_operand(lhs))
+        st.out.push(dcx_dst_text(lhs, xctx))
         if m == "inc" {
             st.out.push("++;\n")
         } else {
@@ -884,11 +993,21 @@ priv fn dc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
     dc_comment_insn(mut st, insn, m, indent)
 }
 
-priv fn dc_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+priv fn dc_emit_block_statements(
+    mut st: DCState,
+    code: DCBlockCode,
+    indent: u64,
+    xctx: DCXCtx,
+    skip_last: bool,
+) {
     let skip_idx = code.insns.len()
     if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
         skip_idx = code.term_idx
     }
+    if skip_last && code.insns.len() > 0 {
+        skip_idx = code.insns.len() - 1
+    }
+    let env = dcx_env_new()
     for i in 0..code.insns.len() {
         if st.stop || st.out.len() >= DC_MAX_OUTPUT {
             st.stop = true
@@ -901,7 +1020,8 @@ priv fn dc_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64
             return
         }
         if i != skip_idx {
-            dc_emit_stmt(mut st, code.insns[i], indent)
+            dc_emit_stmt(mut st, code.insns[i], indent, env, xctx)
+            dcx_prepare(code.insns[i], mut env, xctx)
         }
         st.total_insns += 1
     }
@@ -1002,6 +1122,159 @@ priv fn dc_child_loop(loopf: DCLoopFrame) -> DCLoopFrame {
     DCLoopFrame { active: loopf.active, latch_stop: loopf.latch_stop, entry_header: .None }
 }
 
+/// First block on every case's single-successor chain that is not itself a case target.
+priv fn dc_switch_merge(ctx: DCGraph, targets: Vec<u64>, avoid: u64) -> Option<u64> {
+    if targets.len() == 0 {
+        return .None
+    }
+    let chains: Vec<Vec<u64>> = Vec.new()
+    for i in 0..targets.len() {
+        chains.push(dc_single_chain(ctx, targets[i], avoid))
+    }
+    let first = chains[0]
+    let k: u64 = 1
+    while k < first.len() {
+        let cand = first[k]
+        let ok = !targets.contains(cand)
+        for j in 1..chains.len() {
+            if !chains[j].contains(cand) {
+                ok = false
+            }
+        }
+        if ok {
+            return .Some(cand)
+        }
+        k += 1
+    }
+    .None
+}
+
+priv fn dc_switch_has_known(img: Image, ctx: DCGraph, plan: DCXSwitchPlan) -> bool {
+    for i in 0..plan.groups.len() {
+        if dc_find_block(ctx.g, plan.groups[i].target) is .Some(_) {
+            return true
+        }
+        if dcx_linear_block_size(img, plan.groups[i].target) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Renders a detected jump table as `switch`/`case` blocks; returns the merge block when one
+/// exists (so the surrounding sequence continues there), otherwise `.None` (execution stopped).
+priv fn dc_render_switch(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    plan: DCXSwitchPlan,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+    xctx: DCXCtx,
+    avoid: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let targets: Vec<u64> = Vec.new()
+    for i in 0..plan.groups.len() {
+        let t = plan.groups[i].target
+        if !targets.contains(t) && dc_find_block(ctx.g, t) is .Some(_) {
+            targets.push(t)
+        }
+    }
+    let merge = dc_switch_merge(ctx, targets, avoid)
+    dc_push_indent(mut st, indent)
+    st.out.push("switch (")
+    st.out.push(plan.index)
+    st.out.push(") {\n")
+    for i in 0..plan.groups.len() {
+        if st.stop {
+            return .None
+        }
+        let g = plan.groups[i]
+        for k in 0..g.slots.len() {
+            dc_push_indent(mut st, indent + 1)
+            st.out.push("case 0x")
+            st.out.push(hex_u64(g.slots[k]))
+            st.out.push(":\n")
+        }
+        if st.visited.contains(g.target) {
+            dc_push_indent(mut st, indent + 2)
+            st.out.push("goto loc_")
+            st.out.push(hex_u64(g.target))
+            st.out.push(";\n")
+            st.labels.insert(g.target)
+            st.structured = false
+        } else if dc_find_block(ctx.g, g.target) is .Some(_) {
+            let child = dc_child_loop(loopf)
+            dc_render_seq(mut st, img, ctx, g.target, merge, child, indent + 2, depth + 1, xctx)
+            if st.stop {
+                return .None
+            }
+            dc_push_indent(mut st, indent + 2)
+            st.out.push("break;\n")
+        } else {
+            let lsize = dcx_linear_block_size(img, g.target)
+            if lsize > 0 {
+                if !dc_begin_block(mut st, g.target, indent + 2) {
+                    return .None
+                }
+                let lcode = dc_decode_block(img, g.target, lsize, xctx)
+                dc_emit_block_statements(mut st, lcode, indent + 2, xctx, false)
+                if st.stop {
+                    return .None
+                }
+                if lcode.term == DC_TERM_JMP {
+                    if lcode.target is .Some(lt) {
+                        if !(merge is .Some(m) && m == lt) {
+                            dc_push_indent(mut st, indent + 2)
+                            st.out.push("goto loc_")
+                            st.out.push(hex_u64(lt))
+                            st.out.push(";\n")
+                            st.labels.insert(lt)
+                            st.structured = false
+                        }
+                    }
+                } else if lcode.term == DC_TERM_JCC {
+                    dc_emit_cond_comment(mut st, lcode, indent + 2)
+                    if lcode.target is .Some(lt) {
+                        dc_push_indent(mut st, indent + 2)
+                        st.out.push("if (")
+                        st.out.push(lcode.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(lt))
+                        st.out.push(";\n")
+                        st.labels.insert(lt)
+                        st.structured = false
+                    }
+                }
+                dc_push_indent(mut st, indent + 2)
+                st.out.push("break;\n")
+            } else {
+                dc_push_indent(mut st, indent + 2)
+                st.out.push("goto loc_")
+                st.out.push(hex_u64(g.target))
+                st.out.push(";\n")
+                st.labels.insert(g.target)
+                st.structured = false
+            }
+        }
+    }
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    merge
+}
+
 /// Renders a block sequence until a boundary, loop back-edge, fallback goto, or cap.
 priv fn dc_render_seq(
     mut st: DCState,
@@ -1012,6 +1285,7 @@ priv fn dc_render_seq(
     loopf: DCLoopFrame,
     indent: u64,
     depth: u64,
+    xctx: DCXCtx,
 ) {
     if depth > DC_MAX_DEPTH {
         dc_push_indent(mut st, indent)
@@ -1036,11 +1310,11 @@ priv fn dc_render_seq(
         }
         if loopf.latch_stop is .Some(latch) && cur == latch {
             let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
-            let code = dc_decode_block(img, blk.addr, blk.size)
+            let code = dc_decode_block(img, blk.addr, blk.size, xctx)
             if !dc_begin_block(mut st, cur, indent) {
                 return
             }
-            dc_emit_block_statements(mut st, code, indent)
+            dc_emit_block_statements(mut st, code, indent, xctx, false)
             return
         }
         if loopf.active is .Some(active) && cur == active && !this_entry {
@@ -1062,7 +1336,7 @@ priv fn dc_render_seq(
         let is_active_header = loopf.active is .Some(active) && cur == active
         if !is_active_header {
             if ctx.loop_by_header.lookup(cur) is .Some(li) {
-                let next_opt = dc_render_loop(mut st, img, ctx, li, indent, depth)
+                let next_opt = dc_render_loop(mut st, img, ctx, li, indent, depth, xctx)
                 if next_opt is .Some(nxt) {
                     cur = nxt
                     continue
@@ -1071,12 +1345,30 @@ priv fn dc_render_seq(
             }
         }
 
-        let code = dc_decode_block(img, blk.addr, blk.size)
+        let code = dc_decode_block(img, blk.addr, blk.size, xctx)
+        let sw_plan_opt = dcx_switch_plan(img, xctx, code)
+        if sw_plan_opt is .Some(plan) {
+            if dc_switch_has_known(img, ctx, plan) {
+                if !dc_begin_block(mut st, cur, indent) {
+                    return
+                }
+                dc_emit_block_statements(mut st, code, indent, xctx, true)
+                if st.stop {
+                    return
+                }
+                let next_opt = dc_render_switch(mut st, img, ctx, plan, loopf, indent, depth, xctx, cur)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
         if code.term == DC_TERM_JCC {
             if !dc_begin_block(mut st, cur, indent) {
                 return
             }
-            dc_emit_block_statements(mut st, code, indent)
+            dc_emit_block_statements(mut st, code, indent, xctx, false)
             if st.stop {
                 return
             }
@@ -1110,7 +1402,7 @@ priv fn dc_render_seq(
                             st.out.push("if (")
                             st.out.push(code.inv_cond)
                             st.out.push(") {\n")
-                            dc_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            dc_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1, xctx)
                             if !st.stop {
                                 dc_push_indent(mut st, indent)
                                 st.out.push("}\n")
@@ -1122,7 +1414,7 @@ priv fn dc_render_seq(
                             st.out.push("if (")
                             st.out.push(code.cond)
                             st.out.push(") {\n")
-                            dc_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            dc_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1, xctx)
                             if !st.stop {
                                 dc_push_indent(mut st, indent)
                                 st.out.push("}\n")
@@ -1134,11 +1426,11 @@ priv fn dc_render_seq(
                             st.out.push("if (")
                             st.out.push(code.cond)
                             st.out.push(") {\n")
-                            dc_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            dc_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1, xctx)
                             if !st.stop {
                                 dc_push_indent(mut st, indent)
                                 st.out.push("} else {\n")
-                                dc_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                                dc_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1, xctx)
                             }
                             if !st.stop {
                                 dc_push_indent(mut st, indent)
@@ -1157,11 +1449,11 @@ priv fn dc_render_seq(
                         st.out.push("if (")
                         st.out.push(code.cond)
                         st.out.push(") {\n")
-                        dc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        dc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1, xctx)
                         if !st.stop {
                             dc_push_indent(mut st, indent)
                             st.out.push("} else {\n")
-                            dc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                            dc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1, xctx)
                         }
                         if !st.stop {
                             dc_push_indent(mut st, indent)
@@ -1174,7 +1466,7 @@ priv fn dc_render_seq(
                         st.out.push("if (")
                         st.out.push(code.cond)
                         st.out.push(") {\n")
-                        dc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        dc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1, xctx)
                         if !st.stop {
                             dc_push_indent(mut st, indent)
                             st.out.push("}\n")
@@ -1187,7 +1479,7 @@ priv fn dc_render_seq(
                         st.out.push("if (")
                         st.out.push(code.inv_cond)
                         st.out.push(") {\n")
-                        dc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        dc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1, xctx)
                         if !st.stop {
                             dc_push_indent(mut st, indent)
                             st.out.push("}\n")
@@ -1237,7 +1529,7 @@ priv fn dc_render_seq(
         if !dc_begin_block(mut st, cur, indent) {
             return
         }
-        dc_emit_block_statements(mut st, code, indent)
+        dc_emit_block_statements(mut st, code, indent, xctx, false)
         if st.stop {
             return
         }
@@ -1286,6 +1578,7 @@ priv fn dc_render_loop(
     li: u64,
     indent: u64,
     depth: u64,
+    xctx: DCXCtx,
 ) -> Option<u64> {
     if st.stop {
         return .None
@@ -1302,7 +1595,7 @@ priv fn dc_render_loop(
 
     // Case A: clean header check with one exit and one unconditional latch.
     let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
-    let hcode = dc_decode_block(img, header, hsize)
+    let hcode = dc_decode_block(img, header, hsize, xctx)
     if hcode.term == DC_TERM_JCC && exits.len() == 1 && dc_branch_only(hcode) {
         let exit_block = exits[0]
         let hss = ctx.succ.lookup(header) ?? Vec.new()
@@ -1324,7 +1617,7 @@ priv fn dc_render_loop(
                     latches_ok = false
                 } else {
                     let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
-                    let lcode = dc_decode_block(img, l, lsize)
+                    let lcode = dc_decode_block(img, l, lsize, xctx)
                     if lcode.term == DC_TERM_JCC {
                         latches_ok = false
                     }
@@ -1337,7 +1630,7 @@ priv fn dc_render_loop(
                         if !dc_begin_block(mut st, header, indent) {
                             return .None
                         }
-                        dc_emit_block_statements(mut st, hcode, indent)
+                        dc_emit_block_statements(mut st, hcode, indent, xctx, false)
                         if st.stop {
                             return .None
                         }
@@ -1351,7 +1644,7 @@ priv fn dc_render_loop(
                             latch_stop: .None,
                             entry_header: .None,
                         }
-                        dc_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        dc_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1, xctx)
                         if !st.stop {
                             dc_push_indent(mut st, indent)
                             st.out.push("}\n")
@@ -1368,7 +1661,7 @@ priv fn dc_render_loop(
         let latch = latches[0]
         let exit_block = exits[0]
         let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
-        let lcode = dc_decode_block(img, latch, lsize)
+        let lcode = dc_decode_block(img, latch, lsize, xctx)
         if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
             let lss = ctx.succ.lookup(latch) ?? Vec.new()
             if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
@@ -1384,7 +1677,7 @@ priv fn dc_render_loop(
                         latch_stop: .Some(latch),
                         entry_header: .Some(header),
                     }
-                    dc_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    dc_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1, xctx)
                     if !st.stop {
                         dc_push_indent(mut st, indent)
                         st.out.push("}\n")
@@ -1402,7 +1695,7 @@ priv fn dc_render_loop(
     st.out.push("while (true) {\n")
     let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
     let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
-    dc_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    dc_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1, xctx)
     if !st.stop {
         dc_push_indent(mut st, indent)
         st.out.push("}\n")
@@ -1410,7 +1703,7 @@ priv fn dc_render_loop(
     exit_opt
 }
 
-priv fn dc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+priv fn dc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph, xctx: DCXCtx) {
     for i in 0..ctx.g.blocks.len() {
         if st.stop {
             return
@@ -1424,8 +1717,8 @@ priv fn dc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
             return
         }
         st.structured = false
-        let code = dc_decode_block(img, b.addr, b.size)
-        dc_emit_block_statements(mut st, code, 1)
+        let code = dc_decode_block(img, b.addr, b.size, xctx)
+        dc_emit_block_statements(mut st, code, 1, xctx, false)
         if st.stop {
             return
         }
@@ -1459,7 +1752,14 @@ priv fn dc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
     }
 }
 
-priv fn dc_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>, type_text: str) -> DCResult {
+priv fn dc_render_once(
+    img: Image,
+    ctx: DCGraph,
+    f: Function,
+    seed_labels: Vec<u64>,
+    type_text: str,
+    xctx: DCXCtx,
+) -> DCResult {
     let labels = Set.new<u64>()
     for i in 0..seed_labels.len() {
         labels.insert(seed_labels[i])
@@ -1485,9 +1785,9 @@ priv fn dc_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u
         stop: false,
     }
     let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
-    dc_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    dc_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0, xctx)
     if !st.stop {
-        dc_render_unreachable(mut st, img, ctx)
+        dc_render_unreachable(mut st, img, ctx, xctx)
     }
     st.out.push("}\n")
     let text = pc_cap_output(st.out)

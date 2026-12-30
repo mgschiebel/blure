@@ -1,0 +1,1277 @@
+/// Expression, cast, call and switch helpers for the x86-64 structured decompiler.
+///
+/// The helpers here are deliberately local to the x86-64 decompiler: they track a small,
+/// bounded register expression environment per basic block (exact-width register keys),
+/// substitute known expressions into operands/conditions/call arguments, render width-correct
+/// casts, resolve direct call targets through analysis/symbol names, and prepare switch plans
+/// from `find_switch_tables`. Expressions are capped at `DCX_MAX_EXPR` bytes; when a compound
+/// expression would grow past the cap it is dropped instead of propagated. Malformed operand
+/// text and truncated bytes yield `.None`/fallback text, never a trap.
+///
+/// shortcut: stack arguments are recovered only from contiguous `push` instructions before a
+/// call with all six SysV64 register arguments known; upgrade if call sites use `[rsp+disp]`
+/// stores instead.
+namespace engine
+
+priv const DCX_MAX_EXPR: u64 = 160
+priv const DCX_ARG64: [str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+priv const DCX_ARG32: [str; 6] = ["edi", "esi", "edx", "ecx", "r8d", "r9d"]
+
+priv struct DCXExpr {
+    key: str
+    text: str
+    width: u16
+}
+
+priv struct DCXEnv {
+    exprs: Vec<DCXExpr>
+    push_args: Vec<str>
+    cmp_has: bool
+    cmp_is_test: bool
+    cmp_lhs: str
+    cmp_rhs: str
+    cmp_lhs_bits: u16
+    cmp_rhs_bits: u16
+    cmp_lhs_reg: bool
+    cmp_rhs_reg: bool
+}
+
+priv struct DCXLocal {
+    offset: i64
+    name: str
+    ty: InferredType
+}
+
+priv struct DCXCtx {
+    locals: Vec<DCXLocal>
+    params: Vec<(u64, InferredType)>
+    call_names: Vec<(u64, str)>
+    switches: Vec<SwitchTable>
+}
+
+priv struct DCXSwitchGroup {
+    target: u64
+    slots: Vec<u64>
+}
+
+priv struct DCXSwitchPlan {
+    index: str
+    groups: Vec<DCXSwitchGroup>
+}
+
+priv struct DCXDivPart {
+    quot_reg: str
+    quot_expr: str
+    rem_reg: str
+    rem_expr: str
+    width: u16
+}
+
+priv fn dcx_env_new() -> DCXEnv {
+    DCXEnv {
+        exprs: Vec.new(),
+        push_args: Vec.new(),
+        cmp_has: false,
+        cmp_is_test: false,
+        cmp_lhs: "",
+        cmp_rhs: "",
+        cmp_lhs_bits: 0,
+        cmp_rhs_bits: 0,
+        cmp_lhs_reg: false,
+        cmp_rhs_reg: false,
+    }
+}
+
+/// Builds the per-function x86-64 context from recovered types, symbols and switch tables.
+priv fn dcx_build_ctx(img: Image, analysis: Analysis, f: Function, types: Option<FunctionTypes>) -> DCXCtx {
+    let locals: Vec<DCXLocal> = Vec.new()
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    if types is .Some(ft) {
+        for i in 0..ft.locals.len() {
+            let l = ft.locals[i]
+            locals.push(DCXLocal { offset: l.stack_offset, name: l.name.clone(), ty: l.ty })
+        }
+        for i in 0..ft.params.len() {
+            let p = ft.params[i]
+            params.push((p.0, p.1))
+        }
+    }
+    let names: Vec<(u64, str)> = Vec.new()
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if s.addr != 0 && !s.import && !s.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == s.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(s.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((s.addr, clean))
+            }
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        let func = analysis.functions[i]
+        if func.addr != 0 && !func.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == func.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(func.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((func.addr, clean))
+            }
+        }
+    }
+    let one_fns: Vec<Function> = Vec.new()
+    one_fns.push(f.clone())
+    let one = Analysis { functions: one_fns, xrefs: Vec.new() }
+    DCXCtx {
+        locals,
+        params,
+        call_names: names,
+        switches: find_switch_tables(img, one),
+    }
+}
+
+// ── expression environment ────────────────────────────────────────────────────────────────
+
+priv fn dcx_lookup_expr(env: DCXEnv, key: str) -> Option<DCXExpr> {
+    let t = key.trim()
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key == t {
+            return .Some(DCXExpr {
+                key: env.exprs[i].key.clone(),
+                text: env.exprs[i].text.clone(),
+                width: env.exprs[i].width,
+            })
+        }
+    }
+    .None
+}
+
+priv fn dcx_lookup_text(env: DCXEnv, key: str) -> Option<str> {
+    if dcx_lookup_expr(env, key) is .Some(e) {
+        return .Some(e.text.clone())
+    }
+    .None
+}
+
+priv fn dcx_expr_key_canon(key: str) -> Option<str> {
+    canonical_x86_reg(key.trim())
+}
+
+priv fn dcx_set_expr(mut env: DCXEnv, key: str, text: str, width: u16) {
+    let k = key.trim().clone()
+    let canon = dcx_expr_key_canon(k)
+    let kept: Vec<DCXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        let drop = if canon is .Some(c) {
+            if dcx_expr_key_canon(e.key) is .Some(ec) {
+                c == ec
+            } else {
+                e.key == k
+            }
+        } else {
+            e.key == k
+        }
+        if !drop {
+            kept.push(DCXExpr { key: e.key.clone(), text: e.text.clone(), width: e.width })
+        }
+    }
+    env.exprs = kept
+    if !text.is_empty() && text.len() <= DCX_MAX_EXPR {
+        env.exprs.push(DCXExpr { key: k, text: text.clone(), width })
+    }
+}
+
+priv fn dcx_clear_key(mut env: DCXEnv, key: str) {
+    dcx_set_expr(mut env, key, "", 0)
+}
+
+priv fn dcx_clear_cmp(mut env: DCXEnv) {
+    env.cmp_has = false
+    env.cmp_is_test = false
+    env.cmp_lhs = ""
+    env.cmp_rhs = ""
+    env.cmp_lhs_bits = 0
+    env.cmp_rhs_bits = 0
+    env.cmp_lhs_reg = false
+    env.cmp_rhs_reg = false
+}
+
+priv fn dcx_is_caller_saved(canon: str) -> bool {
+    canon == "rax" || canon == "rcx" || canon == "rdx" || canon == "rsi" || canon == "rdi"
+        || canon == "r8" || canon == "r9" || canon == "r10" || canon == "r11"
+}
+
+priv fn dcx_clear_caller_saved(mut env: DCXEnv) {
+    let kept: Vec<DCXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        let drop = false
+        if dcx_expr_key_canon(e.key) is .Some(c) {
+            if dcx_is_caller_saved(c) {
+                drop = true
+            }
+        }
+        if !drop {
+            kept.push(DCXExpr { key: e.key.clone(), text: e.text.clone(), width: e.width })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn dcx_clear_operand_regs(mut env: DCXEnv, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !dcx_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && dcx_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = text[start..i]
+            if dcx_reg_width(tok) > 0 {
+                if dcx_expr_key_canon(tok) is .Some(c) {
+                    dcx_clear_key(mut env, c)
+                }
+            }
+        }
+    }
+}
+
+// ── operand/local/cast helpers ────────────────────────────────────────────────────────────
+
+priv fn dcx_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn dcx_reg_width(op: str) -> u16 {
+    let t = op.trim()
+    if t.len() == 0 || t == "rip" {
+        return 0
+    }
+    if canonical_x86_reg(t) is .None {
+        return 0
+    }
+    let n = t.len()
+    if t == "ah" || t == "ch" || t == "dh" || t == "bh" {
+        return 8
+    }
+    let last = t.byte(n - 1)
+    if n == 2 && t.byte(0) == 'r' && last >= '0' && last <= '9' {
+        return 64
+    }
+    if n == 3 && t.byte(0) == 'r' && t.byte(1) >= '0' && t.byte(1) <= '9' {
+        if last == 'b' {
+            return 8
+        }
+        if last == 'w' {
+            return 16
+        }
+        if last == 'd' {
+            return 32
+        }
+        return 64
+    }
+    if n == 2 {
+        if last == 'l' || last == 'h' {
+            return 8
+        }
+        if last == 'x' || last == 'i' || last == 'p' {
+            return 16
+        }
+        return 0
+    }
+    if n == 3 {
+        if t.byte(0) == 'e' {
+            return 32
+        }
+        if t.byte(0) == 'r' {
+            return 64
+        }
+        if last == 'l' {
+            return 8
+        }
+    }
+    0
+}
+
+priv fn dcx_type_bits(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+priv fn dcx_unsigned_type(bits: u16) -> str {
+    if bits == 8 {
+        "uint8_t"
+    } else if bits == 16 {
+        "uint16_t"
+    } else if bits == 32 {
+        "uint32_t"
+    } else if bits == 128 {
+        "unsigned __int128"
+    } else {
+        "uint64_t"
+    }
+}
+
+priv fn dcx_signed_type(bits: u16) -> str {
+    if bits == 8 {
+        "int8_t"
+    } else if bits == 16 {
+        "int16_t"
+    } else if bits == 32 {
+        "int32_t"
+    } else if bits == 128 {
+        "__int128"
+    } else {
+        "int64_t"
+    }
+}
+
+priv fn dcx_is_atom(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let depth: u64 = 0
+    let local_name = s.starts_with("local_")
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == ' ' || c == '(' || c == ')' || c == '+' || c == '*' || c == '/' || c == '%'
+                || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '?' || c == ':'
+                || c == '!' || c == '~' || c == ',' {
+                return false
+            }
+            if c == '-' && i > 0 && !local_name {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn dcx_paren(s: str) -> str {
+    if dcx_is_atom(s) {
+        return s.clone()
+    }
+    let out = "("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn dcx_combine(a: str, op: str, b: str) -> str {
+    let out = ""
+    out.push(dcx_paren(a))
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(dcx_paren(b))
+    out
+}
+
+priv fn dcx_cast_expr(ty: str, expr: str) -> str {
+    let out = "("
+    out.push(ty)
+    out.push(")")
+    if dcx_is_atom(expr) {
+        out.push(expr)
+    } else {
+        out.push("(")
+        out.push(expr)
+        out.push(")")
+    }
+    out
+}
+
+priv fn dcx_parse_hex(s: str) -> Option<u64> {
+    if !s.starts_with("0x") || s.len() < 3 || s.len() > 18 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 2..s.len() {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        val = val * 16 + n.to_u64()
+    }
+    .Some(val)
+}
+
+/// Parses the raw stack displacement of `[rbp +/- disp]`/`[rsp +/- disp]`, or `.None`.
+priv fn dcx_stack_offset(op: str) -> Option<i64> {
+    let lb = op.find("[") ?? 9999
+    if lb >= op.len() {
+        return .None
+    }
+    let rb = op.find("]") ?? 9999
+    if rb <= lb || rb > op.len() {
+        return .None
+    }
+    let inside = op[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let toks = inside.split(" ")
+    let base = ""
+    let disp: i64 = 0
+    let neg = false
+    let has_disp = false
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        if t.is_empty() {
+            continue
+        }
+        if t == "+" {
+            neg = false
+        } else if t == "-" {
+            neg = true
+        } else if t.starts_with("0x") {
+            let .Some(v) = dcx_parse_hex(t) else { return .None }
+            let mag = v.to_i64()
+            disp = if neg { 0 - mag } else { mag }
+            has_disp = true
+        } else if base.is_empty() && !t.contains("*") && !t.contains("+") && !t.contains("-") {
+            base = t.clone()
+        } else {
+            return .None
+        }
+    }
+    if !has_disp {
+        disp = 0
+    }
+    if base != "rbp" && base != "rsp" {
+        return .None
+    }
+    .Some(disp)
+}
+
+priv fn dcx_local_match(op: str, xctx: DCXCtx) -> Option<DCXLocal> {
+    let .Some(off) = dcx_stack_offset(op) else { return .None }
+    for i in 0..xctx.locals.len() {
+        if xctx.locals[i].offset == off {
+            return .Some(DCXLocal {
+                offset: xctx.locals[i].offset,
+                name: xctx.locals[i].name.clone(),
+                ty: xctx.locals[i].ty,
+            })
+        }
+    }
+    .None
+}
+
+priv fn dcx_local_name(op: str, xctx: DCXCtx) -> Option<str> {
+    if dcx_local_match(op, xctx) is .Some(l) {
+        return .Some(l.name.clone())
+    }
+    .None
+}
+
+priv fn dcx_operand_bits(op: str, xctx: DCXCtx) -> u16 {
+    let rw = dcx_reg_width(op)
+    if rw > 0 {
+        return rw
+    }
+    if dcx_local_match(op, xctx) is .Some(l) {
+        let w = dcx_type_bits(l.ty)
+        if w > 0 {
+            return w
+        }
+        return 64
+    }
+    0
+}
+
+/// Destination operand text: stack locals become their recovered names, others stay operands.
+priv fn dcx_dst_text(op: str, xctx: DCXCtx) -> str {
+    if dcx_local_name(op, xctx) is .Some(n) {
+        return n
+    }
+    pc_operand(op)
+}
+
+/// Source operand text: substitute known register expressions and stack local names.
+priv fn dcx_src_text(op: str, env: DCXEnv, xctx: DCXCtx) -> str {
+    let t = op.trim()
+    if dcx_reg_width(t) > 0 {
+        if dcx_lookup_text(env, t) is .Some(txt) {
+            return txt
+        }
+    }
+    if dcx_local_name(t, xctx) is .Some(n) {
+        return n
+    }
+    pc_operand(t)
+}
+
+priv fn dcx_lea_rhs(op: str, xctx: DCXCtx) -> str {
+    let out = "&"
+    if dcx_local_name(op, xctx) is .Some(n) {
+        out.push(n)
+    } else {
+        out.push(pc_sanitize(op.trim().clone(), DC_MAX_OPERAND))
+    }
+    out
+}
+
+/// Width of the source operand of `movzx`/`movsx`/`movsxd` from a register or opcode bytes.
+priv fn dcx_cast_src_bits(insn: Instruction, m: str, src: str) -> u16 {
+    let rw = dcx_reg_width(src)
+    if rw > 0 {
+        return rw
+    }
+    let i: u64 = 0
+    let n = insn.bytes.len()
+    let scanning = true
+    while scanning && i < n {
+        let c = insn.bytes[i]
+        if c == 0x66 || c == 0x67 || c == 0xF0 || c == 0xF2 || c == 0xF3 || c == 0x2E
+            || c == 0x36 || c == 0x3E || c == 0x26 || c == 0x64 || c == 0x65
+            || (c >= 0x40 && c <= 0x4F) {
+            i += 1
+        } else {
+            scanning = false
+        }
+    }
+    if i >= n {
+        if m == "movsxd" {
+            return 32
+        }
+        return 0
+    }
+    let op = insn.bytes[i]
+    if op == 0x0F && i + 1 < n {
+        let op2 = insn.bytes[i + 1]
+        if op2 == 0xB6 || op2 == 0xBE {
+            return 8
+        }
+        if op2 == 0xB7 || op2 == 0xBF {
+            return 16
+        }
+    }
+    if op == 0x63 {
+        return 32
+    }
+    if m == "movsxd" {
+        return 32
+    }
+    0
+}
+
+priv fn dcx_mov_cast_rhs(insn: Instruction, m: str, src_op: str, env: DCXEnv, xctx: DCXCtx) -> str {
+    let src = dcx_src_text(src_op, env, xctx)
+    let bits = dcx_cast_src_bits(insn, m, src_op)
+    if bits == 0 || bits >= 64 {
+        return src
+    }
+    let ty = if m == "movzx" { dcx_unsigned_type(bits) } else { dcx_signed_type(bits) }
+    dcx_cast_expr(ty, src)
+}
+
+priv fn dcx_narrow_rhs(dst_op: str, src_op: str, src_text: str, xctx: DCXCtx) -> str {
+    let dw = dcx_operand_bits(dst_op, xctx)
+    let sw = dcx_operand_bits(src_op, xctx)
+    if dw > 0 && sw > dw && dw < 64 && dcx_reg_width(src_op) > 0 {
+        return dcx_cast_expr(dcx_unsigned_type(dw), src_text)
+    }
+    if dcx_local_match(dst_op, xctx) is .Some(l) {
+        let lb = dcx_type_bits(l.ty)
+        if lb > 0 && sw > lb && lb < 64 && dcx_reg_width(src_op) > 0 {
+            return dcx_cast_expr(dc_type_name(l.ty), src_text)
+        }
+    }
+    src_text.clone()
+}
+
+// ── conditions and compare/setcc idioms ───────────────────────────────────────────────────
+
+priv fn dcx_cc_unsigned(m: str) -> bool {
+    m == "jb" || m == "jc" || m == "jnae" || m == "jbe" || m == "jna" || m == "ja"
+        || m == "jnbe" || m == "jae" || m == "jnc" || m == "jnb"
+}
+
+priv fn dcx_condition(
+    m: str,
+    is_test: bool,
+    lhs: str,
+    rhs: str,
+    lhs_bits: u16,
+    rhs_bits: u16,
+    lhs_reg: bool,
+    rhs_reg: bool,
+) -> str {
+    if is_test && lhs == rhs {
+        if m == "je" || m == "jz" {
+            let out = ""
+            out.push(lhs)
+            out.push(" == 0")
+            return out
+        }
+        if m == "jne" || m == "jnz" {
+            let out = ""
+            out.push(lhs)
+            out.push(" != 0")
+            return out
+        }
+    }
+    if is_test {
+        if m == "je" || m == "jz" {
+            let out = "("
+            out.push(lhs)
+            out.push(" & ")
+            out.push(rhs)
+            out.push(") == 0")
+            return out
+        }
+        if m == "jne" || m == "jnz" {
+            let out = "("
+            out.push(lhs)
+            out.push(" & ")
+            out.push(rhs)
+            out.push(") != 0")
+            return out
+        }
+        let out = m.clone()
+        out.push("(")
+        out.push(lhs)
+        out.push(", ")
+        out.push(rhs)
+        out.push(")")
+        return out
+    }
+    let op = pc_cc_op(m)
+    if op.is_empty() {
+        let out = m.clone()
+        out.push("(")
+        out.push(lhs)
+        out.push(", ")
+        out.push(rhs)
+        out.push(")")
+        return out
+    }
+    let l = lhs.clone()
+    let r = rhs.clone()
+    if dcx_cc_unsigned(m) {
+        if lhs_reg && lhs_bits > 0 && lhs_bits < 64 {
+            l = dcx_cast_expr(dcx_unsigned_type(lhs_bits), lhs)
+        }
+        if rhs_reg && rhs_bits > 0 && rhs_bits < 64 {
+            r = dcx_cast_expr(dcx_unsigned_type(rhs_bits), rhs)
+        }
+    }
+    let out = ""
+    out.push(l)
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(r)
+    out
+}
+
+priv fn dcx_cc_mnemonic(m: str) -> Option<str> {
+    if m.starts_with("set") && m.len() > 3 {
+        return .Some("j${m[3..]}")
+    }
+    if m.starts_with("cmov") && m.len() > 4 {
+        return .Some("j${m[4..]}")
+    }
+    .None
+}
+
+priv fn dcx_cmp_condition(m: str, env: DCXEnv) -> Option<str> {
+    if !env.cmp_has {
+        return .None
+    }
+    let cc_opt = dcx_cc_mnemonic(m)
+    let .Some(cc) = cc_opt else { return .None }
+    .Some(dcx_condition(
+        cc,
+        env.cmp_is_test,
+        env.cmp_lhs,
+        env.cmp_rhs,
+        env.cmp_lhs_bits,
+        env.cmp_rhs_bits,
+        env.cmp_lhs_reg,
+        env.cmp_rhs_reg,
+    ))
+}
+
+// ── sign extensions / division ────────────────────────────────────────────────────────────
+
+priv fn dcx_sign_extend_expr(src: str, bits: u16) -> str {
+    let out = "(("
+    out.push(dcx_signed_type(bits))
+    out.push(")")
+    out.push(src)
+    out.push(" < 0) ? -1 : 0")
+    out
+}
+
+priv fn dcx_sign_extend_parts(insn: Instruction, m: str) -> Option<(str, str, u16)> {
+    if m == "cdq" {
+        return .Some(("edx", dcx_sign_extend_expr("eax", 32), 32))
+    }
+    if m == "cqo" {
+        return .Some(("rdx", dcx_sign_extend_expr("rax", 64), 64))
+    }
+    if m == "cwd" {
+        return .Some(("dx", dcx_sign_extend_expr("ax", 16), 16))
+    }
+    if m == "cwde" {
+        return .Some(("eax", dcx_cast_expr("int16_t", "ax"), 32))
+    }
+    if m == "cdqe" {
+        return .Some(("rax", dcx_cast_expr("int32_t", "eax"), 64))
+    }
+    if m == "cbw" {
+        return .Some(("ax", dcx_cast_expr("int8_t", "al"), 16))
+    }
+    let _ = insn
+    .None
+}
+
+priv fn dcx_div_width(insn: Instruction, src: str) -> u16 {
+    let rw = dcx_reg_width(src)
+    if rw > 0 {
+        return rw
+    }
+    let i: u64 = 0
+    let n = insn.bytes.len()
+    let op66 = false
+    let rexw = false
+    let scanning = true
+    while scanning && i < n {
+        let c = insn.bytes[i]
+        if c == 0x66 {
+            op66 = true
+            i += 1
+        } else if c == 0x67 || c == 0xF0 || c == 0xF2 || c == 0xF3 || c == 0x2E || c == 0x36
+            || c == 0x3E || c == 0x26 || c == 0x64 || c == 0x65 {
+            i += 1
+        } else if c >= 0x40 && c <= 0x4F {
+            if (c & 8) != 0 {
+                rexw = true
+            }
+            i += 1
+        } else {
+            scanning = false
+        }
+    }
+    if i < n && insn.bytes[i] == 0xF6 {
+        return 8
+    }
+    if rexw {
+        return 64
+    }
+    if op66 {
+        return 16
+    }
+    32
+}
+
+priv fn dcx_div_parts(insn: Instruction, m: str, env: DCXEnv, xctx: DCXCtx) -> Option<DCXDivPart> {
+    let ops = dc_split_ops(insn.operands)
+    if ops.len() != 1 {
+        return .None
+    }
+    let src = dcx_src_text(ops[0], env, xctx)
+    let width = dcx_div_width(insn, ops[0])
+    let signed = m == "idiv"
+    if width != 8 && width != 16 && width != 32 && width != 64 {
+        return .None
+    }
+    let quot_reg = if width == 8 {
+        "al"
+    } else if width == 16 {
+        "ax"
+    } else if width == 32 {
+        "eax"
+    } else {
+        "rax"
+    }
+    let rem_reg = if width == 8 {
+        "ah"
+    } else if width == 16 {
+        "dx"
+    } else if width == 32 {
+        "edx"
+    } else {
+        "rdx"
+    }
+    let have = if width == 8 {
+        "ax"
+    } else if width == 16 {
+        if signed {
+            "(((int32_t)dx << 16) | ax)"
+        } else {
+            "(((uint32_t)dx << 16) | ax)"
+        }
+    } else if width == 32 {
+        if signed {
+            "(((int64_t)edx << 32) | eax)"
+        } else {
+            "(((uint64_t)edx << 32) | eax)"
+        }
+    } else if signed {
+        "(((__int128)rdx << 64) | rax)"
+    } else {
+        "(((unsigned __int128)rdx << 64) | rax)"
+    }
+    let ty = if signed { dcx_signed_type(width) } else { dcx_unsigned_type(width) }
+    let src_w = dcx_paren(src)
+    let q_inner = "${have} / ${src_w}"
+    let r_inner = "${have} % ${src_w}"
+    let quot_expr = dcx_cast_expr(ty, q_inner)
+    let rem_expr = dcx_cast_expr(ty, r_inner)
+    .Some(DCXDivPart { quot_reg, quot_expr, rem_reg, rem_expr, width })
+}
+
+// ── environment update per instruction ────────────────────────────────────────────────────
+
+priv fn dcx_update_bin(
+    m: str,
+    ops: Vec<str>,
+    mut env: DCXEnv,
+    xctx: DCXCtx,
+) {
+    if ops.len() < 2 {
+        return
+    }
+    let dst_raw = ops[0].trim().clone()
+    let src_raw = ops[1].trim().clone()
+    let dst_w = dcx_reg_width(dst_raw)
+    if dst_w == 0 {
+        return
+    }
+    let old = dcx_lookup_text(env, dst_raw) ?? dst_raw.clone()
+    let src = dcx_src_text(src_raw, env, xctx)
+    let same = dst_raw == src_raw
+    if (m == "sub" || m == "xor") && same {
+        dcx_set_expr(mut env, dst_raw, "0", dst_w)
+        return
+    }
+    if m == "and" && dc_imm_eq(src_raw, 0) {
+        dcx_set_expr(mut env, dst_raw, "0", dst_w)
+        return
+    }
+    if (m == "add" || m == "sub" || m == "or" || m == "xor") && dc_imm_eq(src_raw, 0) {
+        dcx_set_expr(mut env, dst_raw, old, dst_w)
+        return
+    }
+    if (m == "and" || m == "or") && same {
+        dcx_set_expr(mut env, dst_raw, old, dst_w)
+        return
+    }
+    let op = if m == "add" {
+        "+"
+    } else if m == "sub" {
+        "-"
+    } else if m == "and" {
+        "&"
+    } else if m == "or" {
+        "|"
+    } else {
+        "^"
+    }
+    dcx_set_expr(mut env, dst_raw, dcx_combine(old, op, src), dst_w)
+}
+
+priv fn dcx_update_imul(ops: Vec<str>, mut env: DCXEnv, xctx: DCXCtx) {
+    if ops.len() == 2 {
+        let dst = ops[0].trim().clone()
+        let src_raw = ops[1].trim().clone()
+        let dst_w = dcx_reg_width(dst)
+        if dst_w > 0 {
+            let old = dcx_lookup_text(env, dst) ?? dst.clone()
+            let src = dcx_src_text(src_raw, env, xctx)
+            if dc_imm_eq(src_raw, 0) {
+                dcx_set_expr(mut env, dst, "0", dst_w)
+            } else if dc_imm_eq(src_raw, 1) {
+                if dst != src_raw {
+                    dcx_set_expr(mut env, dst, src, dst_w)
+                }
+            } else {
+                dcx_set_expr(mut env, dst, dcx_combine(old, "*", src), dst_w)
+            }
+        }
+    } else if ops.len() == 3 {
+        let dst = ops[0].trim().clone()
+        let src_raw = ops[1].trim().clone()
+        let imm_raw = ops[2].trim().clone()
+        let dst_w = dcx_reg_width(dst)
+        if dst_w > 0 {
+            let src = dcx_src_text(src_raw, env, xctx)
+            if dc_imm_eq(imm_raw, 0) {
+                dcx_set_expr(mut env, dst, "0", dst_w)
+            } else if dc_imm_eq(imm_raw, 1) {
+                if dst == src_raw {
+                    dcx_set_expr(mut env, dst, src, dst_w)
+                } else {
+                    dcx_set_expr(mut env, dst, src, dst_w)
+                }
+            } else {
+                let imm = dcx_src_text(imm_raw, env, xctx)
+                dcx_set_expr(mut env, dst, dcx_combine(src, "*", imm), dst_w)
+            }
+        }
+    }
+}
+
+/// Updates the expression environment for one instruction (called after it is emitted).
+priv fn dcx_prepare(insn: Instruction, mut env: DCXEnv, xctx: DCXCtx) {
+    let m = insn.mnemonic.trim().clone()
+    let ops = dc_split_ops(insn.operands)
+    let is_push = m == "push"
+    if !is_push {
+        env.push_args.clear()
+    }
+    if is_push {
+        if ops.len() > 0 && env.push_args.len() < 16 {
+            let e = dcx_src_text(ops[0], env, xctx)
+            env.push_args.push(e)
+        }
+        dcx_clear_cmp(mut env)
+        return
+    }
+    if m == "cmp" || m == "test" {
+        if ops.len() >= 2 && !ops[0].trim().is_empty() && !ops[1].trim().is_empty() {
+            let lraw = ops[0].trim().clone()
+            let rraw = ops[1].trim().clone()
+            env.cmp_has = true
+            env.cmp_is_test = m == "test"
+            env.cmp_lhs = dcx_src_text(lraw, env, xctx)
+            env.cmp_rhs = dcx_src_text(rraw, env, xctx)
+            env.cmp_lhs_bits = dcx_operand_bits(lraw, xctx)
+            env.cmp_rhs_bits = dcx_operand_bits(rraw, xctx)
+            env.cmp_lhs_reg = dcx_reg_width(lraw) > 0
+            env.cmp_rhs_reg = dcx_reg_width(rraw) > 0
+        } else {
+            dcx_clear_cmp(mut env)
+        }
+        return
+    }
+    let keep_cmp = m.starts_with("set") || m.starts_with("cmov")
+    if m == "mov" || m == "movabs" {
+        if ops.len() >= 2 {
+            let dst = ops[0].trim().clone()
+            let dw = dcx_reg_width(dst)
+            if dw > 0 {
+                let rhs = dcx_src_text(ops[1], env, xctx)
+                let rhs2 = dcx_narrow_rhs(dst, ops[1], rhs, xctx)
+                dcx_set_expr(mut env, dst, rhs2, dw)
+            }
+        }
+    } else if m == "movzx" || m == "movsx" || m == "movsxd" {
+        if ops.len() >= 2 {
+            let dst = ops[0].trim().clone()
+            let dw = dcx_reg_width(dst)
+            if dw > 0 {
+                let rhs = dcx_mov_cast_rhs(insn, m, ops[1], env, xctx)
+                dcx_set_expr(mut env, dst, rhs, dw)
+            }
+        }
+    } else if m == "lea" {
+        if ops.len() >= 2 {
+            let dst = ops[0].trim().clone()
+            let dw = dcx_reg_width(dst)
+            if dw > 0 {
+                let rhs = dcx_lea_rhs(ops[1], xctx)
+                dcx_set_expr(mut env, dst, rhs, dw)
+            }
+        }
+    } else if m == "add" || m == "sub" || m == "and" || m == "or" || m == "xor" {
+        dcx_update_bin(m, ops, mut env, xctx)
+    } else if m == "imul" {
+        dcx_update_imul(ops, mut env, xctx)
+    } else if m == "shl" || m == "sal" || m == "shr" || m == "sar" {
+        if ops.len() >= 2 {
+            let dst = ops[0].trim().clone()
+            let dw = dcx_reg_width(dst)
+            if dw > 0 {
+                let old = dcx_lookup_text(env, dst) ?? dst.clone()
+                let src = dcx_src_text(ops[1], env, xctx)
+                if dc_imm_eq(ops[1], 0) {
+                    dcx_set_expr(mut env, dst, old, dw)
+                } else {
+                    let op = if m == "shr" || m == "sar" { ">>" } else { "<<" }
+                    dcx_set_expr(mut env, dst, dcx_combine(old, op, src), dw)
+                }
+            }
+        }
+    } else if m == "inc" || m == "dec" {
+        if ops.len() >= 1 {
+            dcx_clear_key(mut env, ops[0].trim().clone())
+        }
+    } else if m == "neg" || m == "not" {
+        if ops.len() >= 1 {
+            let dst = ops[0].trim().clone()
+            let dw = dcx_reg_width(dst)
+            if dw > 0 {
+                let old = dcx_lookup_text(env, dst) ?? dst.clone()
+                let expr = if m == "neg" {
+                    "-${dcx_paren(old)}"
+                } else {
+                    "~${dcx_paren(old)}"
+                }
+                dcx_set_expr(mut env, dst, expr, dw)
+            }
+        }
+    } else if m == "pop" {
+        if ops.len() >= 1 {
+            dcx_clear_key(mut env, ops[0].trim().clone())
+        }
+    } else if m.starts_with("set") {
+        if ops.len() >= 1 {
+            let dst = ops[0].trim().clone()
+            if dcx_reg_width(dst) > 0 {
+                if dcx_cmp_condition(m, env) is .Some(cond) {
+                    dcx_set_expr(mut env, dst, cond, 8)
+                } else {
+                    dcx_clear_key(mut env, dst)
+                }
+            }
+        }
+    } else if m.starts_with("cmov") {
+        if ops.len() >= 2 {
+            let dst = ops[0].trim().clone()
+            let dw = dcx_reg_width(dst)
+            if dw > 0 {
+                if dcx_cmp_condition(m, env) is .Some(cond) {
+                    let old = dcx_lookup_text(env, dst) ?? dst.clone()
+                    let src = dcx_src_text(ops[1], env, xctx)
+                    let expr = "${cond} ? ${src} : ${dcx_paren(old)}"
+                    dcx_set_expr(mut env, dst, expr, dw)
+                } else {
+                    dcx_clear_key(mut env, dst)
+                }
+            }
+        }
+    } else if m == "cdq" || m == "cqo" || m == "cwd" || m == "cwde" || m == "cdqe" || m == "cbw" {
+        if dcx_sign_extend_parts(insn, m) is .Some(part) {
+            dcx_set_expr(mut env, part.0, part.1, part.2)
+        }
+    } else if m == "div" || m == "idiv" {
+        if dcx_div_parts(insn, m, env, xctx) is .Some(p) {
+            dcx_set_expr(mut env, p.quot_reg, p.quot_expr, p.width)
+            if p.width != 8 {
+                dcx_set_expr(mut env, p.rem_reg, p.rem_expr, p.width)
+            }
+        }
+    } else if m == "call" || m == "cpuid" || m == "syscall" {
+        dcx_clear_caller_saved(mut env)
+    } else {
+        dcx_clear_operand_regs(mut env, insn.operands)
+    }
+    if !keep_cmp {
+        dcx_clear_cmp(mut env)
+    }
+}
+
+// ── call helpers ──────────────────────────────────────────────────────────────────────────
+
+priv fn dcx_call_name(addr: u64, xctx: DCXCtx) -> Option<str> {
+    for i in 0..xctx.call_names.len() {
+        if xctx.call_names[i].0 == addr {
+            return .Some(xctx.call_names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn dcx_param_has(xctx: DCXCtx, idx: u64) -> bool {
+    for i in 0..xctx.params.len() {
+        if xctx.params[i].0 == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dcx_call_args(env: DCXEnv, xctx: DCXCtx) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let stop = false
+    for i in 0..6 {
+        if stop {
+            break
+        }
+        let found: Option<str> = .None
+        if dcx_lookup_text(env, DCX_ARG64[i]) is .Some(t) {
+            found = .Some(t)
+        } else if dcx_lookup_text(env, DCX_ARG32[i]) is .Some(t) {
+            found = .Some(t)
+        }
+        if found is .Some(t) {
+            args.push(t)
+        } else if dcx_param_has(xctx, i) {
+            args.push(DCX_ARG64[i].clone())
+        } else {
+            stop = true
+        }
+    }
+    if args.len() == 6 && env.push_args.len() > 0 {
+        let n = env.push_args.len()
+        let k: u64 = 0
+        while k < n {
+            args.push(env.push_args[n - 1 - k].clone())
+            k += 1
+        }
+    }
+    args
+}
+
+priv fn dcx_join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+/// Decodes a bounded linear block size from `addr` stopping at a control-flow terminator.
+priv fn dcx_linear_block_size(img: Image, addr: u64) -> u64 {
+    let cur = addr
+    let total: u64 = 0
+    let count: u64 = 0
+    let done = false
+    while !done && count < 64 {
+        let .Some(buf) = img.read_upto(cur, 15) else { break }
+        let .Some(insn) = decode_x86_64(buf.view_of(), cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        total += insn.size
+        cur += insn.size
+        count += 1
+        let m = insn.mnemonic.trim().clone()
+        if m == "ret" || m == "jmp" || pc_is_jcc(m) || m == "hlt" || m == "ud2" || m == "int3" {
+            done = true
+        }
+    }
+    total
+}
+
+// ── switch helpers ────────────────────────────────────────────────────────────────────────
+
+priv fn dcx_switch_at(addr: u64, xctx: DCXCtx) -> Option<SwitchTable> {
+    for i in 0..xctx.switches.len() {
+        if xctx.switches[i].insn_addr == addr {
+            return .Some(xctx.switches[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn dcx_switch_index(ops: str) -> Option<str> {
+    let lb = ops.find("[") ?? 9999
+    if lb >= ops.len() {
+        return .None
+    }
+    let rb = ops.find("]") ?? 9999
+    if rb <= lb || rb > ops.len() {
+        return .None
+    }
+    let inside = ops[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let toks = inside.split(" ")
+    for i in 0..toks.len() {
+        let t = toks[i].trim()
+        let star = t.find("*") ?? 9999
+        if star > 0 && star < t.len() {
+            let name = t[0..star].trim()
+            if dcx_reg_width(name) > 0 {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn dcx_switch_slots(img: Image, table: SwitchTable) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    if table.entry_size != 4 && table.entry_size != 8 {
+        return out
+    }
+    let cap = if table.count < 256 { table.count } else { 256 }
+    let base = img.info.image_base
+    let i: u64 = 0
+    while i < cap {
+        let .Some(raw) = sw_read_entry(img, table.table_addr, table.entry_size, i) else { break }
+        if sw_resolve_entry(img, raw, table.entry_size, base) is .Some(t) {
+            out.push((i, t))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn dcx_switch_groups(slots: Vec<(u64, u64)>) -> Vec<DCXSwitchGroup> {
+    let groups: Vec<DCXSwitchGroup> = Vec.new()
+    for i in 0..slots.len() {
+        let slot = slots[i].0
+        let target = slots[i].1
+        let found = for j in 0..groups.len() {
+            if groups[j].target == target {
+                groups[j].slots.push(slot)
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            let s: Vec<u64> = Vec.new()
+            s.push(slot)
+            groups.push(DCXSwitchGroup { target, slots: s })
+        }
+    }
+    groups
+}
+
+/// Builds a switch plan when the block ends in an indirect jump matching a recovered table.
+priv fn dcx_switch_plan(img: Image, xctx: DCXCtx, code: DCBlockCode) -> Option<DCXSwitchPlan> {
+    if code.insns.len() == 0 {
+        return .None
+    }
+    let last = code.insns[code.insns.len() - 1]
+    if last.mnemonic.trim() != "jmp" || last.target is .Some(_) {
+        return .None
+    }
+    let .Some(sw) = dcx_switch_at(last.addr, xctx) else { return .None }
+    let .Some(index) = dcx_switch_index(last.operands) else { return .None }
+    let slots = dcx_switch_slots(img, sw)
+    let groups = dcx_switch_groups(slots)
+    if groups.len() == 0 {
+        return .None
+    }
+    .Some(DCXSwitchPlan { index, groups })
+}
