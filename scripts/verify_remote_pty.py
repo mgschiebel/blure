@@ -109,6 +109,93 @@ def main():
         fns = json.loads(body).get("functions", []) if st == 200 else []
         checks["rpc_functions_ok"] = st == 200 and any(f.get("name") == "main" for f in fns)
 
+        debug_paths = [
+            "/rpc/debug/status", "/rpc/debug/launch", "/rpc/debug/attach",
+            "/rpc/debug/detach", "/rpc/debug/kill", "/rpc/debug/continue",
+            "/rpc/debug/step", "/rpc/debug/registers", "/rpc/debug/set_register",
+            "/rpc/debug/read_memory", "/rpc/debug/write_memory",
+            "/rpc/debug/set_breakpoint", "/rpc/debug/clear_breakpoint",
+        ]
+        debug_unauth_ok = True
+        for path in debug_paths:
+            st, _, _ = https_req(ctx, port, "POST", path, "{}")
+            if st != 401:
+                debug_unauth_ok = False
+        checks["debug_rpc_requires_auth"] = debug_unauth_ok
+
+        st, hdrs, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
+        no_session = json.loads(body) if body else {}
+        checks["debug_status_no_session_404"] = (
+            st == 404
+            and hdrs.get("content-type", "").startswith("application/json")
+            and "no live debug session" in no_session.get("message", "")
+        )
+
+        st, _, _ = https_req(ctx, port, "POST", "/rpc/debug/launch", "{bad", auth)
+        checks["debug_malformed_json_400"] = st == 400
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/debug/launch",
+                                json.dumps({"path": "/bin/true", "bogus": 1}), auth)
+        checks["debug_unknown_field_400"] = (
+            st == 400 and "invalid debug launch request" in body
+        )
+
+        st, _, _ = https_req(ctx, port, "POST", "/rpc/debug/status",
+                             json.dumps({"bogus": 1}), auth)
+        checks["debug_empty_request_unknown_field_400"] = st == 400
+        st, _, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
+        checks["debug_server_alive_after_bad_requests"] = (
+            st == 404 and "no live debug session" in body
+        )
+
+        st, _, body = https_req(ctx, port, "POST", "/rpc/debug/launch",
+                                json.dumps({"path": "/bin/true"}), auth)
+        launched = json.loads(body) if st == 200 else {}
+        if st == 200 and launched.get("pid", 0) > 0:
+            pid = launched["pid"]
+            checks["debug_launch_ok"] = True
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
+            dbg_status = json.loads(body) if st == 200 else {}
+            checks["debug_status_ok"] = (
+                st == 200 and dbg_status.get("pid") == pid
+                and dbg_status.get("stopped") is True
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/registers", "{}", auth)
+            regs = json.loads(body) if st == 200 else {}
+            checks["debug_registers_ok"] = (
+                st == 200 and regs.get("rip", 0) != 0
+                and "rax" in regs and "rsp" in regs
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/read_memory",
+                                    json.dumps({"addr": 0, "len": 0}), auth)
+            checks["debug_bounds_400"] = st == 400 and "len must be between" in body
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/attach",
+                                    json.dumps({"pid": 999999}), auth)
+            checks["debug_attach_already_active_400"] = (
+                st == 400 and "already active" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/detach", "{}", auth)
+            detached = json.loads(body) if st == 200 else {}
+            checks["debug_detach_ok"] = (
+                st == 200 and detached.get("pid") == pid
+                and bool(detached.get("detached") or detached.get("killed"))
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
+            checks["debug_status_after_detach_404"] = (
+                st == 404 and "no live debug session" in body
+            )
+        else:
+            # ptrace denied (sandbox): expect a clean JSON error and no live session left.
+            launch_err = json.loads(body) if body else {}
+            checks["debug_launch_denied_clean"] = (
+                st in (400, 500)
+                and "launch failed" in launch_err.get("message", "")
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
+            checks["debug_status_after_failed_launch_404"] = (
+                st == 404 and "no live debug session" in body
+            )
+
         init_msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                     "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                                "clientInfo": {"name": "verify", "version": "1"}}}
