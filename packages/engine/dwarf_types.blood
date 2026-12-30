@@ -1,0 +1,998 @@
+/// DWARF v2-v5 `.debug_info` / `.debug_abbrev` type-DIE extraction.
+///
+/// Collects structure, class, union, enumeration, typedef, pointer, array and base type DIEs
+/// into `DwarfType` records, with names, byte sizes, type references, structure/class/union
+/// members (`DW_TAG_member` with name, type ref and constant data_member_location), enumerator
+/// names, and base-type encoding. Other DIEs (compile units, subprograms, variables, subranges,
+/// unknown tags) are walked and skipped so sibling and child chains stay aligned. Recognized
+/// type tags are emitted in DIE order, including nested types; members and enumerators attach
+/// to their directly enclosing type.
+///
+/// Supported units: 32-bit DWARF v2-v5 compilation units (`DW_UT_compile` for v5), 4- or
+/// 8-byte addresses, little- or big-endian headers/values. `parse_dwarf_types` assumes
+/// little-endian; `parse_dwarf_types_endian` takes the endianness and `dwarf_types(img)` uses
+/// the image's ELF endianness. The 64-bit DWARF initial-length marker is rejected.
+///
+/// Attribute forms: addr, block/block1/block2/block4, data1/2/4/8/16, string, flag,
+/// flag_present, sdata, strp, udata, ref_addr, ref1/2/4/8, ref_udata, sec_offset, exprloc,
+/// indirect (bounded nesting), implicit_const, line_strp, strp_sup, ref_sig8, ref_sup4/8,
+/// strx/strx1..4, addrx/addrx1..4, loclistx and rnglistx are consumed with bounds checks.
+/// `strp` resolves against `debug_str`; an empty `debug_str` yields empty names, while an
+/// out-of-range or unterminated offset in a non-empty table is malformed. `line_strp` and
+/// `strx*` are consumed but resolve to empty names (no line/string-offset section is passed),
+/// and `ref_sig8`/sup/`sec_offset` values are skipped rather than exposed as type refs. An
+/// unknown form cannot be length-skipped and stops parsing cleanly.
+///
+/// Type references: `DwarfType.type_ref` and `DwarfMember.type_ref` are byte offsets into
+/// `.debug_info` from the start of the section (unit-relative ref1/2/4/8/ref_udata values are
+/// adjusted by the unit's start; ref_addr is already section-relative). `DwarfType.offset` is
+/// the byte offset of the type DIE's abbreviation code in `.debug_info`.
+///
+/// Section bytes are untrusted: every read is bounds-checked, strings/DIEs/depth/units/abbrevs
+/// are capped, and parsing stops at the first malformed unit or DIE while keeping the types
+/// decoded so far. `DwarfTypeTable.valid` is true only when the whole section parsed cleanly
+/// within caps; `count` is the number of non-null DIEs visited (including skipped tags).
+/// `dwarf_types(img)` returns an empty table with `valid == false` for non-ELF images, missing,
+/// zero-sized or out-of-bounds `.debug_info`/`.debug_abbrev` sections; an absent `.debug_str`
+/// is treated as empty.
+namespace engine
+
+/// Kind of DWARF type DIE recognized by the parser.
+@derive(Copy, Eq, Show)
+pub enum DwarfTypeKind {
+    Struct
+    Class
+    Union
+    Enum
+    Typedef
+    Pointer
+    Array
+    Base
+    Unknown
+}
+
+/// One member of a structure, class or union.
+@derive(Eq, Show)
+pub struct DwarfMember {
+    pub name: str
+    /// Byte offset into `.debug_info` of the member's referenced type DIE (0 when absent).
+    pub type_ref: u64
+    /// Constant `DW_AT_data_member_location` (0 when absent or a non-constant expression).
+    pub byte_offset: u64
+}
+
+/// One decoded DWARF type DIE.
+@derive(Eq, Show)
+pub struct DwarfType {
+    /// Byte offset of this DIE's abbreviation code in `.debug_info`.
+    pub offset: u64
+    pub kind: DwarfTypeKind
+    pub name: str
+    pub byte_size: u64
+    /// Referenced type DIE offset from the start of `.debug_info`; `.None` when absent.
+    pub type_ref: Option<u64>
+    pub members: Vec<DwarfMember>
+    pub enumerators: Vec<str>
+    pub encoding: u8
+}
+
+/// Result of parsing a `.debug_info` section's type DIEs.
+@derive(Eq, Show)
+pub struct DwarfTypeTable {
+    /// True only when parsing reached a clean end without malformed input or cap truncation.
+    pub valid: bool
+    pub types: Vec<DwarfType>
+    /// Number of non-null DIEs visited (including skipped non-type tags).
+    pub count: u64
+}
+
+// shortcut: fixed caps keep a hostile section from allocating or recursing without bound;
+// raise them if a real binary gets truncated by them.
+priv const DTP_MAX_UNITS: u64 = 1024
+priv const DTP_MAX_DIES: u64 = 262_144
+priv const DTP_MAX_TYPES: u64 = 65_536
+priv const DTP_MAX_ABBREVS: u64 = 256
+priv const DTP_MAX_ATTRS: u64 = 64
+priv const DTP_MAX_STRING: u64 = 4096
+priv const DTP_MAX_DEPTH: u64 = 64
+
+priv const DTP_TAG_ARRAY_TYPE: u64 = 0x01
+priv const DTP_TAG_CLASS_TYPE: u64 = 0x02
+priv const DTP_TAG_ENUMERATION_TYPE: u64 = 0x04
+priv const DTP_TAG_MEMBER: u64 = 0x0d
+priv const DTP_TAG_POINTER_TYPE: u64 = 0x0f
+priv const DTP_TAG_STRUCTURE_TYPE: u64 = 0x13
+priv const DTP_TAG_TYPEDEF: u64 = 0x16
+priv const DTP_TAG_UNION_TYPE: u64 = 0x17
+priv const DTP_TAG_SUBRANGE_TYPE: u64 = 0x21
+priv const DTP_TAG_BASE_TYPE: u64 = 0x24
+priv const DTP_TAG_ENUMERATOR: u64 = 0x28
+
+priv const DTP_AT_NAME: u64 = 0x03
+priv const DTP_AT_BYTE_SIZE: u64 = 0x0b
+priv const DTP_AT_TYPE: u64 = 0x49
+priv const DTP_AT_DATA_MEMBER_LOCATION: u64 = 0x38
+priv const DTP_AT_ENCODING: u64 = 0x3e
+
+priv const DTP_FORM_ADDR: u64 = 0x01
+priv const DTP_FORM_BLOCK2: u64 = 0x03
+priv const DTP_FORM_BLOCK4: u64 = 0x04
+priv const DTP_FORM_DATA2: u64 = 0x05
+priv const DTP_FORM_DATA4: u64 = 0x06
+priv const DTP_FORM_DATA8: u64 = 0x07
+priv const DTP_FORM_STRING: u64 = 0x08
+priv const DTP_FORM_BLOCK: u64 = 0x09
+priv const DTP_FORM_BLOCK1: u64 = 0x0a
+priv const DTP_FORM_DATA1: u64 = 0x0b
+priv const DTP_FORM_FLAG: u64 = 0x0c
+priv const DTP_FORM_SDATA: u64 = 0x0d
+priv const DTP_FORM_STRP: u64 = 0x0e
+priv const DTP_FORM_UDATA: u64 = 0x0f
+priv const DTP_FORM_REF_ADDR: u64 = 0x10
+priv const DTP_FORM_REF1: u64 = 0x11
+priv const DTP_FORM_REF2: u64 = 0x12
+priv const DTP_FORM_REF4: u64 = 0x13
+priv const DTP_FORM_REF8: u64 = 0x14
+priv const DTP_FORM_REF_UDATA: u64 = 0x15
+priv const DTP_FORM_INDIRECT: u64 = 0x16
+priv const DTP_FORM_SEC_OFFSET: u64 = 0x17
+priv const DTP_FORM_EXPRLOC: u64 = 0x18
+priv const DTP_FORM_FLAG_PRESENT: u64 = 0x19
+priv const DTP_FORM_STRX: u64 = 0x1a
+priv const DTP_FORM_ADDRX: u64 = 0x1b
+priv const DTP_FORM_REF_SUP4: u64 = 0x1c
+priv const DTP_FORM_STRP_SUP: u64 = 0x1d
+priv const DTP_FORM_DATA16: u64 = 0x1e
+priv const DTP_FORM_LINE_STRP: u64 = 0x1f
+priv const DTP_FORM_REF_SIG8: u64 = 0x20
+priv const DTP_FORM_IMPLICIT_CONST: u64 = 0x21
+priv const DTP_FORM_LOCLISTX: u64 = 0x22
+priv const DTP_FORM_RNGLISTX: u64 = 0x23
+priv const DTP_FORM_REF_SUP8: u64 = 0x24
+priv const DTP_FORM_STRX1: u64 = 0x25
+priv const DTP_FORM_STRX2: u64 = 0x26
+priv const DTP_FORM_STRX3: u64 = 0x27
+priv const DTP_FORM_STRX4: u64 = 0x28
+priv const DTP_FORM_ADDRX1: u64 = 0x29
+priv const DTP_FORM_ADDRX2: u64 = 0x2a
+priv const DTP_FORM_ADDRX3: u64 = 0x2b
+priv const DTP_FORM_ADDRX4: u64 = 0x2c
+
+/// One `(attribute, form)` pair from an abbreviation declaration; `implicit` holds the
+/// abbreviation-encoded value for `DW_FORM_implicit_const`.
+@derive(Copy)
+priv struct DtpAbbrevAttr {
+    name: u64
+    form: u64
+    implicit: u64
+    implicit_neg: bool
+}
+
+/// One abbreviation declaration: DIE code -> tag, children flag and attribute forms.
+priv struct DtpAbbrev {
+    code: u64
+    tag: u64
+    children: bool
+    attrs: Vec<DtpAbbrevAttr>
+}
+
+/// Kind of decoded attribute value.
+@derive(Copy)
+priv enum DtpValKind {
+    Num
+    Str
+    Ref
+    Skip
+}
+
+/// One decoded attribute value.
+priv struct DtpVal {
+    kind: DtpValKind
+    num: u64
+    neg: bool
+    text: str
+}
+
+/// One opened type scope: direct children of this type live at `child_depth`.
+@derive(Copy)
+priv struct DtpOpen {
+    child_depth: u64
+    type_idx: u64
+}
+
+/// Signed LEB128 sign + magnitude.
+@derive(Copy)
+priv struct DtpSigned {
+    neg: bool
+    mag: u64
+}
+
+/// Attributes collected for one DIE.
+priv struct DtpAttrs {
+    name: str
+    byte_size: u64
+    type_ref: Option<u64>
+    member_offset: u64
+    encoding: u8
+}
+
+/// Parses type DIEs from raw `.debug_abbrev`, `.debug_info` and `.debug_str` bytes.
+/// Assumes little-endian section values.
+pub fn parse_dwarf_types(info: [u8], abbrev: [u8], debug_str: [u8]) -> DwarfTypeTable {
+    parse_dwarf_types_endian(info, abbrev, debug_str, true)
+}
+
+/// Same as `parse_dwarf_types`, with explicit endianness for headers and fixed-size forms.
+pub fn parse_dwarf_types_endian(
+    info: [u8],
+    abbrev: [u8],
+    debug_str: [u8],
+    le: bool,
+) -> DwarfTypeTable {
+    let out = DwarfTypeTable {
+        valid: true,
+        types: Vec.new(),
+        count: 0,
+    }
+    let len = info.len()
+    let pos: u64 = 0
+    let units: u64 = 0
+    while pos < len {
+        if units >= DTP_MAX_UNITS || out.count >= DTP_MAX_DIES {
+            out.valid = false
+            break
+        }
+        let .Some(unit_len_v) = dtp_u32(info, pos, len, le) else {
+            out.valid = false
+            break
+        }
+        if unit_len_v == 0xFFFF_FFFF {
+            out.valid = false
+            break
+        }
+        let ul = unit_len_v.to_u64()
+        let body = pos + 4
+        if ul < 7 || ul > len - body {
+            out.valid = false
+            break
+        }
+        let unit_end = body + ul
+        let version = dtp_u16(info, body, unit_end, le) ?? 0
+        if version < 2 || version > 5 {
+            out.valid = false
+            break
+        }
+        let abbrev_off: u64 = 0
+        let addr_size: u64 = 0
+        let at: u64 = 0
+        if version == 5 {
+            // v5 compile-unit header: version, unit_type, address_size, abbrev_offset.
+            if ul < 8 {
+                out.valid = false
+                break
+            }
+            let unit_type = dtp_u8(info, body + 2, unit_end) ?? 0
+            if unit_type != 1 {
+                out.valid = false
+                break
+            }
+            let asz = dtp_u8(info, body + 3, unit_end) ?? 0
+            let ao = dtp_u32(info, body + 4, unit_end, le) ?? 0
+            abbrev_off = ao.to_u64()
+            addr_size = asz.to_u64()
+            at = body + 8
+        } else {
+            // v2-v4 header: version, abbrev_offset, address_size.
+            let ao = dtp_u32(info, body + 2, unit_end, le) ?? 0
+            let asz = dtp_u8(info, body + 6, unit_end) ?? 0
+            abbrev_off = ao.to_u64()
+            addr_size = asz.to_u64()
+            at = body + 7
+        }
+        if addr_size != 4 && addr_size != 8 {
+            out.valid = false
+            break
+        }
+        let table = dtp_parse_abbrevs(abbrev, abbrev_off)
+        if table.len() == 0 {
+            out.valid = false
+            break
+        }
+        let clean = dtp_parse_unit(
+            info,
+            at,
+            unit_end,
+            pos,
+            table.view_of(),
+            addr_size,
+            le,
+            debug_str,
+            version,
+            mut out,
+        )
+        if !clean {
+            out.valid = false
+            break
+        }
+        pos = unit_end
+        units += 1
+    }
+    out
+}
+
+/// Uses image sections `.debug_info`, `.debug_abbrev` and optional `.debug_str`.
+/// Non-ELF images and missing, zero-sized or out-of-bounds required sections return an empty
+/// table with `valid == false`.
+pub fn dwarf_types(img: Image) -> DwarfTypeTable {
+    let empty = DwarfTypeTable {
+        valid: false,
+        types: Vec.new(),
+        count: 0,
+    }
+    if !(img.info.format is .Elf64) && !(img.info.format is .Elf32) {
+        return empty
+    }
+    let .Some(info_s) = dtp_image_section(img, ".debug_info") else { return empty }
+    let .Some(abbrev_s) = dtp_image_section(img, ".debug_abbrev") else { return empty }
+    let bytes = img.data.view_of()
+    let dstr: [u8] = if dtp_image_section(img, ".debug_str") is .Some(str_s) {
+        bytes[str_s.0..str_s.0 + str_s.1]
+    } else {
+        bytes[0..0]
+    }
+    parse_dwarf_types_endian(
+        bytes[info_s.0..info_s.0 + info_s.1],
+        bytes[abbrev_s.0..abbrev_s.0 + abbrev_s.1],
+        dstr,
+        img.info.little_endian,
+    )
+}
+
+/// Offset and size of the first non-empty, in-bounds section named `name`.
+priv fn dtp_image_section(img: Image, name: str) -> Option<(u64, u64)> {
+    let total = img.data.len()
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.name == name && s.size > 0 && s.offset <= total && s.size <= total - s.offset {
+            return .Some((s.offset, s.size))
+        }
+    }
+    .None
+}
+
+/// Parses the abbreviation table at `at`; stops at the code-0 terminator or malformed data.
+priv fn dtp_parse_abbrevs(b: [u8], at: u64) -> Vec<DtpAbbrev> {
+    let out: Vec<DtpAbbrev> = Vec.new()
+    let len = b.len()
+    if at >= len {
+        return out
+    }
+    let pos = at
+    while pos < len && out.len() < DTP_MAX_ABBREVS {
+        let .Some(cp) = dtp_uleb(b, pos, len) else { break }
+        pos = cp.1
+        if cp.0 == 0 {
+            break
+        }
+        let .Some(tp) = dtp_uleb(b, pos, len) else { break }
+        pos = tp.1
+        let .Some(children) = dtp_u8(b, pos, len) else { break }
+        pos += 1
+        let attrs: Vec<DtpAbbrevAttr> = Vec.new()
+        let bad = false
+        while attrs.len() < DTP_MAX_ATTRS {
+            let .Some(np) = dtp_uleb(b, pos, len) else {
+                bad = true
+                break
+            }
+            let .Some(fp) = dtp_uleb(b, np.1, len) else {
+                bad = true
+                break
+            }
+            pos = fp.1
+            if np.0 == 0 && fp.0 == 0 {
+                break
+            }
+            let implicit: u64 = 0
+            let implicit_neg = false
+            if fp.0 == DTP_FORM_IMPLICIT_CONST {
+                let .Some(vp) = dtp_sleb(b, pos, len) else {
+                    bad = true
+                    break
+                }
+                pos = vp.1
+                implicit = vp.0.mag
+                implicit_neg = vp.0.neg
+            }
+            attrs.push(DtpAbbrevAttr {
+                name: np.0,
+                form: fp.0,
+                implicit,
+                implicit_neg,
+            })
+        }
+        if bad || attrs.len() >= DTP_MAX_ATTRS {
+            break
+        }
+        out.push(DtpAbbrev {
+            code: cp.0,
+            tag: tp.0,
+            children: children != 0,
+            attrs,
+        })
+    }
+    out
+}
+
+/// Walks one unit's DIE tree, collecting types and their members/enumerators.
+/// Returns false on malformed input or cap exhaustion; already-collected records stay in `out`.
+priv fn dtp_parse_unit(
+    b: [u8],
+    at: u64,
+    unit_end: u64,
+    unit_start: u64,
+    table: [DtpAbbrev],
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+    version: u16,
+    mut out: DwarfTypeTable,
+) -> bool {
+    let pos = at
+    let depth: u64 = 0
+    let open_types: Vec<DtpOpen> = Vec.new()
+    while pos < unit_end {
+        if out.count >= DTP_MAX_DIES {
+            return false
+        }
+        let die_off = pos
+        let .Some(cp) = dtp_uleb(b, pos, unit_end) else { return false }
+        pos = cp.1
+        if cp.0 == 0 {
+            // A null DIE closes a sibling chain; at depth 0 it ends the unit.
+            if depth == 0 {
+                break
+            }
+            let old_depth = depth
+            depth -= 1
+            if open_types.len() > 0 {
+                let top = open_types[open_types.len() - 1]
+                if top.child_depth == old_depth {
+                    let _ = open_types.pop() ?? DtpOpen {
+                        child_depth: 0,
+                        type_idx: 0,
+                    }
+                }
+            }
+            continue
+        }
+        out.count += 1
+        let .Some(idx) = dtp_find_abbrev(table, cp.0) else { return false }
+        let tag = table[idx].tag
+        let children = table[idx].children
+        let .Some(dp) = dtp_read_die(
+            b,
+            pos,
+            unit_end,
+            table,
+            idx,
+            addr_size,
+            le,
+            dstr,
+            version,
+            unit_start,
+        ) else {
+            return false
+        }
+        pos = dp.1
+        let attrs = dp.0
+        let kind_opt = dtp_kind(tag)
+        if kind_opt is .Some(kind) {
+            if out.types.len() >= DTP_MAX_TYPES {
+                return false
+            }
+            let ti = out.types.len()
+            out.types.push(DwarfType {
+                offset: die_off,
+                kind,
+                name: attrs.name,
+                byte_size: attrs.byte_size,
+                type_ref: attrs.type_ref,
+                members: Vec.new(),
+                enumerators: Vec.new(),
+                encoding: attrs.encoding,
+            })
+            if children {
+                depth += 1
+                if depth > DTP_MAX_DEPTH {
+                    return false
+                }
+                open_types.push(DtpOpen {
+                    child_depth: depth,
+                    type_idx: ti,
+                })
+            }
+        } else {
+            if (tag == DTP_TAG_MEMBER || tag == DTP_TAG_ENUMERATOR) && open_types.len() > 0 {
+                let top = open_types[open_types.len() - 1]
+                if top.child_depth == depth {
+                    let k = out.types[top.type_idx].kind
+                    if tag == DTP_TAG_MEMBER && (k is .Struct || k is .Class || k is .Union) {
+                        let m = DwarfMember {
+                            name: attrs.name,
+                            type_ref: attrs.type_ref ?? 0,
+                            byte_offset: attrs.member_offset,
+                        }
+                        out.types[top.type_idx].members.push(m)
+                    } else if tag == DTP_TAG_ENUMERATOR && k is .Enum {
+                        out.types[top.type_idx].enumerators.push(attrs.name)
+                    }
+                }
+            }
+            if children {
+                depth += 1
+                if depth > DTP_MAX_DEPTH {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn dtp_kind(tag: u64) -> Option<DwarfTypeKind> {
+    if tag == DTP_TAG_STRUCTURE_TYPE {
+        .Some(.Struct)
+    } else if tag == DTP_TAG_CLASS_TYPE {
+        .Some(.Class)
+    } else if tag == DTP_TAG_UNION_TYPE {
+        .Some(.Union)
+    } else if tag == DTP_TAG_ENUMERATION_TYPE {
+        .Some(.Enum)
+    } else if tag == DTP_TAG_TYPEDEF {
+        .Some(.Typedef)
+    } else if tag == DTP_TAG_POINTER_TYPE {
+        .Some(.Pointer)
+    } else if tag == DTP_TAG_ARRAY_TYPE {
+        .Some(.Array)
+    } else if tag == DTP_TAG_BASE_TYPE {
+        .Some(.Base)
+    } else {
+        .None
+    }
+}
+
+priv fn dtp_find_abbrev(table: [DtpAbbrev], code: u64) -> Option<u64> {
+    for i in 0..table.len() {
+        if table[i].code == code {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads one DIE's attributes; `.None` on a malformed or truncated attribute.
+priv fn dtp_read_die(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    table: [DtpAbbrev],
+    idx: u64,
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+    version: u16,
+    unit_start: u64,
+) -> Option<(DtpAttrs, u64)> {
+    let ab = table[idx]
+    let attrs = DtpAttrs {
+        name: "",
+        byte_size: 0,
+        type_ref: .None,
+        member_offset: 0,
+        encoding: 0,
+    }
+    let pos = at
+    for i in 0..ab.attrs.len() {
+        let attr = ab.attrs[i]
+        let .Some(vp) = dtp_read_form(
+            b,
+            pos,
+            limit,
+            attr.form,
+            addr_size,
+            le,
+            dstr,
+            version,
+            unit_start,
+            attr.implicit,
+            attr.implicit_neg,
+        ) else {
+            return .None
+        }
+        pos = vp.1
+        let v = vp.0
+        if attr.name == DTP_AT_NAME {
+            if v.kind is .Str {
+                attrs.name = v.text
+            }
+        } else if attr.name == DTP_AT_BYTE_SIZE {
+            if v.kind is .Num && !v.neg {
+                attrs.byte_size = v.num
+            }
+        } else if attr.name == DTP_AT_TYPE {
+            if v.kind is .Ref {
+                attrs.type_ref = .Some(v.num)
+            }
+        } else if attr.name == DTP_AT_DATA_MEMBER_LOCATION {
+            if v.kind is .Num && !v.neg {
+                attrs.member_offset = v.num
+            }
+        } else if attr.name == DTP_AT_ENCODING {
+            if v.kind is .Num && !v.neg {
+                attrs.encoding = if v.num > 255 { 255 } else { v.num.to_u8() }
+            }
+        }
+    }
+    .Some((attrs, pos))
+}
+
+/// Reads one attribute form value, returning the value and the next position.
+priv fn dtp_read_form(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    form: u64,
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+    version: u16,
+    unit_start: u64,
+    implicit: u64,
+    implicit_neg: bool,
+) -> Option<(DtpVal, u64)> {
+    dtp_read_form_depth(
+        b,
+        at,
+        limit,
+        form,
+        addr_size,
+        le,
+        dstr,
+        version,
+        unit_start,
+        implicit,
+        implicit_neg,
+        0,
+    )
+}
+
+priv fn dtp_read_form_depth(
+    b: [u8],
+    at: u64,
+    limit: u64,
+    form: u64,
+    addr_size: u64,
+    le: bool,
+    dstr: [u8],
+    version: u16,
+    unit_start: u64,
+    implicit: u64,
+    implicit_neg: bool,
+    depth: u64,
+) -> Option<(DtpVal, u64)> {
+    if form == DTP_FORM_IMPLICIT_CONST {
+        return .Some((dtp_val_num(.Num, implicit, implicit_neg), at))
+    } else if form == DTP_FORM_ADDR {
+        let v = dtp_fixed(b, at, limit, addr_size, le)?
+        return .Some((dtp_val_num(.Num, v, false), at + addr_size))
+    } else if form == DTP_FORM_DATA1 {
+        let v = dtp_u8(b, at, limit)?.to_u64()
+        return .Some((dtp_val_num(.Num, v, false), at + 1))
+    } else if form == DTP_FORM_DATA2 {
+        let v = dtp_u16(b, at, limit, le)?.to_u64()
+        return .Some((dtp_val_num(.Num, v, false), at + 2))
+    } else if form == DTP_FORM_DATA4 {
+        let v = dtp_u32(b, at, limit, le)?.to_u64()
+        return .Some((dtp_val_num(.Num, v, false), at + 4))
+    } else if form == DTP_FORM_DATA8 {
+        let v = dtp_u64(b, at, limit, le)?
+        return .Some((dtp_val_num(.Num, v, false), at + 8))
+    } else if form == DTP_FORM_UDATA {
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        return .Some((dtp_val_num(.Num, p.0, false), p.1))
+    } else if form == DTP_FORM_SDATA {
+        let .Some(p) = dtp_sleb(b, at, limit) else { return .None }
+        return .Some((dtp_val_num(.Num, p.0.mag, p.0.neg), p.1))
+    } else if form == DTP_FORM_FLAG {
+        let v = dtp_u8(b, at, limit)?.to_u64()
+        return .Some((dtp_val_num(.Num, v, false), at + 1))
+    } else if form == DTP_FORM_FLAG_PRESENT {
+        return .Some((dtp_val_num(.Num, 1, false), at))
+    } else if form == DTP_FORM_STRING {
+        let .Some(p) = dtp_read_cstr(b, at, limit) else { return .None }
+        return .Some((dtp_val_str(p.0), p.1))
+    } else if form == DTP_FORM_STRP {
+        let off = dtp_u32(b, at, limit, le)?.to_u64()
+        if dstr.len() == 0 {
+            return .Some((dtp_val_str(""), at + 4))
+        }
+        let .Some(p) = dtp_read_cstr(dstr, off, dstr.len()) else { return .None }
+        return .Some((dtp_val_str(p.0), at + 4))
+    } else if form == DTP_FORM_LINE_STRP {
+        let _ = dtp_u32(b, at, limit, le)?
+        return .Some((dtp_val_str(""), at + 4))
+    } else if form == DTP_FORM_STRX {
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        return .Some((dtp_val_str(""), p.1))
+    } else if form == DTP_FORM_STRX1 {
+        let p = dtp_skip(at, 1, limit)?
+        return .Some((dtp_val_str(""), p))
+    } else if form == DTP_FORM_STRX2 {
+        let p = dtp_skip(at, 2, limit)?
+        return .Some((dtp_val_str(""), p))
+    } else if form == DTP_FORM_STRX3 {
+        let p = dtp_skip(at, 3, limit)?
+        return .Some((dtp_val_str(""), p))
+    } else if form == DTP_FORM_STRX4 {
+        let p = dtp_skip(at, 4, limit)?
+        return .Some((dtp_val_str(""), p))
+    } else if form == DTP_FORM_ADDRX {
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        return .Some((dtp_val_skip(), p.1))
+    } else if form == DTP_FORM_ADDRX1 {
+        let p = dtp_skip(at, 1, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_ADDRX2 {
+        let p = dtp_skip(at, 2, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_ADDRX3 {
+        let p = dtp_skip(at, 3, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_ADDRX4 {
+        let p = dtp_skip(at, 4, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_REF1 {
+        let v = dtp_u8(b, at, limit)?.to_u64()
+        return .Some((dtp_val_num(.Ref, dtp_add_ref(unit_start, v), false), at + 1))
+    } else if form == DTP_FORM_REF2 {
+        let v = dtp_u16(b, at, limit, le)?.to_u64()
+        return .Some((dtp_val_num(.Ref, dtp_add_ref(unit_start, v), false), at + 2))
+    } else if form == DTP_FORM_REF4 {
+        let v = dtp_u32(b, at, limit, le)?.to_u64()
+        return .Some((dtp_val_num(.Ref, dtp_add_ref(unit_start, v), false), at + 4))
+    } else if form == DTP_FORM_REF8 {
+        let v = dtp_u64(b, at, limit, le)?
+        return .Some((dtp_val_num(.Ref, dtp_add_ref(unit_start, v), false), at + 8))
+    } else if form == DTP_FORM_REF_UDATA {
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        return .Some((
+            dtp_val_num(.Ref, dtp_add_ref(unit_start, p.0), false),
+            p.1,
+        ))
+    } else if form == DTP_FORM_REF_ADDR {
+        let width: u64 = if version == 2 { addr_size } else { 4 }
+        let v = dtp_fixed(b, at, limit, width, le)?
+        return .Some((dtp_val_num(.Ref, v, false), at + width))
+    } else if form == DTP_FORM_SEC_OFFSET {
+        let _ = dtp_u32(b, at, limit, le)?
+        return .Some((dtp_val_skip(), at + 4))
+    } else if form == DTP_FORM_REF_SUP4 || form == DTP_FORM_STRP_SUP {
+        let p = dtp_skip(at, 4, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_REF_SUP8 || form == DTP_FORM_REF_SIG8 {
+        let p = dtp_skip(at, 8, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_DATA16 {
+        let p = dtp_skip(at, 16, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_BLOCK1 {
+        let n = dtp_u8(b, at, limit)?.to_u64()
+        let p = dtp_skip(at + 1, n, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_BLOCK2 {
+        let n = dtp_u16(b, at, limit, le)?.to_u64()
+        let p = dtp_skip(at + 2, n, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_BLOCK4 {
+        let n = dtp_u32(b, at, limit, le)?.to_u64()
+        let p = dtp_skip(at + 4, n, limit)?
+        return .Some((dtp_val_skip(), p))
+    } else if form == DTP_FORM_BLOCK || form == DTP_FORM_EXPRLOC {
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        let next = dtp_skip(p.1, p.0, limit)?
+        return .Some((dtp_val_skip(), next))
+    } else if form == DTP_FORM_LOCLISTX || form == DTP_FORM_RNGLISTX {
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        return .Some((dtp_val_skip(), p.1))
+    } else if form == DTP_FORM_INDIRECT {
+        if depth >= 4 {
+            return .None
+        }
+        let .Some(p) = dtp_uleb(b, at, limit) else { return .None }
+        return dtp_read_form_depth(
+            b,
+            p.1,
+            limit,
+            p.0,
+            addr_size,
+            le,
+            dstr,
+            version,
+            unit_start,
+            implicit,
+            implicit_neg,
+            depth + 1,
+        )
+    }
+    .None
+}
+
+priv fn dtp_val_num(kind: DtpValKind, num: u64, neg: bool) -> DtpVal {
+    DtpVal {
+        kind,
+        num,
+        neg,
+        text: "",
+    }
+}
+
+priv fn dtp_val_str(text: str) -> DtpVal {
+    DtpVal {
+        kind: .Str,
+        num: 0,
+        neg: false,
+        text: text.clone(),
+    }
+}
+
+priv fn dtp_val_skip() -> DtpVal {
+    DtpVal {
+        kind: .Skip,
+        num: 0,
+        neg: false,
+        text: "",
+    }
+}
+
+priv fn dtp_add_ref(unit_start: u64, rel: u64) -> u64 {
+    if unit_start > std.u64.MAX - rel {
+        std.u64.MAX
+    } else {
+        unit_start + rel
+    }
+}
+
+/// `at + n` when it stays within `limit`.
+priv fn dtp_skip(at: u64, n: u64, limit: u64) -> Option<u64> {
+    if at > limit || n > limit - at {
+        .None
+    } else {
+        .Some(at + n)
+    }
+}
+
+/// Reads a NUL-terminated string, capped at `DTP_MAX_STRING` bytes.
+priv fn dtp_read_cstr(b: [u8], at: u64, limit: u64) -> Option<(str, u64)> {
+    if at > limit || at > b.len() {
+        return .None
+    }
+    let pos = at
+    while pos < limit && pos - at < DTP_MAX_STRING {
+        if b[pos] == 0 {
+            let s = std.text.from_utf8_slice(b[at..pos]) ?? ""
+            return .Some((s, pos + 1))
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn dtp_u8(b: [u8], at: u64, limit: u64) -> Option<u8> {
+    if at >= limit || at >= b.len() {
+        .None
+    } else {
+        .Some(b[at])
+    }
+}
+
+priv fn dtp_u16(b: [u8], at: u64, limit: u64, le: bool) -> Option<u16> {
+    if at > limit || 2 > limit - at || at + 2 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+    } else {
+        .Some((b[at].to_u16() << 8) | b[at + 1].to_u16())
+    }
+}
+
+priv fn dtp_u32(b: [u8], at: u64, limit: u64, le: bool) -> Option<u32> {
+    if at > limit || 4 > limit - at || at + 4 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+priv fn dtp_u64(b: [u8], at: u64, limit: u64, le: bool) -> Option<u64> {
+    if at > limit || 8 > limit - at || at + 8 > b.len() {
+        return .None
+    }
+    let w0 = dtp_u32(b, at, limit, le)?.to_u64()
+    let w1 = dtp_u32(b, at + 4, limit, le)?.to_u64()
+    if le { .Some((w1 << 32) | w0) } else { .Some((w0 << 32) | w1) }
+}
+
+/// Reads a 4- or 8-byte value; other widths are malformed.
+priv fn dtp_fixed(b: [u8], at: u64, limit: u64, width: u64, le: bool) -> Option<u64> {
+    if width == 4 {
+        .Some(dtp_u32(b, at, limit, le)?.to_u64())
+    } else if width == 8 {
+        dtp_u64(b, at, limit, le)
+    } else {
+        .None
+    }
+}
+
+priv fn dtp_uleb(b: [u8], at: u64, limit: u64) -> Option<(u64, u64)> {
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            return .Some((result, pos))
+        }
+        shift += 7
+    }
+    .None
+}
+
+/// Signed LEB128 decoded as sign + magnitude.
+priv fn dtp_sleb(b: [u8], at: u64, limit: u64) -> Option<(DtpSigned, u64)> {
+    let pos = at
+    let raw: u64 = 0
+    let shift: u64 = 0
+    let last: u8 = 0
+    let done = false
+    while shift < 64 && !done && pos < limit {
+        let byte = b[pos]
+        pos += 1
+        raw = raw | ((byte & 0x7f).to_u64() << shift)
+        last = byte
+        if (byte & 0x80) == 0 {
+            done = true
+        } else {
+            shift += 7
+        }
+    }
+    if !done {
+        return .None
+    }
+    let neg = (last & 0x40) != 0
+    if neg && shift + 7 < 64 {
+        raw = raw | (std.u64.MAX << (shift + 7))
+    }
+    if neg {
+        let mag = if raw == 0 { 0 } else { (raw ^ std.u64.MAX) + 1 }
+        .Some((DtpSigned { neg: true, mag }, pos))
+    } else {
+        .Some((DtpSigned { neg: false, mag: raw }, pos))
+    }
+}
