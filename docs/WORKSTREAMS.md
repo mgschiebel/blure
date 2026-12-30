@@ -269,6 +269,19 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-32.5 | `WS-32.5-pdb-types.md` | PDB TPI type stream parser (`engine/pdb_types.blood`) | DONE |
 | WS-32.6 | `WS-32.6-rop-aarch64.md` | AArch64 ROP gadget search (`engine/rop_aarch64.blood`) | DONE |
 
+### Wave 33 — Wave 32 MCP/TUI integration, AArch64 dataflow, RISC-V decompiler, raw firmware, AVX-512, DEX class data, SPARC (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-33.1 | `WS-33.1-mcp-wave32-tools.md` | MCP `list_data_xrefs`, `pdb_types`, `search_rop_aarch64`, `backtrace` (159 tools) | DONE |
+| WS-33.2 | `WS-33.2-tui-analysis-integration.md` | TUI function signatures, Xrefs data mode, `:dbg bt` display | DONE |
+| WS-33.3 | `WS-33.3-dataflow-aarch64.md` | AArch64 def/use + liveness dataflow (`engine/dataflow_aarch64.blood`) | DONE |
+| WS-33.4 | `WS-33.4-decompile-riscv.md` | RISC-V structured pseudo-C decompiler (`engine/decompile_riscv.blood`) | DONE |
+| WS-33.5 | `WS-33.5-raw-firmware.md` | raw firmware image builder + arch hints (`engine/raw_firmware.blood`) | DONE |
+| WS-33.6 | `WS-33.6-x86-avx512.md` | EVEX/AVX-512 decoder subset (`engine/x86_avx512.blood`) | DONE |
+| WS-33.7 | `WS-33.7-dex-class-data.md` | DEX class_data_item parser (`engine/dex_class_data.blood`) | DONE |
+| WS-33.8 | `WS-33.8-sparc-decoder.md` | SPARC V8/V9 disassembler subset (`engine/sparc.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

@@ -9,10 +9,11 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `b4afed7`
-  `[WS 32.4] Add x86-64 data/string cross-reference detection` (waves 25-32 integrated;
-  v0.4.0 tagged).
-- Version: **0.4.0** in `packages/*/package.blood` manifests and MCP server identity.
+- Latest feature commit before this handoff update: `fd992bb`
+  `[WS 33.3] Add AArch64 register dataflow/liveness analysis` (waves 25-33 integrated;
+  v0.4.0 tagged, post-tag commits on main).
+- Version: **0.4.0** in `packages/*/package.blood` manifests and MCP server identity
+  (0.5.0 target).
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
   - **1.0.0 is blocked** until Blood language reaches GA and TLS is GA/audited.
@@ -23,9 +24,13 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1772 tests passing), both binaries built, both headless PTY scripts passing, corpus
-  (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP arg fuzz (155 tools, 952 calls)
-  passing, secret scan ok; 155 MCP tools.
+  (1841 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP arg fuzz (159 tools, 979 calls)
+  passing, secret scan ok; 159 MCP tools.
+- Wave 33 integrated: MCP `list_data_xrefs`/`pdb_types`/`search_rop_aarch64`/`backtrace`;
+  TUI function signatures + Xrefs data mode + `:dbg bt`; AArch64 dataflow/liveness; RISC-V
+  structured decompiler; raw firmware Image builder + arch hints; EVEX/AVX-512 decoder subset;
+  DEX class_data_item parser; SPARC V8/V9 decoder subset.
 - Wave 30 integrated: `Arch.Avr` dispatch/ABI; 6502/Z80 lift+emulate wiring; MCP
   `dwarf_cfi`/`macho_unwind` (152 tools); TUI remote Debug pane/`:dbg` over `/rpc/debug/*`;
   m68k/AVR ESIL lifters; AArch64 structured decompiler; AArch64 crypto
@@ -629,3 +634,14 @@ The user asked to pick back up with **build workflows** next session. Suggested 
 - Next priorities: wire backtrace/data_xrefs/pdb_types/rop_aarch64 into MCP/TUI; plugin Lua
   runtime; TUI menus/overlays/backtrace pane; deeper decompiler and format coverage; 0.5.0
   target.
+
+## Session milestone (2026-12-30, wave 33 complete)
+
+- Gate: 1841 tests, 0 lint findings, 159 MCP tools, corpus 122/122, parser fuzz 480, MCP arg
+  fuzz 159 tools/979 calls/alive/state unchanged, both PTYs + secret scan green.
+- Wave 33 landed: MCP wave32 tools; TUI analysis integration (signatures/data xrefs/debug
+  backtrace); AArch64 dataflow; RISC-V decompiler; raw firmware builder/hints; AVX-512 EVEX
+  subset; DEX class_data parser; SPARC decoder subset.
+- Remaining priorities: dispatch wiring for new decoders (SPARC/AVX-512/raw firmware); TUI
+  backtrace remote endpoint; plugin Lua runtime (pkg/lua not in this Blood version -> native
+  plugin API only); broader rizin arch/format/analysis parity; 0.5.0 release.
