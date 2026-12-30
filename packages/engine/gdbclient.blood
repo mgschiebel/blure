@@ -1,0 +1,494 @@
+/// Pure GDB Remote Serial Protocol client state machine on top of `gdbstub.blood`.
+///
+/// No sockets or I/O: request helpers encode a packet into `outbox`, the caller drains it with
+/// `take_packet`/`poll`, and `on_packet` consumes one received line. `+`/`-` acks, framed
+/// `$payload#cc` packets and console output are recognized; raw payload lines are also accepted
+/// so a transport may strip framing. Negative acks fail because this client does not retransmit.
+///
+/// Phase flow: `Greeting` -> `QuerySupported` on `request_supported`, `Ready` after a qSupported
+/// reply (or empty reply), `Stopped` after a `T`/`S` stop reply, `Exited` after `W`/`X`.
+/// `W<exit>` stores the exit status in `StopReply.signal`; `X<sig>` stores the terminating signal.
+/// Pending request tracking is intentionally single-slot: a new request replaces the old pending
+/// kind, and `OK`/`E<hex>`/empty/hex responses clear it. All payloads are capped at 1 MiB and all
+/// stored lists are bounded.
+namespace engine
+
+/// Maximum accepted payload length in bytes.
+pub const MAX_GDB_PAYLOAD: u64 = 1048576
+/// Maximum tracked breakpoints.
+pub const MAX_GDB_BREAKPOINTS: u64 = 1024
+/// Maximum queued outbound packets.
+pub const MAX_GDB_OUTBOX: u64 = 1024
+/// Maximum stored warnings.
+pub const MAX_GDB_WARNINGS: u64 = 256
+/// Maximum stored console output chunks.
+pub const MAX_GDB_CONSOLE: u64 = 256
+
+priv const MAX_GDB_LINE: u64 = MAX_GDB_PAYLOAD * 2 + 64
+
+/// Client protocol phase.
+@derive(Copy, Eq, Show)
+pub enum ClientPhase {
+    Greeting
+    QuerySupported
+    Ready
+    Stopped
+    Exited
+}
+
+/// What the client is currently waiting for from the remote stub.
+@derive(Copy, Eq, Show)
+pub enum ClientPending {
+    Idle
+    Supported
+    HaltReason
+    ReadMemory
+    WriteMemory
+    ReadRegisters
+    WriteRegisters
+    Breakpoint { insert: bool, kind: u8, addr: u64, size_kind: u64 }
+    Continue
+    Step
+    Detach
+    Kill
+}
+
+/// A breakpoint acknowledged by the remote stub.
+@derive(Copy, Eq, Show)
+pub struct ClientBreakpoint {
+    pub id: u64
+    pub kind: u8
+    pub addr: u64
+    pub size_kind: u64
+}
+
+/// Sans-I/O GDB remote client state.
+@derive(Eq, Show)
+pub struct GdbClient {
+    pub phase: ClientPhase
+    pub features: Vec<str>
+    pub last_stop: Option<StopReply>
+    pub breakpoints: Vec<ClientBreakpoint>
+    pub next_id: u64
+    pub outbox: Vec<str>
+    pub warnings: Vec<str>
+    pub pending: ClientPending
+    pub last_response: Option<str>
+    pub last_error: Option<u32>
+    pub console: Vec<str>
+}
+
+/// Fresh client in `Greeting` with empty state.
+pub fn GdbClient.new() -> GdbClient {
+    GdbClient {
+        phase: .Greeting,
+        features: Vec.new(),
+        last_stop: .None,
+        breakpoints: Vec.new(),
+        next_id: 1,
+        outbox: Vec.new(),
+        warnings: Vec.new(),
+        pending: .Idle,
+        last_response: .None,
+        last_error: .None,
+        console: Vec.new(),
+    }
+}
+
+/// Pops and returns the oldest queued packet, or `.None` when the outbox is empty.
+pub fn GdbClient.take_packet(mut c: GdbClient) -> Option<str> {
+    if c.outbox.is_empty() {
+        return .None
+    }
+    let first = c.outbox[0].clone()
+    let keep: Vec<str> = Vec.with_capacity(c.outbox.len() - 1)
+    for i in 1..c.outbox.len() {
+        keep.push(c.outbox[i].clone())
+    }
+    c.outbox = keep
+    .Some(first)
+}
+
+/// Pops the oldest queued packet, or returns `""` when the outbox is empty.
+pub fn GdbClient.poll(mut c: GdbClient) -> str {
+    GdbClient.take_packet(mut c) ?? ""
+}
+
+/// Feeds one received line: `+`/`-`, `$...#cc`, `O...` console output, or a raw payload.
+/// Returns `Ok(true)` when handled, `Ok(false)` for an unrecognized well-formed payload, and
+/// `Err` for malformed framing/hex, a bad checksum, a negative ack, or malformed stop/exit data.
+pub fn GdbClient.on_packet(mut c: GdbClient, line: str) -> Result<bool, str> {
+    if line == "+" {
+        return .Ok(true)
+    }
+    if line == "-" {
+        return .Err("negative acknowledgement")
+    }
+    if line.is_empty() {
+        return gdbc_handle_payload(mut c, "")
+    }
+    if line.byte(0) == '$' {
+        if line.len() > MAX_GDB_LINE {
+            return .Err("packet too large")
+        }
+        let .Some(pkt) = rsp_decode(line) else {
+            return .Err("malformed packet")
+        }
+        if !pkt.checksum_ok {
+            return .Err("bad checksum")
+        }
+        if pkt.payload.len() > MAX_GDB_PAYLOAD {
+            return .Err("payload too large")
+        }
+        return gdbc_handle_payload(mut c, pkt.payload)
+    }
+    if line.len() > MAX_GDB_LINE {
+        return .Err("packet too large")
+    }
+    gdbc_handle_payload(mut c, line)
+}
+
+/// Enqueues `qSupported:...` and enters `QuerySupported`.
+pub fn GdbClient.request_supported(mut c: GdbClient) -> str {
+    let wire = gdbc_enqueue(mut c, "qSupported:multiprocess+;swbreak+;hwbreak+;qRelocInsn+;fork-events+;vfork-events+;exec-events+;vContSupported+;QThreadEvents+;no-resumed+")
+    c.pending = .Supported
+    c.phase = .QuerySupported
+    wire
+}
+
+/// Enqueues `?` to request the halt reason.
+pub fn GdbClient.request_halt_reason(mut c: GdbClient) -> str {
+    let wire = gdbc_enqueue(mut c, "?")
+    c.pending = .HaltReason
+    wire
+}
+
+/// Enqueues `m<addr>,<len>`.
+pub fn GdbClient.request_read_memory(mut c: GdbClient, addr: u64, len: u64) -> str {
+    let wire = gdbc_enqueue(mut c, encode_read_memory(addr, len))
+    c.pending = .ReadMemory
+    wire
+}
+
+/// Enqueues `M<addr>,<len>:<hexbytes>`.
+pub fn GdbClient.request_write_memory(mut c: GdbClient, addr: u64, bytes: [u8]) -> str {
+    let wire = gdbc_enqueue(mut c, encode_write_memory(addr, bytes))
+    c.pending = .WriteMemory
+    wire
+}
+
+/// Enqueues `g` to read all registers.
+pub fn GdbClient.request_registers(mut c: GdbClient) -> str {
+    let wire = gdbc_enqueue(mut c, "g")
+    c.pending = .ReadRegisters
+    wire
+}
+
+/// Enqueues `G<hex>` to write all registers.
+pub fn GdbClient.request_write_registers(mut c: GdbClient, bytes: [u8]) -> str {
+    let payload = "G"
+    payload.push(hex_encode(bytes))
+    let wire = gdbc_enqueue(mut c, payload)
+    c.pending = .WriteRegisters
+    wire
+}
+
+/// Enqueues `Z`/`z<kind>,<addr>,<size_kind>`; the breakpoint table changes on an `OK` reply.
+pub fn GdbClient.request_breakpoint(
+    mut c: GdbClient,
+    insert: bool,
+    kind: u8,
+    addr: u64,
+    size_kind: u64,
+) -> str {
+    let wire = gdbc_enqueue(mut c, encode_breakpoint(insert, kind, addr, size_kind))
+    c.pending = .Breakpoint {
+        insert: insert,
+        kind: kind,
+        addr: addr,
+        size_kind: size_kind,
+    }
+    wire
+}
+
+/// Enqueues `vCont;c` or `vCont;c:<tid>`.
+pub fn GdbClient.request_continue(mut c: GdbClient, thread: Option<u32>) -> str {
+    let wire = gdbc_enqueue(mut c, encode_vcont(gdbc_vcont_action("c", thread)))
+    c.pending = .Continue
+    wire
+}
+
+/// Enqueues `vCont;s` or `vCont;s:<tid>`.
+pub fn GdbClient.request_step(mut c: GdbClient, thread: Option<u32>) -> str {
+    let wire = gdbc_enqueue(mut c, encode_vcont(gdbc_vcont_action("s", thread)))
+    c.pending = .Step
+    wire
+}
+
+/// Enqueues `D`.
+pub fn GdbClient.request_detach(mut c: GdbClient) -> str {
+    let wire = gdbc_enqueue(mut c, "D")
+    c.pending = .Detach
+    wire
+}
+
+/// Enqueues `k`.
+pub fn GdbClient.request_kill(mut c: GdbClient) -> str {
+    let wire = gdbc_enqueue(mut c, "k")
+    c.pending = .Kill
+    wire
+}
+
+/// Decodes a memory response hex payload; rejects odd length, non-hex, and oversized payloads.
+pub fn decode_memory_response(payload: str) -> Option<Vec<u8>> {
+    if payload.len() > MAX_GDB_PAYLOAD {
+        return .None
+    }
+    hex_decode(payload)
+}
+
+/// Decodes a register response hex payload; rejects odd length, non-hex, and oversized payloads.
+pub fn decode_register_response(payload: str) -> Option<Vec<u8>> {
+    if payload.len() > MAX_GDB_PAYLOAD {
+        return .None
+    }
+    hex_decode(payload)
+}
+
+/// Parses `E<hex>` into its numeric errno; rejects other prefixes, non-hex, and >8 digits.
+pub fn parse_error_response(payload: str) -> Option<u32> {
+    let len = payload.len()
+    if len < 2 || len > 9 || payload.byte(0) != 'E' {
+        return .None
+    }
+    let v: u32 = 0
+    let i: u64 = 1
+    while i < len {
+        let .Some(n) = std.enc.hex_nibble(payload.byte(i)) else { return .None }
+        v = v * 16 + n.to_u32()
+        i += 1
+    }
+    .Some(v)
+}
+
+/// Stable identifier text for a breakpoint `(kind, addr, size_kind)` tuple.
+pub fn breakpoint_id(kind: u8, addr: u64, size_kind: u64) -> str {
+    let out = "bp:"
+    out.push(hex_u64(kind.to_u64()))
+    out.push(",")
+    out.push(hex_u64(addr))
+    out.push(",")
+    out.push(hex_u64(size_kind))
+    out
+}
+
+priv fn gdbc_enqueue(mut c: GdbClient, payload: str) -> str {
+    let wire = rsp_encode(payload)
+    if c.outbox.len() >= MAX_GDB_OUTBOX {
+        gdbc_warn(mut c, "outbox limit reached")
+        return wire
+    }
+    c.outbox.push(wire.clone())
+    wire
+}
+
+priv fn gdbc_warn(mut c: GdbClient, message: str) {
+    if c.warnings.len() < MAX_GDB_WARNINGS {
+        c.warnings.push(message.clone())
+    }
+}
+
+priv fn gdbc_vcont_action(op: str, thread: Option<u32>) -> str {
+    let action = op.clone()
+    if thread is .Some(tid) {
+        action.push(":")
+        action.push(hex_u64(tid.to_u64()))
+    }
+    action
+}
+
+priv fn gdbc_parse_exit(payload: str) -> Option<StopReply> {
+    if payload.len() != 3 {
+        return .None
+    }
+    let tag = payload.byte(0)
+    if tag != 'W' && tag != 'X' {
+        return .None
+    }
+    let .Some(hi) = std.enc.hex_nibble(payload.byte(1)) else { return .None }
+    let .Some(lo) = std.enc.hex_nibble(payload.byte(2)) else { return .None }
+    .Some(StopReply {
+        signal: (hi << 4) | lo,
+        registers: Vec.new(),
+        thread: .None,
+        raw: payload.clone(),
+    })
+}
+
+priv fn gdbc_decode_console(hex: str) -> Option<str> {
+    let .Some(bytes) = hex_decode(hex) else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes.view_of())
+    .Some(out.into_str_lossy())
+}
+
+priv fn gdbc_feature_like(payload: str) -> bool {
+    payload.contains(";")
+        || payload.contains("=")
+        || payload.contains(":")
+        || payload.contains("+")
+        || payload.contains("-")
+}
+
+priv fn gdbc_find_breakpoint(c: GdbClient, kind: u8, addr: u64, size_kind: u64) -> Option<u64> {
+    for i in 0..c.breakpoints.len() {
+        let bp = c.breakpoints[i]
+        if bp.kind == kind && bp.addr == addr && bp.size_kind == size_kind {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn gdbc_remove_breakpoint(mut c: GdbClient, idx: u64) {
+    let keep: Vec<ClientBreakpoint> = Vec.with_capacity(c.breakpoints.len())
+    for i in 0..c.breakpoints.len() {
+        if i != idx {
+            keep.push(c.breakpoints[i])
+        }
+    }
+    c.breakpoints = keep
+}
+
+priv fn gdbc_handle_ok(mut c: GdbClient) -> Result<bool, str> {
+    match c.pending {
+        .Breakpoint { insert, kind, addr, size_kind } => {
+            if insert {
+                if c.breakpoints.len() >= MAX_GDB_BREAKPOINTS {
+                    return .Err("breakpoint limit reached")
+                }
+                if c.next_id == 0 {
+                    return .Err("breakpoint id space exhausted")
+                }
+                let id = c.next_id
+                if id == std.u64.MAX {
+                    c.next_id = 0
+                } else {
+                    c.next_id = id + 1
+                }
+                c.breakpoints.push(ClientBreakpoint {
+                    id: id,
+                    kind: kind,
+                    addr: addr,
+                    size_kind: size_kind,
+                })
+            } else {
+                let idx = gdbc_find_breakpoint(c, kind, addr, size_kind)
+                if idx is .Some(i) {
+                    gdbc_remove_breakpoint(mut c, i)
+                } else {
+                    gdbc_warn(mut c, "breakpoint not found")
+                }
+            }
+            c.pending = .Idle
+            .Ok(true)
+        }
+        _ => {
+            c.pending = .Idle
+            .Ok(true)
+        }
+    }
+}
+
+priv fn gdbc_handle_payload(mut c: GdbClient, payload: str) -> Result<bool, str> {
+    let len = payload.len()
+    if len > MAX_GDB_PAYLOAD {
+        return .Err("payload too large")
+    }
+    if len == 0 {
+        c.last_response = .Some("")
+        match c.pending {
+            .Supported => {
+                c.features = Vec.new()
+                c.phase = .Ready
+                c.pending = .Idle
+            }
+            .Idle => {}
+            _ => {
+                gdbc_warn(mut c, "empty response")
+                c.pending = .Idle
+            }
+        }
+        return .Ok(true)
+    }
+    let first = payload.byte(0)
+    if first == 'T' || first == 'S' {
+        let parsed = parse_stop_reply(payload)
+        if parsed is .Some(sr) {
+            c.last_stop = .Some(sr.clone())
+            c.last_response = .Some(payload.clone())
+            c.phase = .Stopped
+            c.pending = .Idle
+            return .Ok(true)
+        }
+        if !(c.pending is .Supported) && !(c.phase is .QuerySupported) {
+            return .Err("malformed stop reply")
+        }
+        if !gdbc_feature_like(payload) {
+            return .Err("malformed stop reply")
+        }
+    }
+    if first == 'W' || first == 'X' {
+        let exit = gdbc_parse_exit(payload)
+        if exit is .Some(sr) {
+            c.last_stop = .Some(sr.clone())
+            c.last_response = .Some(payload.clone())
+            c.phase = .Exited
+            c.pending = .Idle
+            return .Ok(true)
+        }
+        if !(c.pending is .Supported) && !(c.phase is .QuerySupported) {
+            return .Err("malformed exit reply")
+        }
+        if !gdbc_feature_like(payload) {
+            return .Err("malformed exit reply")
+        }
+    }
+    if payload == "OK" {
+        c.last_response = .Some(payload.clone())
+        return gdbc_handle_ok(mut c)
+    }
+    if parse_error_response(payload) is .Some(errno) {
+        c.last_error = .Some(errno)
+        c.last_response = .Some(payload.clone())
+        let warning = "remote error E"
+        warning.push(hex_u64(errno.to_u64()))
+        gdbc_warn(mut c, warning)
+        c.pending = .Idle
+        return .Ok(true)
+    }
+    if first == 'O' {
+        let rest = payload[1..len]
+        let text = gdbc_decode_console(rest) ?? rest.clone()
+        if c.console.len() < MAX_GDB_CONSOLE {
+            c.console.push(text)
+        }
+        return .Ok(true)
+    }
+    if (c.pending is .Supported) || ((c.phase is .QuerySupported) && (c.pending is .Idle)) {
+        c.features = parse_qsupported(payload)
+        c.phase = .Ready
+        c.pending = .Idle
+        c.last_response = .Some(payload.clone())
+        return .Ok(true)
+    }
+    if (c.pending is .ReadMemory) || (c.pending is .ReadRegisters) {
+        if decode_memory_response(payload) is .None {
+            return .Err("malformed memory response")
+        }
+        c.last_response = .Some(payload.clone())
+        c.pending = .Idle
+        return .Ok(true)
+    }
+    .Ok(false)
+}
