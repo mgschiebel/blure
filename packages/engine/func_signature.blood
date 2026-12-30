@@ -1,0 +1,349 @@
+/// Deterministic, bounded function signature inference and C-like rendering.
+///
+/// Combines `recover_function_types` with `abi.blood` register assignment, symbol/demangled
+/// names and analyzed `Function` records. Inference is x86-64 SysV64 only:
+///
+/// - `recover_function_types` returning `.None` (or `.Unknown` fields) still yields a signature:
+///   return type `void`, no parameters.
+/// - `InferredType` maps to C spellings: `Int(8|16|32|64)` -> `int8_t`/`int16_t`/`int32_t`/
+///   `int64_t` (`Int(128)` -> `__int128`, other widths -> `int64_t`), `UInt(...)` ->
+///   `uint8_t`/`uint16_t`/`uint32_t`/`uint64_t` (`128` -> `unsigned __int128`), `Pointer(_)` ->
+///   `void *`, `Float(32|64)` -> `float`/`double` (`128` -> `long double`, other -> `float`),
+///   and `Unknown` -> `void` for returns (`uint64_t` for parameters).
+/// - Parameter registers come from `abi_info(default_abi(.X86_64))` (`.SysV64`): integer
+///   `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`; float `xmm0`-`xmm7` (fallback `stack` if the ABI
+///   has no register for that index). Parameters are sorted by recovered argument index.
+/// - Names: `name` is the trimmed raw symbol (control characters replaced by `?`, capped at
+///   256 bytes); `display_name` tries Itanium `demangle`, then `demangle_rust`, then the raw
+///   name, and sanitizes to a C identifier (every invalid-character run becomes `_`, a leading
+///   digit gets a `_` prefix, capped at 128 bytes). Empty/no-identifier names fall back to
+///   `sub_<hex-addr>`.
+/// - `variadic` is always `false` (no variadic heuristic).
+/// - `format_signature` renders `<return_type> <identifier>(<params>)` with `arg<index>`
+///   parameter names and `void` for an empty parameter list. The identifier is sanitized again
+///   and capped; output is capped at 4096 bytes with ` /* ... (truncated) */` appended on
+///   truncation.
+/// - `infer_signatures` returns signatures in ascending address order, at most 4096 functions.
+/// - Non-x86-64 images and out-of-range indexes return `.None`; malformed/truncated bytes never
+///   trap.
+namespace engine
+
+priv const FS_MAX_FUNCS: u64 = 4096
+priv const FS_MAX_PARAMS: u64 = 32
+priv const FS_MAX_NAME: u64 = 128
+priv const FS_RAW_NAME_CAP: u64 = 256
+priv const FS_MAX_OUTPUT: u64 = 4096
+
+/// One recovered parameter with its ABI register and C type spelling.
+@derive(Eq, Show)
+pub struct ParamInfo {
+    pub index: u64
+    pub register: str
+    pub ty: str
+}
+
+/// Structured function signature inferred from analysis and type recovery.
+@derive(Eq, Show)
+pub struct FunctionSignature {
+    pub addr: u64
+    pub name: str
+    pub display_name: str
+    pub return_type: str
+    pub params: Vec<ParamInfo>
+    pub variadic: bool
+}
+
+/// Infers the signature of `analysis.functions[func_index]`; `.None` for non-x86-64 or an
+/// out-of-range index.
+pub fn infer_function_signature(img: Image, analysis: Analysis, func_index: u64) -> Option<FunctionSignature> {
+    if !(img.info.arch is .X86_64) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let ft = recover_function_types(img, analysis, func_index)
+    .Some(fs_build(img, analysis.functions[func_index], ft))
+}
+
+/// Infers signatures for all analyzed x86-64 functions, sorted by address and capped at 4096.
+pub fn infer_signatures(img: Image, analysis: Analysis) -> Vec<FunctionSignature> {
+    let out: Vec<FunctionSignature> = Vec.new()
+    if !(img.info.arch is .X86_64) {
+        return out
+    }
+    let types = recover_types(img, analysis)
+    let n = analysis.functions.len()
+    let cap = if n < FS_MAX_FUNCS { n } else { FS_MAX_FUNCS }
+    for i in 0..cap {
+        let ft: Option<FunctionTypes> = if i < types.len() { .Some(types[i].clone()) } else { .None }
+        out.push(fs_build(img, analysis.functions[i], ft))
+    }
+    out.sort_by_key { s => s.addr }
+    out
+}
+
+/// Renders a deterministic, bounded C-like signature string.
+pub fn format_signature(sig: FunctionSignature) -> str {
+    let ident = fs_clean_name(sig.display_name, sig.addr)
+    let out = ""
+    out.push(sig.return_type)
+    out.push(" ")
+    out.push(ident)
+    out.push("(")
+    if sig.params.len() == 0 {
+        if sig.variadic {
+            out.push("...")
+        } else {
+            out.push("void")
+        }
+    } else {
+        for i in 0..sig.params.len() {
+            if out.len() >= FS_MAX_OUTPUT {
+                break
+            }
+            if i > 0 {
+                out.push(", ")
+            }
+            let p = sig.params[i]
+            out.push(p.ty)
+            if !p.ty.ends_with("*") {
+                out.push(" ")
+            }
+            out.push("arg")
+            std.text.push_u64(mut out, p.index)
+        }
+        if sig.variadic {
+            out.push(", ...")
+        }
+    }
+    out.push(")")
+    fs_cap_output(out)
+}
+
+/// Renders the signature of the function containing `addr`, or `.None`.
+pub fn render_function_header_at(img: Image, analysis: Analysis, addr: u64) -> Option<str> {
+    let .Some(i) = Analysis.function_at(analysis, addr) else { return .None }
+    let .Some(sig) = infer_function_signature(img, analysis, i) else { return .None }
+    .Some(format_signature(sig))
+}
+
+/// Builds one signature, falling back to `void`/no params when recovery returned `.None`.
+priv fn fs_build(img: Image, f: Function, types: Option<FunctionTypes>) -> FunctionSignature {
+    let return_type = "void"
+    let params: Vec<ParamInfo> = Vec.new()
+    let kind = default_abi(img.info.arch)
+    if types is .Some(ft) {
+        return_type = fs_return_type(ft.return_type)
+        for i in 0..ft.params.len() {
+            if params.len() >= FS_MAX_PARAMS {
+                break
+            }
+            let idx = ft.params[i].0
+            let ty = ft.params[i].1
+            let is_float = ty is .Float(_)
+            let reg = arg_register(kind, idx, is_float) ?? "stack"
+            params.push(ParamInfo {
+                index: idx,
+                register: reg,
+                ty: fs_param_type(ty),
+            })
+        }
+        params.sort_by_key { p => p.index }
+    }
+    let raw = fs_raw_name(img, f)
+    let display_name = fs_clean_name(raw, f.addr)
+    FunctionSignature {
+        addr: f.addr,
+        name: fs_name_field(raw),
+        display_name,
+        return_type,
+        params,
+        variadic: false,
+    }
+}
+
+/// Raw symbol name from the function record, falling back to a same-address image symbol.
+priv fn fs_raw_name(img: Image, f: Function) -> str {
+    let n = f.name.trim()
+    if !n.is_empty() {
+        return n.clone()
+    }
+    for i in 0..img.symbols.len() {
+        let sym = img.symbols[i]
+        let sn = sym.name.trim()
+        if sym.addr == f.addr && !sn.is_empty() {
+            return sn.clone()
+        }
+    }
+    ""
+}
+
+/// Sanitized raw symbol text capped at 256 bytes.
+priv fn fs_name_field(raw: str) -> str {
+    let t = raw.trim()
+    let out = ""
+    if FS_RAW_NAME_CAP == 0 {
+        return out
+    }
+    for c in t.chars() {
+        if out.len() >= FS_RAW_NAME_CAP {
+            break
+        }
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("?")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    if out.len() > FS_RAW_NAME_CAP {
+        let end = std.text.floor_char_boundary(out, FS_RAW_NAME_CAP)
+        return out[0..end].clone()
+    }
+    out
+}
+
+/// Demangles when possible, then sanitizes to a bounded C identifier with `sub_<hex>` fallback.
+priv fn fs_clean_name(raw: str, addr: u64) -> str {
+    let trimmed = raw.trim()
+    let base = trimmed.clone()
+    let cpp = demangle(trimmed)
+    if cpp is .Some(d) {
+        base = d.clone()
+    } else {
+        let rs = demangle_rust(trimmed)
+        if rs is .Some(d) {
+            base = d.clone()
+        }
+    }
+
+    let out = ""
+    let has_alnum = false
+    let pending_sep = false
+    for c in base.chars() {
+        if out.len() >= FS_MAX_NAME {
+            break
+        }
+        let valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_'
+        if valid {
+            if pending_sep {
+                if out.len() < FS_MAX_NAME {
+                    out.push("_")
+                }
+                pending_sep = false
+            }
+            if out.len() < FS_MAX_NAME {
+                std.text.push_char(mut out, c)
+                if c != '_' {
+                    has_alnum = true
+                }
+            }
+        } else if !out.is_empty() {
+            pending_sep = true
+        }
+    }
+    if !has_alnum {
+        return fs_fallback_name(addr)
+    }
+    if out.len() > 0 {
+        let first = out.byte(0)
+        if first >= '0' && first <= '9' {
+            let prefixed = "_"
+            if out.len() >= FS_MAX_NAME {
+                let end = std.text.floor_char_boundary(out, FS_MAX_NAME - 1)
+                prefixed.push(out[0..end].clone())
+            } else {
+                prefixed.push(out)
+            }
+            return prefixed
+        }
+    }
+    out
+}
+
+/// Fallback C identifier for unnamed functions.
+priv fn fs_fallback_name(addr: u64) -> str {
+    let out = "sub_"
+    out.push(hex_u64(addr))
+    out
+}
+
+/// C return type; unknown maps to `void`.
+priv fn fs_return_type(t: InferredType) -> str {
+    if t is .Unknown {
+        return "void"
+    }
+    fs_value_type(t)
+}
+
+/// C parameter type; unknown maps to `uint64_t`.
+priv fn fs_param_type(t: InferredType) -> str {
+    if t is .Unknown {
+        return "uint64_t"
+    }
+    fs_value_type(t)
+}
+
+/// Maps a known `InferredType` to a C-like type name.
+priv fn fs_value_type(t: InferredType) -> str {
+    if t is .Int(w) {
+        if w == 8 {
+            return "int8_t"
+        }
+        if w == 16 {
+            return "int16_t"
+        }
+        if w == 32 {
+            return "int32_t"
+        }
+        if w == 128 {
+            return "__int128"
+        }
+        return "int64_t"
+    }
+    if t is .UInt(w) {
+        if w == 8 {
+            return "uint8_t"
+        }
+        if w == 16 {
+            return "uint16_t"
+        }
+        if w == 32 {
+            return "uint32_t"
+        }
+        if w == 128 {
+            return "unsigned __int128"
+        }
+        return "uint64_t"
+    }
+    if t is .Pointer(_) {
+        return "void *"
+    }
+    if t is .Float(w) {
+        if w == 64 {
+            return "double"
+        }
+        if w == 128 {
+            return "long double"
+        }
+        return "float"
+    }
+    "uint64_t"
+}
+
+/// Truncates over-cap output on a character boundary, keeping the marker inside the cap.
+priv fn fs_cap_output(s: str) -> str {
+    if s.len() <= FS_MAX_OUTPUT {
+        return s.clone()
+    }
+    let marker = " /* ... (truncated) */"
+    if marker.len() >= FS_MAX_OUTPUT {
+        let end = std.text.floor_char_boundary(s, FS_MAX_OUTPUT)
+        return s[0..end].clone()
+    }
+    let end = std.text.floor_char_boundary(s, FS_MAX_OUTPUT - marker.len())
+    let out = s[0..end].clone()
+    out.push(marker)
+    out
+}
