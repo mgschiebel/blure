@@ -1,0 +1,413 @@
+/// Pure-Blood NEC V810 (V800 family, little-endian) disassembler.
+///
+/// Covers the complete base V810 integer/control instruction set plus the IEEE-754
+/// single-precision FPU forms (`cmpf.s`, `cvt.ws`, `cvt.sw`, `addf.s`, `subf.s`, `mulf.s`,
+/// `divf.s`, `trnc.sw`) and the common VUE/NVC extensions (`xb`, `xh`, `rev`, `mpyhw`):
+/// - Format I/II/III 16-bit instructions: register-register ALU, immediate-5 forms,
+///   `setf`, `trap`, `reti`, `halt`, `ei`/`di`, `ldsr`/`stsr`, all 12 bit-string operations
+///   (`sch0bsu`..`notbsu`), `jmp [reg]` and the 16 `bcond`/`nop` conditions.
+/// - Format IV/V 32-bit instructions: `movea`, `addi`, `jr`/`jal` (26-bit PC-relative),
+///   `ori`, `andi`, `xori`, `movhi`.
+/// - Format VI/VII 32-bit instructions: `ld.b`/`ld.h`/`ld.w`, `st.b`/`st.h`/`st.w`,
+///   `in.*`/`out.*`, `caxi`, and the FPU/VUE `0x3E` group.
+///
+/// Note that the brief also named a few non-V810 forms (`subr`, `mulh`, `divh`, unsigned
+/// `ld.bu`/`ld.hu`, short disp7/23 load/store, `set1`/`clr1`/`tst1`, register `jal`); those
+/// belong to other architectures (notably V850) and are not encodings of the V810, so this
+/// module implements the verified V810 encoding from the manual/MAME/rizin reference instead.
+///
+/// Instruction lengths are exact to keep linear disassembly aligned: primary opcodes
+/// `0x28`-`0x2F` and `0x30`-`0x3F` are 4-byte formats (two little-endian halfwords), except
+/// reserved slots `0x32` and `0x36`, which decode as 2-byte `??? $xxxx` like the MAME
+/// reference. All other opcodes are 2-byte formats. Unsupported encodings decode as
+/// `??? $xxxx` (2 bytes); an invalid FPU subopcode in the 4-byte `0x3E` slot decodes as
+/// `??? $xxxxxxxx` (4 bytes, little-endian word). Input shorter than the required instruction
+/// returns `.None`; nothing traps.
+///
+/// Formatting: lowercase mnemonics, registers `r0`-`r31`, signed immediates/displacements in
+/// decimal, unsigned immediates/bit patterns in `0x`-prefixed lowercase hex (except shift
+/// counts, `setf` condition codes, and `trap` vectors which are decimal). Direct branch
+/// targets (`bcond`, `jr`, `jal`) are absolute `0x...` addresses relative to the address of
+/// the branch instruction itself (V810 has no delay slot, and Bcond masks displacement bit 0),
+/// and populate `Instruction.target`. System registers use the manual names (`EIPC`, `EIPSW`,
+/// `FEPC`, `FEPSW`, `ECR`, `PSW`, `PIR`, `TKCW`, `CHCW`, `ADTRE`) and fall back to `s<id>`.
+/// `nop` is the verified Bcond cond code 13 encoding word `0x9a00` (bytes `00 9a`), not `0000`
+/// (which is `mov r0, r0`).
+namespace engine
+
+priv const V810_ALU: [str; 16] = [
+    "mov", "add", "sub", "cmp", "shl", "shr", "jmp", "sar",
+    "mul", "div", "mulu", "divu", "or", "and", "xor", "not",
+]
+
+priv const V810_BRANCH: [str; 16] = [
+    "bv", "bl", "be", "bnh", "bn", "br", "blt", "ble",
+    "bnv", "bnl", "bne", "bh", "bp", "nop", "bge", "bgt",
+]
+
+priv const V810_BSTR: [str; 16] = [
+    "sch0bsu", "sch0bsd", "sch1bsu", "sch1bsd", "", "", "", "",
+    "orbsu", "andbsu", "xorbsu", "movbsu", "ornbsu", "andnbsu", "xornbsu", "notbsu",
+]
+
+priv fn v810_hex_pad(v: u64, digits: u64) -> str {
+    let s = hex_u64(v)
+    let out = ""
+    let n = s.len()
+    let pad: u64 = if n < digits { digits - n } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn v810_addr(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn v810_reg(r: u64) -> str {
+    "r${r}"
+}
+
+priv fn v810_sysreg(id: u64) -> str {
+    if id == 0 {
+        "EIPC"
+    } else if id == 1 {
+        "EIPSW"
+    } else if id == 2 {
+        "FEPC"
+    } else if id == 3 {
+        "FEPSW"
+    } else if id == 4 {
+        "ECR"
+    } else if id == 5 {
+        "PSW"
+    } else if id == 6 {
+        "PIR"
+    } else if id == 7 {
+        "TKCW"
+    } else if id == 24 {
+        "CHCW"
+    } else if id == 25 {
+        "ADTRE"
+    } else {
+        "s${id}"
+    }
+}
+
+priv fn v810_word_at(bytes: [u8], off: u64) -> Option<u64> {
+    if off > bytes.len() || bytes.len() - off < 2 {
+        return .None
+    }
+    .Some(bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8))
+}
+
+priv fn v810_sext(raw: u64, bits: u64) -> i64 {
+    let one: u64 = 1
+    let sign = one << (bits - 1)
+    let masked = raw & ((one << bits) - 1)
+    if (masked & sign) != 0 {
+        let mag = ((one << bits) - masked).to_i64()
+        0 - mag
+    } else {
+        masked.to_i64()
+    }
+}
+
+priv fn v810_target(addr: u64, disp: i64) -> u64 {
+    if disp < 0 {
+        addr.wrapping_sub((0 - disp).to_u64())
+    } else {
+        addr.wrapping_add(disp.to_u64())
+    }
+}
+
+priv fn v810_make(bytes: [u8], addr: u64, size: u64, mnemonic: str, operands: str, target: Option<u64>) -> Instruction {
+    let bs = std.slice.to_vec(bytes[0..size])
+    Instruction {
+        addr,
+        size,
+        bytes: bs,
+        mnemonic: mnemonic.clone(),
+        operands: operands.clone(),
+        target,
+    }
+}
+
+priv fn v810_unknown16(bytes: [u8], addr: u64, w1: u64) -> Instruction {
+    let ops = "$"
+    ops.push(v810_hex_pad(w1, 4))
+    v810_make(bytes, addr, 2, "???", ops, .None)
+}
+
+priv fn v810_unknown32(bytes: [u8], addr: u64, w1: u64, w2: u64) -> Instruction {
+    let word = w1 | (w2 << 16)
+    let ops = "$"
+    ops.push(v810_hex_pad(word, 8))
+    v810_make(bytes, addr, 4, "???", ops, .None)
+}
+
+priv fn v810_decode16(w1: u64, bytes: [u8], addr: u64) -> Option<Instruction> {
+    let op = (w1 >> 10) & 0x3F
+    let r1 = w1 & 0x1F
+    let r2 = (w1 >> 5) & 0x1F
+    let reg1 = v810_reg(r1)
+    let reg2 = v810_reg(r2)
+
+    // Format I register-register operations.
+    if op <= 0x0F {
+        let name = V810_ALU[op].clone()
+        if op == 0x06 {
+            return .Some(v810_make(bytes, addr, 2, name, "[${reg1}]", .None))
+        }
+        return .Some(v810_make(bytes, addr, 2, name, "${reg1}, ${reg2}", .None))
+    }
+
+    // Format II immediate/register operations.
+    if op == 0x10 {
+        let v = v810_sext(r1, 5)
+        return .Some(v810_make(bytes, addr, 2, "mov", "${v}, ${reg2}", .None))
+    }
+    if op == 0x11 {
+        let v = v810_sext(r1, 5)
+        return .Some(v810_make(bytes, addr, 2, "add", "${v}, ${reg2}", .None))
+    }
+    if op == 0x12 {
+        return .Some(v810_make(bytes, addr, 2, "setf", "${r1}, ${reg2}", .None))
+    }
+    if op == 0x13 {
+        let v = v810_sext(r1, 5)
+        return .Some(v810_make(bytes, addr, 2, "cmp", "${v}, ${reg2}", .None))
+    }
+    if op == 0x14 {
+        return .Some(v810_make(bytes, addr, 2, "shl", "${r1}, ${reg2}", .None))
+    }
+    if op == 0x15 {
+        return .Some(v810_make(bytes, addr, 2, "shr", "${r1}, ${reg2}", .None))
+    }
+    if op == 0x16 {
+        if (w1 & 0x03FF) == 0 {
+            return .Some(v810_make(bytes, addr, 2, "ei", "", .None))
+        }
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+    if op == 0x17 {
+        return .Some(v810_make(bytes, addr, 2, "sar", "${r1}, ${reg2}", .None))
+    }
+    if op == 0x18 {
+        return .Some(v810_make(bytes, addr, 2, "trap", "${r1}", .None))
+    }
+    if op == 0x19 {
+        if (w1 & 0x03FF) == 0 {
+            return .Some(v810_make(bytes, addr, 2, "reti", "", .None))
+        }
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+    if op == 0x1A {
+        if (w1 & 0x03FF) == 0 {
+            return .Some(v810_make(bytes, addr, 2, "halt", "", .None))
+        }
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+    if op == 0x1B {
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+    if op == 0x1C {
+        let sr = v810_sysreg(r1)
+        return .Some(v810_make(bytes, addr, 2, "ldsr", "${reg2}, ${sr}", .None))
+    }
+    if op == 0x1D {
+        let sr = v810_sysreg(r1)
+        return .Some(v810_make(bytes, addr, 2, "stsr", "${sr}, ${reg2}", .None))
+    }
+    if op == 0x1E {
+        if (w1 & 0x03FF) == 0 {
+            return .Some(v810_make(bytes, addr, 2, "di", "", .None))
+        }
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+    if op == 0x1F {
+        let sub = w1 & 0x1F
+        if (sub <= 3) || ((sub >= 8) && (sub <= 15)) {
+            let name = V810_BSTR[sub].clone()
+            return .Some(v810_make(bytes, addr, 2, name, "", .None))
+        }
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+
+    // Format III conditional branches.
+    let cond = (w1 >> 9) & 0xF
+    if cond == 13 {
+        return .Some(v810_make(bytes, addr, 2, "nop", "", .None))
+    }
+    let disp = v810_sext(w1 & 0x1FE, 9)
+    let target = v810_target(addr, disp)
+    let name = V810_BRANCH[cond].clone()
+    .Some(v810_make(bytes, addr, 2, name, v810_addr(target), .Some(target)))
+}
+
+priv fn v810_decode32(op: u64, w1: u64, w2: u64, bytes: [u8], addr: u64) -> Option<Instruction> {
+    let r1 = w1 & 0x1F
+    let r2 = (w1 >> 5) & 0x1F
+    let reg1 = v810_reg(r1)
+    let reg2 = v810_reg(r2)
+    let imm16 = w2 & 0xFFFF
+    let s16 = v810_sext(imm16, 16)
+
+    if op == 0x28 {
+        return .Some(v810_make(bytes, addr, 4, "movea", "${s16}, ${reg1}, ${reg2}", .None))
+    }
+    if op == 0x29 {
+        return .Some(v810_make(bytes, addr, 4, "addi", "${s16}, ${reg1}, ${reg2}", .None))
+    }
+    if op == 0x2A || op == 0x2B {
+        let raw = ((w1 & 0x3FF) << 16) | w2
+        let disp = v810_sext(raw, 26)
+        let target = v810_target(addr, disp)
+        let name = if op == 0x2A { "jr" } else { "jal" }
+        return .Some(v810_make(bytes, addr, 4, name, v810_addr(target), .Some(target)))
+    }
+    let uimm = "0x${hex_u64(imm16)}"
+    if op == 0x2C {
+        return .Some(v810_make(bytes, addr, 4, "ori", "${uimm}, ${reg1}, ${reg2}", .None))
+    }
+    if op == 0x2D {
+        return .Some(v810_make(bytes, addr, 4, "andi", "${uimm}, ${reg1}, ${reg2}", .None))
+    }
+    if op == 0x2E {
+        return .Some(v810_make(bytes, addr, 4, "xori", "${uimm}, ${reg1}, ${reg2}", .None))
+    }
+    if op == 0x2F {
+        return .Some(v810_make(bytes, addr, 4, "movhi", "${uimm}, ${reg1}, ${reg2}", .None))
+    }
+
+    // Format VI loads/stores/I/O/atomic with 16-bit signed displacement.
+    if op == 0x30 {
+        return .Some(v810_make(bytes, addr, 4, "ld.b", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x31 {
+        return .Some(v810_make(bytes, addr, 4, "ld.h", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x33 {
+        return .Some(v810_make(bytes, addr, 4, "ld.w", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x34 {
+        return .Some(v810_make(bytes, addr, 4, "st.b", "${reg2}, ${s16}[${reg1}]", .None))
+    }
+    if op == 0x35 {
+        return .Some(v810_make(bytes, addr, 4, "st.h", "${reg2}, ${s16}[${reg1}]", .None))
+    }
+    if op == 0x37 {
+        return .Some(v810_make(bytes, addr, 4, "st.w", "${reg2}, ${s16}[${reg1}]", .None))
+    }
+    if op == 0x38 {
+        return .Some(v810_make(bytes, addr, 4, "in.b", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x39 {
+        return .Some(v810_make(bytes, addr, 4, "in.h", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x3A {
+        return .Some(v810_make(bytes, addr, 4, "caxi", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x3B {
+        return .Some(v810_make(bytes, addr, 4, "in.w", "${s16}[${reg1}], ${reg2}", .None))
+    }
+    if op == 0x3C {
+        return .Some(v810_make(bytes, addr, 4, "out.b", "${reg2}, ${s16}[${reg1}]", .None))
+    }
+    if op == 0x3D {
+        return .Some(v810_make(bytes, addr, 4, "out.h", "${reg2}, ${s16}[${reg1}]", .None))
+    }
+    if op == 0x3F {
+        return .Some(v810_make(bytes, addr, 4, "out.w", "${reg2}, ${s16}[${reg1}]", .None))
+    }
+
+    // Format VII: FPU and VUE/NVC extension group selected by the second halfword.
+    if op == 0x3E {
+        let sub = (w2 >> 10) & 0x3F
+        let two = "${reg1}, ${reg2}"
+        if sub == 0 {
+            return .Some(v810_make(bytes, addr, 4, "cmpf.s", two, .None))
+        }
+        if sub == 2 {
+            return .Some(v810_make(bytes, addr, 4, "cvt.ws", two, .None))
+        }
+        if sub == 3 {
+            return .Some(v810_make(bytes, addr, 4, "cvt.sw", two, .None))
+        }
+        if sub == 4 {
+            return .Some(v810_make(bytes, addr, 4, "addf.s", two, .None))
+        }
+        if sub == 5 {
+            return .Some(v810_make(bytes, addr, 4, "subf.s", two, .None))
+        }
+        if sub == 6 {
+            return .Some(v810_make(bytes, addr, 4, "mulf.s", two, .None))
+        }
+        if sub == 7 {
+            return .Some(v810_make(bytes, addr, 4, "divf.s", two, .None))
+        }
+        if sub == 8 {
+            return .Some(v810_make(bytes, addr, 4, "xb", reg2, .None))
+        }
+        if sub == 9 {
+            return .Some(v810_make(bytes, addr, 4, "xh", reg2, .None))
+        }
+        if sub == 10 {
+            return .Some(v810_make(bytes, addr, 4, "rev", two, .None))
+        }
+        if sub == 11 {
+            return .Some(v810_make(bytes, addr, 4, "trnc.sw", two, .None))
+        }
+        if sub == 12 {
+            return .Some(v810_make(bytes, addr, 4, "mpyhw", two, .None))
+        }
+        return .Some(v810_unknown32(bytes, addr, w1, w2))
+    }
+
+    .Some(v810_unknown32(bytes, addr, w1, w2))
+}
+
+/// Decodes one little-endian V810 instruction from the start of `bytes` at virtual address
+/// `addr`. Returns `.None` for truncated input; unsupported words decode as `???`.
+pub fn decode_v810(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() < 2 {
+        return .None
+    }
+    let w1 = v810_word_at(bytes, 0)?
+    let op = (w1 >> 10) & 0x3F
+    if op < 0x28 {
+        return v810_decode16(w1, bytes, addr)
+    }
+    if op == 0x32 || op == 0x36 {
+        return .Some(v810_unknown16(bytes, addr, w1))
+    }
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w2 = v810_word_at(bytes, 2)?
+    v810_decode32(op, w1, w2, bytes, addr)
+}
+
+/// Disassembles up to `count` little-endian V810 instructions from `img` starting at `addr`,
+/// bounded by `Image.read_upto`; stops on truncation or end of section.
+pub fn disassemble_v810(img: Image, addr: u64, count: u64) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let cur = addr
+    let done: u64 = 0
+    while done < count {
+        let .Some(buf) = img.read_upto(cur, 4) else { break }
+        let .Some(insn) = decode_v810(buf.view_of(), cur) else { break }
+        if insn.size == 0 {
+            break
+        }
+        let step = insn.size
+        out.push(insn)
+        cur = cur.wrapping_add(step)
+        done += 1
+    }
+    out
+}
