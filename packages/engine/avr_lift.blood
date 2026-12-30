@@ -1,0 +1,1342 @@
+/// AVR → ESIL lifter: turns one decoded `Instruction` from `avr.blood` into a comma-separated
+/// expression that `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same
+/// instruction always gives the same string. Unsupported, illegal or malformed instructions
+/// return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `r0`..`r31` hold 8-bit values (writes are masked with `0xff`); X = r27:r26, Y = r29:r28,
+///   Z = r31:r30 with the low byte at the even register.
+/// - `sp` holds the 16-bit data-space stack pointer (masked with `0xffff`); the stack grows
+///   down: push decrements then stores, pop loads then increments. RCALL/CALL push the 16-bit
+///   byte return address high byte then low byte, so RET pops low then high.
+/// - `pc` holds the 16-bit byte program counter (masked with `0xffff`), matching the decoder's
+///   byte targets. IJMP/ICALL use the word address in Z, shifted left once.
+/// - `sreg` holds the 8-bit status register: `0x01` C, `0x02` Z, `0x04` N, `0x08` V,
+///   `0x10` S, `0x20` H, `0x40` T, `0x80` I. Unwritten registers read 0.
+/// Data-space memory is byte addressed via il.blood cells; IN/OUT use the decoded I/O address
+/// as the byte cell address directly (no +0x20 memory-map offset).
+///
+/// Supported subset (everything else returns `.None`):
+/// - LDI, MOV, MOVW, ADD/ADC/SUB/SBC, AND/OR/EOR, COM/NEG, INC/DEC,
+///   ASR/LSR/ROR/SWAP, ADIW/SBIW, CP/CPC/CPI, SUBI/SBCI/ANDI/ORI, CLR/SER/TST aliases.
+/// - LD/LDD/ST/STD (X/Y/Z pre-decrement, post-increment and Y/Z displacement), LDS/STS.
+/// - PUSH/POP, IN/OUT.
+/// - RJMP/RCALL/IJMP/ICALL/RET/RETI/JMP/CALL, BRBS/BRBC aliases (BREQ/BRNE/BRCS/BRCC/etc),
+///   NOP/CLI/SEI.
+///
+/// Scratch registers `__a`, `__b`, `__r`, `__t`, `__v`, `__ci` and `__ea` are written by lifts
+/// and stay in the resulting `IlState.regs`. Every expression consumes its operands.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const AVL_MAX_MNEMONIC: u64 = 8
+/// Longest operand text scanned by the splitter.
+priv const AVL_MAX_TEXT: u64 = 128
+/// Longest numeric literal digits accepted.
+priv const AVL_MAX_DIGITS: u64 = 8
+
+priv const AVL_C: u64 = 0x01
+priv const AVL_Z: u64 = 0x02
+priv const AVL_N: u64 = 0x04
+priv const AVL_V: u64 = 0x08
+priv const AVL_S: u64 = 0x10
+priv const AVL_H: u64 = 0x20
+priv const AVL_T: u64 = 0x40
+priv const AVL_I: u64 = 0x80
+
+@derive(Copy)
+priv struct AvlCond {
+    mask: u64
+    invert: bool
+}
+
+priv struct AvlMem {
+    base: str
+    disp: u64
+    pre_dec: bool
+    post_inc: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn avl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn avl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn avl_mem_tok(addr: u64) -> str {
+    "[0x${hex_u64(addr)}]"
+}
+
+priv fn avl_store_tok(addr: u64) -> str {
+    "=[0x${hex_u64(addr)}]"
+}
+
+priv fn avl_reg_name(n: u64) -> str {
+    "r${n}"
+}
+
+priv fn avl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn avl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > AVL_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if avl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `$hex`, `0xhex` or decimal; `.None` on empty, bad digits or overflow.
+priv fn avl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > AVL_MAX_DIGITS + 2 {
+        return .None
+    }
+    if text.byte(0) == '$' {
+        return avl_parse_digits(text[1..], 16)
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return avl_parse_digits(text[2..], 16)
+    }
+    avl_parse_digits(text, 10)
+}
+
+/// Parses the decoder's `r0`..`r31` register names.
+priv fn avl_parse_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(v) = avl_parse_digits(text[1..], 10) else { return .None }
+    if v > 31 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Splits operand text on commas into at most two trimmed parts.
+priv fn avl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > AVL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn avl_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = avl_add(out, dst)
+    b = avl_add(b, avl_imm_tok(v))
+    avl_add(b, "=")
+}
+
+priv fn avl_assign_masked(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = avl_add(out, dst)
+    b = avl_add(b, src)
+    b = avl_add(b, avl_imm_tok(mask))
+    b = avl_add(b, "&")
+    avl_add(b, "=")
+}
+
+priv fn avl_load8(out: str, dst: str, reg: str) -> str {
+    avl_assign_masked(out, dst, reg, 0xff)
+}
+
+/// `sreg = (sreg & ~mask) | (__v * mask)`.
+priv fn avl_flag_from_v(out: str, mask: u64) -> str {
+    let b = avl_add(out, "sreg")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, avl_imm_tok(0xff ^ mask))
+    b = avl_add(b, "&")
+    b = avl_add(b, "__v")
+    b = avl_add(b, avl_imm_tok(mask))
+    b = avl_add(b, "*")
+    b = avl_add(b, "|")
+    avl_add(b, "=")
+}
+
+priv fn avl_set_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = avl_add(out, "sreg")
+    b = avl_add(b, "sreg")
+    if set {
+        b = avl_add(b, avl_imm_tok(mask))
+        b = avl_add(b, "|")
+    } else {
+        b = avl_add(b, avl_imm_tok(0xff ^ mask))
+        b = avl_add(b, "&")
+    }
+    avl_add(b, "=")
+}
+
+/// Sets N, Z and S (from N xor V) from `__r`.
+priv fn avl_nzs_from_r(out: str) -> str {
+    let b = avl_add(out, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "7")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_N)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0")
+    b = avl_add(b, "==")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_Z)
+    // S = N xor V, reading both back from sreg.
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x4")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "=")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x8")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "^")
+    b = avl_add(b, "=")
+    avl_flag_from_v(b, AVL_S)
+}
+
+/// Sets V = N xor C from sreg bits (used by shifts/rotates).
+priv fn avl_v_from_nxor_c(out: str) -> str {
+    let b = avl_add(out, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x4")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "=")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x1")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "^")
+    b = avl_add(b, "=")
+    avl_flag_from_v(b, AVL_V)
+}
+
+/// Shared ALU core for add/adc/sub/sbc/cp/cpc and immediate variants.
+priv fn avl_alu(out: str, rd: str, rr: str, imm: u64, use_imm: bool, is_sub: bool,
+    with_carry: bool, write_back: bool) -> str {
+    let b = avl_load8(out, "__a", rd)
+    if use_imm {
+        b = avl_set_imm(b, "__b", imm & 0xff)
+    } else {
+        b = avl_load8(b, "__b", rr)
+    }
+    // __ci = carry-in bit
+    b = avl_add(b, "__ci")
+    if with_carry {
+        b = avl_add(b, "sreg")
+        b = avl_add(b, "1")
+        b = avl_add(b, "&")
+    } else {
+        b = avl_add(b, "0")
+    }
+    b = avl_add(b, "=")
+    if !is_sub {
+        // __t = a + b (+ ci)
+        b = avl_add(b, "__t")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "__b")
+        b = avl_add(b, "+")
+        if with_carry {
+            b = avl_add(b, "__ci")
+            b = avl_add(b, "+")
+        }
+        b = avl_add(b, "=")
+        b = avl_add(b, "__r")
+        b = avl_add(b, "__t")
+        b = avl_add(b, "0xff")
+        b = avl_add(b, "&")
+        b = avl_add(b, "=")
+        // H = ((a & 0xf) + (b & 0xf) + ci) > 0xf
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "0xf")
+        b = avl_add(b, "&")
+        b = avl_add(b, "__b")
+        b = avl_add(b, "0xf")
+        b = avl_add(b, "&")
+        b = avl_add(b, "+")
+        if with_carry {
+            b = avl_add(b, "__ci")
+            b = avl_add(b, "+")
+        }
+        b = avl_add(b, "0xf")
+        b = avl_add(b, ">")
+        b = avl_add(b, "=")
+        b = avl_flag_from_v(b, AVL_H)
+        // C = wide sum > 0xff
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__t")
+        b = avl_add(b, "0xff")
+        b = avl_add(b, ">")
+        b = avl_add(b, "=")
+        b = avl_flag_from_v(b, AVL_C)
+        // V = (a ^ r) & (b ^ r) & 0x80 != 0
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "__r")
+        b = avl_add(b, "^")
+        b = avl_add(b, "__b")
+        b = avl_add(b, "__r")
+        b = avl_add(b, "^")
+        b = avl_add(b, "&")
+        b = avl_add(b, "0x80")
+        b = avl_add(b, "&")
+        b = avl_add(b, "0")
+        b = avl_add(b, "!=")
+        b = avl_add(b, "=")
+        b = avl_flag_from_v(b, AVL_V)
+    } else {
+        // __t = b (+ ci)
+        b = avl_add(b, "__t")
+        b = avl_add(b, "__b")
+        if with_carry {
+            b = avl_add(b, "__ci")
+            b = avl_add(b, "+")
+        }
+        b = avl_add(b, "=")
+        // __r = (a - t) & 0xff
+        b = avl_add(b, "__r")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "__t")
+        b = avl_add(b, "-")
+        b = avl_add(b, "0xff")
+        b = avl_add(b, "&")
+        b = avl_add(b, "=")
+        // H = (a & 0xf) < ((b & 0xf) + ci)
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "0xf")
+        b = avl_add(b, "&")
+        b = avl_add(b, "__b")
+        b = avl_add(b, "0xf")
+        b = avl_add(b, "&")
+        if with_carry {
+            b = avl_add(b, "__ci")
+            b = avl_add(b, "+")
+        }
+        b = avl_add(b, "<")
+        b = avl_add(b, "=")
+        b = avl_flag_from_v(b, AVL_H)
+        // C = a < b + ci
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "__t")
+        b = avl_add(b, "<")
+        b = avl_add(b, "=")
+        b = avl_flag_from_v(b, AVL_C)
+        // V = (a ^ b) & (a ^ r) & 0x80 != 0
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "__b")
+        b = avl_add(b, "^")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "__r")
+        b = avl_add(b, "^")
+        b = avl_add(b, "&")
+        b = avl_add(b, "0x80")
+        b = avl_add(b, "&")
+        b = avl_add(b, "0")
+        b = avl_add(b, "!=")
+        b = avl_add(b, "=")
+        b = avl_flag_from_v(b, AVL_V)
+    }
+    b = avl_nzs_from_r(b)
+    if write_back {
+        b = avl_assign_masked(b, rd, "__r", 0xff)
+    }
+    b
+}
+
+priv fn avl_logic(out: str, rd: str, rr: str, imm: u64, use_imm: bool, op_tok: str) -> str {
+    let b = avl_load8(out, "__a", rd)
+    if use_imm {
+        b = avl_set_imm(b, "__b", imm & 0xff)
+    } else {
+        b = avl_load8(b, "__b", rr)
+    }
+    b = avl_add(b, "__r")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "__b")
+    b = avl_add(b, op_tok)
+    b = avl_add(b, "=")
+    b = avl_assign_masked(b, rd, "__r", 0xff)
+    b = avl_set_flag_const(b, AVL_V, false)
+    avl_nzs_from_r(b)
+}
+
+priv fn avl_com(rd: str) -> str {
+    let b = avl_load8("", "__a", rd)
+    b = avl_add(b, "__r")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "^")
+    b = avl_add(b, "=")
+    b = avl_assign_masked(b, rd, "__r", 0xff)
+    b = avl_set_flag_const(b, AVL_C, true)
+    b = avl_set_flag_const(b, AVL_V, false)
+    avl_nzs_from_r(b)
+}
+
+priv fn avl_neg(rd: str) -> str {
+    let b = avl_load8("", "__a", rd)
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "-")
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_assign_masked(b, rd, "__r", 0xff)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_C)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0x80")
+    b = avl_add(b, "==")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_V)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "0xf")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_H)
+    avl_nzs_from_r(b)
+}
+
+priv fn avl_incdec(rd: str, dec: bool) -> str {
+    let b = avl_load8("", "__a", rd)
+    b = avl_add(b, "__r")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "1")
+    if dec {
+        b = avl_add(b, "-")
+    } else {
+        b = avl_add(b, "+")
+    }
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_assign_masked(b, rd, "__r", 0xff)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__a")
+    if dec {
+        b = avl_add(b, "0x80")
+    } else {
+        b = avl_add(b, "0x7f")
+    }
+    b = avl_add(b, "==")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_V)
+    avl_nzs_from_r(b)
+}
+
+priv fn avl_shift_flags(out: str) -> str {
+    let b = avl_add(out, "__v")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "1")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_C)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "7")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_N)
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0")
+    b = avl_add(b, "==")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_Z)
+    b = avl_v_from_nxor_c(b)
+    // S = N xor V
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x4")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "=")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x8")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "^")
+    b = avl_add(b, "=")
+    avl_flag_from_v(b, AVL_S)
+}
+
+priv fn avl_shift_lr(rd: str, arithmetic: bool) -> str {
+    let b = avl_load8("", "__a", rd)
+    if arithmetic {
+        b = avl_add(b, "__r")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "1")
+        b = avl_add(b, ">>")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "0x80")
+        b = avl_add(b, "&")
+        b = avl_add(b, "|")
+        b = avl_add(b, "=")
+    } else {
+        b = avl_add(b, "__r")
+        b = avl_add(b, "__a")
+        b = avl_add(b, "1")
+        b = avl_add(b, ">>")
+        b = avl_add(b, "=")
+    }
+    b = avl_assign_masked(b, rd, "__r", 0xff)
+    avl_shift_flags(b)
+}
+
+priv fn avl_ror(rd: str) -> str {
+    let b = avl_load8("", "__a", rd)
+    b = avl_add(b, "__ci")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "1")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "1")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "__ci")
+    b = avl_add(b, "7")
+    b = avl_add(b, "<<")
+    b = avl_add(b, "|")
+    b = avl_add(b, "=")
+    b = avl_assign_masked(b, rd, "__r", 0xff)
+    avl_shift_flags(b)
+}
+
+priv fn avl_swap(rd: str) -> str {
+    let b = avl_load8("", "__a", rd)
+    b = avl_add(b, "__r")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "0xf")
+    b = avl_add(b, "&")
+    b = avl_add(b, "4")
+    b = avl_add(b, "<<")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "4")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "|")
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    avl_assign_masked(b, rd, "__r", 0xff)
+}
+
+priv fn avl_adiw_sbiw(rd: u64, imm: u64, is_sub: bool) -> str {
+    let lo = avl_reg_name(rd)
+    let hi = avl_reg_name(rd + 1)
+    let b = avl_load8("", "__a", lo)
+    b = avl_load8(b, "__b", hi)
+    // __t = (b << 8) | a
+    b = avl_add(b, "__t")
+    b = avl_add(b, "__b")
+    b = avl_add(b, "8")
+    b = avl_add(b, "<<")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "|")
+    b = avl_add(b, "=")
+    // __r = (__t +/- imm) & 0xffff
+    b = avl_add(b, "__r")
+    b = avl_add(b, "__t")
+    b = avl_add(b, avl_imm_tok(imm))
+    if is_sub {
+        b = avl_add(b, "-")
+    } else {
+        b = avl_add(b, "+")
+    }
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, lo)
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, hi)
+    b = avl_add(b, "__r")
+    b = avl_add(b, "8")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    // C
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__t")
+    b = avl_add(b, avl_imm_tok(imm))
+    if is_sub {
+        b = avl_add(b, "<")
+    } else {
+        b = avl_add(b, "+")
+        b = avl_add(b, "0xffff")
+        b = avl_add(b, ">")
+    }
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_C)
+    // N = bit 15
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "15")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_N)
+    // Z
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__r")
+    b = avl_add(b, "0")
+    b = avl_add(b, "==")
+    b = avl_add(b, "=")
+    b = avl_flag_from_v(b, AVL_Z)
+    // V
+    if is_sub {
+        // old15 * (1 - new15)
+        b = avl_add(b, "__v")
+        b = avl_add(b, "__t")
+        b = avl_add(b, "15")
+        b = avl_add(b, ">>")
+        b = avl_add(b, "1")
+        b = avl_add(b, "&")
+        b = avl_add(b, "1")
+        b = avl_add(b, "__r")
+        b = avl_add(b, "15")
+        b = avl_add(b, ">>")
+        b = avl_add(b, "1")
+        b = avl_add(b, "&")
+        b = avl_add(b, "-")
+        b = avl_add(b, "*")
+        b = avl_add(b, "=")
+    } else {
+        // (1 - old15) * new15
+        b = avl_add(b, "__v")
+        b = avl_add(b, "1")
+        b = avl_add(b, "__t")
+        b = avl_add(b, "15")
+        b = avl_add(b, ">>")
+        b = avl_add(b, "1")
+        b = avl_add(b, "&")
+        b = avl_add(b, "-")
+        b = avl_add(b, "__r")
+        b = avl_add(b, "15")
+        b = avl_add(b, ">>")
+        b = avl_add(b, "1")
+        b = avl_add(b, "&")
+        b = avl_add(b, "*")
+        b = avl_add(b, "=")
+    }
+    b = avl_flag_from_v(b, AVL_V)
+    // S = N xor V
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x4")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "=")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "__v")
+    b = avl_add(b, "sreg")
+    b = avl_add(b, "0x8")
+    b = avl_add(b, "&")
+    b = avl_add(b, "0")
+    b = avl_add(b, "!=")
+    b = avl_add(b, "^")
+    b = avl_add(b, "=")
+    avl_flag_from_v(b, AVL_S)
+}
+
+priv fn avl_ptr_lo(base: str) -> Option<str> {
+    if base == "X" {
+        .Some("r26")
+    } else if base == "Y" {
+        .Some("r28")
+    } else if base == "Z" {
+        .Some("r30")
+    } else {
+        .None
+    }
+}
+
+priv fn avl_ptr_hi(base: str) -> Option<str> {
+    if base == "X" {
+        .Some("r27")
+    } else if base == "Y" {
+        .Some("r29")
+    } else if base == "Z" {
+        .Some("r31")
+    } else {
+        .None
+    }
+}
+
+/// Sets `__ea = (hi << 8) | lo` for pointer base X/Y/Z.
+priv fn avl_ptr_load(out: str, base: str) -> Option<str> {
+    let .Some(lo) = avl_ptr_lo(base) else { return .None }
+    let .Some(hi) = avl_ptr_hi(base) else { return .None }
+    let b = avl_add(out, "__ea")
+    b = avl_add(b, hi)
+    b = avl_add(b, "8")
+    b = avl_add(b, "<<")
+    b = avl_add(b, lo)
+    b = avl_add(b, "|")
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    .Some(b)
+}
+
+/// Increments or decrements the pointer pair in place, leaving the new value in `__ea`.
+priv fn avl_ptr_step(out: str, base: str, is_inc: bool) -> Option<str> {
+    let .Some(lo) = avl_ptr_lo(base) else { return .None }
+    let .Some(hi) = avl_ptr_hi(base) else { return .None }
+    let b = avl_ptr_load(out, base)?
+    b = avl_add(b, "__ea")
+    b = avl_add(b, "__ea")
+    b = avl_add(b, "1")
+    if is_inc {
+        b = avl_add(b, "+")
+    } else {
+        b = avl_add(b, "-")
+    }
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, lo)
+    b = avl_add(b, "__ea")
+    b = avl_add(b, "0xff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, hi)
+    b = avl_add(b, "__ea")
+    b = avl_add(b, "8")
+    b = avl_add(b, ">>")
+    b = avl_add(b, "=")
+    .Some(b)
+}
+
+priv fn avl_parse_mem(text: str) -> Option<AvlMem> {
+    if text.is_empty() || text.len() > 16 {
+        return .None
+    }
+    if text.byte(0) == '-' {
+        let rest = text[1..].clone()
+        if rest.len() == 1 && (rest.byte(0) == 'X' || rest.byte(0) == 'Y' || rest.byte(0) == 'Z') {
+            return .Some(AvlMem { base: rest, disp: 0, pre_dec: true, post_inc: false })
+        }
+        return .None
+    }
+    let c = text.byte(0)
+    if c != 'X' && c != 'Y' && c != 'Z' {
+        return .None
+    }
+    let base = if c == 'X' {
+        "X"
+    } else if c == 'Y' {
+        "Y"
+    } else {
+        "Z"
+    }
+    if text.len() == 1 {
+        return .Some(AvlMem { base: base.clone(), disp: 0, pre_dec: false, post_inc: false })
+    }
+    if text.byte(1) != '+' {
+        return .None
+    }
+    if text.len() == 2 {
+        return .Some(AvlMem { base: base.clone(), disp: 0, pre_dec: false, post_inc: true })
+    }
+    if base == "X" {
+        return .None
+    }
+    let .Some(disp) = avl_parse_num(text[2..]) else { return .None }
+    if disp > 63 {
+        return .None
+    }
+    .Some(AvlMem { base: base.clone(), disp: disp, pre_dec: false, post_inc: false })
+}
+
+/// Emits the pointer adjustment and effective address into `__ea`, returning updated text.
+priv fn avl_emit_ea(out: str, mem: AvlMem) -> Option<str> {
+    let b = out.clone()
+    if mem.pre_dec {
+        let .Some(nb) = avl_ptr_step(b, mem.base, false) else { return .None }
+        b = nb
+    } else {
+        let .Some(nb) = avl_ptr_load(b, mem.base) else { return .None }
+        b = nb
+    }
+    if mem.disp > 0 {
+        b = avl_add(b, "__ea")
+        b = avl_add(b, "__ea")
+        b = avl_add(b, avl_imm_tok(mem.disp))
+        b = avl_add(b, "+")
+        b = avl_add(b, "0xffff")
+        b = avl_add(b, "&")
+        b = avl_add(b, "=")
+    }
+    .Some(b)
+}
+
+priv fn avl_lift_load(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(rd_n) = avl_parse_reg(raw[0]) else { return .None }
+    let .Some(mem) = avl_parse_mem(raw[1]) else { return .None }
+    let b = avl_emit_ea("", mem)?
+    let rd = avl_reg_name(rd_n)
+    b = avl_add(b, rd)
+    b = avl_add(b, "[__ea]")
+    b = avl_add(b, "=")
+    if mem.post_inc {
+        let .Some(nb) = avl_ptr_step(b, mem.base, true) else { return .None }
+        b = nb
+    }
+    .Some(b)
+}
+
+priv fn avl_lift_store(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(mem) = avl_parse_mem(raw[0]) else { return .None }
+    let .Some(rd_n) = avl_parse_reg(raw[1]) else { return .None }
+    let b = avl_emit_ea("", mem)?
+    let rd = avl_reg_name(rd_n)
+    b = avl_add(b, rd)
+    b = avl_add(b, "=[__ea]")
+    if mem.post_inc {
+        let .Some(nb) = avl_ptr_step(b, mem.base, true) else { return .None }
+        b = nb
+    }
+    .Some(b)
+}
+
+priv fn avl_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffff)
+}
+
+priv fn avl_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & 0xffff)
+    }
+    let op = insn.operands.trim()
+    let .Some(t) = avl_parse_num(op) else { return .None }
+    if t > 0xffff {
+        return .None
+    }
+    .Some(t)
+}
+
+priv fn avl_push16(out: str, ret: u64) -> str {
+    let b = avl_add(out, "sp")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "1")
+    b = avl_add(b, "-")
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, avl_imm_tok((ret >> 8) & 0xff))
+    b = avl_add(b, "=[sp]")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "1")
+    b = avl_add(b, "-")
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, avl_imm_tok(ret & 0xff))
+    avl_add(b, "=[sp]")
+}
+
+priv fn avl_pop16_pc(out: str) -> str {
+    let b = avl_add(out, "__a")
+    b = avl_add(b, "[sp]")
+    b = avl_add(b, "=")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "1")
+    b = avl_add(b, "+")
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, "__b")
+    b = avl_add(b, "[sp]")
+    b = avl_add(b, "=")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "sp")
+    b = avl_add(b, "1")
+    b = avl_add(b, "+")
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    b = avl_add(b, "=")
+    b = avl_add(b, "pc")
+    b = avl_add(b, "__b")
+    b = avl_add(b, "8")
+    b = avl_add(b, "<<")
+    b = avl_add(b, "__a")
+    b = avl_add(b, "|")
+    b = avl_add(b, "0xffff")
+    b = avl_add(b, "&")
+    avl_add(b, "=")
+}
+
+priv fn avl_lift_call(insn: Instruction) -> Option<str> {
+    let .Some(ret) = avl_next_addr(insn) else { return .None }
+    let .Some(t) = avl_target(insn) else { return .None }
+    let b = avl_push16("", ret)
+    .Some(avl_set_imm(b, "pc", t))
+}
+
+priv fn avl_branch_cond(m: str) -> Option<AvlCond> {
+    if m == "brcs" {
+        .Some(AvlCond { mask: AVL_C, invert: false })
+    } else if m == "brcc" {
+        .Some(AvlCond { mask: AVL_C, invert: true })
+    } else if m == "breq" {
+        .Some(AvlCond { mask: AVL_Z, invert: false })
+    } else if m == "brne" {
+        .Some(AvlCond { mask: AVL_Z, invert: true })
+    } else if m == "brmi" {
+        .Some(AvlCond { mask: AVL_N, invert: false })
+    } else if m == "brpl" {
+        .Some(AvlCond { mask: AVL_N, invert: true })
+    } else if m == "brvs" {
+        .Some(AvlCond { mask: AVL_V, invert: false })
+    } else if m == "brvc" {
+        .Some(AvlCond { mask: AVL_V, invert: true })
+    } else if m == "brlt" {
+        .Some(AvlCond { mask: AVL_S, invert: false })
+    } else if m == "brge" {
+        .Some(AvlCond { mask: AVL_S, invert: true })
+    } else if m == "brhs" {
+        .Some(AvlCond { mask: AVL_H, invert: false })
+    } else if m == "brhc" {
+        .Some(AvlCond { mask: AVL_H, invert: true })
+    } else if m == "brts" {
+        .Some(AvlCond { mask: AVL_T, invert: false })
+    } else if m == "brtc" {
+        .Some(AvlCond { mask: AVL_T, invert: true })
+    } else if m == "brie" {
+        .Some(AvlCond { mask: AVL_I, invert: false })
+    } else if m == "brid" {
+        .Some(AvlCond { mask: AVL_I, invert: true })
+    } else {
+        .None
+    }
+}
+
+priv fn avl_lift_branch(insn: Instruction) -> Option<str> {
+    let .Some(cond) = avl_branch_cond(insn.mnemonic) else { return .None }
+    let .Some(t) = avl_target(insn) else { return .None }
+    let .Some(next) = avl_next_addr(insn) else { return .None }
+    let b = avl_set_imm("", "pc", next)
+    b = avl_add(b, "sreg")
+    b = avl_add(b, avl_imm_tok(cond.mask))
+    b = avl_add(b, "&")
+    if cond.invert {
+        b = avl_add(b, "!")
+    }
+    b = avl_add(b, "?{")
+    b = avl_add(b, "pc")
+    b = avl_add(b, avl_imm_tok(t))
+    b = avl_add(b, "=")
+    .Some(avl_add(b, "}"))
+}
+
+/// Lifts one decoded AVR instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_avr(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.len() == 0 || insn.mnemonic.len() > AVL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > AVL_MAX_TEXT {
+        return .None
+    }
+    let raw = avl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "nop" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "cli" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(avl_set_flag_const("", AVL_I, false))
+    }
+    if m == "sei" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(avl_set_flag_const("", AVL_I, true))
+    }
+    if m == "ldi" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let .Some(imm) = avl_parse_num(raw[1]) else { return .None }
+        if imm > 0xff {
+            return .None
+        }
+        return .Some(avl_set_imm("", avl_reg_name(rd), imm))
+    }
+    if m == "mov" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let .Some(rr) = avl_parse_reg(raw[1]) else { return .None }
+        let rd_name = avl_reg_name(rd)
+        let rr_name = avl_reg_name(rr)
+        return .Some(avl_assign_masked("", rd_name, rr_name, 0xff))
+    }
+    if m == "movw" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let .Some(rr) = avl_parse_reg(raw[1]) else { return .None }
+        if rd > 30 || rr > 30 || (rd & 1) != 0 || (rr & 1) != 0 {
+            return .None
+        }
+        let d0 = avl_reg_name(rd)
+        let s0 = avl_reg_name(rr)
+        let d1 = avl_reg_name(rd + 1)
+        let s1 = avl_reg_name(rr + 1)
+        let b = avl_assign_masked("", d0, s0, 0xff)
+        let b = avl_assign_masked(b, d1, s1, 0xff)
+        return .Some(b)
+    }
+    if m == "add" || m == "adc" || m == "sub" || m == "sbc" || m == "cp" || m == "cpc" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let .Some(rr) = avl_parse_reg(raw[1]) else { return .None }
+        let rd_name = avl_reg_name(rd)
+        let rr_name = avl_reg_name(rr)
+        let is_sub = m == "sub" || m == "sbc" || m == "cp" || m == "cpc"
+        let with_carry = m == "adc" || m == "sbc" || m == "cpc"
+        let write_back = m != "cp" && m != "cpc"
+        return .Some(avl_alu("", rd_name, rr_name, 0, false, is_sub, with_carry, write_back))
+    }
+    if m == "subi" || m == "sbci" || m == "cpi" || m == "andi" || m == "ori" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let .Some(imm) = avl_parse_num(raw[1]) else { return .None }
+        if imm > 0xff {
+            return .None
+        }
+        let rd_name = avl_reg_name(rd)
+        if m == "andi" {
+            return .Some(avl_logic("", rd_name, "", imm, true, "&"))
+        }
+        if m == "ori" {
+            return .Some(avl_logic("", rd_name, "", imm, true, "|"))
+        }
+        let with_carry = m == "sbci"
+        let write_back = m != "cpi"
+        return .Some(avl_alu("", rd_name, "", imm, true, true, with_carry, write_back))
+    }
+    if m == "and" || m == "or" || m == "eor" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let .Some(rr) = avl_parse_reg(raw[1]) else { return .None }
+        let rd_name = avl_reg_name(rd)
+        let rr_name = avl_reg_name(rr)
+        let op_tok = if m == "and" {
+            "&"
+        } else if m == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        return .Some(avl_logic("", rd_name, rr_name, 0, false, op_tok))
+    }
+    if m == "clr" || m == "tst" || m == "ser" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let rd_name = avl_reg_name(rd)
+        if m == "ser" {
+            return .Some(avl_set_imm("", rd_name, 0xff))
+        }
+        if m == "clr" {
+            return .Some(avl_logic("", rd_name, rd_name, 0, false, "^"))
+        }
+        return .Some(avl_logic("", rd_name, rd_name, 0, false, "&"))
+    }
+    if m == "com" || m == "neg" || m == "inc" || m == "dec" || m == "asr" || m == "lsr"
+        || m == "ror" || m == "swap" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let rd_name = avl_reg_name(rd)
+        if m == "com" {
+            return .Some(avl_com(rd_name))
+        }
+        if m == "neg" {
+            return .Some(avl_neg(rd_name))
+        }
+        if m == "inc" {
+            return .Some(avl_incdec(rd_name, false))
+        }
+        if m == "dec" {
+            return .Some(avl_incdec(rd_name, true))
+        }
+        if m == "asr" {
+            return .Some(avl_shift_lr(rd_name, true))
+        }
+        if m == "lsr" {
+            return .Some(avl_shift_lr(rd_name, false))
+        }
+        if m == "ror" {
+            return .Some(avl_ror(rd_name))
+        }
+        return .Some(avl_swap(rd_name))
+    }
+    if m == "adiw" || m == "sbiw" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        if rd != 24 && rd != 26 && rd != 28 && rd != 30 {
+            return .None
+        }
+        let .Some(imm) = avl_parse_num(raw[1]) else { return .None }
+        if imm > 63 {
+            return .None
+        }
+        return .Some(avl_adiw_sbiw(rd, imm, m == "sbiw"))
+    }
+    if m == "ld" || m == "ldd" {
+        return avl_lift_load(raw)
+    }
+    if m == "st" || m == "std" {
+        return avl_lift_store(raw)
+    }
+    if m == "lds" || m == "sts" {
+        if raw.len() != 2 {
+            return .None
+        }
+        if m == "lds" {
+            let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+            let .Some(addr) = avl_parse_num(raw[1]) else { return .None }
+            if addr > 0xffff {
+                return .None
+            }
+            let b = avl_add("", avl_reg_name(rd))
+            b = avl_add(b, avl_mem_tok(addr))
+            return .Some(avl_add(b, "="))
+        }
+        let .Some(addr) = avl_parse_num(raw[0]) else { return .None }
+        if addr > 0xffff {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[1]) else { return .None }
+        let b = avl_add("", avl_reg_name(rd))
+        return .Some(avl_add(b, avl_store_tok(addr)))
+    }
+    if m == "push" || m == "pop" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+        let rd_name = avl_reg_name(rd)
+        if m == "push" {
+            let b = avl_add("", "sp")
+            b = avl_add(b, "sp")
+            b = avl_add(b, "1")
+            b = avl_add(b, "-")
+            b = avl_add(b, "0xffff")
+            b = avl_add(b, "&")
+            b = avl_add(b, "=")
+            b = avl_add(b, rd_name)
+            return .Some(avl_add(b, "=[sp]"))
+        }
+        let b = avl_add("", rd_name)
+        b = avl_add(b, "[sp]")
+        b = avl_add(b, "=")
+        b = avl_add(b, "sp")
+        b = avl_add(b, "sp")
+        b = avl_add(b, "1")
+        b = avl_add(b, "+")
+        b = avl_add(b, "0xffff")
+        b = avl_add(b, "&")
+        return .Some(avl_add(b, "="))
+    }
+    if m == "in" || m == "out" {
+        if raw.len() != 2 {
+            return .None
+        }
+        if m == "in" {
+            let .Some(rd) = avl_parse_reg(raw[0]) else { return .None }
+            let .Some(addr) = avl_parse_num(raw[1]) else { return .None }
+            if addr > 0xff {
+                return .None
+            }
+            let b = avl_add("", avl_reg_name(rd))
+            b = avl_add(b, avl_mem_tok(addr))
+            return .Some(avl_add(b, "="))
+        }
+        let .Some(addr) = avl_parse_num(raw[0]) else { return .None }
+        if addr > 0xff {
+            return .None
+        }
+        let .Some(rd) = avl_parse_reg(raw[1]) else { return .None }
+        let b = avl_add("", avl_reg_name(rd))
+        return .Some(avl_add(b, avl_store_tok(addr)))
+    }
+    if m == "rjmp" || m == "jmp" {
+        let .Some(t) = avl_target(insn) else { return .None }
+        return .Some(avl_set_imm("", "pc", t))
+    }
+    if m == "rcall" || m == "call" {
+        return avl_lift_call(insn)
+    }
+    if m == "ijmp" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = avl_ptr_load("", "Z") ?? ""
+        b = avl_add(b, "pc")
+        b = avl_add(b, "__ea")
+        b = avl_add(b, "1")
+        b = avl_add(b, "<<")
+        b = avl_add(b, "0xffff")
+        b = avl_add(b, "&")
+        return .Some(avl_add(b, "="))
+    }
+    if m == "icall" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let .Some(ret) = avl_next_addr(insn) else { return .None }
+        let b = avl_ptr_load("", "Z") ?? ""
+        b = avl_push16(b, ret)
+        b = avl_add(b, "pc")
+        b = avl_add(b, "__ea")
+        b = avl_add(b, "1")
+        b = avl_add(b, "<<")
+        b = avl_add(b, "0xffff")
+        b = avl_add(b, "&")
+        return .Some(avl_add(b, "="))
+    }
+    if m == "ret" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(avl_pop16_pc(""))
+    }
+    if m == "reti" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = avl_pop16_pc("")
+        return .Some(avl_set_flag_const(b, AVL_I, true))
+    }
+    let maybe_cond = avl_branch_cond(m)
+    if maybe_cond is .Some(_) {
+        return avl_lift_branch(insn)
+    }
+    .None
+}
+
+/// Decodes and lifts one AVR instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_avr_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_avr(buf.view_of(), addr) else { return .None }
+    lift_avr(insn)
+}
