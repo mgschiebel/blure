@@ -1,0 +1,2136 @@
+/// Game Boy LR35902 (Sharp SM83) → ESIL lifter: turns one decoded `Instruction` from
+/// `gb.blood` into a comma-separated expression that `engine.eval_esil` (il.blood) can run.
+/// Pure and deterministic: the same instruction always gives the same string. Unsupported
+/// mnemonics/operands return `.None`; malformed or oversized operand text is rejected before
+/// any unbounded scan.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `a`, `b`, `c`, `d`, `e`, `h`, `l` hold 8-bit values (every write masks with `0xff`).
+/// - `f` holds the Game Boy flags: bit 7 Z (`0x80`), bit 6 N (`0x40`), bit 5 H (`0x20`),
+///   bit 4 C (`0x10`); bits 3..0 are cleared on every flag write. Unwritten registers read 0,
+///   so a fresh state has all flags clear and no boot state is synthesized.
+/// - `bc`, `de`, `hl`, `af` are stored in their high/low byte registers (`b`/`c`, `d`/`e`,
+///   `h`/`l`, `a`/`f`); `sp` and `pc` are 16-bit and masked with `0xffff`.
+/// - Memory is byte-addressed directly (no Game Boy memory map/MMIO banking); `(hl)` uses
+///   `(h << 8) | l`, and `ldh` addresses are `0xff00 + n` / `0xff00 + c`.
+/// - Stack order matches Z80/SM83 (unlike the 6502 lifter, which stores then decrements):
+///   `push` decrements `sp`, stores the high byte at `[sp]`, decrements `sp`, stores the low
+///   byte at `[sp]`; `pop` reads the low byte at `[sp]`, increments `sp`, reads the high byte,
+///   increments `sp`. `call`/`rst` push the wrapped 16-bit return address.
+///
+/// Branch convention: unconditional jumps/calls/returns write `pc`; conditional branches
+/// test `f` through `?{ ... }` and only overwrite `pc` (and push/pop/`sp`) when the condition
+/// holds, leaving `pc` as supplied when not taken (same convention as `z80_lift.blood`).
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop`, `halt`, `stop`, `di`, `ei` → `Some("")` (no VM state models halted/IME).
+/// - `ld` 8-bit register/immediate/`(hl)`/`(bc)`/`(de)`/`(hl+)`/`(hl-)`/`(a16)` forms,
+///   `ld (a16),sp`, `ld rr,d16` for `bc`/`de`/`hl`/`sp`, `ld sp,hl`, `ld hl,sp+e8`, and
+///   `ldh` (`(0xff00+n),a`, `a,(0xff00+n)`, `(c),a`, `a,(c)`).
+/// - `inc`/`dec` 8-bit (reg or `(hl)`) with Z/N/H and preserved C, and 16-bit pairs without
+///   flags.
+/// - ALU `add`/`adc`/`sub`/`sbc`/`and`/`xor`/`or`/`cp` on `a` with `r`, `(hl)` or immediate,
+///   `add hl,rr` (Z preserved, N=0, H from bit 11, C from bit 15) and `add sp,e8` /
+///   `ld hl,sp+e8` (Z=0, N=0, H/C from the unsigned low-byte addition of `sp` and raw `e8`).
+/// - `daa` implements the standard Game Boy adjustment from N/H/C and `a` (Z set, N
+///   preserved, H cleared, C from the adjustment; not bit-exact on undocumented invalid BCD
+///   states, which are documented as approximate). `cpl`, `scf`, `ccf`.
+/// - Rotates `rlca`/`rrca`/`rla`/`rra` (Z=0, N=0, H=0, C set) and CB prefix
+///   `rlc`/`rrc`/`rl`/`rr`/`sla`/`sra`/`swap`/`srl` plus `bit`/`res`/`set` on registers and
+///   `(hl)` (CB flags: Z result, N=0, H=0, C as rotated; `bit` sets H, preserves C; `res`/
+///   `set` leave `f` untouched).
+/// - `jr`/`jp`/`call`/`ret`/`reti`/`rst` including `nz`/`z`/`nc`/`c` conditions and `jp (hl)`.
+/// - Scratch registers `__e` (effective address), `__x`/`__y` (operands), `__r` (result),
+///   `__t` (wide result), `__c`/`__n`/`__b`/`__v` (carry/bit temporaries), `__ci` (carry-in)
+///   and `__f` (flags temporary) stay in the resulting `IlState.regs`. Expressions stay well
+///   inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const GBL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const GBL_MAX_TEXT: u64 = 128
+/// Longest single operand/memory expression accepted.
+priv const GBL_MAX_OPERAND: u64 = 64
+/// Longest numeric literal digits accepted.
+priv const GBL_MAX_DIGITS: u64 = 8
+
+@derive(Copy, Eq)
+priv enum GblKind {
+    Reg8
+    Reg16
+    Imm
+    MemHl
+    MemHlPlus
+    MemHlMinus
+    MemBc
+    MemDe
+    MemC
+    MemAbs
+    SpRel
+}
+
+/// One parsed Game Boy operand.
+priv struct GblOp {
+    kind: GblKind
+    /// Register/pair name for Reg8/Reg16, `sp` for SpRel.
+    reg: str
+    /// Immediate value, absolute address, or signed-offset magnitude.
+    imm: u64
+    /// True when an immediate/signed offset was written with a leading `-`.
+    neg: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn gbl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn gbl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn gbl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn gbl_parse_hex_digits(digits: str) -> Option<u64> {
+    if digits.is_empty() || digits.len() > GBL_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        let dig = nib.to_u64()
+        if val > (std.u64.MAX - dig) / 16 {
+            return .None
+        }
+        val = val * 16 + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`/`0X`-prefixed hexadecimal (the form `gb.blood` emits).
+priv fn gbl_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '0' {
+        return .None
+    }
+    let p = text.byte(1)
+    if p != 'x' && p != 'X' {
+        return .None
+    }
+    gbl_parse_hex_digits(text[2..])
+}
+
+/// Parses a small unsigned decimal number (CB `bit` index text).
+priv fn gbl_parse_dec_small(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 3 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !gbl_is_digit(b) {
+            return .None
+        }
+        let dig = (b - '0').to_u64()
+        if val > (std.u64.MAX - dig) / 10 {
+            return .None
+        }
+        val = val * 10 + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Splits operand text on top-level commas (parentheses group) into at most two trimmed parts.
+priv fn gbl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > GBL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn gbl_reg8_name(name: str) -> bool {
+    name == "a" || name == "b" || name == "c" || name == "d" || name == "e" || name == "h"
+        || name == "l"
+}
+
+priv fn gbl_reg16_name(name: str) -> bool {
+    name == "bc" || name == "de" || name == "hl" || name == "sp" || name == "af"
+}
+
+/// Parses one operand in the textual forms `decode_gb` emits.
+priv fn gbl_parse_op(text: str) -> Option<GblOp> {
+    if text.is_empty() || text.len() > GBL_MAX_OPERAND {
+        return .None
+    }
+    let n = text.len()
+    if text.byte(0) == '(' {
+        if n < 3 || text.byte(n - 1) != ')' {
+            return .None
+        }
+        let inner = text[1..n - 1].trim().clone()
+        if inner.is_empty() || inner.len() > GBL_MAX_OPERAND - 2 {
+            return .None
+        }
+        if inner == "hl" {
+            return .Some(GblOp { kind: .MemHl, reg: "", imm: 0, neg: false })
+        }
+        if inner == "hl+" {
+            return .Some(GblOp { kind: .MemHlPlus, reg: "", imm: 0, neg: false })
+        }
+        if inner == "hl-" {
+            return .Some(GblOp { kind: .MemHlMinus, reg: "", imm: 0, neg: false })
+        }
+        if inner == "bc" {
+            return .Some(GblOp { kind: .MemBc, reg: "", imm: 0, neg: false })
+        }
+        if inner == "de" {
+            return .Some(GblOp { kind: .MemDe, reg: "", imm: 0, neg: false })
+        }
+        if inner == "c" {
+            return .Some(GblOp { kind: .MemC, reg: "", imm: 0, neg: false })
+        }
+        let .Some(nn) = gbl_parse_hex(inner) else { return .None }
+        if nn > 0xffff {
+            return .None
+        }
+        return .Some(GblOp { kind: .MemAbs, reg: "", imm: nn, neg: false })
+    }
+    if gbl_reg8_name(text) {
+        return .Some(GblOp { kind: .Reg8, reg: text.clone(), imm: 0, neg: false })
+    }
+    if gbl_reg16_name(text) {
+        return .Some(GblOp { kind: .Reg16, reg: text.clone(), imm: 0, neg: false })
+    }
+    if n > 3 && text.byte(0) == 's' && text.byte(1) == 'p'
+        && (text.byte(2) == '+' || text.byte(2) == '-') {
+        let neg = text.byte(2) == '-'
+        let .Some(mag) = gbl_parse_hex(text[3..]) else { return .None }
+        if neg {
+            if mag == 0 || mag > 0x80 {
+                return .None
+            }
+        } else if mag > 0x7f {
+            return .None
+        }
+        return .Some(GblOp { kind: .SpRel, reg: "sp", imm: mag, neg })
+    }
+    if text.byte(0) == '-' {
+        let .Some(mag) = gbl_parse_hex(text[1..]) else { return .None }
+        if mag == 0 || mag > 0xffff {
+            return .None
+        }
+        return .Some(GblOp { kind: .Imm, reg: "", imm: mag, neg: true })
+    }
+    let .Some(v) = gbl_parse_hex(text) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(GblOp { kind: .Imm, reg: "", imm: v, neg: false })
+}
+
+// ---------------------------------------------------------------------------------------------
+// ESIL token helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Emits tokens testing Game Boy condition `cc` (`nz`/`z`/`nc`/`c`) from `f`.
+priv fn gbl_cond(out: str, cc: str) -> Option<str> {
+    let bit = ""
+    let invert = false
+    if cc == "z" {
+        bit = "0x80"
+    } else if cc == "nz" {
+        bit = "0x80"
+        invert = true
+    } else if cc == "c" {
+        bit = "0x10"
+    } else if cc == "nc" {
+        bit = "0x10"
+        invert = true
+    } else {
+        return .None
+    }
+    let b = gbl_add(out, "f")
+    b = gbl_add(b, bit)
+    b = gbl_add(b, "&")
+    if invert {
+        b = gbl_add(b, "!")
+    }
+    .Some(b)
+}
+
+/// Emits tokens assigning the effective address of `o` to `__e`.
+priv fn gbl_ea(out: str, o: GblOp) -> Option<str> {
+    let b = gbl_add(out, "__e")
+    if o.kind is .MemAbs {
+        let c = gbl_add(b, gbl_imm_tok(o.imm))
+        return .Some(gbl_add(c, "="))
+    }
+    if o.kind is .MemC {
+        let c = gbl_add(b, "0xff00")
+        let c = gbl_add(c, "c")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "|")
+        return .Some(gbl_add(c, "="))
+    }
+    if (o.kind is .MemHl) || (o.kind is .MemHlPlus) || (o.kind is .MemHlMinus) {
+        let c = gbl_add(b, "h")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "0x8")
+        let c = gbl_add(c, "<<")
+        let c = gbl_add(c, "l")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "|")
+        let c = gbl_add(c, "0xffff")
+        let c = gbl_add(c, "&")
+        return .Some(gbl_add(c, "="))
+    }
+    if o.kind is .MemBc {
+        let c = gbl_add(b, "b")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "0x8")
+        let c = gbl_add(c, "<<")
+        let c = gbl_add(c, "c")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "|")
+        let c = gbl_add(c, "0xffff")
+        let c = gbl_add(c, "&")
+        return .Some(gbl_add(c, "="))
+    }
+    if o.kind is .MemDe {
+        let c = gbl_add(b, "d")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "0x8")
+        let c = gbl_add(c, "<<")
+        let c = gbl_add(c, "e")
+        let c = gbl_add(c, "0xff")
+        let c = gbl_add(c, "&")
+        let c = gbl_add(c, "|")
+        let c = gbl_add(c, "0xffff")
+        let c = gbl_add(c, "&")
+        return .Some(gbl_add(c, "="))
+    }
+    .None
+}
+
+/// Reads an 8-bit operand into scratch `dst`.
+priv fn gbl_read_byte(out: str, o: GblOp, dst: str) -> Option<str> {
+    if o.kind is .Reg8 {
+        let b = gbl_add(out, dst)
+        let b = gbl_add(b, o.reg)
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        return .Some(gbl_add(b, "="))
+    }
+    if o.kind is .Imm {
+        if o.neg || o.imm > 0xff {
+            return .None
+        }
+        let b = gbl_add(out, dst)
+        let b = gbl_add(b, gbl_imm_tok(o.imm))
+        return .Some(gbl_add(b, "="))
+    }
+    if (o.kind is .MemHl) || (o.kind is .MemBc) || (o.kind is .MemDe) || (o.kind is .MemC)
+        || (o.kind is .MemAbs) {
+        let b = gbl_ea(out, o)?
+        let b = gbl_add(b, dst)
+        let b = gbl_add(b, "[__e]")
+        return .Some(gbl_add(b, "="))
+    }
+    .None
+}
+
+/// Writes token value `src` to a register or memory operand.
+priv fn gbl_write_byte(out: str, o: GblOp, src: str) -> Option<str> {
+    if o.kind is .Reg8 {
+        let b = gbl_add(out, o.reg)
+        let b = gbl_add(b, src)
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        return .Some(gbl_add(b, "="))
+    }
+    if (o.kind is .MemHl) || (o.kind is .MemBc) || (o.kind is .MemDe) || (o.kind is .MemC)
+        || (o.kind is .MemAbs) {
+        let b = gbl_ea(out, o)?
+        let b = gbl_add(b, src)
+        return .Some(gbl_add(b, "=[__e]"))
+    }
+    .None
+}
+
+priv fn gbl_pair_hi(name: str) -> Option<str> {
+    if name == "bc" {
+        .Some("b")
+    } else if name == "de" {
+        .Some("d")
+    } else if name == "hl" {
+        .Some("h")
+    } else if name == "af" {
+        .Some("a")
+    } else {
+        .None
+    }
+}
+
+priv fn gbl_pair_lo(name: str) -> Option<str> {
+    if name == "bc" {
+        .Some("c")
+    } else if name == "de" {
+        .Some("e")
+    } else if name == "hl" {
+        .Some("l")
+    } else if name == "af" {
+        .Some("f")
+    } else {
+        .None
+    }
+}
+
+/// Assigns the 16-bit value of pair `name` (`bc`/`de`/`hl`/`af`/`sp`) to scratch `dst`.
+priv fn gbl_emit_pair_value(out: str, name: str, dst: str) -> Option<str> {
+    if name == "sp" {
+        let b = gbl_add(out, dst)
+        let b = gbl_add(b, "sp")
+        let b = gbl_add(b, "0xffff")
+        let b = gbl_add(b, "&")
+        return .Some(gbl_add(b, "="))
+    }
+    let hi = gbl_pair_hi(name)?
+    let lo = gbl_pair_lo(name)?
+    let b = gbl_add(out, dst)
+    let b = gbl_add(b, hi)
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "0x8")
+    let b = gbl_add(b, "<<")
+    let b = gbl_add(b, lo)
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    .Some(gbl_add(b, "="))
+}
+
+/// Emits `pair = value` for an immediate 16-bit value.
+priv fn gbl_set_pair_imm(out: str, name: str, v: u64) -> Option<str> {
+    if name == "sp" {
+        let b = gbl_add(out, "sp")
+        let b = gbl_add(b, gbl_imm_tok(v & 0xffff))
+        return .Some(gbl_add(b, "="))
+    }
+    let hi = gbl_pair_hi(name)?
+    let lo = gbl_pair_lo(name)?
+    let b = gbl_add(out, lo)
+    let b = gbl_add(b, gbl_imm_tok(v & 0xff))
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, hi)
+    let b = gbl_add(b, gbl_imm_tok((v >> 8) & 0xff))
+    .Some(gbl_add(b, "="))
+}
+
+/// Emits `pair = tmp` (masked to 16 bits).
+priv fn gbl_set_pair_from(out: str, name: str, tmp: str) -> Option<str> {
+    if name == "sp" {
+        let b = gbl_add(out, "sp")
+        let b = gbl_add(b, tmp)
+        let b = gbl_add(b, "0xffff")
+        let b = gbl_add(b, "&")
+        return .Some(gbl_add(b, "="))
+    }
+    let hi = gbl_pair_hi(name)?
+    let lo = gbl_pair_lo(name)?
+    let b = gbl_add(out, lo)
+    let b = gbl_add(b, tmp)
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, hi)
+    let b = gbl_add(b, tmp)
+    let b = gbl_add(b, "0x8")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    .Some(gbl_add(b, "="))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack helpers. SM83 pushes high then low, decrementing before each store.
+// ---------------------------------------------------------------------------------------------
+
+priv fn gbl_dec_sp(out: str) -> str {
+    let b = gbl_add(out, "sp")
+    let b = gbl_add(b, "sp")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "-")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    gbl_add(b, "=")
+}
+
+priv fn gbl_inc_sp(out: str) -> str {
+    let b = gbl_add(out, "sp")
+    let b = gbl_add(b, "sp")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    gbl_add(b, "=")
+}
+
+priv fn gbl_push_reg_pair(out: str, hi: str, lo: str) -> str {
+    let b = gbl_dec_sp(out)
+    let b = gbl_add(b, hi)
+    let b = gbl_add(b, "=[sp]")
+    let b = gbl_dec_sp(b)
+    let b = gbl_add(b, lo)
+    gbl_add(b, "=[sp]")
+}
+
+priv fn gbl_pop_reg_pair(out: str, hi: str, lo: str) -> str {
+    let b = gbl_add(out, lo)
+    let b = gbl_add(b, "[sp]")
+    let b = gbl_add(b, "=")
+    let b = gbl_inc_sp(b)
+    let b = gbl_add(b, hi)
+    let b = gbl_add(b, "[sp]")
+    let b = gbl_add(b, "=")
+    gbl_inc_sp(b)
+}
+
+priv fn gbl_push_imm(out: str, v: u64) -> str {
+    let b = gbl_dec_sp(out)
+    let b = gbl_add(b, gbl_imm_tok((v >> 8) & 0xff))
+    let b = gbl_add(b, "=[sp]")
+    let b = gbl_dec_sp(b)
+    let b = gbl_add(b, gbl_imm_tok(v & 0xff))
+    gbl_add(b, "=[sp]")
+}
+
+/// Pops a little-endian 16-bit return address into `pc`.
+priv fn gbl_pop_pc(out: str) -> str {
+    let b = gbl_add(out, "__x")
+    let b = gbl_add(b, "[sp]")
+    let b = gbl_add(b, "=")
+    let b = gbl_inc_sp(b)
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "[sp]")
+    let b = gbl_add(b, "=")
+    let b = gbl_inc_sp(b)
+    let b = gbl_add(b, "pc")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "0x8")
+    let b = gbl_add(b, "<<")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    gbl_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flag helpers. `__f` is accumulated then copied to `f` masked to the flag nibble.
+// ---------------------------------------------------------------------------------------------
+
+/// `__f |= __v * mask` (mask places a 0/1 flag in its bit position).
+priv fn gbl_f_or_v(out: str, mask: str) -> str {
+    let b = gbl_add(out, "__f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, mask)
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "|")
+    gbl_add(b, "=")
+}
+
+/// Makes the VM's carry boolean mirror `f` bit 4 (C). The `&` testing the bit clears
+/// VM carry, so the true branch sets it and the false branch leaves it clear.
+priv fn gbl_sync_carry(out: str) -> str {
+    let b = gbl_add(out, "f")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "?{")
+    let b = gbl_add(b, "0")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "-")
+    let b = gbl_add(b, "pop")
+    gbl_add(b, "}")
+}
+
+/// Syncs VM carry from `f`, then re-runs `reg,reg,=` so VM zero reflects that value.
+priv fn gbl_finish(out: str, reg: str) -> str {
+    let b = gbl_sync_carry(out)
+    let b = gbl_add(b, reg)
+    let b = gbl_add(b, reg)
+    gbl_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU, inc/dec, rotates and bit operations.
+// ---------------------------------------------------------------------------------------------
+
+/// `a = a op rhs` for ALU index 0..7 (add, adc, sub, sbc, and, xor, or, cp).
+priv fn gbl_lift_alu(out: str, alu: u64, rhs: GblOp) -> Option<str> {
+    if rhs.kind != .Reg8 && rhs.kind != .MemHl && rhs.kind != .Imm {
+        return .None
+    }
+    let b = gbl_add(out, "__x")
+    b = gbl_add(b, "a")
+    b = gbl_add(b, "0xff")
+    b = gbl_add(b, "&")
+    b = gbl_add(b, "=")
+    b = gbl_read_byte(b, rhs, "__y")?
+
+    if alu == 4 || alu == 5 || alu == 6 {
+        let op = if alu == 4 { "&" } else if alu == 5 { "^" } else { "|" }
+        b = gbl_add(b, "__r")
+        b = gbl_add(b, "__x")
+        b = gbl_add(b, "__y")
+        b = gbl_add(b, op)
+        b = gbl_add(b, "0xff")
+        b = gbl_add(b, "&")
+        b = gbl_add(b, "=")
+        b = gbl_add(b, "__f")
+        b = gbl_add(b, "__r")
+        b = gbl_add(b, "0")
+        b = gbl_add(b, "==")
+        b = gbl_add(b, "0x80")
+        b = gbl_add(b, "*")
+        b = gbl_add(b, "=")
+        if alu == 4 {
+            b = gbl_add(b, "__f")
+            b = gbl_add(b, "__f")
+            b = gbl_add(b, "0x20")
+            b = gbl_add(b, "|")
+            b = gbl_add(b, "=")
+        }
+        b = gbl_add(b, "f")
+        b = gbl_add(b, "__f")
+        b = gbl_add(b, "0xf0")
+        b = gbl_add(b, "&")
+        b = gbl_add(b, "=")
+        b = gbl_add(b, "a")
+        b = gbl_add(b, "__r")
+        b = gbl_add(b, "=")
+        return .Some(gbl_finish(b, "a"))
+    }
+
+    b = gbl_add(b, "__ci")
+    if alu == 1 || alu == 3 {
+        b = gbl_add(b, "f")
+        b = gbl_add(b, "0x4")
+        b = gbl_add(b, ">>")
+        b = gbl_add(b, "1")
+        b = gbl_add(b, "&")
+    } else {
+        b = gbl_add(b, "0")
+    }
+    b = gbl_add(b, "=")
+
+    if alu == 0 || alu == 1 {
+        // __t = __x + __y + __ci
+        b = gbl_add(b, "__t")
+        b = gbl_add(b, "__x")
+        b = gbl_add(b, "__y")
+        b = gbl_add(b, "+")
+        if alu == 1 {
+            b = gbl_add(b, "__ci")
+            b = gbl_add(b, "+")
+        }
+        b = gbl_add(b, "=")
+        b = gbl_add(b, "__r")
+        b = gbl_add(b, "__t")
+        b = gbl_add(b, "0xff")
+        b = gbl_add(b, "&")
+        b = gbl_add(b, "=")
+        b = gbl_add(b, "__f")
+        b = gbl_add(b, "__r")
+        b = gbl_add(b, "0")
+        b = gbl_add(b, "==")
+        b = gbl_add(b, "0x80")
+        b = gbl_add(b, "*")
+        b = gbl_add(b, "=")
+        // H: low nibbles plus carry-in > 0xf
+        b = gbl_add(b, "__v")
+        b = gbl_add(b, "__x")
+        b = gbl_add(b, "0xf")
+        b = gbl_add(b, "&")
+        b = gbl_add(b, "__y")
+        b = gbl_add(b, "0xf")
+        b = gbl_add(b, "&")
+        b = gbl_add(b, "+")
+        if alu == 1 {
+            b = gbl_add(b, "__ci")
+            b = gbl_add(b, "+")
+        }
+        b = gbl_add(b, "0xf")
+        b = gbl_add(b, ">")
+        b = gbl_add(b, "=")
+        b = gbl_f_or_v(b, "0x20")
+        // C: wide sum > 0xff
+        b = gbl_add(b, "__v")
+        b = gbl_add(b, "__t")
+        b = gbl_add(b, "0xff")
+        b = gbl_add(b, ">")
+        b = gbl_add(b, "=")
+        b = gbl_f_or_v(b, "0x10")
+        b = gbl_add(b, "f")
+        b = gbl_add(b, "__f")
+        b = gbl_add(b, "0xf0")
+        b = gbl_add(b, "&")
+        b = gbl_add(b, "=")
+        b = gbl_add(b, "a")
+        b = gbl_add(b, "__r")
+        b = gbl_add(b, "=")
+        return .Some(gbl_finish(b, "a"))
+    }
+
+    // sub/sbc/cp
+    b = gbl_add(b, "__r")
+    b = gbl_add(b, "__x")
+    b = gbl_add(b, "__y")
+    b = gbl_add(b, "-")
+    if alu == 3 {
+        b = gbl_add(b, "__ci")
+        b = gbl_add(b, "-")
+    }
+    b = gbl_add(b, "0xff")
+    b = gbl_add(b, "&")
+    b = gbl_add(b, "=")
+    b = gbl_add(b, "__f")
+    b = gbl_add(b, "__r")
+    b = gbl_add(b, "0")
+    b = gbl_add(b, "==")
+    b = gbl_add(b, "0x80")
+    b = gbl_add(b, "*")
+    b = gbl_add(b, "0x40")
+    b = gbl_add(b, "|")
+    b = gbl_add(b, "=")
+    // H: (x & 0xf) < ((y & 0xf) + carry-in)
+    b = gbl_add(b, "__v")
+    b = gbl_add(b, "__x")
+    b = gbl_add(b, "0xf")
+    b = gbl_add(b, "&")
+    b = gbl_add(b, "__y")
+    b = gbl_add(b, "0xf")
+    b = gbl_add(b, "&")
+    if alu == 3 {
+        b = gbl_add(b, "__ci")
+        b = gbl_add(b, "+")
+    }
+    b = gbl_add(b, "<")
+    b = gbl_add(b, "=")
+    b = gbl_f_or_v(b, "0x20")
+    // C: x < y + carry-in
+    b = gbl_add(b, "__v")
+    b = gbl_add(b, "__x")
+    b = gbl_add(b, "__y")
+    if alu == 3 {
+        b = gbl_add(b, "__ci")
+        b = gbl_add(b, "+")
+    }
+    b = gbl_add(b, "<")
+    b = gbl_add(b, "=")
+    b = gbl_f_or_v(b, "0x10")
+    b = gbl_add(b, "f")
+    b = gbl_add(b, "__f")
+    b = gbl_add(b, "0xf0")
+    b = gbl_add(b, "&")
+    b = gbl_add(b, "=")
+    if alu == 7 {
+        return .Some(gbl_finish(b, "__r"))
+    }
+    b = gbl_add(b, "a")
+    b = gbl_add(b, "__r")
+    b = gbl_add(b, "=")
+    .Some(gbl_finish(b, "a"))
+}
+
+priv fn gbl_lift_incdec8(out: str, o: GblOp, dec: bool) -> Option<str> {
+    let b = gbl_read_byte(out, o, "__x")?
+    let op = if dec { "-" } else { "+" }
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, op)
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_write_byte(b, o, "__r")?
+    // __f = ((__r == 0) * 0x80) | (f & 0x10) [| N]
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "0")
+    let b = gbl_add(b, "==")
+    let b = gbl_add(b, "0x80")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "=")
+    let b = if dec {
+        let b = gbl_add(b, "__f")
+        let b = gbl_add(b, "__f")
+        let b = gbl_add(b, "0x40")
+        let b = gbl_add(b, "|")
+        gbl_add(b, "=")
+    } else {
+        b
+    }
+    // H: inc carries out of bit 3 iff low nibble is 0xf; dec borrows iff low nibble is 0.
+    let nib = if dec { "0" } else { "0xf" }
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "0xf")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, nib)
+    let b = gbl_add(b, "==")
+    let b = gbl_add(b, "=")
+    let b = gbl_f_or_v(b, "0x20")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "0xf0")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    .Some(gbl_finish(b, "__r"))
+}
+
+priv fn gbl_lift_pair_incdec(out: str, pair: str, dec: bool) -> Option<str> {
+    if pair != "bc" && pair != "de" && pair != "hl" && pair != "sp" {
+        return .None
+    }
+    let b = gbl_emit_pair_value(out, pair, "__r")?
+    let op = if dec { "-" } else { "+" }
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, op)
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    gbl_set_pair_from(b, pair, "__r")
+}
+
+/// `add hl,rr`: Z preserved, N=0, H from bit 11 carry, C from bit 15 carry.
+priv fn gbl_lift_add_hl(out: str, rr: str) -> Option<str> {
+    if rr != "bc" && rr != "de" && rr != "hl" && rr != "sp" {
+        return .None
+    }
+    let b = gbl_emit_pair_value(out, "hl", "__x")?
+    let b = gbl_emit_pair_value(b, rr, "__y")?
+    let b = gbl_add(b, "__t")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__t")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    // __f = f & 0x80 (preserve Z, clear N)
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "0x80")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    // H: bit 11 carry
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "0xfff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "0xfff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xfff")
+    let b = gbl_add(b, ">")
+    let b = gbl_add(b, "=")
+    let b = gbl_f_or_v(b, "0x20")
+    // C: bit 15 carry
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "__t")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, ">")
+    let b = gbl_add(b, "=")
+    let b = gbl_f_or_v(b, "0x10")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "0xf0")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_set_pair_from(b, "hl", "__r")?
+    .Some(gbl_finish(b, "__r"))
+}
+
+/// `add sp,e8` (to_sp) or `ld hl,sp+e8`: Z=0, N=0, H/C from the raw unsigned e8 addition.
+priv fn gbl_lift_sp_e8(out: str, o: GblOp, to_hl: bool) -> Option<str> {
+    if o.neg {
+        if o.imm == 0 || o.imm > 0x80 {
+            return .None
+        }
+    } else if o.imm > 0x7f {
+        return .None
+    }
+    let raw: u64 = if o.neg { (0x100 - o.imm) & 0xff } else { o.imm & 0xff }
+    let off16: u64 = if o.neg { (0x10000 - o.imm) & 0xffff } else { o.imm }
+    let b = gbl_add(out, "__x")
+    let b = gbl_add(b, "sp")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    // 16-bit wrapped result (sign-extended 16-bit offset).
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, gbl_imm_tok(off16))
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    // C from bit 7 carry of the unsigned low-byte addition.
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, gbl_imm_tok(raw))
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, ">")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "=")
+    // H from bit 3 carry.
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "0xf")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, gbl_imm_tok(raw & 0xf))
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xf")
+    let b = gbl_add(b, ">")
+    let b = gbl_add(b, "=")
+    let b = gbl_f_or_v(b, "0x20")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "0xf0")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = if to_hl {
+        let b = gbl_set_pair_from(b, "hl", "__r")?
+        b
+    } else {
+        let b = gbl_add(b, "sp")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "=")
+        b
+    }
+    .Some(gbl_finish(b, "__r"))
+}
+
+/// Accumulator rotates: 0 `rlca`, 1 `rrca`, 2 `rla`, 3 `rra`. Z=0, N=0, H=0, C set.
+priv fn gbl_lift_acc_rot(out: str, kind: u64) -> str {
+    let b = gbl_add(out, "__x")
+    let b = gbl_add(b, "a")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = if kind == 0 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 1 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 2 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "4")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "4")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    };
+    let c = gbl_add(b, "f")
+    let c = gbl_add(c, "__c")
+    let c = gbl_add(c, "0x10")
+    let c = gbl_add(c, "*")
+    let c = gbl_add(c, "=")
+    let c = gbl_add(c, "a")
+    let c = gbl_add(c, "__r")
+    let c = gbl_add(c, "=")
+    gbl_finish(c, "a")
+}
+
+/// CB rotates/shifts: 0 rlc, 1 rrc, 2 rl, 3 rr, 4 sla, 5 sra, 6 swap, 7 srl.
+priv fn gbl_lift_cb_rot(out: str, kind: u64, o: GblOp) -> Option<str> {
+    let b = gbl_read_byte(out, o, "__x")?
+    let b = if kind == 0 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 1 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 2 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "4")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 3 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "4")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "__n")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 4 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "7")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 5 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "0x80")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else if kind == 6 {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "0")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "0xf")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "4")
+        let b = gbl_add(b, "<<")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "4")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    } else {
+        let b = gbl_add(b, "__c")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "1")
+        let b = gbl_add(b, ">>")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        gbl_add(b, "=")
+    };
+    // __f = ((__r == 0) * 0x80) | (__c * 0x10)
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "0")
+    let b = gbl_add(b, "==")
+    let b = gbl_add(b, "0x80")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "0xf0")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_write_byte(b, o, "__r")?
+    .Some(gbl_finish(b, "__r"))
+}
+
+/// `bit`/`res`/`set n,r|(hl)`.
+priv fn gbl_lift_bitop(out: str, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(bit) = gbl_parse_dec_small(raw[0]) else { return .None }
+    if bit > 7 {
+        return .None
+    }
+    let .Some(o) = gbl_parse_op(raw[1]) else { return .None }
+    if o.kind != .Reg8 && o.kind != .MemHl {
+        return .None
+    }
+    let b = gbl_read_byte(out, o, "__x")?
+    let one: u64 = 1
+    let mask: u64 = one << bit
+    if m == "res" {
+        let inv = 0xff ^ mask
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, gbl_imm_tok(inv))
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        return gbl_write_byte(b, o, "__r")
+    }
+    if m == "set" {
+        let b = gbl_add(b, "__r")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, gbl_imm_tok(mask))
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "=")
+        return gbl_write_byte(b, o, "__r")
+    }
+    // bit: __v = tested bit; Z = !bit, N=0, H=1, C preserved.
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, gbl_imm_tok(bit))
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__v")
+    let b = gbl_add(b, "0")
+    let b = gbl_add(b, "==")
+    let b = gbl_add(b, "0x80")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "0x20")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "0xf0")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    .Some(gbl_finish(b, "__v"))
+}
+
+/// `daa`: standard SM83 adjustment from N/H/C; Z set, N preserved, H cleared.
+priv fn gbl_lift_daa(out: str) -> str {
+    let b = gbl_add(out, "__x")
+    let b = gbl_add(b, "a")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    // N path: subtract 0x06 if H, 0x60 if C; C preserved.
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "0x40")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "?{")
+    let b = gbl_add(b, "__h")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "5")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "4")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "__h")
+    let b = gbl_add(b, "6")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "0x60")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "-")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "0")
+    let b = gbl_add(b, "==")
+    let b = gbl_add(b, "0x80")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "0x40")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "}")
+    // N clear path: add 0x06 if H or low nibble > 9, add 0x60 if C or a > 0x99.
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "0x40")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "!")
+    let b = gbl_add(b, "?{")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "5")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "0xf")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "9")
+    let b = gbl_add(b, ">")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "6")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "4")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "0x99")
+    let b = gbl_add(b, ">")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "0x60")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__x")
+    let b = gbl_add(b, "__y")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "0")
+    let b = gbl_add(b, "==")
+    let b = gbl_add(b, "0x80")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "__c")
+    let b = gbl_add(b, "0x10")
+    let b = gbl_add(b, "*")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "}")
+    let b = gbl_add(b, "f")
+    let b = gbl_add(b, "__f")
+    let b = gbl_add(b, "0xf0")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "a")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "=")
+    gbl_finish(b, "a")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loads, stores and stack data movement.
+// ---------------------------------------------------------------------------------------------
+
+/// Emits `hl = (hl ± 1) & 0xffff` (clobbers `__r`).
+priv fn gbl_adjust_hl(out: str, dec: bool) -> str {
+    let b = gbl_add(out, "__r")
+    let b = gbl_add(b, "h")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "0x8")
+    let b = gbl_add(b, "<<")
+    let b = gbl_add(b, "l")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "|")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let op = if dec { "-" } else { "+" }
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, op)
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "l")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "h")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "0x8")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    gbl_add(b, "=")
+}
+
+/// Stores `sp` little-endian at absolute address `d`.
+priv fn gbl_store_sp_at(out: str, d: GblOp) -> Option<str> {
+    let b = gbl_ea(out, d)?
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "sp")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "=[__e]")
+    let b = gbl_add(b, "__e")
+    let b = gbl_add(b, "__e")
+    let b = gbl_add(b, "1")
+    let b = gbl_add(b, "+")
+    let b = gbl_add(b, "0xffff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__r")
+    let b = gbl_add(b, "sp")
+    let b = gbl_add(b, "8")
+    let b = gbl_add(b, ">>")
+    let b = gbl_add(b, "0xff")
+    let b = gbl_add(b, "&")
+    let b = gbl_add(b, "=")
+    let b = gbl_add(b, "__r")
+    .Some(gbl_add(b, "=[__e]"))
+}
+
+priv fn gbl_lift_ld(out: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(d) = gbl_parse_op(raw[0]) else { return .None }
+    let .Some(s) = gbl_parse_op(raw[1]) else { return .None }
+    if (d.kind is .Reg8) || (d.kind is .MemHl) {
+        if s.kind is .Imm {
+            if s.neg || s.imm > 0xff {
+                return .None
+            }
+            return gbl_write_byte(out, d, gbl_imm_tok(s.imm))
+        }
+        if s.kind is .Reg8 {
+            return gbl_write_byte(out, d, s.reg)
+        }
+        if s.kind is .MemHl {
+            if d.kind != .Reg8 {
+                return .None
+            }
+            let b = gbl_ea(out, s)?
+            let b = gbl_add(b, d.reg)
+            let b = gbl_add(b, "[__e]")
+            let b = gbl_add(b, "0xff")
+            let b = gbl_add(b, "&")
+            return .Some(gbl_add(b, "="))
+        }
+        if (s.kind is .MemBc) || (s.kind is .MemDe) || (s.kind is .MemHlPlus)
+            || (s.kind is .MemHlMinus) {
+            if d.kind != .Reg8 || d.reg != "a" {
+                return .None
+            }
+            let b = gbl_ea(out, s)?
+            let b = gbl_add(b, d.reg)
+            let b = gbl_add(b, "[__e]")
+            let b = gbl_add(b, "=")
+            if s.kind is .MemHlPlus {
+                return .Some(gbl_adjust_hl(b, false))
+            }
+            if s.kind is .MemHlMinus {
+                return .Some(gbl_adjust_hl(b, true))
+            }
+            return .Some(b)
+        }
+        if s.kind is .MemAbs {
+            if d.kind != .Reg8 || d.reg != "a" {
+                return .None
+            }
+            let b = gbl_ea(out, s)?
+            let b = gbl_add(b, d.reg)
+            let b = gbl_add(b, "[__e]")
+            return .Some(gbl_add(b, "="))
+        }
+        return .None
+    }
+    if (d.kind is .MemBc) || (d.kind is .MemDe) || (d.kind is .MemHlPlus)
+        || (d.kind is .MemHlMinus) {
+        if s.kind != .Reg8 || s.reg != "a" {
+            return .None
+        }
+        let b = gbl_ea(out, d)?
+        let b = gbl_add(b, s.reg)
+        let b = gbl_add(b, "=[__e]")
+        if d.kind is .MemHlPlus {
+            return .Some(gbl_adjust_hl(b, false))
+        }
+        if d.kind is .MemHlMinus {
+            return .Some(gbl_adjust_hl(b, true))
+        }
+        return .Some(b)
+    }
+    if d.kind is .MemAbs {
+        if s.kind is .Reg16 {
+            if s.reg != "sp" {
+                return .None
+            }
+            return gbl_store_sp_at(out, d)
+        }
+        if s.kind is .Reg8 {
+            if s.reg != "a" {
+                return .None
+            }
+            let b = gbl_ea(out, d)?
+            let b = gbl_add(b, s.reg)
+            return .Some(gbl_add(b, "=[__e]"))
+        }
+        return .None
+    }
+    if d.kind is .Reg16 {
+        if s.kind is .Imm {
+            if s.neg || s.imm > 0xffff || d.reg == "af" {
+                return .None
+            }
+            return gbl_set_pair_imm(out, d.reg, s.imm)
+        }
+        if s.kind is .SpRel {
+            if d.reg != "hl" {
+                return .None
+            }
+            return gbl_lift_sp_e8(out, s, true)
+        }
+        if s.kind is .Reg16 {
+            if d.reg == "sp" && s.reg == "hl" {
+                let b = gbl_emit_pair_value(out, "hl", "__x")?
+                let b = gbl_add(b, "sp")
+                let b = gbl_add(b, "__x")
+                let b = gbl_add(b, "0xffff")
+                let b = gbl_add(b, "&")
+                return .Some(gbl_add(b, "="))
+            }
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn gbl_lift_ldh(out: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(d) = gbl_parse_op(raw[0]) else { return .None }
+    let .Some(s) = gbl_parse_op(raw[1]) else { return .None }
+    if d.kind is .Reg8 {
+        if d.reg != "a" {
+            return .None
+        }
+        if s.kind is .MemAbs {
+            if (s.imm & 0xff00) != 0xff00 {
+                return .None
+            }
+            let b = gbl_ea(out, s)?
+            let b = gbl_add(b, d.reg)
+            let b = gbl_add(b, "[__e]")
+            let b = gbl_add(b, "0xff")
+            let b = gbl_add(b, "&")
+            return .Some(gbl_add(b, "="))
+        }
+        if s.kind is .MemC {
+            let b = gbl_ea(out, s)?
+            let b = gbl_add(b, d.reg)
+            let b = gbl_add(b, "[__e]")
+            let b = gbl_add(b, "0xff")
+            let b = gbl_add(b, "&")
+            return .Some(gbl_add(b, "="))
+        }
+        return .None
+    }
+    if d.kind is .MemAbs {
+        if (d.imm & 0xff00) != 0xff00 {
+            return .None
+        }
+        if s.kind is .Reg8 && s.reg == "a" {
+            let b = gbl_ea(out, d)?
+            let b = gbl_add(b, s.reg)
+            return .Some(gbl_add(b, "=[__e]"))
+        }
+        return .None
+    }
+    if d.kind is .MemC {
+        if s.kind is .Reg8 && s.reg == "a" {
+            let b = gbl_ea(out, d)?
+            let b = gbl_add(b, s.reg)
+            return .Some(gbl_add(b, "=[__e]"))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn gbl_lift_push(out: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(o) = gbl_parse_op(raw[0]) else { return .None }
+    if o.kind != .Reg16 {
+        return .None
+    }
+    if o.reg == "bc" {
+        return .Some(gbl_push_reg_pair(out, "b", "c"))
+    }
+    if o.reg == "de" {
+        return .Some(gbl_push_reg_pair(out, "d", "e"))
+    }
+    if o.reg == "hl" {
+        return .Some(gbl_push_reg_pair(out, "h", "l"))
+    }
+    if o.reg == "af" {
+        return .Some(gbl_push_reg_pair(out, "a", "f"))
+    }
+    .None
+}
+
+priv fn gbl_lift_pop(out: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(o) = gbl_parse_op(raw[0]) else { return .None }
+    if o.kind != .Reg16 {
+        return .None
+    }
+    if o.reg == "bc" {
+        return .Some(gbl_pop_reg_pair(out, "b", "c"))
+    }
+    if o.reg == "de" {
+        return .Some(gbl_pop_reg_pair(out, "d", "e"))
+    }
+    if o.reg == "hl" {
+        return .Some(gbl_pop_reg_pair(out, "h", "l"))
+    }
+    if o.reg == "af" {
+        let b = gbl_add(out, "__x")
+        let b = gbl_add(b, "[sp]")
+        let b = gbl_add(b, "=")
+        let b = gbl_inc_sp(b)
+        let b = gbl_add(b, "__y")
+        let b = gbl_add(b, "[sp]")
+        let b = gbl_add(b, "=")
+        let b = gbl_inc_sp(b)
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "__x")
+        let b = gbl_add(b, "0xf0")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "a")
+        let b = gbl_add(b, "__y")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        return .Some(gbl_add(b, "="))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Control flow.
+// ---------------------------------------------------------------------------------------------
+
+priv fn gbl_ret_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffff)
+}
+
+priv fn gbl_lift_jp(out: str, raw: [str]) -> Option<str> {
+    if raw.len() == 1 {
+        let .Some(o) = gbl_parse_op(raw[0]) else { return .None }
+        if o.kind is .Imm {
+            if o.neg || o.imm > 0xffff {
+                return .None
+            }
+            let b = gbl_add(out, "pc")
+            let b = gbl_add(b, gbl_imm_tok(o.imm))
+            return .Some(gbl_add(b, "="))
+        }
+        if o.kind is .MemHl {
+            let b = gbl_ea(out, o)?
+            let b = gbl_add(b, "pc")
+            let b = gbl_add(b, "__e")
+            return .Some(gbl_add(b, "="))
+        }
+        return .None
+    }
+    if raw.len() == 2 {
+        let .Some(t) = gbl_parse_op(raw[1]) else { return .None }
+        if t.kind != .Imm || t.neg || t.imm > 0xffff {
+            return .None
+        }
+        let b = gbl_cond(out, raw[0])?
+        let b = gbl_add(b, "?{")
+        let b = gbl_add(b, "pc")
+        let b = gbl_add(b, gbl_imm_tok(t.imm))
+        let b = gbl_add(b, "=")
+        return .Some(gbl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn gbl_lift_jr(out: str, raw: [str]) -> Option<str> {
+    if raw.len() == 1 {
+        let .Some(t) = gbl_parse_op(raw[0]) else { return .None }
+        if t.kind != .Imm || t.neg || t.imm > 0xffff {
+            return .None
+        }
+        let b = gbl_add(out, "pc")
+        let b = gbl_add(b, gbl_imm_tok(t.imm))
+        return .Some(gbl_add(b, "="))
+    }
+    if raw.len() == 2 {
+        let .Some(t) = gbl_parse_op(raw[1]) else { return .None }
+        if t.kind != .Imm || t.neg || t.imm > 0xffff {
+            return .None
+        }
+        let b = gbl_cond(out, raw[0])?
+        let b = gbl_add(b, "?{")
+        let b = gbl_add(b, "pc")
+        let b = gbl_add(b, gbl_imm_tok(t.imm))
+        let b = gbl_add(b, "=")
+        return .Some(gbl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn gbl_lift_call(out: str, raw: [str], ret: u64) -> Option<str> {
+    if raw.len() == 1 {
+        let .Some(t) = gbl_parse_op(raw[0]) else { return .None }
+        if t.kind != .Imm || t.neg || t.imm > 0xffff {
+            return .None
+        }
+        let b = gbl_push_imm(out, ret)
+        let b = gbl_add(b, "pc")
+        let b = gbl_add(b, gbl_imm_tok(t.imm))
+        return .Some(gbl_add(b, "="))
+    }
+    if raw.len() == 2 {
+        let .Some(t) = gbl_parse_op(raw[1]) else { return .None }
+        if t.kind != .Imm || t.neg || t.imm > 0xffff {
+            return .None
+        }
+        let b = gbl_cond(out, raw[0])?
+        let b = gbl_add(b, "?{")
+        let b = gbl_push_imm(b, ret)
+        let b = gbl_add(b, "pc")
+        let b = gbl_add(b, gbl_imm_tok(t.imm))
+        let b = gbl_add(b, "=")
+        return .Some(gbl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn gbl_lift_ret(out: str, raw: [str]) -> Option<str> {
+    if raw.len() == 0 {
+        return .Some(gbl_pop_pc(out))
+    }
+    if raw.len() == 1 {
+        let b = gbl_cond(out, raw[0])?
+        let b = gbl_add(b, "?{")
+        let b = gbl_pop_pc(b)
+        return .Some(gbl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn gbl_lift_rst(out: str, raw: [str], ret: u64) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(t) = gbl_parse_op(raw[0]) else { return .None }
+    if t.kind != .Imm || t.neg || t.imm > 0x38 || (t.imm & 7) != 0 {
+        return .None
+    }
+    let b = gbl_push_imm(out, ret)
+    let b = gbl_add(b, "pc")
+    let b = gbl_add(b, gbl_imm_tok(t.imm))
+    .Some(gbl_add(b, "="))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU dispatch.
+// ---------------------------------------------------------------------------------------------
+
+priv fn gbl_lift_add(out: str, raw: [str]) -> Option<str> {
+    if raw.len() == 2 && raw[0] == "sp" {
+        let .Some(o) = gbl_parse_op(raw[1]) else { return .None }
+        if o.kind != .Imm {
+            return .None
+        }
+        return gbl_lift_sp_e8(out, o, false)
+    }
+    if raw.len() == 2 && raw[0] == "hl" {
+        let .Some(o) = gbl_parse_op(raw[1]) else { return .None }
+        if o.kind != .Reg16 {
+            return .None
+        }
+        return gbl_lift_add_hl(out, o.reg)
+    }
+    if raw.len() != 2 || raw[0] != "a" {
+        return .None
+    }
+    let .Some(rhs) = gbl_parse_op(raw[1]) else { return .None }
+    gbl_lift_alu(out, 0, rhs)
+}
+
+priv fn gbl_lift_alu_dispatch(out: str, raw: [str], m: str) -> Option<str> {
+    let alu: u64 = if m == "add" {
+        0
+    } else if m == "adc" {
+        1
+    } else if m == "sub" {
+        2
+    } else if m == "sbc" {
+        3
+    } else if m == "and" {
+        4
+    } else if m == "xor" {
+        5
+    } else if m == "or" {
+        6
+    } else if m == "cp" {
+        7
+    } else {
+        return .None
+    }
+    if alu == 0 || alu == 1 || alu == 3 {
+        if raw.len() != 2 || raw[0] != "a" {
+            return .None
+        }
+        let .Some(rhs) = gbl_parse_op(raw[1]) else { return .None }
+        return gbl_lift_alu(out, alu, rhs)
+    }
+    let rhs_raw = if raw.len() == 1 {
+        raw[0].clone()
+    } else if raw.len() == 2 && raw[0] == "a" {
+        raw[1].clone()
+    } else {
+        return .None
+    }
+    let .Some(rhs) = gbl_parse_op(rhs_raw) else { return .None }
+    gbl_lift_alu(out, alu, rhs)
+}
+
+/// Lifts one decoded Game Boy instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/undefined/malformed instructions (never traps).
+pub fn lift_gb(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > GBL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > GBL_MAX_TEXT {
+        return .None
+    }
+    let raw = gbl_split_ops(insn.operands)?
+    if m == "nop" || m == "stop" || m == "halt" || m == "di" || m == "ei" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "ld" {
+        return gbl_lift_ld("", raw)
+    }
+    if m == "ldh" {
+        return gbl_lift_ldh("", raw)
+    }
+    if m == "push" {
+        return gbl_lift_push("", raw)
+    }
+    if m == "pop" {
+        return gbl_lift_pop("", raw)
+    }
+    if m == "inc" || m == "dec" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(o) = gbl_parse_op(raw[0]) else { return .None }
+        if o.kind is .Reg16 {
+            if o.reg == "af" {
+                return .None
+            }
+            return gbl_lift_pair_incdec("", o.reg, m == "dec")
+        }
+        if (o.kind is .Reg8) || (o.kind is .MemHl) {
+            return gbl_lift_incdec8("", o, m == "dec")
+        }
+        return .None
+    }
+    if m == "add" {
+        return gbl_lift_add("", raw)
+    }
+    if m == "adc" || m == "sub" || m == "sbc" || m == "and" || m == "xor" || m == "or"
+        || m == "cp" {
+        return gbl_lift_alu_dispatch("", raw, m)
+    }
+    if m == "daa" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(gbl_lift_daa(""))
+    }
+    if m == "cpl" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = gbl_add("", "a")
+        let b = gbl_add(b, "a")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "^")
+        let b = gbl_add(b, "0xff")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "0x90")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "0x60")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "=")
+        return .Some(gbl_finish(b, "a"))
+    }
+    if m == "scf" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = gbl_add("", "f")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "0x80")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "0x10")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "=")
+        return .Some(gbl_finish(b, "a"))
+    }
+    if m == "ccf" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = gbl_add("", "__f")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "0x80")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "0x10")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "0x10")
+        let b = gbl_add(b, "^")
+        let b = gbl_add(b, "|")
+        let b = gbl_add(b, "=")
+        let b = gbl_add(b, "f")
+        let b = gbl_add(b, "__f")
+        let b = gbl_add(b, "0xf0")
+        let b = gbl_add(b, "&")
+        let b = gbl_add(b, "=")
+        return .Some(gbl_finish(b, "a"))
+    }
+    if m == "rlca" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(gbl_lift_acc_rot("", 0))
+    }
+    if m == "rrca" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(gbl_lift_acc_rot("", 1))
+    }
+    if m == "rla" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(gbl_lift_acc_rot("", 2))
+    }
+    if m == "rra" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(gbl_lift_acc_rot("", 3))
+    }
+    if m == "jr" {
+        return gbl_lift_jr("", raw)
+    }
+    if m == "jp" {
+        return gbl_lift_jp("", raw)
+    }
+    if m == "call" {
+        let .Some(ret) = gbl_ret_addr(insn) else { return .None }
+        return gbl_lift_call("", raw, ret)
+    }
+    if m == "ret" {
+        return gbl_lift_ret("", raw)
+    }
+    if m == "reti" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(gbl_pop_pc(""))
+    }
+    if m == "rst" {
+        let .Some(ret) = gbl_ret_addr(insn) else { return .None }
+        return gbl_lift_rst("", raw, ret)
+    }
+    if m == "rlc" || m == "rrc" || m == "rl" || m == "rr" || m == "sla" || m == "sra"
+        || m == "swap" || m == "srl" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(o) = gbl_parse_op(raw[0]) else { return .None }
+        if o.kind != .Reg8 && o.kind != .MemHl {
+            return .None
+        }
+        let kind: u64 = if m == "rlc" {
+            0
+        } else if m == "rrc" {
+            1
+        } else if m == "rl" {
+            2
+        } else if m == "rr" {
+            3
+        } else if m == "sla" {
+            4
+        } else if m == "sra" {
+            5
+        } else if m == "swap" {
+            6
+        } else {
+            7
+        }
+        return gbl_lift_cb_rot("", kind, o)
+    }
+    if m == "bit" || m == "res" || m == "set" {
+        return gbl_lift_bitop("", m, raw)
+    }
+    .None
+}
+
+/// Decodes and lifts one Game Boy instruction at `addr` from `img` (`.None` when undecodable
+/// or unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_gb_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let .Some(insn) = decode_gb(buf.view_of(), addr) else { return .None }
+    lift_gb(insn)
+}
