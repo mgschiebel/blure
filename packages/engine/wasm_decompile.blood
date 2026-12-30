@@ -1,0 +1,1146 @@
+/// Bounded structured pseudo-C renderer for WebAssembly (WASM MVP) function bodies.
+///
+/// Function indices follow the WASM function index space: imported functions occupy `0..N-1`
+/// (in import-section order) and defined functions occupy `N + i`, where `i` indexes the
+/// function section and the code section bodies. Imported functions have no code body and
+/// decompile to `.None`. `WasmDecompiledFunction.addr` is the first instruction offset in the
+/// module bytes (the same address used by the WASM loader for entry points and symbols).
+///
+/// Parameters/types come from the type/import/function/export sections (`wasm_types`), local
+/// groups from the code body, and optional names from a custom `name` section (`wasm_names`).
+/// Local names from the name section are matched by function name because the shared
+/// `WasmFuncNames` record exposes no function index.
+///
+/// Output: a comment header (`// <name> @ 0x<addr> index=<index>`), a params/results comment,
+/// a pseudo-C function line, local declarations, then stack-op-style lines with indented
+/// `block`/`loop`/`if`/`else`/`end` braces. Complex control (nesting beyond
+/// `WASM_DECOMP_MAX_DEPTH`, an unknown opcode shape, or invalid branch depths) falls back to
+/// labeled instruction lines (`L_<addr>: <mnemonic> <operands>`) with `structured=false`.
+/// Malformed/truncated bodies, opcodes, LEBs, control mismatches, non-WASM images and bad
+/// indices return `.None`. Never traps; output is capped and deterministic.
+namespace engine
+
+/// Maximum decoded instructions rendered per function.
+pub const WASM_DECOMP_MAX_INSNS: u64 = 4096
+/// Maximum basic blocks rendered per function.
+pub const WASM_DECOMP_MAX_BLOCKS: u64 = 1024
+/// Maximum nested block/loop/if depth before falling back.
+pub const WASM_DECOMP_MAX_DEPTH: u64 = 64
+/// Maximum params or local declarations kept per function.
+pub const WASM_DECOMP_MAX_LOCALS: u64 = 256
+/// Maximum output text bytes (including truncation markers).
+pub const WASM_DECOMP_MAX_OUTPUT: u64 = 65536
+/// Maximum sanitized function/local name length.
+pub const WASM_DECOMP_MAX_NAME: u64 = 64
+/// Maximum bytes in a u32 LEB128 field.
+priv const WASM_DECOMP_MAX_LEB32: u64 = 5
+
+/// Decompiled summary of one WASM defined function.
+@derive(Eq, Show)
+pub struct WasmDecompiledFunction {
+    pub index: u64
+    pub addr: u64
+    pub name: str
+    pub text: str
+    pub blocks: u64
+    pub structured: bool
+}
+
+priv const WDEC_FRAME_BLOCK: u8 = 0
+priv const WDEC_FRAME_LOOP: u8 = 1
+priv const WDEC_FRAME_IF: u8 = 2
+
+@derive(Copy)
+priv struct WdecFrame {
+    kind: u8
+    has_else: bool
+}
+
+priv struct WdecRender {
+    text: str
+    indent: u64
+    stack: Vec<str>
+    frames: Vec<WdecFrame>
+    temp: u64
+    blocks: u64
+    in_block: bool
+    structured: bool
+    fallback: bool
+    malformed: bool
+    truncated: bool
+    stop: bool
+    last_return: bool
+    saw_top_end: bool
+}
+
+priv struct WdecLocals {
+    types: Vec<str>
+    code_start: u64
+    truncated: bool
+}
+
+priv fn WdecRender.new() -> WdecRender {
+    WdecRender {
+        text: "",
+        indent: 0,
+        stack: Vec.new(),
+        frames: Vec.new(),
+        temp: 0,
+        blocks: 0,
+        in_block: false,
+        structured: true,
+        fallback: false,
+        malformed: false,
+        truncated: false,
+        stop: false,
+        last_return: false,
+        saw_top_end: false,
+    }
+}
+
+/// Reads a bounded u32 LEB128 field; truncated, overlong or out-of-range encodings fail.
+priv fn wdec_uleb32(b: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    if at >= end || at >= b.len() {
+        return .None
+    }
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    while count < WASM_DECOMP_MAX_LEB32 {
+        if pos >= end || pos >= b.len() {
+            return .None
+        }
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            if shift == 28 && (byte & 0x70) != 0 {
+                return .None
+            }
+            return .Some((result, pos))
+        }
+        shift += 7
+        count += 1
+    }
+    .None
+}
+
+priv fn wdec_header_ok(b: [u8]) -> bool {
+    b.len() >= 8
+        && b[0] == 0
+        && b[1] == 0x61
+        && b[2] == 0x73
+        && b[3] == 0x6d
+        && b[4] == 1
+        && b[5] == 0
+        && b[6] == 0
+        && b[7] == 0
+}
+
+/// Finds the first non-custom section with `id`, returning `(payload_start, payload_end)`.
+priv fn wdec_find_section(b: [u8], want: u8) -> Option<(u64, u64)> {
+    if !wdec_header_ok(b) {
+        return .None
+    }
+    let total = b.len()
+    let pos: u64 = 8
+    while pos < total {
+        let id = b[pos]
+        let .Some(head) = wdec_uleb32(b, pos + 1, total) else { return .None }
+        let payload = head.1
+        if payload > total || head.0 > total - payload {
+            return .None
+        }
+        let end = payload + head.0
+        if id == want {
+            return .Some((payload, end))
+        }
+        pos = end
+    }
+    .None
+}
+
+/// Locates code body `target` (defined-function index) within the code section.
+priv fn wdec_code_body(b: [u8], payload: u64, end: u64, target: u64) -> Option<(u64, u64)> {
+    let .Some(head) = wdec_uleb32(b, payload, end) else { return .None }
+    let count = head.0
+    if target >= count {
+        return .None
+    }
+    let pos = head.1
+    let i: u64 = 0
+    while i < count {
+        let .Some(sz) = wdec_uleb32(b, pos, end) else { return .None }
+        let start = sz.1
+        if start > end || sz.0 > end - start {
+            return .None
+        }
+        let body_end = start + sz.0
+        if i == target {
+            return .Some((start, body_end))
+        }
+        pos = body_end
+        i += 1
+    }
+    .None
+}
+
+priv fn wdec_valtype_name(v: u8) -> str {
+    if v == 0x7f {
+        "i32"
+    } else if v == 0x7e {
+        "i64"
+    } else if v == 0x7d {
+        "f32"
+    } else if v == 0x7c {
+        "f64"
+    } else if v == 0x7b {
+        "v128"
+    } else if v == 0x70 {
+        "funcref"
+    } else if v == 0x6f {
+        "externref"
+    } else if v == 0x6e {
+        "anyref"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+/// Parses a body's local declarations, returning expanded local types and first instruction.
+priv fn wdec_parse_locals(b: [u8], start: u64, end: u64) -> Option<WdecLocals> {
+    if start >= end {
+        return .None
+    }
+    let .Some(head) = wdec_uleb32(b, start, end) else { return .None }
+    let groups = head.0
+    let pos = head.1
+    let types: Vec<str> = Vec.new()
+    let truncated = false
+    let g: u64 = 0
+    while g < groups {
+        let .Some(cnt) = wdec_uleb32(b, pos, end) else { return .None }
+        if cnt.1 >= end {
+            return .None
+        }
+        let ty = wdec_valtype_name(b[cnt.1])
+        pos = cnt.1 + 1
+        let room = WASM_DECOMP_MAX_LOCALS - types.len()
+        let add = if cnt.0 < room { cnt.0 } else { room }
+        if cnt.0 > room {
+            truncated = true
+        }
+        let k: u64 = 0
+        while k < add {
+            types.push(ty.clone())
+            k += 1
+        }
+        g += 1
+    }
+    if pos >= end {
+        return .None
+    }
+    .Some(WdecLocals { types, code_start: pos, truncated })
+}
+
+priv fn wdec_sanitize(s: str, max: u64) -> str {
+    let out = ""
+    if max == 0 {
+        return out
+    }
+    for c in s.chars() {
+        if out.len() >= max {
+            break
+        }
+        let ok = (c >= 48 && c <= 57)
+            || (c >= 65 && c <= 90)
+            || (c >= 97 && c <= 122)
+            || c == 95
+            || c == 46
+            || c == 36
+        if ok {
+            std.text.push_char(mut out, c)
+        } else {
+            out.push("_")
+        }
+    }
+    out
+}
+
+priv fn wdec_name_from_functions(names: WasmNames, idx: u64) -> Option<str> {
+    for i in 0..names.functions.len() {
+        if names.functions[i].0.to_u64() == idx {
+            let nm = wdec_sanitize(names.functions[i].1, WASM_DECOMP_MAX_NAME)
+            if !nm.is_empty() {
+                return .Some(nm)
+            }
+        }
+    }
+    .None
+}
+
+priv fn wdec_export_name(types: WasmTypes, idx: u64) -> Option<str> {
+    for i in 0..types.export_funcs.len() {
+        if types.export_funcs[i].index.to_u64() == idx {
+            let nm = wdec_sanitize(types.export_funcs[i].name, WASM_DECOMP_MAX_NAME)
+            if !nm.is_empty() {
+                return .Some(nm)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a function index to a sanitized display name (name section, export, import, fallback).
+priv fn wdec_func_name(types: WasmTypes, names: WasmNames, idx: u64) -> str {
+    let by_name = wdec_name_from_functions(names, idx)
+    if by_name is .Some(nm) {
+        return nm
+    }
+    let by_export = wdec_export_name(types, idx)
+    if by_export is .Some(nm) {
+        return nm
+    }
+    if idx < types.import_funcs.len() {
+        let imp = types.import_funcs[idx]
+        let m = wdec_sanitize(imp.module, WASM_DECOMP_MAX_NAME)
+        let f = wdec_sanitize(imp.field, WASM_DECOMP_MAX_NAME)
+        if !m.is_empty() && !f.is_empty() {
+            return "${m}.${f}"
+        }
+        if !f.is_empty() {
+            return f
+        }
+        if !m.is_empty() {
+            return m
+        }
+    }
+    "func_${idx}"
+}
+
+priv fn wdec_local_name(
+    names: WasmNames,
+    func_name: str,
+    local_idx: u64,
+    params_count: u64,
+) -> str {
+    if !func_name.is_empty() {
+        for i in 0..names.local_maps.len() {
+            let lm = names.local_maps[i]
+            if lm.name == func_name {
+                for j in 0..lm.locals.len() {
+                    if lm.locals[j].0.to_u64() == local_idx {
+                        let nm = wdec_sanitize(lm.locals[j].1, WASM_DECOMP_MAX_NAME)
+                        if !nm.is_empty() {
+                            return nm
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if local_idx < params_count {
+        return "p${local_idx}"
+    }
+    "l${local_idx - params_count}"
+}
+
+priv fn wdec_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let byte = t.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        let d = (byte - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        v = v * 10 + d
+        i += 1
+    }
+    .Some(v)
+}
+
+/// Parses `key=<decimal>` from decoder operand text (used for `call_indirect` type index).
+priv fn wdec_key_value(text: str, key: str) -> Option<u64> {
+    let start = text.find(key) ?? std.u64.MAX
+    if start == std.u64.MAX {
+        return .None
+    }
+    if start > text.len() || key.len() > text.len() - start {
+        return .None
+    }
+    let rest = text[start + key.len()..]
+    let end = rest.find(" ") ?? rest.len()
+    wdec_parse_u64(rest[0..end])
+}
+
+/// Returns `(param_count, result_count)` for a function index space entry, or `(0, 0)`.
+priv fn wdec_sig_counts(types: WasmTypes, idx: u64) -> (u64, u64) {
+    let nimports = types.import_funcs.len()
+    let ti: u64 = if idx < nimports {
+        types.import_funcs[idx].type_index.to_u64()
+    } else {
+        let di = idx - nimports
+        if di >= types.func_type_indices.len() {
+            return (0, 0)
+        }
+        types.func_type_indices[di].to_u64()
+    }
+    if ti >= types.types.len() {
+        return (0, 0)
+    }
+    (types.types[ti].params.len(), types.types[ti].results.len())
+}
+
+priv fn wdec_emit_line(mut st: WdecRender, body: str) {
+    if st.stop {
+        return
+    }
+    let line = ""
+    let i: u64 = 0
+    while i < st.indent {
+        line.push("    ")
+        i += 1
+    }
+    line.push(body)
+    let marker = "// ... (truncated)\n"
+    if st.text.len() + line.len() + 1 + marker.len() > WASM_DECOMP_MAX_OUTPUT {
+        if st.text.len() + marker.len() <= WASM_DECOMP_MAX_OUTPUT {
+            st.text.push(marker)
+        }
+        st.truncated = true
+        st.structured = false
+        st.stop = true
+        return
+    }
+    st.text.push(line)
+    st.text.push("\n")
+}
+
+priv fn wdec_next_temp(mut st: WdecRender) -> str {
+    let name = "t${st.temp}"
+    st.temp += 1
+    name
+}
+
+priv fn wdec_pop(mut st: WdecRender) -> str {
+    if st.stack.is_empty() {
+        return "_"
+    }
+    st.stack.pop() ?? "_"
+}
+
+priv fn wdec_pop_args(mut st: WdecRender, count: u64) -> str {
+    let vals: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < count {
+        vals.push(wdec_pop(mut st))
+        i += 1
+    }
+    let out = ""
+    let k = vals.len()
+    while k > 0 {
+        k -= 1
+        if !out.is_empty() {
+            out.push(", ")
+        }
+        out.push(vals[k])
+    }
+    out
+}
+
+priv fn wdec_num_prefix(m: str) -> bool {
+    m.starts_with("i32.") || m.starts_with("i64.") || m.starts_with("f32.") || m.starts_with("f64.")
+}
+
+priv fn wdec_is_binary(m: str) -> bool {
+    if !wdec_num_prefix(m) {
+        return false
+    }
+    let s = m[4..]
+    s == "add" || s == "sub" || s == "mul" || s == "div" || s == "div_s" || s == "div_u"
+        || s == "rem" || s == "rem_s" || s == "rem_u" || s == "and" || s == "or" || s == "xor"
+        || s == "shl" || s == "shr_s" || s == "shr_u" || s == "rotl" || s == "rotr"
+        || s == "eq" || s == "ne" || s == "lt_s" || s == "lt_u" || s == "gt_s" || s == "gt_u"
+        || s == "le_s" || s == "le_u" || s == "ge_s" || s == "ge_u"
+        || s == "lt" || s == "gt" || s == "le" || s == "ge"
+        || s == "min" || s == "max" || s == "copysign"
+}
+
+priv fn wdec_is_unary(m: str) -> bool {
+    wdec_num_prefix(m) && !wdec_is_binary(m)
+}
+
+priv fn wdec_is_load(m: str) -> bool {
+    wdec_num_prefix(m) && m.contains(".load")
+}
+
+priv fn wdec_is_store(m: str) -> bool {
+    wdec_num_prefix(m) && m.contains(".store")
+}
+
+priv fn wdec_is_boundary(m: str) -> bool {
+    m == "block" || m == "loop" || m == "if" || m == "else" || m == "end"
+        || m == "br" || m == "br_if" || m == "br_table" || m == "return" || m == "unreachable"
+}
+
+/// Renders one non-control instruction into stack-op-style pseudo-C lines.
+priv fn wdec_render_op(
+    mut st: WdecRender,
+    insn: Instruction,
+    types: WasmTypes,
+    names: WasmNames,
+    func_name: str,
+    params_count: u64,
+) -> bool {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    st.last_return = false
+    if m == "nop" {
+        wdec_emit_line(mut st, "nop;")
+        return true
+    }
+    if m == "unreachable" {
+        wdec_emit_line(mut st, "unreachable;")
+        st.stack.clear()
+        st.in_block = false
+        return true
+    }
+    if m == "return" {
+        if st.stack.is_empty() {
+            wdec_emit_line(mut st, "return;")
+        } else {
+            let v = wdec_pop(mut st)
+            wdec_emit_line(mut st, "return ${v};")
+        }
+        st.stack.clear()
+        st.in_block = false
+        st.last_return = true
+        return true
+    }
+    if m == "drop" {
+        let v = wdec_pop(mut st)
+        wdec_emit_line(mut st, "drop ${v};")
+        return true
+    }
+    if m == "select" {
+        let c = wdec_pop(mut st)
+        let b = wdec_pop(mut st)
+        let a = wdec_pop(mut st)
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = select ${a}, ${b}, ${c};")
+        st.stack.push(t)
+        return true
+    }
+    if m == "local.get" || m == "local.set" || m == "local.tee" {
+        let .Some(idx) = wdec_parse_u64(ops) else { return false }
+        let nm = wdec_local_name(names, func_name, idx, params_count)
+        if m == "local.get" {
+            let t = wdec_next_temp(mut st)
+            wdec_emit_line(mut st, "${t} = local.get ${idx} (${nm});")
+            st.stack.push(t)
+        } else if m == "local.set" {
+            let v = wdec_pop(mut st)
+            wdec_emit_line(mut st, "local.set ${idx} (${nm}) = ${v};")
+        } else {
+            let v = wdec_pop(mut st)
+            wdec_emit_line(mut st, "local.tee ${idx} (${nm}) = ${v};")
+            st.stack.push(v)
+        }
+        return true
+    }
+    if m == "global.get" || m == "global.set" {
+        if m == "global.get" {
+            let t = wdec_next_temp(mut st)
+            wdec_emit_line(mut st, "${t} = global.get ${ops};")
+            st.stack.push(t)
+        } else {
+            let v = wdec_pop(mut st)
+            wdec_emit_line(mut st, "global.set ${ops} = ${v};")
+        }
+        return true
+    }
+    if m == "i32.const" || m == "i64.const" || m == "f32.const" || m == "f64.const" {
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = ${m} ${ops};")
+        st.stack.push(t)
+        return true
+    }
+    if wdec_is_load(m) {
+        let addr = wdec_pop(mut st)
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = ${m} ${ops} [${addr}];")
+        st.stack.push(t)
+        return true
+    }
+    if wdec_is_store(m) {
+        let v = wdec_pop(mut st)
+        let addr = wdec_pop(mut st)
+        wdec_emit_line(mut st, "${m} ${ops} [${addr}] = ${v};")
+        return true
+    }
+    if m == "memory.size" {
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = memory.size ${ops};")
+        st.stack.push(t)
+        return true
+    }
+    if m == "memory.grow" {
+        let d = wdec_pop(mut st)
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = memory.grow ${d};")
+        st.stack.push(t)
+        return true
+    }
+    if m == "call" {
+        let .Some(idx) = wdec_parse_u64(ops) else { return false }
+        let target = wdec_func_name(types, names, idx)
+        let (pc, rc) = wdec_sig_counts(types, idx)
+        let args = wdec_pop_args(mut st, pc)
+        if rc > 0 {
+            let t = wdec_next_temp(mut st)
+            wdec_emit_line(mut st, "${t} = call ${idx} (${target})(${args});")
+            st.stack.push(t)
+        } else {
+            wdec_emit_line(mut st, "call ${idx} (${target})(${args});")
+        }
+        return true
+    }
+    if m == "call_indirect" {
+        let ti = wdec_key_value(ops, "type=") ?? std.u64.MAX
+        let pc: u64 = if ti != std.u64.MAX && ti < types.types.len() {
+            types.types[ti].params.len()
+        } else {
+            0
+        }
+        let rc: u64 = if ti != std.u64.MAX && ti < types.types.len() {
+            types.types[ti].results.len()
+        } else {
+            0
+        }
+        let table_idx = wdec_pop(mut st)
+        let args = wdec_pop_args(mut st, pc)
+        if rc > 0 {
+            let t = wdec_next_temp(mut st)
+            wdec_emit_line(mut st, "${t} = call_indirect ${ops} table=${table_idx}(${args});")
+            st.stack.push(t)
+        } else {
+            wdec_emit_line(mut st, "call_indirect ${ops} table=${table_idx}(${args});")
+        }
+        return true
+    }
+    if m == "br" || m == "br_if" || m == "br_table" {
+        if m == "br_table" {
+            let parts = ops.split(" ")
+            if parts.len() == 0 {
+                return false
+            }
+            for k in 0..parts.len() {
+                let .Some(d) = wdec_parse_u64(parts[k]) else { return false }
+                if d > st.frames.len() {
+                    return false
+                }
+            }
+            let sel = wdec_pop(mut st)
+            wdec_emit_line(mut st, "br_table ${ops} (${sel});")
+            st.in_block = false
+            return true
+        }
+        let .Some(d) = wdec_parse_u64(ops) else { return false }
+        if d > st.frames.len() {
+            return false
+        }
+        if m == "br_if" {
+            let c = wdec_pop(mut st)
+            wdec_emit_line(mut st, "br_if ${ops} (${c});")
+        } else {
+            wdec_emit_line(mut st, "br ${ops};")
+        }
+        st.in_block = false
+        return true
+    }
+    if wdec_is_unary(m) {
+        let a = wdec_pop(mut st)
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = ${m} ${a};")
+        st.stack.push(t)
+        return true
+    }
+    if wdec_is_binary(m) {
+        let b = wdec_pop(mut st)
+        let a = wdec_pop(mut st)
+        let t = wdec_next_temp(mut st)
+        wdec_emit_line(mut st, "${t} = ${m} ${a}, ${b};")
+        st.stack.push(t)
+        return true
+    }
+    false
+}
+
+priv fn wdec_build_intro(
+    mut st: WdecRender,
+    names: WasmNames,
+    func_index: u64,
+    func_name: str,
+    sig: WasmFuncType,
+    locals: WdecLocals,
+    addr: u64,
+) {
+    wdec_emit_line(mut st, "// ${func_name} @ 0x${hex_u64(addr)} index=${func_index}")
+    let params = sig.params
+    let results = sig.results
+    let pcap = if params.len() < WASM_DECOMP_MAX_LOCALS {
+        params.len()
+    } else {
+        WASM_DECOMP_MAX_LOCALS
+    }
+    let rcap = if results.len() < WASM_DECOMP_MAX_LOCALS {
+        results.len()
+    } else {
+        WASM_DECOMP_MAX_LOCALS
+    }
+
+    let sig_comment = "// params: ("
+    let i: u64 = 0
+    while i < pcap {
+        if i > 0 {
+            sig_comment.push(", ")
+        }
+        sig_comment.push(params[i])
+        sig_comment.push(" ")
+        sig_comment.push(wdec_local_name(names, func_name, i, params.len()))
+        i += 1
+    }
+    if params.len() > pcap {
+        sig_comment.push(", ...")
+    }
+    sig_comment.push(")")
+    if results.len() > 0 {
+        sig_comment.push(" -> ")
+        let r: u64 = 0
+        while r < rcap {
+            if r > 0 {
+                sig_comment.push(", ")
+            }
+            sig_comment.push(results[r])
+            r += 1
+        }
+        if results.len() > rcap {
+            sig_comment.push(", ...")
+        }
+    }
+    wdec_emit_line(mut st, sig_comment)
+
+    let fn_line = ""
+    if results.len() == 1 {
+        fn_line.push(results[0])
+        fn_line.push(" ")
+    } else if results.len() > 1 {
+        fn_line.push("multi ")
+    }
+    fn_line.push(func_name)
+    fn_line.push("(")
+    i = 0
+    while i < pcap {
+        if i > 0 {
+            fn_line.push(", ")
+        }
+        fn_line.push(params[i])
+        fn_line.push(" ")
+        fn_line.push(wdec_local_name(names, func_name, i, params.len()))
+        i += 1
+    }
+    if params.len() > pcap {
+        fn_line.push(", ...")
+    }
+    fn_line.push(") {")
+    wdec_emit_line(mut st, fn_line)
+
+    let local_base = params.len()
+    let li: u64 = 0
+    while li < locals.types.len() {
+        let ty = locals.types[li]
+        let nm = wdec_local_name(names, func_name, local_base + li, local_base)
+        wdec_emit_line(mut st, "${ty} ${nm}; // local ${local_base + li}")
+        li += 1
+    }
+    if locals.truncated {
+        wdec_emit_line(mut st, "// ... (truncated: local limit)")
+    }
+}
+
+priv fn wdec_render_structured(
+    mut st: WdecRender,
+    insns: Vec<Instruction>,
+    types: WasmTypes,
+    names: WasmNames,
+    func_name: str,
+    params_count: u64,
+    truncated_insns: bool,
+) {
+    let i: u64 = 0
+    while i < insns.len() && !st.stop && !st.fallback && !st.malformed {
+        let insn = insns[i]
+        let m = insn.mnemonic
+        let is_top_end = m == "end" && st.frames.len() == 0
+        if !is_top_end && !st.in_block {
+            if st.blocks >= WASM_DECOMP_MAX_BLOCKS {
+                wdec_emit_line(mut st, "// ... (truncated: block limit)")
+                st.truncated = true
+                st.structured = false
+                st.stop = true
+                break
+            }
+            st.blocks += 1
+            st.in_block = true
+        }
+        if m == "block" || m == "loop" || m == "if" {
+            if st.frames.len() >= WASM_DECOMP_MAX_DEPTH {
+                st.fallback = true
+                break
+            }
+            let ops = insn.operands
+            if m == "if" {
+                let cond = wdec_pop(mut st)
+                if ops.is_empty() {
+                    wdec_emit_line(mut st, "if (${cond}) {")
+                } else {
+                    wdec_emit_line(mut st, "if (${cond}) -> ${ops} {")
+                }
+                st.frames.push(WdecFrame { kind: WDEC_FRAME_IF, has_else: false })
+            } else if m == "block" {
+                if ops.is_empty() {
+                    wdec_emit_line(mut st, "block {")
+                } else {
+                    wdec_emit_line(mut st, "block -> ${ops} {")
+                }
+                st.frames.push(WdecFrame { kind: WDEC_FRAME_BLOCK, has_else: false })
+            } else {
+                if ops.is_empty() {
+                    wdec_emit_line(mut st, "loop {")
+                } else {
+                    wdec_emit_line(mut st, "loop -> ${ops} {")
+                }
+                st.frames.push(WdecFrame { kind: WDEC_FRAME_LOOP, has_else: false })
+            }
+            st.stack.clear()
+            st.indent += 1
+            st.in_block = false
+            st.last_return = false
+        } else if m == "else" {
+            if st.frames.len() == 0 {
+                st.malformed = true
+                break
+            }
+            let f = st.frames.pop() ?? WdecFrame { kind: 0, has_else: false }
+            if f.kind != WDEC_FRAME_IF || f.has_else {
+                st.malformed = true
+                break
+            }
+            if st.indent > 0 {
+                st.indent -= 1
+            }
+            wdec_emit_line(mut st, "} else {")
+            st.indent += 1
+            st.frames.push(WdecFrame { kind: WDEC_FRAME_IF, has_else: true })
+            st.stack.clear()
+            st.in_block = false
+            st.last_return = false
+        } else if m == "end" {
+            if st.frames.len() > 0 {
+                let _ = st.frames.pop() ?? WdecFrame { kind: 0, has_else: false }
+                if st.indent > 0 {
+                    st.indent -= 1
+                }
+                wdec_emit_line(mut st, "}")
+                st.stack.clear()
+                st.in_block = false
+                st.last_return = false
+            } else {
+                if i + 1 != insns.len() {
+                    st.malformed = true
+                    break
+                }
+                if !st.last_return {
+                    if !st.stack.is_empty() {
+                        let val = wdec_pop(mut st)
+                        wdec_emit_line(mut st, "return ${val};")
+                    } else {
+                        wdec_emit_line(mut st, "return;")
+                    }
+                }
+                st.indent = 0
+                wdec_emit_line(mut st, "}")
+                st.saw_top_end = true
+                st.in_block = false
+                st.stack.clear()
+            }
+        } else {
+            let handled = wdec_render_op(
+                mut st,
+                insn,
+                types,
+                names,
+                func_name,
+                params_count,
+            )
+            if !handled {
+                st.fallback = true
+                break
+            }
+        }
+        i += 1
+    }
+
+    if st.malformed || st.fallback || st.stop {
+        return
+    }
+    if truncated_insns {
+        wdec_emit_line(mut st, "// ... (truncated: instruction limit)")
+        st.truncated = true
+        st.structured = false
+        while st.frames.len() > 0 && !st.stop {
+            let _ = st.frames.pop() ?? WdecFrame { kind: 0, has_else: false }
+            if st.indent > 0 {
+                st.indent -= 1
+            }
+            wdec_emit_line(mut st, "}")
+        }
+        st.indent = 0
+        wdec_emit_line(mut st, "}")
+        return
+    }
+    if !st.saw_top_end {
+        st.malformed = true
+        return
+    }
+    if st.blocks == 0 {
+        st.blocks = 1
+    }
+}
+
+priv fn wdec_count_blocks(insns: Vec<Instruction>) -> u64 {
+    let blocks: u64 = 0
+    let in_block = false
+    for i in 0..insns.len() {
+        let m = insns[i].mnemonic
+        if !in_block {
+            if blocks >= WASM_DECOMP_MAX_BLOCKS {
+                break
+            }
+            blocks += 1
+            in_block = true
+        }
+        if wdec_is_boundary(m) {
+            in_block = false
+        }
+    }
+    if blocks == 0 {
+        blocks = 1
+    }
+    blocks
+}
+
+priv fn wdec_render_fallback(
+    mut st: WdecRender,
+    insns: Vec<Instruction>,
+    truncated_insns: bool,
+) {
+    st.blocks = wdec_count_blocks(insns)
+    st.structured = false
+    wdec_emit_line(mut st, "// fallback: labeled instructions")
+    let i: u64 = 0
+    while i < insns.len() && !st.stop {
+        let insn = insns[i]
+        let line = "L_${hex_u64(insn.addr)}: ${insn.mnemonic}"
+        if !insn.operands.is_empty() {
+            line.push(" ")
+            line.push(insn.operands)
+        }
+        wdec_emit_line(mut st, line)
+        i += 1
+    }
+    if truncated_insns && !st.stop {
+        wdec_emit_line(mut st, "// ... (truncated: instruction limit)")
+    }
+    st.indent = 0
+    wdec_emit_line(mut st, "}")
+}
+
+/// Decompiles defined WASM function `func_index` into bounded structured pseudo-C.
+///
+/// Imported function indices return `.None` (no body). Non-WASM images, malformed headers,
+/// missing code/function/type sections, out-of-range indices, malformed locals/LEBs/opcodes and
+/// missing/unbalanced `end`/`else` also return `.None`.
+pub fn decompile_wasm_function(img: Image, func_index: u64) -> Option<WasmDecompiledFunction> {
+    if !(img.info.format is .Wasm) {
+        return .None
+    }
+    let b = img.data.view_of()
+    if !wdec_header_ok(b) {
+        return .None
+    }
+    let types = engine.wasm_types(img)
+    let names = engine.wasm_names(img)
+    let nimports = types.import_funcs.len()
+    if func_index < nimports {
+        return .None
+    }
+    let defined = func_index - nimports
+    if defined >= types.func_type_indices.len() {
+        return .None
+    }
+    let ti = types.func_type_indices[defined].to_u64()
+    if ti >= types.types.len() {
+        return .None
+    }
+    let sig = types.types[ti].clone()
+    let func_name = wdec_func_name(types, names, func_index)
+
+    let .Some(sec) = wdec_find_section(b, 10) else { return .None }
+    let .Some(bounds) = wdec_code_body(b, sec.0, sec.1, defined) else { return .None }
+    let body_start = bounds.0
+    let body_end = bounds.1
+    let .Some(locals) = wdec_parse_locals(b, body_start, body_end) else { return .None }
+    let addr = locals.code_start
+
+    let insns: Vec<Instruction> = Vec.new()
+    let truncated_insns = false
+    let pos = locals.code_start
+    while pos < body_end {
+        if insns.len() >= WASM_DECOMP_MAX_INSNS {
+            truncated_insns = true
+            break
+        }
+        let rem = b[pos..body_end]
+        let .Some(insn) = engine.decode_wasm(rem, pos) else { return .None }
+        if insn.size == 0 || insn.size > body_end - pos {
+            return .None
+        }
+        pos += insn.size
+        insns.push(insn)
+    }
+    if !truncated_insns {
+        if pos != body_end || insns.len() == 0 {
+            return .None
+        }
+        let last = insns[insns.len() - 1]
+        if last.mnemonic != "end" {
+            return .None
+        }
+    }
+
+    let intro = WdecRender.new()
+    wdec_build_intro(
+        mut intro,
+        names,
+        func_index,
+        func_name,
+        sig,
+        locals,
+        addr,
+    )
+    if intro.stop || intro.truncated {
+        return .Some(WasmDecompiledFunction {
+            index: func_index,
+            addr,
+            name: func_name,
+            text: intro.text,
+            blocks: if insns.len() > 0 { 1 } else { 0 },
+            structured: false,
+        })
+    }
+    let header_text = intro.text.clone()
+
+    let st = WdecRender.new()
+    st.text = header_text.clone()
+    st.indent = 1
+    wdec_render_structured(
+        mut st,
+        insns,
+        types,
+        names,
+        func_name,
+        sig.params.len(),
+        truncated_insns,
+    )
+    if st.malformed {
+        return .None
+    }
+    if st.fallback {
+        let fb = WdecRender.new()
+        fb.text = header_text
+        fb.indent = 1
+        wdec_render_fallback(mut fb, insns, truncated_insns)
+        let structured = false
+        let blocks = fb.blocks
+        let text = fb.text
+        return .Some(WasmDecompiledFunction {
+            index: func_index,
+            addr,
+            name: func_name,
+            text,
+            blocks,
+            structured,
+        })
+    }
+    let text = st.text
+    let blocks = st.blocks
+    let structured = st.structured
+    .Some(WasmDecompiledFunction {
+        index: func_index,
+        addr,
+        name: func_name,
+        text,
+        blocks,
+        structured,
+    })
+}
+
+/// Decompiles the defined WASM function whose body contains `addr`.
+///
+/// Accepts the body's local-declaration start through its final byte (including the first
+/// instruction address used by the loader/entry/symbols).
+pub fn decompile_wasm_at(img: Image, addr: u64) -> Option<WasmDecompiledFunction> {
+    if !(img.info.format is .Wasm) {
+        return .None
+    }
+    let b = img.data.view_of()
+    if !wdec_header_ok(b) {
+        return .None
+    }
+    let types = engine.wasm_types(img)
+    let nimports = types.import_funcs.len()
+    let .Some(sec) = wdec_find_section(b, 10) else { return .None }
+    let .Some(head) = wdec_uleb32(b, sec.0, sec.1) else { return .None }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count {
+        let .Some(sz) = wdec_uleb32(b, pos, sec.1) else { return .None }
+        let body_start = sz.1
+        if body_start > sec.1 || sz.0 > sec.1 - body_start {
+            return .None
+        }
+        let body_end = body_start + sz.0
+        if addr >= body_start && addr < body_end {
+            let .Some(locals) = wdec_parse_locals(b, body_start, body_end) else {
+                return .None
+            }
+            if addr >= locals.code_start {
+                return decompile_wasm_function(img, nimports + i)
+            }
+        }
+        pos = body_end
+        i += 1
+    }
+    .None
+}
