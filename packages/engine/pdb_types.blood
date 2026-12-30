@@ -1,0 +1,1168 @@
+/// Microsoft PDB TPI (Type/ID) stream parser subset (bounded, pure Blood).
+///
+/// Parses the TPI stream header, hash stream header and a documented subset of CodeView type
+/// records. The PDB info stream has no reliable TPI stream index field in VC70 (20000404), and
+/// TPI is stream 2 by convention (ID/IPI is stream 4); `parse_pdb_types` uses stream 2 and
+/// `parse_pdb_types_stream` allows an explicit stream index. All offsets and lengths are
+/// bounds-checked with u64 arithmetic; malformed input returns an invalid table (with any
+/// records parsed before the error), never trapping.
+///
+/// Record field mapping:
+/// - LF_STRUCTURE/LF_CLASS/LF_UNION: `field_count` is the declared member count, `size` is the
+///   numeric-leaf byte size, `name` is the NUL-terminated name.
+/// - LF_ENUM: `field_count` is the member count, `underlying_type` is the underlying type
+///   index, `name` is the enum name.
+/// - LF_POINTER/LF_MODIFIER: `underlying_type` is the pointed-to/modified type index.
+/// - LF_ARRAY: `underlying_type` is the element type index, `size` is the numeric-leaf byte
+///   size, `name` is the array name.
+/// - LF_PROCEDURE: `underlying_type` is the return type index, `field_count` is the parameter
+///   count.
+/// - LF_ARGLIST: `field_count` is the argument count.
+/// - LF_FIELDLIST: `field_count` is the number of parsed field-list members (common member
+///   kinds only).
+/// - LF_BITFIELD: `underlying_type` is the underlying type index, `size` is the bit width and
+///   `field_count` is the bit position.
+/// - Other kinds are stored with `kind_name == "UNKNOWN"` and zero metadata.
+namespace engine
+
+/// LF_MODIFIER type record kind.
+pub const LF_MODIFIER: u16 = 0x1001
+/// LF_POINTER type record kind.
+pub const LF_POINTER: u16 = 0x1002
+/// LF_PROCEDURE type record kind.
+pub const LF_PROCEDURE: u16 = 0x1008
+/// LF_ARGLIST type record kind.
+pub const LF_ARGLIST: u16 = 0x1201
+/// LF_FIELDLIST type record kind.
+pub const LF_FIELDLIST: u16 = 0x1203
+/// LF_BITFIELD type record kind.
+pub const LF_BITFIELD: u16 = 0x1205
+/// LF_ARRAY type record kind.
+pub const LF_ARRAY: u16 = 0x1503
+/// LF_CLASS type record kind.
+pub const LF_CLASS: u16 = 0x1504
+/// LF_STRUCTURE type record kind.
+pub const LF_STRUCTURE: u16 = 0x1505
+/// LF_UNION type record kind.
+pub const LF_UNION: u16 = 0x1506
+/// LF_ENUM type record kind.
+pub const LF_ENUM: u16 = 0x1507
+
+/// One parsed CodeView TPI type record.
+@derive(Eq, Show)
+pub struct PdbType {
+    pub index: u32
+    pub kind: u16
+    pub kind_name: str
+    pub name: str
+    pub size: u32
+    pub field_count: u32
+    pub underlying_type: u32
+}
+
+/// Parsed PDB TPI type table.
+@derive(Eq, Show)
+pub struct PdbTypeTable {
+    pub valid: bool
+    pub version: u32
+    pub type_index_begin: u32
+    pub type_index_end: u32
+    pub types: Vec<PdbType>
+}
+
+priv const PT_HEADER_SIZE: u64 = 56
+priv const PT_MAX_RECORDS: u64 = 65536
+priv const PT_MAX_NAME: u64 = 4096
+priv const PT_MAX_ARGLIST: u32 = 65536
+priv const PT_MAX_FIELDS: u32 = 65536
+priv const PT_ENUMERATE: u16 = 0x1502
+
+priv const PT_MSF_HEADER_STD: u64 = 0x38
+priv const PT_MSF_HEADER_COMPACT: u64 = 20
+priv const PT_MAX_STREAMS: u64 = 4096
+priv const PT_NIL_STREAM: u32 = 0xFFFF_FFFF
+priv const PT_PAGE_MIN: u32 = 512
+priv const PT_PAGE_MAX: u32 = 8192
+priv const PT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024
+priv const PT_MAX_TPI_STREAM: u64 = 32 * 1024 * 1024
+
+priv struct PtMsf {
+    block_size: u64
+    num_blocks: u64
+    map_pages: u64
+    compact: bool
+    block_map_addr: u32
+    dir_bytes: u64
+    sizes: Vec<u32>
+}
+
+priv fn pt_invalid() -> PdbTypeTable {
+    PdbTypeTable {
+        valid: false,
+        version: 0,
+        type_index_begin: 0,
+        type_index_end: 0,
+        types: Vec.new(),
+    }
+}
+
+priv fn pt_u8(b: [u8], at: u64) -> Option<u8> {
+    if at >= b.len() {
+        return .None
+    }
+    .Some(b[at])
+}
+
+priv fn pt_u16(b: [u8], at: u64) -> Option<u16> {
+    if at > b.len() || b.len() - at < 2 {
+        return .None
+    }
+    .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+}
+
+priv fn pt_u32(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4 {
+        return .None
+    }
+    .Some(
+        b[at].to_u32()
+            | (b[at + 1].to_u32() << 8)
+            | (b[at + 2].to_u32() << 16)
+            | (b[at + 3].to_u32() << 24),
+    )
+}
+
+priv fn pt_all_zero(raw: [u8], start: u64, end: u64) -> bool {
+    if start > end || end > raw.len() {
+        return false
+    }
+    let i = start
+    while i < end {
+        if raw[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pt_align4(x: u64) -> u64 {
+    let r = x % 4
+    if r == 0 { x } else { x + (4 - r) }
+}
+
+/// Reads a bounded NUL-terminated string within `[start, end)`.
+priv fn pt_cstr(raw: [u8], start: u64, end: u64) -> Option<(str, u64)> {
+    let limit = if end < raw.len() { end } else { raw.len() }
+    if start >= limit {
+        return .None
+    }
+    let i = start
+    while i < limit {
+        if i - start > PT_MAX_NAME {
+            return .None
+        }
+        if raw[i] == 0 {
+            let text = std.text.from_utf8_lossy(raw[start..i])
+            return .Some((text, i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decodes a CodeView numeric leaf, returning its u32 value and the byte after it.
+priv fn pt_numeric(raw: [u8], start: u64, end: u64) -> Option<(u32, u64)> {
+    if start > end || end - start < 2 {
+        return .None
+    }
+    let tag = pt_u16(raw, start) ?? return .None
+    if tag < 0x8000 {
+        return .Some((tag.to_u32(), start + 2))
+    }
+    if tag == 0x8000 {
+        if end - start < 3 {
+            return .None
+        }
+        let v = raw[start + 2]
+        if v >= 0x80 {
+            return .None
+        }
+        return .Some((v.to_u32(), start + 3))
+    }
+    if tag == 0x8001 {
+        if end - start < 4 {
+            return .None
+        }
+        let v = pt_u16(raw, start + 2) ?? return .None
+        if v >= 0x8000 {
+            return .None
+        }
+        return .Some((v.to_u32(), start + 4))
+    }
+    if tag == 0x8002 {
+        if end - start < 4 {
+            return .None
+        }
+        let v = pt_u16(raw, start + 2) ?? return .None
+        return .Some((v.to_u32(), start + 4))
+    }
+    if tag == 0x8003 {
+        if end - start < 6 {
+            return .None
+        }
+        let v = pt_u32(raw, start + 2) ?? return .None
+        if v >= 0x8000_0000 {
+            return .None
+        }
+        return .Some((v, start + 6))
+    }
+    if tag == 0x8004 {
+        if end - start < 6 {
+            return .None
+        }
+        let v = pt_u32(raw, start + 2) ?? return .None
+        return .Some((v, start + 6))
+    }
+    if tag == 0x8005 {
+        if end - start < 10 {
+            return .None
+        }
+        let lo = pt_u32(raw, start + 2) ?? return .None
+        let hi = pt_u32(raw, start + 6) ?? return .None
+        if hi != 0 {
+            return .None
+        }
+        return .Some((lo, start + 10))
+    }
+    if tag == 0x8006 {
+        if end - start < 10 {
+            return .None
+        }
+        let lo = pt_u32(raw, start + 2) ?? return .None
+        let hi = pt_u32(raw, start + 6) ?? return .None
+        if hi != 0 {
+            return .None
+        }
+        return .Some((lo, start + 10))
+    }
+    if tag == 0x8007 {
+        if end - start < 6 {
+            return .None
+        }
+        return .Some((0, start + 6))
+    }
+    if tag == 0x8008 {
+        if end - start < 10 {
+            return .None
+        }
+        return .Some((0, start + 10))
+    }
+    if tag == 0x8009 {
+        if end - start < 12 {
+            return .None
+        }
+        return .Some((0, start + 12))
+    }
+    if tag == 0x800A {
+        if end - start < 18 {
+            return .None
+        }
+        return .Some((0, start + 18))
+    }
+    if tag == 0x800B {
+        if end - start < 10 {
+            return .None
+        }
+        return .Some((0, start + 10))
+    }
+    if tag == 0x800C {
+        if end - start < 18 {
+            return .None
+        }
+        return .Some((0, start + 18))
+    }
+    if tag == 0x800D {
+        if end - start < 22 {
+            return .None
+        }
+        return .Some((0, start + 22))
+    }
+    if tag == 0x800E {
+        if end - start < 34 {
+            return .None
+        }
+        return .Some((0, start + 34))
+    }
+    .None
+}
+
+priv fn pt_parse_class_record(
+    raw: [u8],
+    ps: u64,
+    pe: u64,
+    index: u32,
+    kind: u16,
+    kind_name: str,
+    is_union: bool,
+) -> Option<PdbType> {
+    if pe < ps {
+        return .None
+    }
+    if is_union {
+        if pe - ps < 8 {
+            return .None
+        }
+        let count = pt_u16(raw, ps) ?? return .None
+        let .Some(p_num) = pt_numeric(raw, ps + 8, pe) else {
+            return .None
+        }
+        let (size, after_num) = p_num
+        let .Some(p_name) = pt_cstr(raw, after_num, pe) else {
+            return .None
+        }
+        let (name, _) = p_name
+        return .Some(PdbType {
+            index,
+            kind,
+            kind_name: kind_name.clone(),
+            name,
+            size,
+            field_count: count.to_u32(),
+            underlying_type: 0,
+        })
+    }
+    if pe - ps < 16 {
+        return .None
+    }
+    let count = pt_u16(raw, ps) ?? return .None
+    let .Some(p_num) = pt_numeric(raw, ps + 16, pe) else {
+        return .None
+    }
+    let (size, after_num) = p_num
+    let .Some(p_name) = pt_cstr(raw, after_num, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: kind_name.clone(),
+        name,
+        size,
+        field_count: count.to_u32(),
+        underlying_type: 0,
+    })
+}
+
+priv fn pt_parse_enum_record(
+    raw: [u8],
+    ps: u64,
+    pe: u64,
+    index: u32,
+    kind: u16,
+    kind_name: str,
+) -> Option<PdbType> {
+    if pe < ps || pe - ps < 12 {
+        return .None
+    }
+    let count = pt_u16(raw, ps) ?? return .None
+    let underlying = pt_u32(raw, ps + 4) ?? return .None
+    let .Some(p_name) = pt_cstr(raw, ps + 12, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: kind_name.clone(),
+        name,
+        size: 0,
+        field_count: count.to_u32(),
+        underlying_type: underlying,
+    })
+}
+
+priv fn pt_parse_pointer(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps || pe - ps < 8 {
+        return .None
+    }
+    let referent = pt_u32(raw, ps) ?? return .None
+    let _attrs = pt_u32(raw, ps + 4) ?? return .None
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_POINTER",
+        name: "",
+        size: 0,
+        field_count: 0,
+        underlying_type: referent,
+    })
+}
+
+priv fn pt_parse_modifier(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps || pe - ps < 6 {
+        return .None
+    }
+    let modified = pt_u32(raw, ps) ?? return .None
+    let _modifiers = pt_u16(raw, ps + 4) ?? return .None
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_MODIFIER",
+        name: "",
+        size: 0,
+        field_count: 0,
+        underlying_type: modified,
+    })
+}
+
+priv fn pt_parse_array(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps || pe - ps < 8 {
+        return .None
+    }
+    let elem = pt_u32(raw, ps) ?? return .None
+    let _index_type = pt_u32(raw, ps + 4) ?? return .None
+    let .Some(p_num) = pt_numeric(raw, ps + 8, pe) else {
+        return .None
+    }
+    let (size, after_num) = p_num
+    let .Some(p_name) = pt_cstr(raw, after_num, pe) else {
+        return .None
+    }
+    let (name, _) = p_name
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_ARRAY",
+        name,
+        size,
+        field_count: 0,
+        underlying_type: elem,
+    })
+}
+
+priv fn pt_parse_procedure(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps || pe - ps < 12 {
+        return .None
+    }
+    let ret = pt_u32(raw, ps) ?? return .None
+    let _cc = pt_u8(raw, ps + 4) ?? return .None
+    let _attrs = pt_u8(raw, ps + 5) ?? return .None
+    let params = pt_u16(raw, ps + 6) ?? return .None
+    let _arglist = pt_u32(raw, ps + 8) ?? return .None
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_PROCEDURE",
+        name: "",
+        size: 0,
+        field_count: params.to_u32(),
+        underlying_type: ret,
+    })
+}
+
+priv fn pt_parse_arglist(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps || pe - ps < 4 {
+        return .None
+    }
+    let count = pt_u32(raw, ps) ?? return .None
+    if count > PT_MAX_ARGLIST {
+        return .None
+    }
+    let need = 4 + count.to_u64() * 4
+    if need > pe - ps {
+        return .None
+    }
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_ARGLIST",
+        name: "",
+        size: 0,
+        field_count: count,
+        underlying_type: 0,
+    })
+}
+
+priv fn pt_parse_bitfield(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps || pe - ps < 6 {
+        return .None
+    }
+    let underlying = pt_u32(raw, ps) ?? return .None
+    let width = pt_u8(raw, ps + 4) ?? return .None
+    let position = pt_u8(raw, ps + 5) ?? return .None
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_BITFIELD",
+        name: "",
+        size: width.to_u32(),
+        field_count: position.to_u32(),
+        underlying_type: underlying,
+    })
+}
+
+priv fn pt_parse_fieldlist(raw: [u8], ps: u64, pe: u64, index: u32, kind: u16) -> Option<PdbType> {
+    if pe < ps {
+        return .None
+    }
+    let count: u32 = 0
+    let pos = ps
+    let ok = true
+    while pos < pe {
+        if raw[pos] >= 0xF0 {
+            pos += 1
+            continue
+        }
+        if raw[pos] == 0 && pt_all_zero(raw, pos, pe) {
+            break
+        }
+        if pe - pos < 2 {
+            ok = false
+            break
+        }
+        let leaf = pt_u16(raw, pos) ?? 0
+        let next: u64 = 0
+        if leaf == 0x150D {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            let .Some(p_num) = pt_numeric(raw, pos + 8, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_num) = p_num
+            let .Some(p_name) = pt_cstr(raw, after_num, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_name) = p_name
+            next = after_name
+        } else if leaf == 0x150E {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            let .Some(p_name) = pt_cstr(raw, pos + 8, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_name) = p_name
+            next = after_name
+        } else if leaf == 0x150F {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            let .Some(p_name) = pt_cstr(raw, pos + 8, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_name) = p_name
+            next = after_name
+        } else if leaf == 0x1511 {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            let attrs = pt_u16(raw, pos + 2) ?? 0
+            let mprop = (attrs >> 2) & 7
+            let name_at: u64 = if mprop == 4 || mprop == 6 {
+                let .Some(p_num) = pt_numeric(raw, pos + 8, pe) else {
+                    ok = false
+                    break
+                }
+                let (_, after_num) = p_num
+                after_num
+            } else {
+                pos + 8
+            }
+            let .Some(p_name) = pt_cstr(raw, name_at, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_name) = p_name
+            next = after_name
+        } else if leaf == 0x1510 {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            let .Some(p_name) = pt_cstr(raw, pos + 8, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_name) = p_name
+            next = after_name
+        } else if leaf == 0x1400 {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            let .Some(p_num) = pt_numeric(raw, pos + 8, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_num) = p_num
+            next = after_num
+        } else if leaf == 0x1401 || leaf == 0x1402 {
+            if pe - pos < 12 {
+                ok = false
+                break
+            }
+            let .Some(p_num1) = pt_numeric(raw, pos + 12, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_num1) = p_num1
+            let .Some(p_num2) = pt_numeric(raw, after_num1, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_num2) = p_num2
+            next = after_num2
+        } else if leaf == 0x1404 || leaf == 0x1409 {
+            if pe - pos < 8 {
+                ok = false
+                break
+            }
+            next = pos + 8
+        } else if leaf == PT_ENUMERATE {
+            if pe - pos < 4 {
+                ok = false
+                break
+            }
+            let .Some(p_num) = pt_numeric(raw, pos + 4, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_num) = p_num
+            let .Some(p_name) = pt_cstr(raw, after_num, pe) else {
+                ok = false
+                break
+            }
+            let (_, after_name) = p_name
+            next = after_name
+        } else {
+            ok = false
+            break
+        }
+        if next <= pos || next > pe {
+            ok = false
+            break
+        }
+        let aligned = ps + pt_align4(next - ps)
+        if count >= PT_MAX_FIELDS {
+            ok = false
+            break
+        }
+        count += 1
+        pos = if aligned > pe { pe } else { aligned }
+    }
+    if !ok {
+        return .None
+    }
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "LF_FIELDLIST",
+        name: "",
+        size: 0,
+        field_count: count,
+        underlying_type: 0,
+    })
+}
+
+priv fn pt_parse_record(
+    raw: [u8],
+    ps: u64,
+    pe: u64,
+    index: u32,
+    kind: u16,
+) -> Option<PdbType> {
+    if kind == LF_MODIFIER {
+        return pt_parse_modifier(raw, ps, pe, index, kind)
+    }
+    if kind == LF_POINTER {
+        return pt_parse_pointer(raw, ps, pe, index, kind)
+    }
+    if kind == LF_PROCEDURE {
+        return pt_parse_procedure(raw, ps, pe, index, kind)
+    }
+    if kind == LF_ARGLIST {
+        return pt_parse_arglist(raw, ps, pe, index, kind)
+    }
+    if kind == LF_FIELDLIST {
+        return pt_parse_fieldlist(raw, ps, pe, index, kind)
+    }
+    if kind == LF_BITFIELD {
+        return pt_parse_bitfield(raw, ps, pe, index, kind)
+    }
+    if kind == LF_ARRAY {
+        return pt_parse_array(raw, ps, pe, index, kind)
+    }
+    if kind == LF_CLASS {
+        return pt_parse_class_record(raw, ps, pe, index, kind, "LF_CLASS", false)
+    }
+    if kind == LF_STRUCTURE {
+        return pt_parse_class_record(raw, ps, pe, index, kind, "LF_STRUCTURE", false)
+    }
+    if kind == LF_UNION {
+        return pt_parse_class_record(raw, ps, pe, index, kind, "LF_UNION", true)
+    }
+    if kind == LF_ENUM {
+        // Also tolerate the brief's 0x1507-as-class layout when the enum name would be empty.
+        let as_enum = pt_parse_enum_record(raw, ps, pe, index, kind, "LF_ENUM")
+        let as_class = pt_parse_class_record(raw, ps, pe, index, kind, "LF_CLASS", false)
+        let pair = (as_enum, as_class)
+        match pair {
+            (.Some(e), .Some(c)) => {
+                if e.name.is_empty() && !c.name.is_empty() {
+                    return .Some(c)
+                }
+                return .Some(e)
+            }
+            (.Some(e), .None) => return .Some(e),
+            (.None, .Some(c)) => return .Some(c),
+            (.None, .None) => return .None,
+        }
+    }
+    if kind == PT_ENUMERATE {
+        return pt_parse_enum_record(raw, ps, pe, index, kind, "LF_ENUM")
+    }
+    .Some(PdbType {
+        index,
+        kind,
+        kind_name: "UNKNOWN",
+        name: "",
+        size: 0,
+        field_count: 0,
+        underlying_type: 0,
+    })
+}
+
+/// Parses raw TPI stream bytes starting at the TPI header. Never traps.
+pub fn parse_tpi_stream(data: [u8]) -> PdbTypeTable {
+    if data.len() < PT_HEADER_SIZE {
+        return pt_invalid()
+    }
+    let version = pt_u32(data, 0) ?? 0
+    let header_size = pt_u32(data, 4) ?? 0
+    let begin = pt_u32(data, 8) ?? 0
+    let end = pt_u32(data, 12) ?? 0
+    let rec_bytes = pt_u32(data, 16) ?? 0
+    let _hash_stream = pt_u16(data, 20) ?? 0
+    let _hash_aux = pt_u16(data, 22) ?? 0
+    let hash_key_size = pt_u32(data, 24) ?? 0
+    let num_buckets = pt_u32(data, 28) ?? 0
+    let _value_off = pt_u32(data, 32) ?? 0
+    let _value_len = pt_u32(data, 36) ?? 0
+    let _index_off = pt_u32(data, 40) ?? 0
+    let _index_len = pt_u32(data, 44) ?? 0
+    let _adj_off = pt_u32(data, 48) ?? 0
+    let _adj_len = pt_u32(data, 52) ?? 0
+    let types: Vec<PdbType> = Vec.new()
+    let hs = header_size.to_u64()
+    if header_size < PT_HEADER_SIZE || hs > data.len() {
+        return PdbTypeTable {
+            valid: false,
+            version,
+            type_index_begin: begin,
+            type_index_end: end,
+            types,
+        }
+    }
+    if end < begin {
+        return PdbTypeTable {
+            valid: false,
+            version,
+            type_index_begin: begin,
+            type_index_end: end,
+            types,
+        }
+    }
+    let hash_ok = hash_key_size <= 64 && num_buckets <= 0x0100_0000
+    let declared = (end - begin).to_u64()
+    let want = rec_bytes.to_u64()
+    let avail = data.len() - hs
+    let take = if want < avail { want } else { avail }
+    let complete = want <= avail
+    let ok = hash_ok
+    let record_end = hs + take
+    let pos = hs
+    while pos < record_end && ok {
+        if types.len() >= PT_MAX_RECORDS {
+            ok = false
+            break
+        }
+        if record_end - pos < 2 {
+            ok = false
+            break
+        }
+        let rec_len_raw = pt_u16(data, pos) ?? 0
+        let rec_len = rec_len_raw.to_u64()
+        if rec_len == 0 {
+            if pt_all_zero(data, pos, record_end) {
+                pos = record_end
+                break
+            }
+            ok = false
+            break
+        }
+        if rec_len < 2 {
+            ok = false
+            break
+        }
+        if record_end - pos - 2 < rec_len {
+            ok = false
+            break
+        }
+        let kind = pt_u16(data, pos + 2) ?? 0
+        let ps = pos + 4
+        let pe = pos + 2 + rec_len
+        let index_u64 = begin.to_u64() + types.len()
+        if index_u64 > 0xFFFF_FFFF {
+            ok = false
+            break
+        }
+        let p_type = pt_parse_record(data, ps, pe, index_u64.to_u32(), kind)
+        let .Some(item) = p_type else {
+            ok = false
+            break
+        }
+        types.push(item)
+        pos += 2 + rec_len
+    }
+    if ok {
+        if !complete || pos != record_end || types.len() != declared {
+            ok = false
+        }
+    }
+    PdbTypeTable {
+        valid: ok,
+        version,
+        type_index_begin: begin,
+        type_index_end: end,
+        types,
+    }
+}
+
+priv fn pt_magic_at(data: [u8], at: u64, pat: [u8]) -> bool {
+    if at > data.len() || pat.len() > data.len() - at {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[at + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pt_pages(size: u32, block_size: u64) -> u64 {
+    if size == 0 || size == PT_NIL_STREAM {
+        return 0
+    }
+    let n = size.to_u64()
+    (n + block_size - 1) / block_size
+}
+
+priv fn pt_map_page(
+    data: [u8],
+    compact: bool,
+    block_map_addr: u32,
+    map_index: u64,
+) -> Option<u32> {
+    if compact {
+        if map_index != 0 {
+            return .None
+        }
+        return .Some(block_map_addr)
+    }
+    pt_u32(data, 0x34 + map_index * 4)
+}
+
+priv fn pt_dir_page(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_block: u64,
+) -> Option<u32> {
+    let entries = block_size / 4
+    if entries == 0 {
+        return .None
+    }
+    let map_index = dir_block / entries
+    let slot = dir_block % entries
+    if map_index >= map_pages {
+        return .None
+    }
+    let .Some(map_page_raw) = pt_map_page(data, compact, block_map_addr, map_index) else {
+        return .None
+    }
+    let map_page = map_page_raw.to_u64()
+    if map_page >= num_blocks {
+        return .None
+    }
+    let map_off = map_page * block_size
+    if map_off > data.len() || block_size > data.len() - map_off {
+        return .None
+    }
+    let .Some(dir_page_raw) = pt_u32(data, map_off + slot * 4) else {
+        return .None
+    }
+    if dir_page_raw.to_u64() >= num_blocks {
+        return .None
+    }
+    .Some(dir_page_raw)
+}
+
+priv fn pt_dir_u32(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_bytes: u64,
+    off: u64,
+) -> Option<u32> {
+    if off > dir_bytes || dir_bytes - off < 4 {
+        return .None
+    }
+    let dir_block = off / block_size
+    let in_block = off % block_size
+    if block_size - in_block < 4 {
+        return .None
+    }
+    let .Some(page_raw) = pt_dir_page(
+        data,
+        block_size,
+        num_blocks,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_block,
+    ) else {
+        return .None
+    }
+    let at = page_raw.to_u64() * block_size + in_block
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    pt_u32(data, at)
+}
+
+priv fn pt_msf_parse(data: [u8]) -> Option<PtMsf> {
+    let standard = pt_magic_at(
+        data,
+        0,
+        b"Microsoft C/C++ MSF 7.00\x0d\x0a\x1aDS\x00\x00\x00",
+    )
+    let compact = !standard && pt_magic_at(data, 0, b"MSF\x00")
+    if !standard && !compact {
+        return .None
+    }
+    if standard && data.len() < PT_MSF_HEADER_STD {
+        return .None
+    }
+    if compact && data.len() < PT_MSF_HEADER_COMPACT {
+        return .None
+    }
+    let block_size: u32 = 0
+    let num_blocks: u32 = 0
+    let dir_bytes_raw: u32 = 0
+    let block_map_addr: u32 = 0
+    if standard {
+        block_size = pt_u32(data, 0x20) ?? 0
+        num_blocks = pt_u32(data, 0x28) ?? 0
+        dir_bytes_raw = pt_u32(data, 0x2C) ?? 0
+        block_map_addr = pt_u32(data, 0x34) ?? 0
+    } else {
+        block_size = pt_u32(data, 4) ?? 0
+        num_blocks = pt_u32(data, 8) ?? 0
+        dir_bytes_raw = pt_u32(data, 12) ?? 0
+        block_map_addr = pt_u32(data, 16) ?? 0
+    }
+    if block_size < PT_PAGE_MIN || block_size > PT_PAGE_MAX
+        || (block_size & (block_size - 1)) != 0 {
+        return .None
+    }
+    let bs = block_size.to_u64()
+    let nb = num_blocks.to_u64()
+    if nb == 0 {
+        return .None
+    }
+    let total = nb * bs
+    if total > data.len() {
+        return .None
+    }
+    if block_map_addr.to_u64() >= nb {
+        return .None
+    }
+    let dir_bytes = dir_bytes_raw.to_u64()
+    if dir_bytes < 4 || (dir_bytes & 3) != 0 || dir_bytes > total {
+        return .None
+    }
+    let dir_blocks = (dir_bytes + bs - 1) / bs
+    let entries_per_map = bs / 4
+    let map_pages = (dir_blocks + entries_per_map - 1) / entries_per_map
+    if compact && map_pages > 1 {
+        return .None
+    }
+    if !compact {
+        let map_header_end = 0x34 + map_pages * 4
+        if map_header_end > bs || map_header_end > data.len() {
+            return .None
+        }
+    }
+    let .Some(num_streams_raw) = pt_dir_u32(
+        data,
+        bs,
+        nb,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_bytes,
+        0,
+    ) else {
+        return .None
+    }
+    let num_streams = num_streams_raw.to_u64()
+    if num_streams == 0 || num_streams > PT_MAX_STREAMS {
+        return .None
+    }
+    if 4 + num_streams * 4 > dir_bytes {
+        return .None
+    }
+    let sizes: Vec<u32> = Vec.new()
+    let total_pages: u64 = 0
+    for i in 0..num_streams {
+        let .Some(sz) = pt_dir_u32(
+            data,
+            bs,
+            nb,
+            map_pages,
+            compact,
+            block_map_addr,
+            dir_bytes,
+            4 + i * 4,
+        ) else {
+            return .None
+        }
+        sizes.push(sz)
+        total_pages += pt_pages(sz, bs)
+    }
+    if 4 * (1 + num_streams + total_pages) > dir_bytes {
+        return .None
+    }
+    .Some(PtMsf {
+        block_size: bs,
+        num_blocks: nb,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_bytes,
+        sizes,
+    })
+}
+
+priv fn pt_stream_read(
+    data: [u8],
+    msf: PtMsf,
+    index: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if index >= msf.sizes.len() {
+        return .None
+    }
+    let size = msf.sizes[index]
+    if size == PT_NIL_STREAM {
+        return .None
+    }
+    if size == 0 {
+        return .Some(Vec.new())
+    }
+    let size_u64 = size.to_u64()
+    if size_u64 > max_bytes {
+        return .None
+    }
+    let pages_before: u64 = 0
+    let j: u64 = 0
+    while j < index {
+        pages_before += pt_pages(msf.sizes[j], msf.block_size)
+        j += 1
+    }
+    let page_list_at = 4 + 4 * msf.sizes.len() + 4 * pages_before
+    let out = std.bytes.Bytes.with_capacity(size_u64)
+    let taken: u64 = 0
+    let p: u64 = 0
+    while taken < size_u64 {
+        let .Some(page_raw) = pt_dir_u32(
+            data,
+            msf.block_size,
+            msf.num_blocks,
+            msf.map_pages,
+            msf.compact,
+            msf.block_map_addr,
+            msf.dir_bytes,
+            page_list_at + p * 4,
+        ) else {
+            return .None
+        }
+        let page = page_raw.to_u64()
+        if page >= msf.num_blocks {
+            return .None
+        }
+        let page_off = page * msf.block_size
+        if page_off > data.len() || msf.block_size > data.len() - page_off {
+            return .None
+        }
+        let remaining = size_u64 - taken
+        let take = if remaining < msf.block_size { remaining } else { msf.block_size }
+        out.push_bytes(data[page_off..page_off + take])
+        taken += take
+        p += 1
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn pt_parse_container(data: [u8], stream_index: u64) -> PdbTypeTable {
+    let .Some(msf) = pt_msf_parse(data) else {
+        return pt_invalid()
+    }
+    let .Some(raw) = pt_stream_read(data, msf, stream_index, PT_MAX_TPI_STREAM) else {
+        return pt_invalid()
+    }
+    parse_tpi_stream(raw.view_of())
+}
+
+/// Parses the MSF container and the conventional TPI stream (stream 2). Never traps.
+pub fn parse_pdb_types(data: [u8]) -> PdbTypeTable {
+    pt_parse_container(data, 2)
+}
+
+/// Parses a PDB/MSF container using an explicit TPI stream index. Never traps.
+pub fn parse_pdb_types_stream(data: [u8], stream_index: u32) -> PdbTypeTable {
+    pt_parse_container(data, stream_index.to_u64())
+}
+
+/// Reads a bounded PDB file from the host filesystem and parses its TPI types.
+pub fn pdb_types_file(path: str) -> Result<PdbTypeTable, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_regular_bounded(path, PT_MAX_FILE_BYTES + 1)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("pdb_types: cannot read ${path}: ${kind.message()}"),
+    }
+    if data.len() > PT_MAX_FILE_BYTES {
+        return .Err("pdb_types: ${path}: file exceeds cap")
+    }
+    let table = parse_pdb_types(data.view_of())
+    if !table.valid {
+        return .Err("pdb_types: ${path}: invalid or malformed PDB")
+    }
+    .Ok(table)
+}
