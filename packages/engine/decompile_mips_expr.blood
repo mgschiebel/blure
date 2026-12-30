@@ -1,0 +1,2767 @@
+/// Expression, width/cast, call and stack-type helpers for the MIPS structured decompiler.
+///
+/// Tracks a bounded per-block symbolic environment for temporary registers (at, t0-t9) so
+/// single-use temporaries fold into their consumer without duplicating memory reads or
+/// changing values across dependency writes. Pure ALU/load/FP-convert expressions are simplified
+/// with exact constants, parenthesized by precedence, and rendered with MIPS32/MIPS64 width casts
+/// (`int32_t`/`uint32_t` frame operations, sign/zero-extended narrow loads). Calls read arguments
+/// from ABI a0-a3, assign the return value to v0, and resolve direct/constant targets through image
+/// symbols and analysis function names. A bounded linear scan recovers stack-local widths (and
+/// pointer hints for arguments/address-taken locals) into a comment section identical in shape to
+/// the x86/RISC-V decompilers' type hints. Integer registers occupy key bits 0-31 and COP1
+/// registers f0-f31 occupy key bits 32-63.
+///
+/// shortcut: temporaries are only folded inside one basic block and never across calls,
+/// stores, control flow or dependency writes; upgrade if cross-block SSA expression
+/// propagation is needed.
+namespace engine
+
+priv const DMX_MAX_EXPR: u64 = 160
+priv const DMX_ARG_MASK: u64 = 0xF0
+priv const DMX_CALLER_SAVED: u64 = 0x000FFFFF8300FFFE
+
+priv const DMX_REG: [str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
+    "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+    "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+    "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+]
+
+priv struct DMXExpr {
+    key: str
+    key_idx: u64
+    text: str
+    width: u16
+    deps: u64
+    has_load: bool
+    has_const: bool
+    const_val: u64
+    use_idx: u64
+}
+
+priv struct DMXEnv {
+    exprs: Vec<DMXExpr>
+    defined_args: u64
+}
+
+@derive(Copy)
+priv struct DMXRW {
+    reads: u64
+    multi: u64
+    writes: u64
+    arg_writes: u64
+    is_call: bool
+    is_store: bool
+    is_barrier: bool
+}
+
+priv struct DMXPlan {
+    skip: Vec<bool>
+    exprs: Vec<DMXExpr>
+}
+
+priv struct DMXDef {
+    dst_idx: u64
+    dst_key: str
+    expr: DMXExpr
+}
+
+@derive(Copy)
+priv struct DMXLocalState {
+    base_idx: u16
+    offset: i64
+    width: u16
+    has_signed: bool
+    has_unsigned: bool
+    saved: bool
+    pointer: bool
+}
+
+priv struct DMXLocal {
+    base_idx: u16
+    offset: i64
+    name: str
+    ty: InferredType
+}
+
+priv struct DMXCtx {
+    is64: bool
+    xlen: u16
+    call_names: Vec<(u64, str)>
+    locals: Vec<DMXLocal>
+    params: Vec<(u64, InferredType)>
+    param_mask: u64
+    has_return: bool
+    return_type: InferredType
+    delay_addrs: Vec<u64>
+}
+
+priv struct DMXScan {
+    locals: Vec<DMXLocalState>
+    written_mask: u64
+    param_seen: u64
+    param_ptr: u64
+    ret_ty: InferredType
+    has_ret: bool
+    budget: u64
+}
+
+priv fn dmx_bit(idx: u64) -> u64 {
+    let b: u64 = 1
+    b << idx
+}
+
+priv fn dmx_is_temp(idx: u64) -> bool {
+    idx == 1 || (idx >= 8 && idx <= 15) || idx == 24 || idx == 25
+}
+
+priv fn dmx_is_saved(idx: u64) -> bool {
+    idx == 30 || idx == 31 || (idx >= 16 && idx <= 23)
+}
+
+priv fn dmx_arg_index(idx: u64) -> Option<u64> {
+    if idx >= 4 && idx <= 7 {
+        return .Some(idx - 4)
+    }
+    .None
+}
+
+priv fn dmx_is_fp(idx: u64) -> bool {
+    idx >= 32 && idx < 64
+}
+
+priv fn dmx_reg_name(idx: u64) -> str {
+    if idx < 32 {
+        return DMX_REG[idx].clone()
+    }
+    if idx < 64 {
+        return "f${idx - 32}"
+    }
+    "r${idx}"
+}
+
+priv fn dmx_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Parses an integer register name, `$N`, or COP1 name `fN` to a key (ints 0-31, FP 32-63).
+priv fn dmx_reg_idx(op: str) -> Option<u64> {
+    let raw = op.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let had_dollar = raw.byte(0) == '$'
+    let t = if had_dollar { raw[1..].trim().clone() } else { raw.clone() }
+    if t.is_empty() {
+        return .None
+    }
+    if t == "fp" || t == "s8" {
+        return .Some(30)
+    }
+    if t == "zero" || t == "r0" || (!had_dollar && t == "0") {
+        return .Some(0)
+    }
+    if t.byte(0) == 'f' && t.len() >= 2 && t.len() <= 3 {
+        let v: u64 = 0
+        let ok = true
+        for i in 1..t.len() {
+            let c = t.byte(i)
+            if !dmx_is_digit(c) {
+                ok = false
+            } else {
+                v = v * 10 + (c - '0').to_u64()
+            }
+        }
+        if ok && v < 32 {
+            return .Some(32 + v)
+        }
+        return .None
+    }
+    if had_dollar {
+        let v: u64 = 0
+        let ok = true
+        for i in 0..t.len() {
+            let c = t.byte(i)
+            if !dmx_is_digit(c) {
+                ok = false
+            } else {
+                v = v * 10 + (c - '0').to_u64()
+            }
+        }
+        if ok && t.len() <= 2 && v < 32 {
+            return .Some(v)
+        }
+    }
+    for i in 0..32 {
+        if DMX_REG[i] == t {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dmx_is_zero_reg(op: str) -> bool {
+    dmx_reg_idx(op) is .Some(0)
+}
+
+priv fn dmx_expr_new(
+    text: str,
+    width: u16,
+    deps: u64,
+    has_load: bool,
+    has_const: bool,
+    const_val: u64,
+) -> DMXExpr {
+    DMXExpr {
+        key: "",
+        key_idx: 0,
+        text: text.clone(),
+        width,
+        deps,
+        has_load,
+        has_const,
+        const_val,
+        use_idx: 0,
+    }
+}
+
+priv fn dmx_clone_expr(e: DMXExpr) -> DMXExpr {
+    DMXExpr {
+        key: e.key.clone(),
+        key_idx: e.key_idx,
+        text: e.text.clone(),
+        width: e.width,
+        deps: e.deps,
+        has_load: e.has_load,
+        has_const: e.has_const,
+        const_val: e.const_val,
+        use_idx: e.use_idx,
+    }
+}
+
+priv fn dmx_fmt_const(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    "0x${hex_u64(v)}"
+}
+
+priv fn dmx_mk_const(v: u64, width: u16) -> DMXExpr {
+    dmx_expr_new(dmx_fmt_const(v), width, 0, false, true, v)
+}
+
+priv fn dmx_mk_atom(text: str, deps: u64, width: u16) -> DMXExpr {
+    dmx_expr_new(text, width, deps, false, false, 0)
+}
+
+priv fn dmx_is_atom(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let depth: u64 = 0
+    let local_name = s.starts_with("local_")
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == ' ' || c == '(' || c == ')' || c == '+' || c == '*' || c == '/' || c == '%'
+                || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '?' || c == ':'
+                || c == '!' || c == '~' || c == ',' {
+                return false
+            }
+            if c == '-' && i > 0 && !local_name {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn dmx_paren(s: str) -> str {
+    if dmx_is_atom(s) {
+        return s.clone()
+    }
+    let out = "("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn dmx_combine(a: str, op: str, b: str) -> str {
+    let out = ""
+    out.push(dmx_paren(a))
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(dmx_paren(b))
+    out
+}
+
+priv fn dmx_cast_text(ty: str, expr: str) -> str {
+    let out = "("
+    out.push(ty)
+    out.push(")")
+    if dmx_is_atom(expr) {
+        out.push(expr)
+    } else {
+        out.push("(")
+        out.push(expr)
+        out.push(")")
+    }
+    out
+}
+
+priv fn dmx_mask_bits(bits: u64) -> u64 {
+    if bits >= 64 {
+        return std.u64.MAX
+    }
+    let b: u64 = 1
+    (b << bits) - 1
+}
+
+priv fn dmx_sext_bits(v: u64, bits: u64) -> u64 {
+    if bits >= 64 || bits == 0 {
+        return v
+    }
+    let m = dmx_mask_bits(bits)
+    let x = v & m
+    let sign: u64 = 1 << (bits - 1)
+    if (x & sign) != 0 {
+        return x | (std.u64.MAX ^ m)
+    }
+    x
+}
+
+priv fn dmx_zext_bits(v: u64, bits: u64) -> u64 {
+    if bits >= 64 {
+        return v
+    }
+    v & dmx_mask_bits(bits)
+}
+
+/// Applies a C cast type, folding constants at the cast width.
+priv fn dmx_apply_cast(ty: str, x: DMXExpr, width: u16) -> DMXExpr {
+    if ty.is_empty() {
+        let out = dmx_clone_expr(x)
+        out.width = width
+        return out
+    }
+    if x.has_const {
+        let v = x.const_val
+        let out_v = if ty == "int8_t" {
+            dmx_sext_bits(v, 8)
+        } else if ty == "uint8_t" {
+            dmx_zext_bits(v, 8)
+        } else if ty == "int16_t" {
+            dmx_sext_bits(v, 16)
+        } else if ty == "uint16_t" {
+            dmx_zext_bits(v, 16)
+        } else if ty == "int32_t" {
+            dmx_sext_bits(v, 32)
+        } else if ty == "uint32_t" {
+            dmx_zext_bits(v, 32)
+        } else {
+            v
+        }
+        return dmx_mk_const(out_v, width)
+    }
+    dmx_expr_new(dmx_cast_text(ty, x.text), width, x.deps, x.has_load, false, 0)
+}
+
+priv fn dmx_word_finish(x: DMXExpr, width: u16) -> DMXExpr {
+    dmx_apply_cast("int32_t", x, width)
+}
+
+priv fn dmx_not_expr(x: DMXExpr, width: u16) -> DMXExpr {
+    if x.has_const {
+        return dmx_mk_const(~x.const_val, width)
+    }
+    dmx_expr_new("~${dmx_paren(x.text)}", width, x.deps, x.has_load, false, 0)
+}
+
+priv fn dmx_neg_expr(x: DMXExpr, width: u16) -> DMXExpr {
+    if x.has_const {
+        return dmx_mk_const(0u64.wrapping_sub(x.const_val), width)
+    }
+    dmx_expr_new("-${dmx_paren(x.text)}", width, x.deps, x.has_load, false, 0)
+}
+
+priv fn dmx_add_imm(base: DMXExpr, imm: i64, width: u16) -> DMXExpr {
+    if imm == 0 {
+        return dmx_clone_expr(base)
+    }
+    let neg = imm < 0
+    let mag = dmips_abs_i64(imm)
+    if base.has_const {
+        let res = if neg {
+            base.const_val.wrapping_sub(mag)
+        } else {
+            base.const_val.wrapping_add(mag)
+        }
+        return dmx_mk_const(res, width)
+    }
+    let op = if neg { "-" } else { "+" }
+    let text = dmx_combine(base.text, op, dmx_fmt_const(mag))
+    dmx_expr_new(text, width, base.deps, base.has_load, false, 0)
+}
+
+priv fn dmx_unsigned_name(xlen: u16) -> str {
+    if xlen == 32 {
+        "uint32_t"
+    } else {
+        "uint64_t"
+    }
+}
+
+priv fn dmx_signed_name(xlen: u16) -> str {
+    if xlen == 32 {
+        "int32_t"
+    } else {
+        "int64_t"
+    }
+}
+
+priv fn dmx_compare_expr(a: DMXExpr, b: DMXExpr, op: str, unsigned: bool, xlen: u16) -> DMXExpr {
+    if a.has_const && b.has_const {
+        let r = if unsigned {
+            let av = dmx_zext_bits(a.const_val, xlen.to_u64())
+            let bv = dmx_zext_bits(b.const_val, xlen.to_u64())
+            if op == "<" {
+                av < bv
+            } else if op == ">=" {
+                av >= bv
+            } else if op == "==" {
+                av == bv
+            } else if op == "!=" {
+                av != bv
+            } else {
+                false
+            }
+        } else {
+            let ai = dmx_sext_bits(a.const_val, xlen.to_u64()).to_i64()
+            let bi = dmx_sext_bits(b.const_val, xlen.to_u64()).to_i64()
+            if op == "<" {
+                ai < bi
+            } else if op == ">=" {
+                ai >= bi
+            } else if op == "==" {
+                ai == bi
+            } else if op == "!=" {
+                ai != bi
+            } else {
+                false
+            }
+        }
+        if r {
+            return dmx_mk_const(1, xlen)
+        }
+        return dmx_mk_const(0, xlen)
+    }
+    if a.text == b.text {
+        let r = if unsigned {
+            op == ">=" || op == "=="
+        } else {
+            op == ">=" || op == "=="
+        }
+        if r {
+            return dmx_mk_const(1, xlen)
+        }
+        return dmx_mk_const(0, xlen)
+    }
+    let lhs = if unsigned && !a.has_const {
+        dmx_cast_text(dmx_unsigned_name(xlen), a.text)
+    } else {
+        dmx_paren(a.text)
+    }
+    let rhs = if unsigned && !b.has_const {
+        dmx_cast_text(dmx_unsigned_name(xlen), b.text)
+    } else {
+        dmx_paren(b.text)
+    }
+    let text = "${lhs} ${op} ${rhs}"
+    dmx_expr_new(text, xlen, a.deps | b.deps, a.has_load || b.has_load, false, 0)
+}
+
+/// Builds a normalized ALU expression. `op` is one of add/sub/and/or/xor/shift/cmp/mul/div/rem;
+/// `word` selects the 32-bit sign-extending variant (MIPS callers pass false).
+priv fn dmx_alu_expr(
+    op: str,
+    word: bool,
+    a: DMXExpr,
+    b: DMXExpr,
+    is64: bool,
+) -> DMXExpr {
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    let width: u16 = if word { 32 } else { xlen }
+    let deps = a.deps | b.deps
+    let load = a.has_load || b.has_load
+    if op == "slt" || op == "sltu" {
+        return dmx_compare_expr(a, b, "<", op == "sltu", xlen)
+    }
+    if op == "sltge" || op == "sltgeu" {
+        return dmx_compare_expr(a, b, ">=", op == "sltgeu", xlen)
+    }
+    if op == "add" || op == "sub" {
+        if b.has_const && b.const_val == 0 {
+            return if word { dmx_word_finish(a, width) } else { a }
+        }
+        if op == "add" && a.has_const && a.const_val == 0 {
+            return if word { dmx_word_finish(b, width) } else { b }
+        }
+        if op == "sub" && a.text == b.text && !word {
+            return dmx_mk_const(0, xlen)
+        }
+        if a.has_const && b.has_const {
+            let v = if op == "add" {
+                a.const_val.wrapping_add(b.const_val)
+            } else {
+                a.const_val.wrapping_sub(b.const_val)
+            }
+            let inner = dmx_mk_const(v, width)
+            return if word { dmx_word_finish(inner, width) } else { inner }
+        }
+        let sym = if op == "add" { "+" } else { "-" }
+        let text = dmx_combine(a.text, sym, b.text)
+        let inner = dmx_expr_new(text, width, deps, load, false, 0)
+        return if word { dmx_word_finish(inner, width) } else { inner }
+    }
+    if op == "and" || op == "or" || op == "xor" {
+        let same = a.text == b.text
+        if op == "and" {
+            if same {
+                return if word { dmx_word_finish(a, width) } else { a }
+            }
+            if (a.has_const && a.const_val == 0) || (b.has_const && b.const_val == 0) {
+                return dmx_mk_const(0, width)
+            }
+        }
+        if op == "or" && same {
+            return if word { dmx_word_finish(a, width) } else { a }
+        }
+        if op == "xor" && same {
+            return dmx_mk_const(0, width)
+        }
+        if op == "or" || op == "xor" {
+            if b.has_const && b.const_val == 0 {
+                return if word { dmx_word_finish(a, width) } else { a }
+            }
+            if op == "or" && a.has_const && a.const_val == 0 {
+                return if word { dmx_word_finish(b, width) } else { b }
+            }
+        }
+        if a.has_const && b.has_const {
+            let v = if op == "and" {
+                a.const_val & b.const_val
+            } else if op == "or" {
+                a.const_val | b.const_val
+            } else {
+                a.const_val ^ b.const_val
+            }
+            let inner = dmx_mk_const(v, width)
+            return if word { dmx_word_finish(inner, width) } else { inner }
+        }
+        let sym = if op == "and" {
+            "&"
+        } else if op == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        let text = dmx_combine(a.text, sym, b.text)
+        let inner = dmx_expr_new(text, width, deps, load, false, 0)
+        return if word { dmx_word_finish(inner, width) } else { inner }
+    }
+    if op == "mul" {
+        if (a.has_const && a.const_val == 0) || (b.has_const && b.const_val == 0) {
+            return dmx_mk_const(0, width)
+        }
+        if b.has_const && b.const_val == 1 {
+            return if word { dmx_word_finish(a, width) } else { a }
+        }
+        if a.has_const && a.const_val == 1 {
+            return if word { dmx_word_finish(b, width) } else { b }
+        }
+        if a.has_const && b.has_const {
+            let inner = dmx_mk_const(a.const_val.wrapping_mul(b.const_val), width)
+            return if word { dmx_word_finish(inner, width) } else { inner }
+        }
+        let text = dmx_combine(a.text, "*", b.text)
+        let inner = dmx_expr_new(text, width, deps, load, false, 0)
+        return if word { dmx_word_finish(inner, width) } else { inner }
+    }
+    if op == "div" || op == "divu" || op == "rem" || op == "remu" {
+        let unsigned = op == "divu" || op == "remu"
+        let is_mod = op == "rem" || op == "remu"
+        if b.has_const && b.const_val == 0 {
+            let sym = if is_mod { "%" } else { "/" }
+            let text = dmx_combine(a.text, sym, b.text)
+            let inner = dmx_expr_new(text, width, deps, load, false, 0)
+            return if word { dmx_word_finish(inner, width) } else { inner }
+        }
+        if !is_mod && b.has_const && b.const_val == 1 {
+            return if word { dmx_word_finish(a, width) } else { a }
+        }
+        if is_mod && b.has_const && b.const_val == 1 {
+            return dmx_mk_const(0, width)
+        }
+        if unsigned && a.has_const && b.has_const {
+            let mask: u64 = if word { 0xffffffff } else { dmx_mask_bits(xlen.to_u64()) }
+            let av = a.const_val & mask
+            let bv = b.const_val & mask
+            let v = if is_mod { av % bv } else { av / bv }
+            let inner = dmx_mk_const(v, width)
+            return if word { dmx_word_finish(inner, width) } else { inner }
+        }
+        let sym = if is_mod { "%" } else { "/" }
+        let atext = if unsigned {
+            if word {
+                dmx_cast_text("uint32_t", a.text)
+            } else {
+                dmx_cast_text(dmx_unsigned_name(xlen), a.text)
+            }
+        } else if word {
+            dmx_cast_text("int32_t", a.text)
+        } else {
+            dmx_paren(a.text)
+        }
+        let btext = if unsigned {
+            if word {
+                dmx_cast_text("uint32_t", b.text)
+            } else {
+                dmx_cast_text(dmx_unsigned_name(xlen), b.text)
+            }
+        } else if word {
+            dmx_cast_text("int32_t", b.text)
+        } else {
+            dmx_paren(b.text)
+        }
+        let text = "${atext} ${sym} ${btext}"
+        let inner = dmx_expr_new(text, width, deps, load, false, 0)
+        return if word { dmx_word_finish(inner, width) } else { inner }
+    }
+    if op == "sll" || op == "srl" || op == "sra" {
+        if b.has_const && b.const_val == 0 {
+            return if word { dmx_word_finish(a, width) } else { a }
+        }
+        let shift_bits: u64 = if word || !is64 { 32 } else { 64 }
+        let mask = shift_bits - 1
+        let is_arith = op == "sra"
+        let is_right = op == "srl" || op == "sra"
+        if a.has_const && b.has_const && !is_arith {
+            let amt = b.const_val & mask
+            let av = dmx_zext_bits(a.const_val, shift_bits)
+            let v = if is_right { av >> amt } else { dmx_zext_bits(av << amt, shift_bits) }
+            let inner = dmx_mk_const(v, width)
+            return if word { dmx_word_finish(inner, width) } else { inner }
+        }
+        let atext = if op == "srl" || op == "sll" {
+            if word {
+                dmx_cast_text("uint32_t", a.text)
+            } else {
+                dmx_cast_text(dmx_unsigned_name(xlen), a.text)
+            }
+        } else if is_arith {
+            if word {
+                dmx_cast_text("int32_t", a.text)
+            } else {
+                dmx_cast_text(dmx_signed_name(xlen), a.text)
+            }
+        } else {
+            dmx_paren(a.text)
+        }
+        let sym = if is_right { ">>" } else { "<<" }
+        let btext = dmx_paren(b.text)
+        let text = "${atext} ${sym} ${btext}"
+        let inner = dmx_expr_new(text, width, deps, load, false, 0)
+        return if word { dmx_word_finish(inner, width) } else { inner }
+    }
+    dmx_expr_new(a.text, width, deps, load, false, 0)
+}
+
+// ── register read/write classification ────────────────────────────────────────────────────
+
+priv fn dmx_track_read(reads: u64, multi: u64, op: str) -> (u64, u64) {
+    if dmx_reg_idx(op) is .Some(idx) {
+        if idx != 0 {
+            let bit = dmx_bit(idx)
+            if (reads & bit) != 0 {
+                return (reads, multi | bit)
+            }
+            return (reads | bit, multi)
+        }
+    }
+    (reads, multi)
+}
+
+priv fn dmx_write_op(mask: u64, op: str) -> u64 {
+    if dmx_reg_idx(op) is .Some(idx) {
+        if idx != 0 {
+            return mask | dmx_bit(idx)
+        }
+    }
+    mask
+}
+
+priv fn dmx_is_int_load(m: str) -> bool {
+    m == "lb" || m == "lbu" || m == "lh" || m == "lhu" || m == "lw" || m == "lwu" || m == "ld"
+}
+
+priv fn dmx_is_int_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd"
+}
+
+priv fn dmx_is_fp_load(m: str) -> bool {
+    m == "lwc1" || m == "ldc1"
+}
+
+priv fn dmx_is_fp_store(m: str) -> bool {
+    m == "swc1" || m == "sdc1"
+}
+
+priv fn dmx_is_load_m(m: str) -> bool {
+    dmx_is_int_load(m) || dmx_is_fp_load(m)
+}
+
+priv fn dmx_is_store_m(m: str) -> bool {
+    dmx_is_int_store(m) || dmx_is_fp_store(m)
+}
+
+priv fn dmx_is_imm_alu(m: str) -> bool {
+    m == "addi" || m == "addiu" || m == "daddi" || m == "daddiu" || m == "andi"
+        || m == "ori" || m == "xori" || m == "slti" || m == "sltiu"
+}
+
+priv fn dmx_is_reg_alu(m: str) -> bool {
+    m == "add" || m == "addu" || m == "dadd" || m == "daddu" || m == "sub" || m == "subu"
+        || m == "dsub" || m == "dsubu" || m == "and" || m == "or" || m == "xor"
+        || m == "nor" || m == "slt" || m == "sltu" || m == "mul"
+}
+
+priv fn dmx_is_shift_imm(m: str) -> bool {
+    m == "sll" || m == "srl" || m == "sra"
+}
+
+priv fn dmx_is_shift_reg(m: str) -> bool {
+    m == "sllv" || m == "srlv" || m == "srav"
+}
+
+priv fn dmx_is_fp_bin(m: str) -> bool {
+    m == "add.s" || m == "add.d" || m == "sub.s" || m == "sub.d" || m == "mul.s"
+        || m == "mul.d" || m == "div.s" || m == "div.d"
+}
+
+priv fn dmx_is_fp_unary(m: str) -> bool {
+    m == "sqrt.s" || m == "sqrt.d" || m == "abs.s" || m == "abs.d" || m == "mov.s"
+        || m == "mov.d" || m == "neg.s" || m == "neg.d" || m == "recip.s"
+        || m == "recip.d" || m == "rsqrt.s" || m == "rsqrt.d"
+}
+
+priv fn dmx_is_fp_cvt(m: str) -> bool {
+    m.starts_with("cvt.") || m.starts_with("round.") || m.starts_with("trunc.")
+        || m.starts_with("ceil.") || m.starts_with("floor.")
+}
+
+priv fn dmx_is_fp_transfer_to_int(m: str) -> bool {
+    m == "mfc1" || m == "dmfc1" || m == "mfhc1"
+}
+
+priv fn dmx_is_fp_transfer_from_int(m: str) -> bool {
+    m == "mtc1" || m == "dmtc1" || m == "mthc1"
+}
+
+priv fn dmx_is_call_m(m: str) -> bool {
+    m == "jal" || m == "jalr" || m == "call"
+}
+
+priv fn dmx_is_branch_likely(m: str) -> bool {
+    m == "beql" || m == "bnel" || m == "blezl" || m == "bgtzl" || m == "bltzl"
+        || m == "bgezl" || m == "bc1fl" || m == "bc1tl"
+}
+
+/// True for instructions that transfer control and therefore cannot be a delay slot here.
+priv fn dmx_is_control_m(m: str) -> bool {
+    dmips_is_branch(m) || dmx_is_call_m(m) || m == "j" || m == "jr" || m == "ret"
+}
+
+priv fn dmx_aw(mask: u64) -> u64 {
+    let aw: u64 = 0xFC
+    mask & aw
+}
+
+/// Returns register read/write masks plus call/store/barrier classification for one instruction.
+priv fn dmx_rw(insn: Instruction, m: str, is64: bool) -> DMXRW {
+    let reads: u64 = 0
+    let multi: u64 = 0
+    let writes: u64 = 0
+    let arg_writes: u64 = 0
+    let is_call = false
+    let is_store = false
+    let is_barrier = false
+    let ops = dmips_ops(insn.operands)
+
+    if m == "nop" {
+        return DMXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier }
+    }
+    if m == "ret" {
+        return DMXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier: true }
+    }
+    if dmx_is_int_load(m) || dmx_is_fp_load(m) {
+        if ops.len() >= 2 {
+            writes = dmx_write_op(0, ops[0])
+            if dmips_parse_mem(ops[1]) is .Some(mem) {
+                let (r2, m2) = dmx_track_read(reads, multi, mem.0)
+                reads = r2
+                multi = m2
+            }
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if dmx_is_int_store(m) || dmx_is_fp_store(m) {
+        let mut_reads: u64 = 0
+        let mut_mu: u64 = 0
+        if ops.len() >= 1 {
+            let (r2, m2) = dmx_track_read(mut_reads, mut_mu, ops[0])
+            mut_reads = r2
+            mut_mu = m2
+        }
+        if ops.len() >= 2 {
+            if dmips_parse_mem(ops[1]) is .Some(mem) {
+                let (r2, m2) = dmx_track_read(mut_reads, mut_mu, mem.0)
+                mut_reads = r2
+                mut_mu = m2
+            }
+        }
+        return DMXRW {
+            reads: mut_reads,
+            multi: mut_mu,
+            writes,
+            arg_writes,
+            is_call,
+            is_store: true,
+            is_barrier: true,
+        }
+    }
+    if m == "j" {
+        return DMXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier: true }
+    }
+    if dmips_is_branch(m) || m == "bc1f" || m == "bc1t" || m == "bc1fl" || m == "bc1tl" {
+        let mut_r: u64 = 0
+        let mut_mu: u64 = 0
+        for i in 0..ops.len() {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[i])
+            mut_r = r2
+            mut_mu = m2
+        }
+        let mut_w = writes
+        if m == "bltzal" || m == "bgezal" {
+            mut_w = mut_w | dmx_bit(31)
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes: mut_w,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "jal" || m == "call" {
+        return DMXRW {
+            reads,
+            multi,
+            writes: DMX_CALLER_SAVED,
+            arg_writes: dmx_bit(2),
+            is_call: true,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "jalr" {
+        let mut_r = reads
+        let mut_mu = multi
+        let rd_op = if ops.len() >= 2 { ops[0] } else { "ra" }
+        let rs_op = if ops.len() >= 2 { ops[1] } else if ops.len() >= 1 { ops[0] } else { "" }
+        let (r2, m2) = dmx_track_read(mut_r, mut_mu, rs_op)
+        mut_r = r2
+        mut_mu = m2
+        if dmx_is_zero_reg(rd_op) {
+            return DMXRW {
+                reads: mut_r,
+                multi: mut_mu,
+                writes,
+                arg_writes,
+                is_call: false,
+                is_store,
+                is_barrier: true,
+            }
+        }
+        let rd_bit = dmx_write_op(0, rd_op)
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes: DMX_CALLER_SAVED | rd_bit,
+            arg_writes: dmx_bit(2),
+            is_call: true,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "jr" {
+        let mut_r = reads
+        let mut_mu = multi
+        if ops.len() >= 1 {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[0])
+            mut_r = r2
+            mut_mu = m2
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "move" || m == "li" {
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        if m == "move" && ops.len() >= 2 {
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if m == "lui" {
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if dmx_is_shift_imm(m) || dmx_is_imm_alu(m) || dmx_is_reg_alu(m) {
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        if ops.len() >= 2 {
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        if ops.len() >= 3 && !dmx_is_shift_imm(m) && !dmx_is_imm_alu(m) {
+            let (r2, m2) = dmx_track_read(reads, multi, ops[2])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if dmx_is_shift_reg(m) {
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        if ops.len() >= 2 {
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        if ops.len() >= 3 {
+            let (r2, m2) = dmx_track_read(reads, multi, ops[2])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if m == "movz" || m == "movn" {
+        let mut_r: u64 = 0
+        let mut_mu: u64 = 0
+        if ops.len() >= 2 {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[1])
+            mut_r = r2
+            mut_mu = m2
+        }
+        if ops.len() >= 3 {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[2])
+            mut_r = r2
+            mut_mu = m2
+        }
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "mfhi" || m == "mflo" {
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "mthi" || m == "mtlo" {
+        let mut_r = reads
+        let mut_mu = multi
+        if ops.len() >= 1 {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[0])
+            mut_r = r2
+            mut_mu = m2
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m == "mult" || m == "multu" || m == "div" || m == "divu" || m == "madd"
+        || m == "maddu" || m == "msub" || m == "msubu" || m == "clz" || m == "clo" {
+        let mut_r: u64 = 0
+        let mut_mu: u64 = 0
+        for i in 0..ops.len() {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[i])
+            mut_r = r2
+            mut_mu = m2
+        }
+        if (m == "clz" || m == "clo") && ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if dmx_is_fp_bin(m) {
+        if ops.len() >= 3 {
+            writes = dmx_write_op(writes, ops[0])
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+            let (r4, m4) = dmx_track_read(reads, multi, ops[2])
+            reads = r4
+            multi = m4
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if dmx_is_fp_unary(m) || dmx_is_fp_cvt(m) {
+        if ops.len() >= 2 {
+            writes = dmx_write_op(writes, ops[0])
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if m == "movz.s" || m == "movz.d" || m == "movn.s" || m == "movn.d" || m == "movf.s"
+        || m == "movf.d" || m == "movt.s" || m == "movt.d" {
+        if ops.len() >= 2 {
+            writes = dmx_write_op(writes, ops[0])
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        if ops.len() >= 3 {
+            let (r2, m2) = dmx_track_read(reads, multi, ops[2])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if dmx_is_fp_transfer_to_int(m) {
+        if ops.len() >= 2 {
+            writes = dmx_write_op(writes, ops[0])
+            let (r2, m2) = dmx_track_read(reads, multi, ops[1])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if dmx_is_fp_transfer_from_int(m) {
+        if ops.len() >= 2 {
+            writes = dmx_write_op(writes, ops[1])
+            let (r2, m2) = dmx_track_read(reads, multi, ops[0])
+            reads = r2
+            multi = m2
+        }
+        return DMXRW {
+            reads,
+            multi,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier,
+        }
+    }
+    if m == "cfc1" || m == "ctc1" {
+        let mut_r = reads
+        let mut_mu = multi
+        if ops.len() >= 1 {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[0])
+            mut_r = r2
+            mut_mu = m2
+        }
+        if ops.len() >= 1 {
+            writes = dmx_write_op(writes, ops[0])
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes: dmx_aw(writes),
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    if m.starts_with("c.") && !m.starts_with("cvt.") && !m.starts_with("ceil.") {
+        let mut_r: u64 = 0
+        let mut_mu: u64 = 0
+        for i in 0..ops.len() {
+            let (r2, m2) = dmx_track_read(mut_r, mut_mu, ops[i])
+            mut_r = r2
+            mut_mu = m2
+        }
+        return DMXRW {
+            reads: mut_r,
+            multi: mut_mu,
+            writes,
+            arg_writes,
+            is_call,
+            is_store,
+            is_barrier: true,
+        }
+    }
+    DMXRW { reads, multi, writes, arg_writes, is_call, is_store, is_barrier: true }
+}
+
+// ── expression environment and block plan ─────────────────────────────────────────────────
+
+priv fn dmx_env_new() -> DMXEnv {
+    DMXEnv { exprs: Vec.new(), defined_args: 0 }
+}
+
+priv fn dmx_env_clone(env: DMXEnv) -> DMXEnv {
+    let exprs: Vec<DMXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        exprs.push(dmx_clone_expr(env.exprs[i]))
+    }
+    DMXEnv { exprs, defined_args: env.defined_args }
+}
+
+priv fn dmx_env_lookup(env: DMXEnv, idx: u64) -> Option<DMXExpr> {
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key_idx == idx {
+            return .Some(dmx_clone_expr(env.exprs[i]))
+        }
+    }
+    .None
+}
+
+priv fn dmx_env_set(mut env: DMXEnv, e: DMXExpr) {
+    let kept: Vec<DMXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key_idx != e.key_idx {
+            kept.push(dmx_clone_expr(env.exprs[i]))
+        }
+    }
+    kept.push(dmx_clone_expr(e))
+    env.exprs = kept
+}
+
+priv fn dmx_env_expire(mut env: DMXEnv, at: u64) {
+    let kept: Vec<DMXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if e.use_idx > at {
+            kept.push(dmx_clone_expr(e))
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn dmx_env_apply(mut env: DMXEnv, rw: DMXRW) {
+    let kept: Vec<DMXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if (rw.writes & dmx_bit(e.key_idx)) == 0 {
+            kept.push(dmx_clone_expr(e))
+        }
+    }
+    env.exprs = kept
+    if rw.is_call {
+        env.defined_args = 0
+    } else {
+        env.defined_args = env.defined_args | rw.arg_writes
+    }
+}
+
+/// Finds the single read of `idx` after `def_i` before its next write; `.None` if zero/multi-use.
+priv fn dmx_find_single_use(insns: [Instruction], def_i: u64, idx: u64, is64: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    let bit = dmx_bit(idx)
+    for k in (def_i + 1)..insns.len() {
+        let m = pc_sanitize(insns[k].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let rw = dmx_rw(insns[k], m, is64)
+        if (rw.reads & bit) != 0 {
+            if (rw.multi & bit) != 0 {
+                return .None
+            }
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(k)
+        }
+        if (rw.writes & bit) != 0 {
+            return found
+        }
+    }
+    found
+}
+
+priv fn dmx_defer_safe(
+    insns: [Instruction],
+    def_i: u64,
+    use_i: u64,
+    expr: DMXExpr,
+    is64: bool,
+) -> bool {
+    if expr.text.len() > DMX_MAX_EXPR || expr.text.is_empty() {
+        return false
+    }
+    for k in (def_i + 1)..use_i {
+        let m = pc_sanitize(insns[k].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let rw = dmx_rw(insns[k], m, is64)
+        if rw.is_barrier {
+            return false
+        }
+        if (rw.writes & expr.deps) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dmx_dummy_expr() -> DMXExpr {
+    DMXExpr {
+        key: "",
+        key_idx: 0,
+        text: "",
+        width: 0,
+        deps: 0,
+        has_load: false,
+        has_const: false,
+        const_val: 0,
+        use_idx: 0,
+    }
+}
+
+/// Decides which single-use temporary definitions fold into their consumer.
+priv fn dmx_plan(insns: [Instruction], xctx: DMXCtx, is64: bool) -> DMXPlan {
+    let n = insns.len()
+    let skip: Vec<bool> = Vec.new()
+    let exprs: Vec<DMXExpr> = Vec.new()
+    for i in 0..n {
+        skip.push(false)
+        exprs.push(dmx_dummy_expr())
+    }
+    let env = dmx_env_new()
+    for i in 0..n {
+        let insn = insns[i]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let rw = dmx_rw(insn, m, is64)
+        let def_opt = dmx_build_pure(insn, m, env, xctx, is64)
+        if def_opt is .Some(def) {
+            if def.dst_idx != 0 && dmx_is_temp(def.dst_idx) {
+                let use_opt = dmx_find_single_use(insns, i, def.dst_idx, is64)
+                if use_opt is .Some(use_i) && dmx_defer_safe(insns, i, use_i, def.expr, is64) {
+                    skip[i] = true
+                    let e = dmx_clone_expr(def.expr)
+                    e.key = dmx_reg_name(def.dst_idx)
+                    e.key_idx = def.dst_idx
+                    e.use_idx = use_i
+                    exprs[i] = dmx_clone_expr(e)
+                    dmx_env_expire(mut env, i)
+                    dmx_env_set(mut env, e)
+                    continue
+                }
+            }
+        }
+        dmx_env_expire(mut env, i)
+        dmx_env_apply(mut env, rw)
+    }
+    DMXPlan { skip, exprs }
+}
+
+/// Replays skipped definitions to recover the deferred environment just before `stop_at`.
+priv fn dmx_env_before(
+    insns: [Instruction],
+    plan: DMXPlan,
+    stop_at: u64,
+    is64: bool,
+) -> DMXEnv {
+    let env = dmx_env_new()
+    let n = insns.len()
+    let limit = if stop_at < n { stop_at } else { n }
+    for i in 0..limit {
+        if plan.skip[i] {
+            dmx_env_expire(mut env, i)
+            dmx_env_set(mut env, plan.exprs[i])
+        } else {
+            let m = pc_sanitize(insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+            let rw = dmx_rw(insns[i], m, is64)
+            dmx_env_expire(mut env, i)
+            dmx_env_apply(mut env, rw)
+        }
+    }
+    env
+}
+
+// ── context: symbols, stack locals, parameter/return hints ────────────────────────────────
+
+priv fn dmx_call_name(addr: u64, xctx: DMXCtx) -> Option<str> {
+    for i in 0..xctx.call_names.len() {
+        if xctx.call_names[i].0 == addr {
+            return .Some(xctx.call_names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn dmx_i64_hex(v: i64) -> str {
+    if v < 0 {
+        let mag = dmips_abs_i64(v)
+        "-0x${hex_u64(mag)}"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+priv fn dmx_local_name(base_idx: u16, offset: i64) -> str {
+    if base_idx == 29 {
+        "local_${dmx_i64_hex(offset)}"
+    } else if base_idx == 30 {
+        "local_fp_${dmx_i64_hex(offset)}"
+    } else {
+        "local_${base_idx}_${dmx_i64_hex(offset)}"
+    }
+}
+
+priv fn dmx_local_lookup(xctx: DMXCtx, base_idx: u16, disp: i64) -> Option<DMXLocal> {
+    for i in 0..xctx.locals.len() {
+        let l = xctx.locals[i]
+        if l.base_idx == base_idx && l.offset == disp {
+            return .Some(DMXLocal {
+                base_idx: l.base_idx,
+                offset: l.offset,
+                name: l.name.clone(),
+                ty: l.ty,
+            })
+        }
+    }
+    .None
+}
+
+priv fn dmx_load_bits(m: str, is64: bool) -> u16 {
+    if m == "lb" || m == "lbu" || m == "sb" {
+        return 8
+    }
+    if m == "lh" || m == "lhu" || m == "sh" {
+        return 16
+    }
+    if m == "lwc1" || m == "swc1" {
+        return 32
+    }
+    if m == "ldc1" || m == "sdc1" || m == "ld" || m == "sd" {
+        return 64
+    }
+    if m == "lw" || m == "lwu" || m == "sw" {
+        return 32
+    }
+    if is64 {
+        return 64
+    }
+    32
+}
+
+priv fn dmx_load_signed(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "ld"
+}
+
+priv fn dmx_load_unsigned(m: str) -> bool {
+    m == "lbu" || m == "lhu" || m == "lwu"
+}
+
+priv fn dmx_load_type(m: str, is64: bool) -> InferredType {
+    if dmx_is_fp_load(m) {
+        return .Float(dmx_load_bits(m, is64))
+    }
+    if dmx_load_unsigned(m) {
+        return .UInt(dmx_load_bits(m, is64))
+    }
+    .Int(dmx_load_bits(m, is64))
+}
+
+priv fn dmx_load_cast_ty(m: str, is64: bool) -> str {
+    if m == "lb" {
+        return "int8_t"
+    }
+    if m == "lbu" {
+        return "uint8_t"
+    }
+    if m == "lh" {
+        return "int16_t"
+    }
+    if m == "lhu" {
+        return "uint16_t"
+    }
+    if m == "lw" {
+        if is64 {
+            return "int32_t"
+        }
+        return ""
+    }
+    if m == "lwu" {
+        return "uint32_t"
+    }
+    ""
+}
+
+priv fn dmx_store_cast_ty(m: str, is64: bool) -> str {
+    if m == "sb" {
+        return "uint8_t"
+    }
+    if m == "sh" {
+        return "uint16_t"
+    }
+    if m == "sw" {
+        if is64 {
+            return "uint32_t"
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn dmx_local_update(
+    mut st: DMXScan,
+    base_idx: u16,
+    offset: i64,
+    width: u16,
+    signed_seen: bool,
+    unsigned_seen: bool,
+    saved: bool,
+) {
+    let found: Option<u64> = .None
+    for i in 0..st.locals.len() {
+        if st.locals[i].base_idx == base_idx && st.locals[i].offset == offset {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(idx) {
+        let s = st.locals[idx]
+        if width > s.width {
+            s.width = width
+        }
+        if signed_seen {
+            s.has_signed = true
+        }
+        if unsigned_seen {
+            s.has_unsigned = true
+        }
+        if saved {
+            s.saved = true
+        }
+        st.locals[idx] = s
+    } else {
+        st.locals.push(DMXLocalState {
+            base_idx,
+            offset,
+            width,
+            has_signed: signed_seen,
+            has_unsigned: unsigned_seen,
+            saved,
+            pointer: false,
+        })
+    }
+}
+
+priv fn dmx_local_mark_pointer(mut st: DMXScan, base_idx: u16, offset: i64) {
+    let found: Option<u64> = .None
+    for i in 0..st.locals.len() {
+        if st.locals[i].base_idx == base_idx && st.locals[i].offset == offset {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(idx) {
+        let s = st.locals[idx]
+        s.pointer = true
+        st.locals[idx] = s
+    } else {
+        st.locals.push(DMXLocalState {
+            base_idx,
+            offset,
+            width: 0,
+            has_signed: false,
+            has_unsigned: false,
+            saved: false,
+            pointer: true,
+        })
+    }
+}
+
+priv fn dmx_dest_ty(m: str, is64: bool) -> InferredType {
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    if dmx_is_load_m(m) {
+        return dmx_load_type(m, is64)
+    }
+    if m == "mfc1" || m == "mfhc1" || m == "cfc1" {
+        return .Int(32)
+    }
+    if m == "dmfc1" {
+        return .Int(64)
+    }
+    .Int(xlen)
+}
+
+priv fn dmx_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    if img.info.little_endian {
+        decode_mips(buf.view_of(), addr)
+    } else {
+        decode_mips_be(buf.view_of(), addr)
+    }
+}
+
+priv fn dmx_scan_block(img: Image, start: u64, size: u64, is64: bool, mut st: DMXScan) {
+    let cur = start
+    let end = if size > std.u64.MAX - start { std.u64.MAX } else { start + size }
+    while cur < end && st.budget > 0 {
+        if end - cur < 4 {
+            break
+        }
+        let .Some(insn) = dmx_decode_at(img, cur) else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        st.budget -= 1
+        dmx_scan_insn(insn, is64, mut st)
+        cur += insn.size
+    }
+}
+
+priv fn dmx_scan_insn(insn: Instruction, is64: bool, mut st: DMXScan) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = dmips_ops(insn.operands)
+    let rw = dmx_rw(insn, m, is64)
+    // Parameters: a0-a3 read before first write.
+    for i in 0..4 {
+        let idx = 4 + i
+        let bit = dmx_bit(idx)
+        if (rw.reads & bit) != 0 && (st.written_mask & bit) == 0 {
+            st.param_seen = st.param_seen | bit
+        }
+    }
+    if dmx_is_load_m(m) && ops.len() >= 2 {
+        if dmips_parse_mem(ops[1]) is .Some(mem) {
+            if dmx_reg_idx(mem.0) is .Some(base_idx) {
+                let base = base_idx.to_u16()
+                if base == 29 || base == 30 {
+                    let dest = dmx_reg_idx(ops[0]) ?? 0
+                    let saved = !dmx_is_fp(dest) && dmx_is_saved(dest)
+                    let width = dmx_load_bits(m, is64)
+                    let sg = dmx_load_signed(m)
+                    let ug = dmx_load_unsigned(m)
+                    dmx_local_update(mut st, base, mem.1, width, sg, ug, saved)
+                } else if base_idx >= 4 && base_idx <= 7 {
+                    let bit = dmx_bit(base_idx)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            }
+        }
+    }
+    if dmx_is_store_m(m) && ops.len() >= 2 {
+        if dmips_parse_mem(ops[1]) is .Some(mem) {
+            if dmx_reg_idx(mem.0) is .Some(base_idx) {
+                let base = base_idx.to_u16()
+                if base == 29 || base == 30 {
+                    let val = dmx_reg_idx(ops[0]) ?? 0
+                    let saved = !dmx_is_fp(val) && dmx_is_saved(val)
+                    let width = dmx_load_bits(m, is64)
+                    dmx_local_update(mut st, base, mem.1, width, false, false, saved)
+                } else if base_idx >= 4 && base_idx <= 7 {
+                    let bit = dmx_bit(base_idx)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            }
+        }
+    }
+    if (m == "addi" || m == "addiu" || m == "daddi" || m == "daddiu") && ops.len() == 3 {
+        if dmx_reg_idx(ops[1]) is .Some(base_idx) {
+            if base_idx == 29 || base_idx == 30 {
+                let dest_ok = if dmx_reg_idx(ops[0]) is .Some(didx) {
+                    didx != 0 && didx != 29 && didx != 30
+                } else {
+                    false
+                }
+                if dest_ok && dmips_parse_signed(ops[2]) is .Some(off) {
+                    dmx_local_mark_pointer(mut st, base_idx.to_u16(), off)
+                }
+            }
+        }
+    }
+    if (rw.arg_writes & dmx_bit(2)) != 0 {
+        st.ret_ty = dmx_dest_ty(m, is64)
+        st.has_ret = true
+    }
+    st.written_mask = st.written_mask | rw.writes
+}
+
+priv fn dmx_build_ctx(img: Image, analysis: Analysis, g: FlowGraph) -> DMXCtx {
+    let is64 = img.info.bits > 32
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    let names: Vec<(u64, str)> = Vec.new()
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if s.addr != 0 && !s.import && !s.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == s.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(s.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((s.addr, clean))
+            }
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        let func = analysis.functions[i]
+        if func.addr != 0 && !func.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == func.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(func.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((func.addr, clean))
+            }
+        }
+    }
+    let st = DMXScan {
+        locals: Vec.new(),
+        written_mask: 0,
+        param_seen: 0,
+        param_ptr: 0,
+        ret_ty: InferredType.Unknown,
+        has_ret: false,
+        budget: 4096,
+    }
+    for i in 0..g.blocks.len() {
+        if st.budget == 0 {
+            break
+        }
+        let b = g.blocks[i]
+        dmx_scan_block(img, b.addr, b.size, is64, mut st)
+    }
+    let sp_locals: Vec<DMXLocal> = Vec.new()
+    let fp_locals: Vec<DMXLocal> = Vec.new()
+    for i in 0..st.locals.len() {
+        let l = st.locals[i]
+        if l.saved || (l.width == 0 && !l.pointer) {
+            continue
+        }
+        let ty: InferredType = if l.pointer {
+            .Pointer(xlen)
+        } else if l.has_unsigned && !l.has_signed {
+            .UInt(l.width)
+        } else {
+            .Int(l.width)
+        }
+        let rec = DMXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: dmx_local_name(l.base_idx, l.offset),
+            ty,
+        }
+        if l.base_idx == 29 {
+            sp_locals.push(rec)
+        } else {
+            fp_locals.push(rec)
+        }
+    }
+    sp_locals.sort_by_key { l => l.offset }
+    fp_locals.sort_by_key { l => l.offset }
+    let locals: Vec<DMXLocal> = Vec.new()
+    for i in 0..sp_locals.len() {
+        let l = sp_locals[i]
+        locals.push(DMXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    for i in 0..fp_locals.len() {
+        let l = fp_locals[i]
+        locals.push(DMXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..4 {
+        let bit = dmx_bit(4 + i)
+        if (st.param_seen & bit) != 0 {
+            let ty: InferredType = if (st.param_ptr & bit) != 0 {
+                .Pointer(xlen)
+            } else {
+                .Int(xlen)
+            }
+            params.push((i, ty))
+        }
+    }
+    DMXCtx {
+        is64,
+        xlen,
+        call_names: names,
+        locals,
+        params,
+        param_mask: st.param_seen & DMX_ARG_MASK,
+        has_return: st.has_ret,
+        return_type: st.ret_ty,
+        delay_addrs: Vec.new(),
+    }
+}
+
+priv fn dmx_with_delay_addrs(xctx: DMXCtx, addrs: Vec<u64>) -> DMXCtx {
+    DMXCtx {
+        is64: xctx.is64,
+        xlen: xctx.xlen,
+        call_names: xctx.call_names.clone(),
+        locals: xctx.locals.clone(),
+        params: xctx.params.clone(),
+        param_mask: xctx.param_mask,
+        has_return: xctx.has_return,
+        return_type: xctx.return_type,
+        delay_addrs: addrs.clone(),
+    }
+}
+
+priv fn dmx_is_delay_addr(xctx: DMXCtx, addr: u64) -> bool {
+    for i in 0..xctx.delay_addrs.len() {
+        if xctx.delay_addrs[i] == addr {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dmx_type_section(xctx: DMXCtx) -> str {
+    let out = ""
+    if xctx.has_return {
+        out.push("    // return: ")
+        out.push(dc_type_name(xctx.return_type))
+        out.push("\n")
+    }
+    for i in 0..xctx.params.len() {
+        let p = xctx.params[i]
+        out.push("    // param a")
+        out.push("${p.0}")
+        out.push(": ")
+        out.push(dc_type_name(p.1))
+        out.push("\n")
+    }
+    let count: u64 = 0
+    for i in 0..xctx.locals.len() {
+        if count >= DC_MAX_TYPEDECLS {
+            break
+        }
+        let l = xctx.locals[i]
+        let tname = dc_type_name(l.ty)
+        out.push("    ")
+        out.push(tname)
+        if !tname.ends_with("*") {
+            out.push(" ")
+        }
+        out.push(l.name)
+        out.push(";\n")
+        count += 1
+    }
+    out
+}
+
+// ── pure expression builders ──────────────────────────────────────────────────────────────
+
+priv fn dmx_ty_bits(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+priv fn dmx_imm_expr(op: str, xlen: u16) -> Option<DMXExpr> {
+    let .Some(v) = dmips_parse_signed(op) else { return .None }
+    let cv = if v < 0 {
+        let twos = 0u64.wrapping_sub(dmips_abs_i64(v))
+        if xlen == 32 {
+            dmx_zext_bits(twos, 32)
+        } else {
+            twos
+        }
+    } else {
+        v.to_u64()
+    }
+    .Some(dmx_expr_new(dmips_imm_text(op), xlen, 0, false, true, cv))
+}
+
+priv fn dmx_resolve_op(env: DMXEnv, op: str, xlen: u16) -> DMXExpr {
+    let t = op.trim()
+    if dmx_reg_idx(t) is .Some(idx) {
+        if idx == 0 {
+            return dmx_mk_const(0, xlen)
+        }
+        if dmx_env_lookup(env, idx) is .Some(e) {
+            return e
+        }
+        return dmx_mk_atom(dmx_reg_name(idx), dmx_bit(idx), xlen)
+    }
+    if dmx_imm_expr(t, xlen) is .Some(e) {
+        return e
+    }
+    dmx_mk_atom(dmips_op_text(t), 0, xlen)
+}
+
+priv fn dmx_resolve_text(env: DMXEnv, op: str, xlen: u16) -> str {
+    dmx_resolve_op(env, op, xlen).text
+}
+
+/// Renders `mem[base + disp]`, substituting declared stack locals for untouched sp/fp.
+priv fn dmx_resolve_mem(env: DMXEnv, op: str, xctx: DMXCtx) -> Option<DMXExpr> {
+    let .Some(mem) = dmips_parse_mem(op) else { return .None }
+    let xlen = xctx.xlen
+    if dmx_reg_idx(mem.0) is .Some(base_idx) {
+        if (base_idx == 29 || base_idx == 30) && dmx_env_lookup(env, base_idx) is .None {
+            if dmx_local_lookup(xctx, base_idx.to_u16(), mem.1) is .Some(loc) {
+                let lw = dmx_ty_bits(loc.ty)
+                let w: u16 = if lw == 0 { xlen } else { lw }
+                return .Some(dmx_mk_atom(loc.name, 0, w))
+            }
+        }
+    }
+    let base = dmx_resolve_op(env, mem.0, xlen)
+    let text = "mem["
+    if base.has_const && base.const_val == 0 {
+        if mem.1 < 0 {
+            text.push("-0x")
+            text.push(hex_u64(dmips_abs_i64(mem.1)))
+        } else if mem.1 == 0 {
+            text.push("0x0")
+        } else {
+            text.push("0x")
+            text.push(hex_u64(mem.1.to_u64()))
+        }
+        text.push("]")
+        return .Some(dmx_expr_new(text, xlen, 0, false, false, 0))
+    }
+    let addr = if mem.1 == 0 {
+        base.text.clone()
+    } else if mem.1 < 0 {
+        dmx_combine(base.text, "-", dmx_fmt_const(dmips_abs_i64(mem.1)))
+    } else {
+        dmx_combine(base.text, "+", dmx_fmt_const(mem.1.to_u64()))
+    }
+    text.push(addr)
+    text.push("]")
+    .Some(dmx_expr_new(text, xlen, base.deps, false, false, 0))
+}
+
+priv fn dmx_make_def(dst_idx: u64, expr: DMXExpr) -> DMXDef {
+    DMXDef { dst_idx, dst_key: dmx_reg_name(dst_idx), expr: dmx_clone_expr(expr) }
+}
+
+priv fn dmx_fp_dst_cast(m: str) -> (str, u16) {
+    let parts = m.split(".")
+    if parts.len() < 3 {
+        return ("", 32)
+    }
+    let d = parts[1]
+    if d == "s" {
+        return ("float", 32)
+    }
+    if d == "d" {
+        return ("double", 64)
+    }
+    if d == "w" {
+        return ("int32_t", 32)
+    }
+    if d == "l" {
+        return ("int64_t", 64)
+    }
+    ("", 32)
+}
+
+/// Builds the destination expression for a pure register-defining instruction.
+priv fn dmx_build_pure(
+    insn: Instruction,
+    m: str,
+    env: DMXEnv,
+    xctx: DMXCtx,
+    is64: bool,
+) -> Option<DMXDef> {
+    let xlen = xctx.xlen
+    let ops = dmips_ops(insn.operands)
+    if m == "move" || m == "mv" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let src = dmx_resolve_op(env, ops[1], xlen)
+        return .Some(dmx_make_def(dst, src))
+    }
+    if m == "li" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let src = dmx_imm_expr(ops[1], xlen) ?? dmx_resolve_op(env, ops[1], xlen)
+        return .Some(dmx_make_def(dst, src))
+    }
+    if m == "lui" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = dc_parse_imm(ops[1]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        let high = imm << 16
+        if is64 && (high & 0x80000000) != 0 {
+            high = high | 0xffffffff00000000
+        }
+        return .Some(dmx_make_def(dst, dmx_mk_const(high, xlen)))
+    }
+    if m == "addi" || m == "addiu" || m == "daddi" || m == "daddiu" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = dmips_parse_signed(ops[2]) else { return .None }
+        let src = dmx_resolve_op(env, ops[1], xlen)
+        let expr = if dmx_is_zero_reg(ops[1]) {
+            dmx_imm_expr(ops[2], xlen) ?? dmx_mk_const(0, xlen)
+        } else {
+            dmx_add_imm(src, imm, xlen)
+        }
+        return .Some(dmx_make_def(dst, expr))
+    }
+    if m == "andi" || m == "ori" || m == "xori" || m == "slti" || m == "sltiu" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let .Some(imm) = dmips_parse_signed(ops[2]) else { return .None }
+        let src = dmx_resolve_op(env, ops[1], xlen)
+        let .Some(imm_e) = dmx_imm_expr(ops[2], xlen) else { return .None }
+        let expr = if m == "andi" {
+            if imm == 0 {
+                dmx_mk_const(0, xlen)
+            } else {
+                dmx_alu_expr("and", false, src, imm_e, is64)
+            }
+        } else if m == "ori" {
+            if imm == 0 {
+                src
+            } else {
+                dmx_alu_expr("or", false, src, imm_e, is64)
+            }
+        } else if m == "xori" {
+            if imm == 0 {
+                src
+            } else if imm == -1 {
+                dmx_not_expr(src, xlen)
+            } else {
+                dmx_alu_expr("xor", false, src, imm_e, is64)
+            }
+        } else if m == "slti" {
+            dmx_compare_expr(src, imm_e, "<", false, xlen)
+        } else {
+            dmx_compare_expr(src, imm_e, "<", true, xlen)
+        }
+        return .Some(dmx_make_def(dst, expr))
+    }
+    if dmx_is_shift_imm(m) {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let .Some(amt) = dc_parse_imm(ops[2]) else { return .None }
+        let a = dmx_resolve_op(env, ops[1], xlen)
+        let b = dmx_expr_new(dmips_op_text(ops[2]), xlen, 0, false, true, amt)
+        let op = if m == "sll" {
+            "sll"
+        } else if m == "sra" {
+            "sra"
+        } else {
+            "srl"
+        }
+        return .Some(dmx_make_def(dst, dmx_alu_expr(op, false, a, b, is64)))
+    }
+    if dmx_is_shift_reg(m) {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let a = dmx_resolve_op(env, ops[1], xlen)
+        let b = dmx_resolve_op(env, ops[2], xlen)
+        let op = if m == "sllv" {
+            "sll"
+        } else if m == "srav" {
+            "sra"
+        } else {
+            "srl"
+        }
+        return .Some(dmx_make_def(dst, dmx_alu_expr(op, false, a, b, is64)))
+    }
+    if dmx_is_reg_alu(m) {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let a = dmx_resolve_op(env, ops[1], xlen)
+        let b = dmx_resolve_op(env, ops[2], xlen)
+        if (m == "sub" || m == "subu" || m == "dsub" || m == "dsubu") && dmx_is_zero_reg(ops[1]) {
+            return .Some(dmx_make_def(dst, dmx_neg_expr(b, xlen)))
+        }
+        if m == "slt" || m == "sltu" {
+            let expr = dmx_compare_expr(a, b, "<", m == "sltu", xlen)
+            return .Some(dmx_make_def(dst, expr))
+        }
+        if m == "nor" {
+            let inner = dmx_alu_expr("or", false, a, b, is64)
+            return .Some(dmx_make_def(dst, dmx_not_expr(inner, xlen)))
+        }
+        let op = if m == "add" || m == "addu" || m == "dadd" || m == "daddu" {
+            "add"
+        } else if m == "sub" || m == "subu" || m == "dsub" || m == "dsubu" {
+            "sub"
+        } else if m == "and" {
+            "and"
+        } else if m == "or" {
+            "or"
+        } else if m == "xor" {
+            "xor"
+        } else {
+            "mul"
+        }
+        return .Some(dmx_make_def(dst, dmx_alu_expr(op, false, a, b, is64)))
+    }
+    if dmx_is_int_load(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let mem = dmx_resolve_mem(env, ops[1], xctx) ?? return .None
+        let width = dmx_load_bits(m, is64)
+        let ty = dmx_load_cast_ty(m, is64)
+        let mut_e = if mem.text.starts_with("local_") && mem.width >= width {
+            let e = dmx_clone_expr(mem)
+            e.width = width
+            e
+        } else {
+            dmx_apply_cast(ty, mem, width)
+        }
+        mut_e.has_load = true
+        return .Some(dmx_make_def(dst, mut_e))
+    }
+    if dmx_is_fp_load(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let mem = dmx_resolve_mem(env, ops[1], xctx) ?? return .None
+        let width = dmx_load_bits(m, is64)
+        let mut_e = dmx_clone_expr(mem)
+        mut_e.width = width
+        mut_e.has_load = true
+        return .Some(dmx_make_def(dst, mut_e))
+    }
+    if dmx_is_fp_cvt(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let a = dmx_resolve_op(env, ops[1], xlen)
+        let cast = dmx_fp_dst_cast(m)
+        let expr = dmx_apply_cast(cast.0, a, cast.1)
+        return .Some(dmx_make_def(dst, expr))
+    }
+    if dmx_is_fp_bin(m) {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let a = dmx_resolve_op(env, ops[1], xlen)
+        let b = dmx_resolve_op(env, ops[2], xlen)
+        let sym = if m.starts_with("add.") {
+            "+"
+        } else if m.starts_with("sub.") {
+            "-"
+        } else if m.starts_with("mul.") {
+            "*"
+        } else {
+            "/"
+        }
+        let width: u16 = if m.ends_with(".d") { 64 } else { 32 }
+        let text = dmx_combine(a.text, sym, b.text)
+        let expr = dmx_expr_new(text, width, a.deps | b.deps, a.has_load || b.has_load, false, 0)
+        return .Some(dmx_make_def(dst, expr))
+    }
+    if dmx_is_fp_unary(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let a = dmx_resolve_op(env, ops[1], xlen)
+        let width: u16 = if m.ends_with(".d") { 64 } else { 32 }
+        let expr = if m.starts_with("mov.") {
+            a
+        } else if m.starts_with("neg.") {
+            dmx_neg_expr(a, width)
+        } else if m.starts_with("sqrt.") {
+            dmx_expr_new("sqrt(${dmx_paren(a.text)})", width, a.deps, a.has_load, false, 0)
+        } else if m.starts_with("abs.") {
+            dmx_expr_new("abs(${dmx_paren(a.text)})", width, a.deps, a.has_load, false, 0)
+        } else if m.starts_with("recip.") {
+            dmx_expr_new("1.0 / ${dmx_paren(a.text)}", width, a.deps, a.has_load, false, 0)
+        } else {
+            dmx_expr_new("1.0 / sqrt(${dmx_paren(a.text)})", width, a.deps, a.has_load, false, 0)
+        }
+        return .Some(dmx_make_def(dst, expr))
+    }
+    if dmx_is_fp_transfer_to_int(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let src = dmx_resolve_op(env, ops[1], xlen)
+        let width: u16 = if m == "dmfc1" { 64 } else { 32 }
+        let e = dmx_clone_expr(src)
+        e.width = width
+        return .Some(dmx_make_def(dst, e))
+    }
+    if dmx_is_fp_transfer_from_int(m) {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[1]) else { return .None }
+        let src = dmx_resolve_op(env, ops[0], xlen)
+        let width: u16 = if m == "dmtc1" { 64 } else { 32 }
+        let e = dmx_clone_expr(src)
+        e.width = width
+        return .Some(dmx_make_def(dst, e))
+    }
+    if m == "mfhi" || m == "mflo" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(dst) = dmx_reg_idx(ops[0]) else { return .None }
+        let text = if m == "mfhi" { "hi" } else { "lo" }
+        let expr = dmx_expr_new(text, xlen, 0, false, false, 0)
+        return .Some(dmx_make_def(dst, expr))
+    }
+    .None
+}
+
+// ── branch conditions, calls and statement emission ───────────────────────────────────────
+
+priv fn dmx_cmp_text(a: DMXExpr, b: DMXExpr, op: str, unsigned: bool, xlen: u16) -> str {
+    dmx_compare_expr(a, b, op, unsigned, xlen).text
+}
+
+priv fn dmx_branch_reads(m: str, ops: [str]) -> u64 {
+    let reads: u64 = 0
+    let multi: u64 = 0
+    let limit = if ops.len() > 0 { ops.len() - 1 } else { 0 }
+    for i in 0..limit {
+        let (r2, m2) = dmx_track_read(reads, multi, ops[i])
+        reads = r2
+        multi = m2
+    }
+    reads
+}
+
+priv fn dmx_branch_cond(
+    m: str,
+    ops: [str],
+    env: DMXEnv,
+    xctx: DMXCtx,
+) -> Option<(str, str)> {
+    let xlen = xctx.xlen
+    if m == "bc1f" || m == "bc1t" || m == "bc1fl" || m == "bc1tl" {
+        let cc = if ops.len() >= 2 && ops[0].trim().starts_with("fcc") {
+            dmips_op_text(ops[0])
+        } else {
+            "fcc0"
+        }
+        if m == "bc1t" || m == "bc1tl" {
+            return .Some((cc.clone(), "!${cc}"))
+        }
+        return .Some(("!${cc}", cc.clone()))
+    }
+    if m == "beqz" || m == "bnez" {
+        if ops.len() < 1 {
+            return .None
+        }
+        let a = dmx_resolve_op(env, ops[0], xlen)
+        let z = dmx_mk_const(0, xlen)
+        if m == "beqz" {
+            return .Some((
+                dmx_cmp_text(a, z, "==", false, xlen),
+                dmx_cmp_text(a, z, "!=", false, xlen),
+            ))
+        }
+        return .Some((
+            dmx_cmp_text(a, z, "!=", false, xlen),
+            dmx_cmp_text(a, z, "==", false, xlen),
+        ))
+    }
+    if m == "blez" || m == "blezl" || m == "bgtz" || m == "bgtzl" || m == "bltz"
+        || m == "bltzl" || m == "bltzal" || m == "bgez" || m == "bgezl" || m == "bgezal" {
+        if ops.len() < 1 {
+            return .None
+        }
+        let a = dmx_resolve_op(env, ops[0], xlen)
+        let is_eq = m == "blez" || m == "blezl"
+        let is_gt = m == "bgtz" || m == "bgtzl"
+        let is_lt = m == "bltz" || m == "bltzl" || m == "bltzal"
+        if a.has_const {
+            let av = dmx_sext_bits(a.const_val, xlen.to_u64()).to_i64()
+            let truth = if is_eq {
+                av <= 0
+            } else if is_gt {
+                av > 0
+            } else if is_lt {
+                av < 0
+            } else {
+                av >= 0
+            }
+            if truth {
+                return .Some(("1", "0"))
+            }
+            return .Some(("0", "1"))
+        }
+        let lhs = dmx_paren(a.text)
+        if is_eq {
+            return .Some(("${lhs} <= 0", "${lhs} > 0"))
+        }
+        if is_gt {
+            return .Some(("${lhs} > 0", "${lhs} <= 0"))
+        }
+        if is_lt {
+            return .Some(("${lhs} < 0", "${lhs} >= 0"))
+        }
+        return .Some(("${lhs} >= 0", "${lhs} < 0"))
+    }
+    if ops.len() < 2 {
+        return .None
+    }
+    let a = dmx_resolve_op(env, ops[0], xlen)
+    let b = dmx_resolve_op(env, ops[1], xlen)
+    if m == "beq" || m == "beql" {
+        return .Some((
+            dmx_cmp_text(a, b, "==", false, xlen),
+            dmx_cmp_text(a, b, "!=", false, xlen),
+        ))
+    }
+    if m == "bne" || m == "bnel" {
+        return .Some((
+            dmx_cmp_text(a, b, "!=", false, xlen),
+            dmx_cmp_text(a, b, "==", false, xlen),
+        ))
+    }
+    .None
+}
+
+priv fn dmx_call_args(env: DMXEnv, xctx: DMXCtx) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let stop = false
+    for i in 0..4 {
+        if stop {
+            break
+        }
+        let idx = 4 + i
+        let bit = dmx_bit(idx)
+        let defined = ((env.defined_args | xctx.param_mask) & bit) != 0
+        if !defined {
+            stop = true
+        } else {
+            let txt = dmx_resolve_text(env, dmx_reg_name(idx), xctx.xlen)
+            args.push(txt)
+        }
+    }
+    args
+}
+
+priv fn dmx_join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+priv fn dmx_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dmx_emit_call(mut st: DCState, name: str, env: DMXEnv, xctx: DMXCtx, indent: u64) {
+    let args = dmx_call_args(env, xctx)
+    let text = "v0 = ${name}(${dmx_join_args(args)});"
+    dmx_line(mut st, indent, text)
+}
+
+priv fn dmx_indirect_target(addr_expr: DMXExpr, xctx: DMXCtx) -> str {
+    if addr_expr.has_const {
+        if dmx_call_name(addr_expr.const_val, xctx) is .Some(n) {
+            return n
+        }
+        return "sub_${hex_u64(addr_expr.const_val)}"
+    }
+    if dmx_is_atom(addr_expr.text) {
+        return addr_expr.text.clone()
+    }
+    "(*${dmx_paren(addr_expr.text)})"
+}
+
+priv fn dmx_emit_store(
+    mut st: DCState,
+    insn: Instruction,
+    m: str,
+    ops: Vec<str>,
+    indent: u64,
+    env: DMXEnv,
+    xctx: DMXCtx,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(mem) = dmx_resolve_mem(env, ops[1], xctx) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let src = dmx_resolve_op(env, ops[0], xctx.xlen)
+    let ty = dmx_store_cast_ty(m, xctx.is64)
+    let width = dmx_load_bits(m, xctx.is64)
+    let val = if mem.text.starts_with("local_") && mem.width >= width {
+        src
+    } else {
+        dmx_apply_cast(ty, src, width)
+    }
+    dc_emit_assign(mut st, mem.text, val.text, indent)
+}
+
+priv fn dmx_emit_pure(
+    mut st: DCState,
+    insn: Instruction,
+    m: str,
+    ops: Vec<str>,
+    indent: u64,
+    env: DMXEnv,
+    xctx: DMXCtx,
+) -> bool {
+    let def_opt = dmx_build_pure(insn, m, env, xctx, xctx.is64)
+    let .Some(def) = def_opt else { return false }
+    if def.dst_idx == 0 {
+        return true
+    }
+    let dst = def.dst_key.clone()
+    let xlen = xctx.xlen
+    if m == "move" || m == "mv" {
+        if def.expr.text != dst {
+            dc_emit_assign(mut st, dst, def.expr.text, indent)
+        }
+        return true
+    }
+    if m == "addi" || m == "addiu" || m == "daddi" || m == "daddiu" {
+        if ops.len() == 3 {
+            if dmx_reg_idx(ops[1]) is .Some(dst_idx) && dst_idx == def.dst_idx {
+                if dmips_parse_signed(ops[2]) is .Some(v) {
+                    if v == 0 {
+                        return true
+                    }
+                    if v < 0 {
+                        dmx_line(mut st, indent, "${dst} -= 0x${hex_u64(dmips_abs_i64(v))};")
+                    } else {
+                        dmx_line(mut st, indent, "${dst} += 0x${hex_u64(v.to_u64())};")
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    if m == "andi" || m == "ori" || m == "xori" {
+        if ops.len() == 3 {
+            if dmx_reg_idx(ops[1]) is .Some(dst_idx) && dst_idx == def.dst_idx {
+                let rhs = dmx_resolve_op(env, ops[2], xlen)
+                let rtxt = dmx_paren(rhs.text)
+                let opc = if m == "andi" {
+                    "&="
+                } else if m == "ori" {
+                    "|="
+                } else {
+                    "^="
+                }
+                dmx_line(mut st, indent, "${dst} ${opc} ${rtxt};")
+                return true
+            }
+        }
+    }
+    if (m == "add" || m == "addu" || m == "dadd" || m == "daddu" || m == "sub"
+        || m == "subu" || m == "dsub" || m == "dsubu" || m == "and" || m == "or"
+        || m == "xor" || m == "mul") && ops.len() == 3 {
+        if dmx_reg_idx(ops[1]) is .Some(dst_idx) && dst_idx == def.dst_idx {
+            if def.expr.text == dst {
+                return true
+            }
+            let rhs = dmx_resolve_op(env, ops[2], xlen)
+            let rtxt = dmx_paren(rhs.text)
+            let opc = if m == "add" || m == "addu" || m == "dadd" || m == "daddu" {
+                "+="
+            } else if m == "sub" || m == "subu" || m == "dsub" || m == "dsubu" {
+                "-="
+            } else if m == "and" {
+                "&="
+            } else if m == "or" {
+                "|="
+            } else if m == "xor" {
+                "^="
+            } else {
+                "*="
+            }
+            dmx_line(mut st, indent, "${dst} ${opc} ${rtxt};")
+            return true
+        }
+    }
+    if def.expr.text == dst {
+        return true
+    }
+    dc_emit_assign(mut st, dst, def.expr.text, indent)
+    true
+}
+
+priv fn dmx_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    env: DMXEnv,
+    xctx: DMXCtx,
+) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "nop" {
+        return
+    }
+    let ops = dmips_ops(insn.operands)
+    let xlen = xctx.xlen
+    if m == "ret" {
+        dmx_line(mut st, indent, "return;")
+        return
+    }
+    if m == "jr" {
+        if ops.len() >= 1 && dmx_reg_idx(ops[0]) is .Some(31) {
+            dmx_line(mut st, indent, "return;")
+        } else if ops.len() >= 1 {
+            let reg = dmx_resolve_text(env, ops[0], xlen)
+            dmx_line(mut st, indent, "goto *${reg};")
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if dmx_is_store_m(m) {
+        dmx_emit_store(mut st, insn, m, ops, indent, env, xctx)
+        return
+    }
+    if m == "j" {
+        if dmips_target(insn) is .Some(t) {
+            dc_emit_goto(mut st, indent, t)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "jal" || m == "call" {
+        if dmips_target(insn) is .Some(t) {
+            let name = dmx_call_name(t, xctx) ?? "sub_${hex_u64(t)}"
+            dmx_emit_call(mut st, name, env, xctx, indent)
+        } else if ops.len() >= 1 {
+            let e = dmx_resolve_op(env, ops[0], xlen)
+            let name = dmx_indirect_target(e, xctx)
+            dmx_emit_call(mut st, name, env, xctx, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "jalr" {
+        let rd_op = if ops.len() >= 2 { ops[0] } else { "ra" }
+        let rs_op = if ops.len() >= 2 { ops[1] } else if ops.len() >= 1 { ops[0] } else { "" }
+        if rs_op.trim().is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let e = dmx_resolve_op(env, rs_op, xlen)
+        let name = dmx_indirect_target(e, xctx)
+        if dmx_is_zero_reg(rd_op) {
+            dmx_line(mut st, indent, "goto *${dmx_paren(e.text)};")
+            st.structured = false
+        } else {
+            dmx_emit_call(mut st, name, env, xctx, indent)
+        }
+        return
+    }
+    if dmips_is_branch(m) {
+        if dmips_target(insn) is .Some(t) {
+            let cond = if dmx_branch_cond(m, ops.view_of(), env, xctx) is .Some(pair) {
+                pair.0
+            } else {
+                m.clone()
+            }
+            let text = "if (${cond}) goto loc_${hex_u64(t)};"
+            dmx_line(mut st, indent, text)
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "movz" || m == "movn" {
+        if ops.len() == 3 {
+            let dst = dmips_op_text(ops[0])
+            let a = dmx_resolve_op(env, ops[1], xlen)
+            let b = dmx_resolve_op(env, ops[2], xlen)
+            let opc = if m == "movz" { "==" } else { "!=" }
+            dmx_line(
+                mut st,
+                indent,
+                "if (${dmx_paren(b.text)} ${opc} 0) ${dst} = ${dmx_paren(a.text)};",
+            )
+            return
+        }
+    }
+    if m == "mthi" || m == "mtlo" {
+        if ops.len() == 1 {
+            let src = dmx_resolve_text(env, ops[0], xlen)
+            if m == "mthi" {
+                dc_emit_assign(mut st, "hi", src, indent)
+            } else {
+                dc_emit_assign(mut st, "lo", src, indent)
+            }
+            return
+        }
+    }
+    if m == "mult" || m == "multu" || m == "div" || m == "divu" {
+        if ops.len() == 2 {
+            let a = dmx_resolve_op(env, ops[0], xlen)
+            let b = dmx_resolve_op(env, ops[1], xlen)
+            let sym = if m == "mult" || m == "multu" { "*" } else { "/" }
+            let text = dmx_combine(a.text, sym, b.text)
+            dc_emit_assign(mut st, "lo", text, indent)
+            return
+        }
+    }
+    if m == "clz" || m == "clo" {
+        if ops.len() == 2 {
+            let dst = dmips_op_text(ops[0])
+            let a = dmx_resolve_op(env, ops[1], xlen)
+            dmx_line(mut st, indent, "${dst} = ${m}(${dmx_paren(a.text)});")
+            return
+        }
+    }
+    if m == "movz.s" || m == "movz.d" || m == "movn.s" || m == "movn.d" {
+        if ops.len() == 3 {
+            let dst = dmips_op_text(ops[0])
+            let a = dmx_resolve_op(env, ops[1], xlen)
+            let b = dmx_resolve_op(env, ops[2], xlen)
+            let opc = if m.starts_with("movz") { "==" } else { "!=" }
+            dmx_line(
+                mut st,
+                indent,
+                "if (${dmx_paren(b.text)} ${opc} 0) ${dst} = ${dmx_paren(a.text)};",
+            )
+            return
+        }
+    }
+    if m == "movf.s" || m == "movf.d" || m == "movt.s" || m == "movt.d" {
+        if ops.len() == 3 {
+            let dst = dmips_op_text(ops[0])
+            let a = dmx_resolve_op(env, ops[1], xlen)
+            let cc = dmips_op_text(ops[2])
+            let cond = if m.starts_with("movt") { cc } else { "!${cc}" }
+            dmx_line(mut st, indent, "if (${cond}) ${dst} = ${dmx_paren(a.text)};")
+            return
+        }
+    }
+    if dmx_emit_pure(mut st, insn, m, ops, indent, env, xctx) {
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+priv fn dmx_env_override_atom(env: DMXEnv, idx: u64, text: str, xlen: u16) -> DMXEnv {
+    let out = dmx_env_new()
+    out.defined_args = env.defined_args
+    let kept: Vec<DMXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key_idx != idx {
+            kept.push(dmx_clone_expr(env.exprs[i]))
+        }
+    }
+    out.exprs = kept
+    let e = DMXExpr {
+        key: text.clone(),
+        key_idx: idx,
+        text: text.clone(),
+        width: xlen,
+        deps: 0,
+        has_load: false,
+        has_const: false,
+        const_val: 0,
+        use_idx: 0,
+    }
+    dmx_env_set(mut out, e)
+    out
+}
