@@ -1,0 +1,1859 @@
+/// Z80 → ESIL lifter: turns one decoded `Instruction` into a comma-separated expression that
+/// `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same instruction always
+/// gives the same string. Unsupported mnemonics/operands return `.None`; malformed or oversized
+/// operand text is rejected before any unbounded scan.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop`, `di`, `ei`, `halt` → `Some("")` (no VM state models interrupt enable or halted).
+/// - `ld`: 8-bit register/immediate/`(hl)`/`(bc)`/`(de)`/`(ix±d)`/`(iy±d)`/`(nn)` loads and stores;
+///   16-bit pairs `bc`/`de`/`hl`/`af` and `ix`/`iy`/`sp` immediate, pair and `(nn)` loads/stores;
+///   `ld sp,hl`, `ld sp,ix`, `ld sp,iy`.
+/// - `add`/`adc`/`sub`/`sbc`/`and`/`xor`/`or`/`cp` on `a` with `r`, `$n`, or memory.
+/// - `inc`/`dec` on `r`, memory and the 16-bit pairs `bc`/`de`/`hl`/`ix`/`iy`/`sp`.
+/// - `rlc`/`rrc`/`rl`/`rr`/`sla`/`sra`/`sll`/`srl` (CB and indexed) and accumulator
+///   `rlca`/`rrca`/`rla`/`rra`.
+/// - `bit`/`res`/`set n,r|mem`.
+/// - `neg`, `cpl`, `scf`, `ccf`.
+/// - `push`/`pop` for `bc`/`de`/`hl`/`af`/`ix`/`iy`.
+/// - `jp`/`jr`/`djnz`/`call`/`ret`/`reti`/`retn`/`rst`, including conditional forms.
+///
+/// Registers are `a`, `f`, `b`, `c`, `d`, `e`, `h`, `l`, `ix`, `iy`, `sp`, `pc`; the pairs
+/// `bc`/`de`/`hl`/`af` are stored in their high/low bytes. Every 8-bit write is masked to `0xff`
+/// (16-bit writes to `0xffff`) and memory is byte-addressed little-endian via il.blood byte cells.
+///
+/// Flags convention: `f` is the Z80 flags byte — bit 7 S, bit 6 Z, bit 5 zero, bit 4 H, bit 3 zero,
+/// bit 2 P/V (parity for logic/rotate/bit, signed overflow for arithmetic), bit 1 N, bit 0 C.
+/// Arithmetic/logic/inc/dec/rotates/bit write `f` with those bits; `bit` preserves C and sets H;
+/// `res`/`set`/`ld`/16-bit inc/dec leave `f` untouched; accumulator rotates update only C.
+/// Conditional branches test `f` through `?{ ... }`. The VM's own booleans are only approximate
+/// (`zero` mirrors the 8-bit result and `carry` is synced from `f` for arithmetic; `sign` is the
+/// VM's bit 63, so Z80 sign is `f` bit 7).
+///
+/// Scratch registers `__e` (effective address), `__x`/`__y` (operands), `__r` (result), `__t`
+/// (wide result), `__ci`/`__c`/`__n`/`__b` (carry/bit temporaries), `__v` (flag temporary) and
+/// `__f` (flags temporary) stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const ZL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const ZL_MAX_TEXT: u64 = 128
+/// Longest single operand/memory expression accepted.
+priv const ZL_MAX_OPERAND: u64 = 64
+/// Longest numeric literal digits accepted (16-bit values fit easily).
+priv const ZL_MAX_DIGITS: u64 = 8
+
+@derive(Copy, Eq)
+priv enum ZlKind {
+    Reg8
+    Reg16
+    Imm
+    Mem
+}
+
+/// One parsed Z80 operand: register, immediate, or memory reference.
+priv struct ZlOp {
+    kind: ZlKind
+    /// Register name for Reg8/Reg16; memory base (`hl`, `bc`, `de`, `ix`, `iy`, `abs`) for Mem.
+    reg: str
+    /// Immediate value, or absolute address for an `abs` memory operand.
+    imm: u64
+    /// Signed displacement for `(ix±d)` / `(iy±d)`.
+    disp: i64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn zl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn zl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn zl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > ZL_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if zl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `$hex`, `0xhex` or decimal; `.None` on empty, bad digits or overflow.
+priv fn zl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > ZL_MAX_DIGITS + 2 {
+        return .None
+    }
+    if text.byte(0) == '$' {
+        return zl_parse_digits(text[1..], 16)
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return zl_parse_digits(text[2..], 16)
+    }
+    zl_parse_digits(text, 10)
+}
+
+priv fn zl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn zl_reg8_name(name: str) -> bool {
+    name == "a" || name == "b" || name == "c" || name == "d" || name == "e" || name == "h"
+        || name == "l"
+}
+
+priv fn zl_reg16_name(name: str) -> bool {
+    name == "bc" || name == "de" || name == "hl" || name == "sp" || name == "af"
+        || name == "ix" || name == "iy"
+}
+
+priv fn zl_pair_hi(name: str) -> Option<str> {
+    if name == "bc" {
+        .Some("b")
+    } else if name == "de" {
+        .Some("d")
+    } else if name == "hl" {
+        .Some("h")
+    } else if name == "af" {
+        .Some("a")
+    } else {
+        .None
+    }
+}
+
+priv fn zl_pair_lo(name: str) -> Option<str> {
+    if name == "bc" {
+        .Some("c")
+    } else if name == "de" {
+        .Some("e")
+    } else if name == "hl" {
+        .Some("l")
+    } else if name == "af" {
+        .Some("f")
+    } else {
+        .None
+    }
+}
+
+/// Parses `(hl)`, `(bc)`, `(de)`, `(ix±$NN)`, `(iy±$NN)`, `(ix)`, `(iy)` and `($NNNN)`.
+priv fn zl_parse_mem(text: str) -> Option<ZlOp> {
+    if text.len() < 3 || text.len() > ZL_MAX_OPERAND {
+        return .None
+    }
+    if text.byte(0) != '(' || text.byte(text.len() - 1) != ')' {
+        return .None
+    }
+    let inner = text[1..text.len() - 1].trim().clone()
+    if inner.is_empty() || inner.len() > ZL_MAX_OPERAND - 2 {
+        return .None
+    }
+    if inner == "hl" || inner == "bc" || inner == "de" {
+        return .Some(ZlOp { kind: .Mem, reg: inner, imm: 0, disp: 0 })
+    }
+    if inner.starts_with("ix") || inner.starts_with("iy") {
+        let base = inner[0..2].clone()
+        if inner.len() == 2 {
+            return .Some(ZlOp { kind: .Mem, reg: base, imm: 0, disp: 0 })
+        }
+        let sign_b = inner.byte(2)
+        if sign_b != '+' && sign_b != '-' {
+            return .None
+        }
+        let rest = inner[3..].trim().clone()
+        if rest.is_empty() {
+            return .None
+        }
+        let .Some(mag) = zl_parse_num(rest) else { return .None }
+        if mag > 0xff {
+            return .None
+        }
+        let disp: i64 = if sign_b == '-' { 0 - mag.to_i64() } else { mag.to_i64() }
+        return .Some(ZlOp { kind: .Mem, reg: base, imm: 0, disp })
+    }
+    let .Some(nn) = zl_parse_num(inner) else { return .None }
+    if nn > 0xffff {
+        return .None
+    }
+    .Some(ZlOp { kind: .Mem, reg: "abs", imm: nn, disp: 0 })
+}
+
+/// Parses a single operand: memory, then register, then immediate.
+priv fn zl_parse_op(text: str) -> Option<ZlOp> {
+    if text.is_empty() || text.len() > ZL_MAX_OPERAND {
+        return .None
+    }
+    if text.byte(0) == '(' {
+        return zl_parse_mem(text)
+    }
+    if zl_reg8_name(text) {
+        return .Some(ZlOp { kind: .Reg8, reg: text.clone(), imm: 0, disp: 0 })
+    }
+    if zl_reg16_name(text) {
+        return .Some(ZlOp { kind: .Reg16, reg: text.clone(), imm: 0, disp: 0 })
+    }
+    let .Some(v) = zl_parse_num(text) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(ZlOp { kind: .Imm, reg: "", imm: v, disp: 0 })
+}
+
+/// Splits operand text on top-level commas (parentheses group) into at most two trimmed parts.
+priv fn zl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > ZL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn zl_disp_mag(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Emits tokens assigning the effective address of `o` to `__e` (value before name, per IL `=`).
+priv fn zl_ea(out: str, o: ZlOp) -> Option<str> {
+    if o.kind != .Mem {
+        return .None
+    }
+    let b = zl_add(out, "__e")
+    if o.reg == "abs" {
+        b = zl_add(b, zl_imm_tok(o.imm))
+        return .Some(zl_add(b, "="))
+    }
+    if o.reg == "hl" || o.reg == "bc" || o.reg == "de" {
+        let hi = zl_pair_hi(o.reg)?
+        let lo = zl_pair_lo(o.reg)?
+        b = zl_add(b, hi)
+        b = zl_add(b, "0x100")
+        b = zl_add(b, "*")
+        b = zl_add(b, lo)
+        b = zl_add(b, "|")
+        b = zl_add(b, "0xffff")
+        b = zl_add(b, "&")
+        return .Some(zl_add(b, "="))
+    }
+    if o.reg == "ix" || o.reg == "iy" {
+        b = zl_add(b, o.reg)
+        if o.disp != 0 {
+            b = zl_add(b, zl_imm_tok(zl_disp_mag(o.disp)))
+            if o.disp < 0 {
+                b = zl_add(b, "-")
+            } else {
+                b = zl_add(b, "+")
+            }
+        }
+        b = zl_add(b, "0xffff")
+        b = zl_add(b, "&")
+        return .Some(zl_add(b, "="))
+    }
+    .None
+}
+
+/// Reads an 8-bit operand into scratch `dst`, masking registers/immediates to one byte.
+priv fn zl_read_byte(out: str, o: ZlOp, dst: str) -> Option<str> {
+    if o.kind is .Reg8 {
+        let b = zl_add(out, dst)
+        b = zl_add(b, o.reg)
+        b = zl_add(b, "0xff")
+        b = zl_add(b, "&")
+        return .Some(zl_add(b, "="))
+    }
+    if o.kind is .Imm {
+        if o.imm > 0xff {
+            return .None
+        }
+        let b = zl_add(out, dst)
+        b = zl_add(b, zl_imm_tok(o.imm))
+        return .Some(zl_add(b, "="))
+    }
+    if o.kind is .Mem {
+        let b = zl_ea(out, o)?
+        b = zl_add(b, dst)
+        b = zl_add(b, "[__e]")
+        return .Some(zl_add(b, "="))
+    }
+    .None
+}
+
+/// Writes the token value `src` to a register or memory operand.
+priv fn zl_write_byte(out: str, o: ZlOp, src: str) -> Option<str> {
+    if o.kind is .Reg8 {
+        let b = zl_add(out, o.reg)
+        b = zl_add(b, src)
+        return .Some(zl_add(b, "="))
+    }
+    if o.kind is .Mem {
+        let b = zl_ea(out, o)?
+        b = zl_add(b, src)
+        return .Some(zl_add(b, "=[__e]"))
+    }
+    .None
+}
+
+priv fn zl_set_pair_imm(out: str, pair: str, v: u64) -> Option<str> {
+    let hi = zl_pair_hi(pair)?
+    let lo = zl_pair_lo(pair)?
+    let b = zl_add(out, lo)
+    b = zl_add(b, zl_imm_tok(v & 0xff))
+    b = zl_add(b, "=")
+    b = zl_add(b, hi)
+    b = zl_add(b, zl_imm_tok((v >> 8) & 0xff))
+    .Some(zl_add(b, "="))
+}
+
+priv fn zl_inc_e(out: str) -> str {
+    let b = zl_add(out, "__e")
+    b = zl_add(b, "__e")
+    b = zl_add(b, "1")
+    b = zl_add(b, "+")
+    b = zl_add(b, "0xffff")
+    b = zl_add(b, "&")
+    zl_add(b, "=")
+}
+
+priv fn zl_load_pair_mem(out: str, hi: str, lo: str) -> str {
+    let b = zl_add(out, lo)
+    b = zl_add(b, "[__e]")
+    b = zl_add(b, "=")
+    b = zl_inc_e(b)
+    b = zl_add(b, hi)
+    b = zl_add(b, "[__e]")
+    zl_add(b, "=")
+}
+
+priv fn zl_store_pair_mem(out: str, hi: str, lo: str) -> str {
+    let b = zl_add(out, lo)
+    b = zl_add(b, "=[__e]")
+    b = zl_inc_e(b)
+    b = zl_add(b, hi)
+    zl_add(b, "=[__e]")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flag helpers. `__f` is accumulated then copied to `f`; bit positions are Z80's.
+// ---------------------------------------------------------------------------------------------
+
+/// `__f = (r & 0x80) | ((r == 0) * 0x40)`.
+priv fn zl_f_sz(out: str) -> str {
+    let b = zl_add(out, "__f")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "0x80")
+    b = zl_add(b, "&")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "0")
+    b = zl_add(b, "==")
+    b = zl_add(b, "0x40")
+    b = zl_add(b, "*")
+    b = zl_add(b, "|")
+    zl_add(b, "=")
+}
+
+/// `__f |= (r & 0x80) | ((r == 0) * 0x40)`.
+priv fn zl_f_or_sz(out: str) -> str {
+    let b = zl_add(out, "__f")
+    b = zl_add(b, "__f")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "0x80")
+    b = zl_add(b, "&")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "0")
+    b = zl_add(b, "==")
+    b = zl_add(b, "0x40")
+    b = zl_add(b, "*")
+    b = zl_add(b, "|")
+    b = zl_add(b, "|")
+    zl_add(b, "=")
+}
+
+/// `__f |= __v * mask` (mask places a 0/1 flag in its bit position).
+priv fn zl_f_or_v(out: str, mask: str) -> str {
+    let b = zl_add(out, "__f")
+    b = zl_add(b, "__f")
+    b = zl_add(b, "__v")
+    b = zl_add(b, mask)
+    b = zl_add(b, "*")
+    b = zl_add(b, "|")
+    zl_add(b, "=")
+}
+
+priv fn zl_f_or_const(out: str, mask: str) -> str {
+    let b = zl_add(out, "__f")
+    b = zl_add(b, "__f")
+    b = zl_add(b, mask)
+    b = zl_add(b, "|")
+    zl_add(b, "=")
+}
+
+priv fn zl_f_assign(out: str) -> str {
+    let b = zl_add(out, "f")
+    b = zl_add(b, "__f")
+    zl_add(b, "=")
+}
+
+/// ORs even-parity of `__r` into `__f` bit 2.
+priv fn zl_f_or_parity(out: str) -> str {
+    let b = zl_add(out, "__v")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "4")
+    b = zl_add(b, ">>")
+    b = zl_add(b, "^")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "2")
+    b = zl_add(b, ">>")
+    b = zl_add(b, "^")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "1")
+    b = zl_add(b, ">>")
+    b = zl_add(b, "^")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "1")
+    b = zl_add(b, "&")
+    b = zl_add(b, "1")
+    b = zl_add(b, "^")
+    b = zl_add(b, "=")
+    zl_f_or_v(b, "0x4")
+}
+
+/// Makes the VM's carry boolean mirror `f` bit 0 (`?{}` leaves carry false when C is clear).
+priv fn zl_sync_carry(out: str) -> str {
+    let b = zl_add(out, "f")
+    b = zl_add(b, "1")
+    b = zl_add(b, "&")
+    b = zl_add(b, "?{")
+    b = zl_add(b, "0")
+    b = zl_add(b, "1")
+    b = zl_add(b, "-")
+    b = zl_add(b, "pop")
+    zl_add(b, "}")
+}
+
+/// Syncs VM carry from `f`, then re-runs `a,a,=` so VM zero reflects 8-bit `a` without clearing it.
+priv fn zl_sync_carry_a(out: str) -> str {
+    let b = zl_sync_carry(out)
+    b = zl_add(b, "a")
+    b = zl_add(b, "a")
+    zl_add(b, "=")
+}
+
+priv fn zl_update_carry_f(out: str, bitreg: str) -> str {
+    let b = zl_add(out, "f")
+    b = zl_add(b, "f")
+    b = zl_add(b, "0xfe")
+    b = zl_add(b, "&")
+    b = zl_add(b, bitreg)
+    b = zl_add(b, "|")
+    zl_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU / inc / dec / rotates / bit / misc.
+// ---------------------------------------------------------------------------------------------
+
+/// `a = a op rhs` for alu index 0..7 (add, adc, sub, sbc, and, xor, or, cp).
+priv fn zl_lift_alu(out: str, alu: u64, rhs: ZlOp) -> Option<str> {
+    let b = zl_add(out, "__x")
+    b = zl_add(b, "a")
+    b = zl_add(b, "0xff")
+    b = zl_add(b, "&")
+    b = zl_add(b, "=")
+    b = zl_read_byte(b, rhs, "__y")?
+
+    if alu == 4 || alu == 5 || alu == 6 {
+        let op = if alu == 4 { "&" } else if alu == 5 { "^" } else { "|" }
+        let c = zl_add(b, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "__y")
+        c = zl_add(c, op)
+        c = zl_add(c, "=")
+        c = zl_f_sz(c)
+        if alu == 4 {
+            c = zl_f_or_const(c, "0x10")
+        }
+        c = zl_f_or_parity(c)
+        c = zl_f_assign(c)
+        c = zl_add(c, "a")
+        c = zl_add(c, "__r")
+        return .Some(zl_add(c, "="))
+    }
+
+    let c = b.clone()
+    if alu == 1 || alu == 3 {
+        c = zl_add(c, "__ci")
+        c = zl_add(c, "f")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else {
+        c = zl_add(c, "__ci")
+        c = zl_add(c, "0")
+        c = zl_add(c, "=")
+    }
+
+    if alu == 0 || alu == 1 {
+        c = zl_add(c, "__t")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "__y")
+        c = zl_add(c, "+")
+        if alu == 1 {
+            c = zl_add(c, "__ci")
+            c = zl_add(c, "+")
+        }
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__t")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_f_sz(c)
+        // H: low nibbles plus carry-in > 0xf
+        c = zl_add(c, "__v")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "0xf")
+        c = zl_add(c, "&")
+        c = zl_add(c, "__y")
+        c = zl_add(c, "0xf")
+        c = zl_add(c, "&")
+        c = zl_add(c, "+")
+        if alu == 1 {
+            c = zl_add(c, "__ci")
+            c = zl_add(c, "+")
+        }
+        c = zl_add(c, "0xf")
+        c = zl_add(c, ">")
+        c = zl_add(c, "=")
+        c = zl_f_or_v(c, "0x10")
+        // V: (a ^ r) & (b ^ r) & 0x80 != 0
+        c = zl_add(c, "__v")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "^")
+        c = zl_add(c, "__y")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "^")
+        c = zl_add(c, "&")
+        c = zl_add(c, "0x80")
+        c = zl_add(c, "&")
+        c = zl_add(c, "0")
+        c = zl_add(c, "!=")
+        c = zl_add(c, "=")
+        c = zl_f_or_v(c, "0x4")
+        // C: wide sum > 0xff
+        c = zl_add(c, "__v")
+        c = zl_add(c, "__t")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, ">")
+        c = zl_add(c, "=")
+        c = zl_f_or_v(c, "0x1")
+        c = zl_f_assign(c)
+        c = zl_add(c, "a")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "=")
+        return .Some(zl_sync_carry_a(c))
+    }
+
+    // sub/sbc/cp
+    c = zl_add(c, "__r")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "__y")
+    c = zl_add(c, "-")
+    c = zl_add(c, "__ci")
+    c = zl_add(c, "-")
+    c = zl_add(c, "0xff")
+    c = zl_add(c, "&")
+    c = zl_add(c, "=")
+    c = zl_f_sz(c)
+    // H: (x & 0xf) < ((y & 0xf) + carry-in)
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "0xf")
+    c = zl_add(c, "&")
+    c = zl_add(c, "__y")
+    c = zl_add(c, "0xf")
+    c = zl_add(c, "&")
+    c = zl_add(c, "__ci")
+    c = zl_add(c, "+")
+    c = zl_add(c, "<")
+    c = zl_add(c, "=")
+    c = zl_f_or_v(c, "0x10")
+    // V: (a ^ b) & (a ^ r) & 0x80 != 0
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "__y")
+    c = zl_add(c, "^")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "__r")
+    c = zl_add(c, "^")
+    c = zl_add(c, "&")
+    c = zl_add(c, "0x80")
+    c = zl_add(c, "&")
+    c = zl_add(c, "0")
+    c = zl_add(c, "!=")
+    c = zl_add(c, "=")
+    c = zl_f_or_v(c, "0x4")
+    c = zl_f_or_const(c, "0x2")
+    // C: x < y + carry-in
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "__y")
+    c = zl_add(c, "__ci")
+    c = zl_add(c, "+")
+    c = zl_add(c, "<")
+    c = zl_add(c, "=")
+    c = zl_f_or_v(c, "0x1")
+    c = zl_f_assign(c)
+    if alu == 7 {
+        // CP keeps a and leaves VM zero/carry exact for the 8-bit subtraction.
+        c = zl_add(c, "__x")
+        c = zl_add(c, "__y")
+        c = zl_add(c, "-")
+        return .Some(zl_add(c, "pop"))
+    }
+    c = zl_add(c, "a")
+    c = zl_add(c, "__r")
+    c = zl_add(c, "=")
+    .Some(zl_sync_carry_a(c))
+}
+
+priv fn zl_lift_incdec16(out: str, o: ZlOp, dec: bool) -> Option<str> {
+    if o.reg == "af" {
+        return .None
+    }
+    let maybe_hi = zl_pair_hi(o.reg)
+    if maybe_hi is .Some(_) {
+        let hi = zl_pair_hi(o.reg)?
+        let lo = zl_pair_lo(o.reg)?
+        let b = zl_add(out, "__t")
+        b = zl_add(b, hi)
+        b = zl_add(b, "0x100")
+        b = zl_add(b, "*")
+        b = zl_add(b, lo)
+        b = zl_add(b, "|")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__r")
+        b = zl_add(b, "__t")
+        b = zl_add(b, "1")
+        if dec {
+            b = zl_add(b, "-")
+        } else {
+            b = zl_add(b, "+")
+        }
+        b = zl_add(b, "0xffff")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, lo)
+        b = zl_add(b, "__r")
+        b = zl_add(b, "0xff")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, hi)
+        b = zl_add(b, "__r")
+        b = zl_add(b, "8")
+        b = zl_add(b, ">>")
+        return .Some(zl_add(b, "="))
+    }
+    let b = zl_add(out, o.reg)
+    b = zl_add(b, o.reg)
+    b = zl_add(b, "1")
+    if dec {
+        b = zl_add(b, "-")
+    } else {
+        b = zl_add(b, "+")
+    }
+    b = zl_add(b, "0xffff")
+    b = zl_add(b, "&")
+    .Some(zl_add(b, "="))
+}
+
+priv fn zl_lift_incdec(out: str, o: ZlOp, dec: bool) -> Option<str> {
+    if o.kind is .Reg16 {
+        return zl_lift_incdec16(out, o, dec)
+    }
+    let b = zl_read_byte(out, o, "__x")?
+    let c = zl_add(b, "__r")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "1")
+    if dec {
+        c = zl_add(c, "-")
+    } else {
+        c = zl_add(c, "+")
+    }
+    c = zl_add(c, "0xff")
+    c = zl_add(c, "&")
+    c = zl_add(c, "=")
+    c = zl_write_byte(c, o, "__r")?
+    // Preserve carry from old f.
+    c = zl_add(c, "__f")
+    c = zl_add(c, "f")
+    c = zl_add(c, "1")
+    c = zl_add(c, "&")
+    c = zl_add(c, "=")
+    c = zl_f_or_sz(c)
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__x")
+    c = zl_add(c, "0xf")
+    c = zl_add(c, "&")
+    if dec {
+        c = zl_add(c, "0")
+    } else {
+        c = zl_add(c, "0xf")
+    }
+    c = zl_add(c, "==")
+    c = zl_add(c, "=")
+    c = zl_f_or_v(c, "0x10")
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__x")
+    if dec {
+        c = zl_add(c, "0x80")
+    } else {
+        c = zl_add(c, "0x7f")
+    }
+    c = zl_add(c, "==")
+    c = zl_add(c, "=")
+    c = zl_f_or_v(c, "0x4")
+    if dec {
+        c = zl_f_or_const(c, "0x2")
+    }
+    c = zl_f_assign(c)
+    c = zl_sync_carry(c)
+    c = zl_add(c, "__r")
+    c = zl_add(c, "__r")
+    c = zl_add(c, "=")
+    .Some(c)
+}
+
+priv fn zl_lift_neg(out: str) -> Option<str> {
+    let b = zl_add(out, "__x")
+    b = zl_add(b, "a")
+    b = zl_add(b, "0xff")
+    b = zl_add(b, "&")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "0")
+    b = zl_add(b, "__x")
+    b = zl_add(b, "-")
+    b = zl_add(b, "0xff")
+    b = zl_add(b, "&")
+    b = zl_add(b, "=")
+    b = zl_f_sz(b)
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__x")
+    b = zl_add(b, "0xf")
+    b = zl_add(b, "&")
+    b = zl_add(b, "0")
+    b = zl_add(b, "!=")
+    b = zl_add(b, "=")
+    b = zl_f_or_v(b, "0x10")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__x")
+    b = zl_add(b, "0x80")
+    b = zl_add(b, "==")
+    b = zl_add(b, "=")
+    b = zl_f_or_v(b, "0x4")
+    b = zl_f_or_const(b, "0x2")
+    b = zl_add(b, "__v")
+    b = zl_add(b, "__x")
+    b = zl_add(b, "0")
+    b = zl_add(b, "!=")
+    b = zl_add(b, "=")
+    b = zl_f_or_v(b, "0x1")
+    b = zl_f_assign(b)
+    b = zl_add(b, "a")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "=")
+    .Some(zl_sync_carry_a(b))
+}
+
+/// Accumulator rotates: 0 `rlca`, 1 `rrca`, 2 `rla`, 3 `rra`. Only C changes in `f`.
+priv fn zl_lift_acc_rot(out: str, kind: u64) -> Option<str> {
+    let b = zl_add(out, "__x")
+    b = zl_add(b, "a")
+    b = zl_add(b, "0xff")
+    b = zl_add(b, "&")
+    b = zl_add(b, "=")
+    if kind == 0 {
+        b = zl_add(b, "__c")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "7")
+        b = zl_add(b, ">>")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__r")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "1")
+        b = zl_add(b, "<<")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "7")
+        b = zl_add(b, ">>")
+        b = zl_add(b, "|")
+        b = zl_add(b, "0xff")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+    } else if kind == 1 {
+        b = zl_add(b, "__c")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__r")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "1")
+        b = zl_add(b, ">>")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "7")
+        b = zl_add(b, "<<")
+        b = zl_add(b, "|")
+        b = zl_add(b, "0xff")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+    } else if kind == 2 {
+        b = zl_add(b, "__c")
+        b = zl_add(b, "f")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__n")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "7")
+        b = zl_add(b, ">>")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__r")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "1")
+        b = zl_add(b, "<<")
+        b = zl_add(b, "__c")
+        b = zl_add(b, "|")
+        b = zl_add(b, "0xff")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+    } else {
+        b = zl_add(b, "__c")
+        b = zl_add(b, "f")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__n")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__r")
+        b = zl_add(b, "__x")
+        b = zl_add(b, "1")
+        b = zl_add(b, ">>")
+        b = zl_add(b, "__c")
+        b = zl_add(b, "7")
+        b = zl_add(b, "<<")
+        b = zl_add(b, "|")
+        b = zl_add(b, "0xff")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+    }
+    b = zl_add(b, "a")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "=")
+    let carry_reg = if kind == 2 || kind == 3 { "__n" } else { "__c" }
+    b = zl_update_carry_f(b, carry_reg)
+    .Some(zl_sync_carry_a(b))
+}
+
+/// CB rotates/shifts: 0 rlc, 1 rrc, 2 rl, 3 rr, 4 sla, 5 sra, 6 sll, 7 srl.
+priv fn zl_lift_cb_rot(out: str, kind: u64, o: ZlOp) -> Option<str> {
+    let b = zl_read_byte(out, o, "__x")?
+    let c = b.clone()
+    if kind == 0 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "7")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "<<")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "7")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "|")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else if kind == 1 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "7")
+        c = zl_add(c, "<<")
+        c = zl_add(c, "|")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else if kind == 2 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "7")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__ci")
+        c = zl_add(c, "f")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "<<")
+        c = zl_add(c, "__ci")
+        c = zl_add(c, "|")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else if kind == 3 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__ci")
+        c = zl_add(c, "f")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "__ci")
+        c = zl_add(c, "7")
+        c = zl_add(c, "<<")
+        c = zl_add(c, "|")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else if kind == 4 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "7")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "<<")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else if kind == 5 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "0x80")
+        c = zl_add(c, "&")
+        c = zl_add(c, "|")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else if kind == 6 {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "7")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "<<")
+        c = zl_add(c, "1")
+        c = zl_add(c, "|")
+        c = zl_add(c, "0xff")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+    } else {
+        c = zl_add(c, "__c")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        c = zl_add(c, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, "1")
+        c = zl_add(c, ">>")
+        c = zl_add(c, "=")
+    }
+    let d = zl_write_byte(c, o, "__r")?
+    let e = zl_f_sz(d)
+    e = zl_f_or_parity(e)
+    e = zl_add(e, "__f")
+    e = zl_add(e, "__f")
+    e = zl_add(e, "__c")
+    e = zl_add(e, "|")
+    e = zl_add(e, "=")
+    e = zl_f_assign(e)
+    e = zl_sync_carry(e)
+    e = zl_add(e, "__r")
+    e = zl_add(e, "__r")
+    .Some(zl_add(e, "="))
+}
+
+/// `bit`/`res`/`set n, r|mem`.
+priv fn zl_lift_bitop(out: str, name: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(nop) = zl_parse_op(raw[0]) else { return .None }
+    if nop.kind != .Imm || nop.imm > 7 {
+        return .None
+    }
+    let .Some(dst_op) = zl_parse_op(raw[1]) else { return .None }
+    let n = nop.imm
+    let one: u64 = 1
+    let mask: u64 = one << n
+    let b = zl_read_byte(out, dst_op, "__x")?
+    if name == "res" {
+        let inv_mask = 0xff ^ mask
+        let c = zl_add(b, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, zl_imm_tok(inv_mask))
+        c = zl_add(c, "&")
+        c = zl_add(c, "=")
+        return zl_write_byte(c, dst_op, "__r")
+    }
+    if name == "set" {
+        let c = zl_add(b, "__r")
+        c = zl_add(c, "__x")
+        c = zl_add(c, zl_imm_tok(mask))
+        c = zl_add(c, "|")
+        c = zl_add(c, "=")
+        return zl_write_byte(c, dst_op, "__r")
+    }
+    // bit
+    let c = zl_add(b, "__b")
+    c = zl_add(c, "__x")
+    c = zl_add(c, zl_imm_tok(n))
+    c = zl_add(c, ">>")
+    c = zl_add(c, "1")
+    c = zl_add(c, "&")
+    c = zl_add(c, "=")
+    // preserve C
+    c = zl_add(c, "__f")
+    c = zl_add(c, "f")
+    c = zl_add(c, "1")
+    c = zl_add(c, "&")
+    c = zl_add(c, "=")
+    // Z and P/V (both set when the tested bit is 0)
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__b")
+    c = zl_add(c, "0")
+    c = zl_add(c, "==")
+    c = zl_add(c, "=")
+    c = zl_f_or_v(c, "0x44")
+    c = zl_f_or_const(c, "0x10")
+    if n == 7 {
+        c = zl_add(c, "__f")
+        c = zl_add(c, "__f")
+        c = zl_add(c, "__b")
+        c = zl_add(c, "0x80")
+        c = zl_add(c, "*")
+        c = zl_add(c, "|")
+        c = zl_add(c, "=")
+    }
+    c = zl_f_assign(c)
+    c = zl_sync_carry(c)
+    c = zl_add(c, "__v")
+    c = zl_add(c, "__b")
+    .Some(zl_add(c, "="))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loads and stores.
+// ---------------------------------------------------------------------------------------------
+
+priv fn zl_lift_ld(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let d = zl_parse_op(raw[0])?
+    let s = zl_parse_op(raw[1])?
+    if d.kind is .Reg8 {
+        if s.kind is .Reg8 {
+            let b = zl_add("", d.reg)
+            b = zl_add(b, s.reg)
+            b = zl_add(b, "0xff")
+            b = zl_add(b, "&")
+            return .Some(zl_add(b, "="))
+        }
+        if s.kind is .Imm {
+            if s.imm > 0xff {
+                return .None
+            }
+            let b = zl_add("", d.reg)
+            b = zl_add(b, zl_imm_tok(s.imm))
+            return .Some(zl_add(b, "="))
+        }
+        if s.kind is .Mem {
+            let b = zl_ea("", s)?
+            b = zl_add(b, d.reg)
+            b = zl_add(b, "[__e]")
+            return .Some(zl_add(b, "="))
+        }
+        return .None
+    }
+    if d.kind is .Reg16 {
+        let maybe_hi = zl_pair_hi(d.reg)
+        if maybe_hi is .Some(_) {
+            let hi = zl_pair_hi(d.reg)?
+            let lo = zl_pair_lo(d.reg)?
+            if s.kind is .Imm {
+                if s.imm > 0xffff {
+                    return .None
+                }
+                return zl_set_pair_imm("", d.reg, s.imm)
+            }
+            if s.kind is .Mem {
+                let b = zl_ea("", s)?
+                return .Some(zl_load_pair_mem(b, hi, lo))
+            }
+            if s.kind is .Reg16 {
+                if zl_pair_hi(s.reg) is .Some(_) {
+                    let shi = zl_pair_hi(s.reg)?
+                    let slo = zl_pair_lo(s.reg)?
+                    let b = zl_add("", lo)
+                    b = zl_add(b, slo)
+                    b = zl_add(b, "0xff")
+                    b = zl_add(b, "&")
+                    b = zl_add(b, "=")
+                    b = zl_add(b, hi)
+                    b = zl_add(b, shi)
+                    b = zl_add(b, "0xff")
+                    b = zl_add(b, "&")
+                    return .Some(zl_add(b, "="))
+                }
+                let b = zl_add("", lo)
+                b = zl_add(b, s.reg)
+                b = zl_add(b, "0xff")
+                b = zl_add(b, "&")
+                b = zl_add(b, "=")
+                b = zl_add(b, hi)
+                b = zl_add(b, s.reg)
+                b = zl_add(b, "8")
+                b = zl_add(b, ">>")
+                return .Some(zl_add(b, "="))
+            }
+            return .None
+        }
+        // single 16-bit register: sp, ix, iy
+        if s.kind is .Imm {
+            if s.imm > 0xffff {
+                return .None
+            }
+            let b = zl_add("", d.reg)
+            b = zl_add(b, zl_imm_tok(s.imm))
+            return .Some(zl_add(b, "="))
+        }
+        if s.kind is .Mem {
+            let b = zl_ea("", s)?
+            b = zl_add(b, "__r")
+            b = zl_add(b, "[__e]")
+            b = zl_add(b, "=")
+            b = zl_inc_e(b)
+            b = zl_add(b, "__t")
+            b = zl_add(b, "[__e]")
+            b = zl_add(b, "=")
+            b = zl_add(b, d.reg)
+            b = zl_add(b, "__r")
+            b = zl_add(b, "__t")
+            b = zl_add(b, "8")
+            b = zl_add(b, "<<")
+            b = zl_add(b, "|")
+            return .Some(zl_add(b, "="))
+        }
+        if s.kind is .Reg16 {
+            if zl_pair_hi(s.reg) is .Some(_) {
+                let shi = zl_pair_hi(s.reg)?
+                let slo = zl_pair_lo(s.reg)?
+                let b = zl_add("", "__t")
+                b = zl_add(b, shi)
+                b = zl_add(b, "0x100")
+                b = zl_add(b, "*")
+                b = zl_add(b, slo)
+                b = zl_add(b, "|")
+                b = zl_add(b, "=")
+                b = zl_add(b, d.reg)
+                b = zl_add(b, "__t")
+                return .Some(zl_add(b, "="))
+            }
+            let b = zl_add("", d.reg)
+            b = zl_add(b, s.reg)
+            b = zl_add(b, "0xffff")
+            b = zl_add(b, "&")
+            return .Some(zl_add(b, "="))
+        }
+        return .None
+    }
+    if d.kind is .Mem {
+        if s.kind is .Reg8 {
+            let b = zl_ea("", d)?
+            b = zl_add(b, s.reg)
+            return .Some(zl_add(b, "=[__e]"))
+        }
+        if s.kind is .Imm {
+            if s.imm > 0xff {
+                return .None
+            }
+            let b = zl_ea("", d)?
+            b = zl_add(b, zl_imm_tok(s.imm))
+            return .Some(zl_add(b, "=[__e]"))
+        }
+        if s.kind is .Reg16 {
+            if zl_pair_hi(s.reg) is .Some(_) {
+                let shi = zl_pair_hi(s.reg)?
+                let slo = zl_pair_lo(s.reg)?
+                let b = zl_ea("", d)?
+                return .Some(zl_store_pair_mem(b, shi, slo))
+            }
+            let b = zl_ea("", d)?
+            b = zl_add(b, "__r")
+            b = zl_add(b, s.reg)
+            b = zl_add(b, "0xff")
+            b = zl_add(b, "&")
+            b = zl_add(b, "=")
+            b = zl_add(b, "__r")
+            b = zl_add(b, "=[__e]")
+            b = zl_inc_e(b)
+            b = zl_add(b, "__r")
+            b = zl_add(b, s.reg)
+            b = zl_add(b, "8")
+            b = zl_add(b, ">>")
+            b = zl_add(b, "=")
+            b = zl_add(b, "__r")
+            return .Some(zl_add(b, "=[__e]"))
+        }
+        return .None
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack and control flow.
+// ---------------------------------------------------------------------------------------------
+
+priv fn zl_dec_sp(out: str) -> str {
+    let b = zl_add(out, "sp")
+    b = zl_add(b, "sp")
+    b = zl_add(b, "1")
+    b = zl_add(b, "-")
+    b = zl_add(b, "0xffff")
+    b = zl_add(b, "&")
+    zl_add(b, "=")
+}
+
+priv fn zl_inc_sp(out: str) -> str {
+    let b = zl_add(out, "sp")
+    b = zl_add(b, "sp")
+    b = zl_add(b, "1")
+    b = zl_add(b, "+")
+    b = zl_add(b, "0xffff")
+    b = zl_add(b, "&")
+    zl_add(b, "=")
+}
+
+priv fn zl_push_imm(out: str, v: u64) -> str {
+    let b = zl_dec_sp(out)
+    b = zl_add(b, zl_imm_tok((v >> 8) & 0xff))
+    b = zl_add(b, "=[sp]")
+    b = zl_dec_sp(b)
+    b = zl_add(b, zl_imm_tok(v & 0xff))
+    zl_add(b, "=[sp]")
+}
+
+priv fn zl_push_pair(out: str, hi: str, lo: str) -> str {
+    let b = zl_dec_sp(out)
+    b = zl_add(b, hi)
+    b = zl_add(b, "=[sp]")
+    b = zl_dec_sp(b)
+    b = zl_add(b, lo)
+    zl_add(b, "=[sp]")
+}
+
+priv fn zl_push_16(out: str, reg: str) -> str {
+    let b = zl_dec_sp(out)
+    b = zl_add(b, "__r")
+    b = zl_add(b, reg)
+    b = zl_add(b, "8")
+    b = zl_add(b, ">>")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__r")
+    b = zl_add(b, "=[sp]")
+    b = zl_dec_sp(b)
+    b = zl_add(b, "__r")
+    b = zl_add(b, reg)
+    b = zl_add(b, "0xff")
+    b = zl_add(b, "&")
+    b = zl_add(b, "=")
+    b = zl_add(b, "__r")
+    zl_add(b, "=[sp]")
+}
+
+priv fn zl_pop_pair(out: str, hi: str, lo: str) -> str {
+    let b = zl_add(out, lo)
+    b = zl_add(b, "[sp]")
+    b = zl_add(b, "=")
+    b = zl_inc_sp(b)
+    b = zl_add(b, hi)
+    b = zl_add(b, "[sp]")
+    b = zl_add(b, "=")
+    zl_inc_sp(b)
+}
+
+priv fn zl_pop_16(out: str, reg: str) -> str {
+    let b = zl_add(out, "__r")
+    b = zl_add(b, "[sp]")
+    b = zl_add(b, "=")
+    b = zl_inc_sp(b)
+    b = zl_add(b, "__t")
+    b = zl_add(b, "[sp]")
+    b = zl_add(b, "=")
+    b = zl_inc_sp(b)
+    b = zl_add(b, reg)
+    b = zl_add(b, "__r")
+    b = zl_add(b, "__t")
+    b = zl_add(b, "8")
+    b = zl_add(b, "<<")
+    b = zl_add(b, "|")
+    zl_add(b, "=")
+}
+
+/// Emits tokens pushing a truthy value when Z80 condition `cc` holds.
+priv fn zl_cond(out: str, cc: str) -> Option<str> {
+    let bit = ""
+    let invert = false
+    if cc == "z" {
+        bit = "0x40"
+    } else if cc == "nz" {
+        bit = "0x40"
+        invert = true
+    } else if cc == "c" {
+        bit = "0x1"
+    } else if cc == "nc" {
+        bit = "0x1"
+        invert = true
+    } else if cc == "pe" {
+        bit = "0x4"
+    } else if cc == "po" {
+        bit = "0x4"
+        invert = true
+    } else if cc == "m" {
+        bit = "0x80"
+    } else if cc == "p" {
+        bit = "0x80"
+        invert = true
+    } else {
+        return .None
+    }
+    let b = zl_add(out, "f")
+    b = zl_add(b, bit)
+    b = zl_add(b, "&")
+    if invert {
+        b = zl_add(b, "!")
+    }
+    .Some(b)
+}
+
+priv fn zl_ret_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffff)
+}
+
+priv fn zl_lift_jp(raw: [str]) -> Option<str> {
+    if raw.len() == 1 {
+        let .Some(t) = zl_parse_op(raw[0]) else { return .None }
+        if t.kind is .Imm {
+            if t.imm > 0xffff {
+                return .None
+            }
+            let b = zl_add("", "pc")
+            b = zl_add(b, zl_imm_tok(t.imm))
+            return .Some(zl_add(b, "="))
+        }
+        if t.kind is .Mem && (t.reg == "hl" || t.reg == "ix" || t.reg == "iy") {
+            let b = zl_ea("", t)?
+            b = zl_add(b, "pc")
+            b = zl_add(b, "__e")
+            return .Some(zl_add(b, "="))
+        }
+        return .None
+    }
+    if raw.len() == 2 {
+        let .Some(t) = zl_parse_op(raw[1]) else { return .None }
+        if t.kind != .Imm || t.imm > 0xffff {
+            return .None
+        }
+        let b = zl_cond("", raw[0])?
+        b = zl_add(b, "?{")
+        b = zl_add(b, "pc")
+        b = zl_add(b, zl_imm_tok(t.imm))
+        b = zl_add(b, "=")
+        return .Some(zl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn zl_lift_jr(raw: [str]) -> Option<str> {
+    if raw.len() == 1 {
+        let .Some(t) = zl_parse_op(raw[0]) else { return .None }
+        if t.kind != .Imm || t.imm > 0xffff {
+            return .None
+        }
+        let b = zl_add("", "pc")
+        b = zl_add(b, zl_imm_tok(t.imm))
+        return .Some(zl_add(b, "="))
+    }
+    if raw.len() == 2 {
+        let .Some(t) = zl_parse_op(raw[1]) else { return .None }
+        if t.kind != .Imm || t.imm > 0xffff {
+            return .None
+        }
+        let b = zl_cond("", raw[0])?
+        b = zl_add(b, "?{")
+        b = zl_add(b, "pc")
+        b = zl_add(b, zl_imm_tok(t.imm))
+        b = zl_add(b, "=")
+        return .Some(zl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn zl_lift_djnz(raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(t) = zl_parse_op(raw[0]) else { return .None }
+    if t.kind != .Imm || t.imm > 0xffff {
+        return .None
+    }
+    let b = zl_add("", "b")
+    b = zl_add(b, "b")
+    b = zl_add(b, "1")
+    b = zl_add(b, "-")
+    b = zl_add(b, "0xff")
+    b = zl_add(b, "&")
+    b = zl_add(b, "=")
+    b = zl_add(b, "b")
+    b = zl_add(b, "?{")
+    b = zl_add(b, "pc")
+    b = zl_add(b, zl_imm_tok(t.imm))
+    b = zl_add(b, "=")
+    .Some(zl_add(b, "}"))
+}
+
+priv fn zl_lift_call(raw: [str], ret: u64) -> Option<str> {
+    if raw.len() == 1 {
+        let .Some(t) = zl_parse_op(raw[0]) else { return .None }
+        if t.kind != .Imm || t.imm > 0xffff {
+            return .None
+        }
+        let b = zl_push_imm("", ret)
+        b = zl_add(b, "pc")
+        b = zl_add(b, zl_imm_tok(t.imm))
+        return .Some(zl_add(b, "="))
+    }
+    if raw.len() == 2 {
+        let .Some(t) = zl_parse_op(raw[1]) else { return .None }
+        if t.kind != .Imm || t.imm > 0xffff {
+            return .None
+        }
+        let b = zl_cond("", raw[0])?
+        b = zl_add(b, "?{")
+        b = zl_push_imm(b, ret)
+        b = zl_add(b, "pc")
+        b = zl_add(b, zl_imm_tok(t.imm))
+        b = zl_add(b, "=")
+        return .Some(zl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn zl_lift_ret(raw: [str]) -> Option<str> {
+    if raw.len() == 0 {
+        return .Some(zl_pop_16("", "pc"))
+    }
+    if raw.len() == 1 {
+        let b = zl_cond("", raw[0])?
+        b = zl_add(b, "?{")
+        b = zl_pop_16(b, "pc")
+        return .Some(zl_add(b, "}"))
+    }
+    .None
+}
+
+priv fn zl_lift_rst(raw: [str], ret: u64) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(t) = zl_parse_op(raw[0]) else { return .None }
+    if t.kind != .Imm || t.imm > 0x38 || (t.imm & 7) != 0 {
+        return .None
+    }
+    let b = zl_push_imm("", ret)
+    b = zl_add(b, "pc")
+    b = zl_add(b, zl_imm_tok(t.imm))
+    .Some(zl_add(b, "="))
+}
+
+priv fn zl_lift_alu_dispatch(raw: [str], m: str) -> Option<str> {
+    let alu: u64 = if m == "add" {
+        0
+    } else if m == "adc" {
+        1
+    } else if m == "sub" {
+        2
+    } else if m == "sbc" {
+        3
+    } else if m == "and" {
+        4
+    } else if m == "xor" {
+        5
+    } else if m == "or" {
+        6
+    } else if m == "cp" {
+        7
+    } else {
+        return .None
+    }
+    let rhs_raw = ""
+    if m == "add" || m == "adc" || m == "sbc" {
+        if raw.len() != 2 || raw[0] != "a" {
+            return .None
+        }
+        rhs_raw = raw[1].clone()
+    } else {
+        if raw.len() == 1 {
+            rhs_raw = raw[0].clone()
+        } else if raw.len() == 2 && raw[0] == "a" {
+            rhs_raw = raw[1].clone()
+        } else {
+            return .None
+        }
+    }
+    let .Some(rhs) = zl_parse_op(rhs_raw) else { return .None }
+    zl_lift_alu("", alu, rhs)
+}
+
+priv fn zl_lift_push(raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(o) = zl_parse_op(raw[0]) else { return .None }
+    if o.kind != .Reg16 {
+        return .None
+    }
+    if zl_pair_hi(o.reg) is .Some(_) {
+        let hi = zl_pair_hi(o.reg)?
+        let lo = zl_pair_lo(o.reg)?
+        return .Some(zl_push_pair("", hi, lo))
+    }
+    if o.reg == "ix" || o.reg == "iy" {
+        return .Some(zl_push_16("", o.reg))
+    }
+    .None
+}
+
+priv fn zl_lift_pop(raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(o) = zl_parse_op(raw[0]) else { return .None }
+    if o.kind != .Reg16 {
+        return .None
+    }
+    if zl_pair_hi(o.reg) is .Some(_) {
+        let hi = zl_pair_hi(o.reg)?
+        let lo = zl_pair_lo(o.reg)?
+        return .Some(zl_pop_pair("", hi, lo))
+    }
+    if o.reg == "ix" || o.reg == "iy" || o.reg == "sp" {
+        return .Some(zl_pop_16("", o.reg))
+    }
+    .None
+}
+
+/// Lifts one decoded Z80 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_z80(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.len() == 0 || insn.mnemonic.len() > ZL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > ZL_MAX_TEXT {
+        return .None
+    }
+    let raw = zl_split_ops(insn.operands)?
+    let m = insn.mnemonic
+    if m == "nop" || m == "di" || m == "ei" || m == "halt" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "rlca" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return zl_lift_acc_rot("", 0)
+    }
+    if m == "rrca" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return zl_lift_acc_rot("", 1)
+    }
+    if m == "rla" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return zl_lift_acc_rot("", 2)
+    }
+    if m == "rra" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return zl_lift_acc_rot("", 3)
+    }
+    if m == "neg" || m == "cpl" || m == "scf" || m == "ccf" {
+        if raw.len() != 0 {
+            return .None
+        }
+        if m == "neg" {
+            return zl_lift_neg("")
+        }
+        if m == "cpl" {
+            let b = zl_add("", "a")
+            b = zl_add(b, "a")
+            b = zl_add(b, "0xff")
+            b = zl_add(b, "^")
+            b = zl_add(b, "=")
+            b = zl_add(b, "f")
+            b = zl_add(b, "f")
+            b = zl_add(b, "0x12")
+            b = zl_add(b, "|")
+            b = zl_add(b, "=")
+            return .Some(zl_sync_carry(b))
+        }
+        if m == "scf" {
+            let b = zl_add("", "f")
+            b = zl_add(b, "f")
+            b = zl_add(b, "0xec")
+            b = zl_add(b, "&")
+            b = zl_add(b, "1")
+            b = zl_add(b, "|")
+            b = zl_add(b, "=")
+            return .Some(zl_sync_carry(b))
+        }
+        // ccf
+        let b = zl_add("", "__c")
+        b = zl_add(b, "f")
+        b = zl_add(b, "1")
+        b = zl_add(b, "&")
+        b = zl_add(b, "=")
+        b = zl_add(b, "__f")
+        b = zl_add(b, "f")
+        b = zl_add(b, "0xec")
+        b = zl_add(b, "&")
+        b = zl_add(b, "__c")
+        b = zl_add(b, "1")
+        b = zl_add(b, "^")
+        b = zl_add(b, "|")
+        b = zl_add(b, "__c")
+        b = zl_add(b, "0x10")
+        b = zl_add(b, "*")
+        b = zl_add(b, "|")
+        b = zl_add(b, "=")
+        b = zl_add(b, "f")
+        b = zl_add(b, "__f")
+        b = zl_add(b, "=")
+        return .Some(zl_sync_carry(b))
+    }
+    if m == "ld" {
+        return zl_lift_ld(raw)
+    }
+    if m == "add" || m == "adc" || m == "sub" || m == "sbc" || m == "and" || m == "xor"
+        || m == "or" || m == "cp" {
+        return zl_lift_alu_dispatch(raw, m)
+    }
+    if m == "inc" || m == "dec" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(o) = zl_parse_op(raw[0]) else { return .None }
+        return zl_lift_incdec("", o, m == "dec")
+    }
+    if m == "rlc" || m == "rrc" || m == "rl" || m == "rr" || m == "sla" || m == "sra"
+        || m == "sll" || m == "srl" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(o) = zl_parse_op(raw[0]) else { return .None }
+        let kind: u64 = if m == "rlc" {
+            0
+        } else if m == "rrc" {
+            1
+        } else if m == "rl" {
+            2
+        } else if m == "rr" {
+            3
+        } else if m == "sla" {
+            4
+        } else if m == "sra" {
+            5
+        } else if m == "sll" {
+            6
+        } else {
+            7
+        }
+        return zl_lift_cb_rot("", kind, o)
+    }
+    if m == "bit" || m == "res" || m == "set" {
+        return zl_lift_bitop("", m, raw)
+    }
+    if m == "push" {
+        return zl_lift_push(raw)
+    }
+    if m == "pop" {
+        return zl_lift_pop(raw)
+    }
+    if m == "jp" {
+        return zl_lift_jp(raw)
+    }
+    if m == "jr" {
+        return zl_lift_jr(raw)
+    }
+    if m == "djnz" {
+        return zl_lift_djnz(raw)
+    }
+    if m == "call" {
+        let .Some(ret) = zl_ret_addr(insn) else { return .None }
+        return zl_lift_call(raw, ret)
+    }
+    if m == "ret" {
+        return zl_lift_ret(raw)
+    }
+    if m == "reti" || m == "retn" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(zl_pop_16("", "pc"))
+    }
+    if m == "rst" {
+        let .Some(ret) = zl_ret_addr(insn) else { return .None }
+        return zl_lift_rst(raw, ret)
+    }
+    .None
+}
+
+/// Decodes and lifts one Z80 instruction at `addr` from `img` (`.None` when undecodable).
+pub fn lift_z80_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 6) else { return .None }
+    let .Some(insn) = decode_z80(buf.view_of(), addr) else { return .None }
+    lift_z80(insn)
+}
