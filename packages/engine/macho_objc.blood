@@ -1,0 +1,356 @@
+/// Bounds-checked Objective-C 64-bit metadata parser for Mach-O images.
+///
+/// The parser understands the little-endian 64-bit Objective-C ABI:
+/// - `class_t`: `isa`, `superclass`, `cache`, `vtable`, `data` (five 8-byte words). The low
+///   three bits of `data` are flags and are masked off (`& ~0x7`) to reach `class_ro_t`. A
+///   4-word legacy `class_t` with `data` at offset 24 is tried as a fallback.
+/// - `class_ro_t`: the modern 64-bit layout has `name` at offset 24, followed by
+///   `baseMethods` (32), `baseProtocols` (40), and `ivars` (48), after four 32-bit header
+///   words and `ivarLayout`. An older layout with `name` at offset 16 (no `ivarLayout`) is
+///   tried when the modern offsets do not yield a valid name string.
+/// - `method_list_t`: `entsizeAndFlags` u32 and `count` u32, followed by pointer-format
+///   entries of 24 bytes (`name`, `types`, `imp`). Relative method lists (the
+///   `0x80000000` flag) are not decoded and yield an empty method list.
+/// - `ivar_list_t`: `entsizeAndFlags` u32 and `count` u32. `ivar_count` is reported only
+///   when the header and declared entries fit inside the buffer.
+/// - `protocol_list_t`: a pointer-width u64 `count` followed by `count` pointers.
+/// - Strings are NUL-terminated C strings capped at 4096 bytes; a missing, out-of-bounds,
+///   or overlong string rejects the record that references it.
+///
+/// Input is untrusted: every pointer and string lookup is bounds-checked, class lists are
+/// capped at 4096 classes, method lists at 1024 methods, and malformed entries are skipped
+/// without trapping. Duplicate class pointers are ignored. All parsing is deterministic.
+///
+/// `parse_objc_classlist` treats `data` as a contiguous little-endian memory buffer whose
+/// virtual address at offset 0 is `base`, with a **nil-terminated** class pointer array at
+/// offset 0; class structures and strings live in the same buffer at addresses inside
+/// `[base, base + data.len)`. `parse_objc_classes_at` is the explicit-pointer-count variant
+/// for section data: the pointer array starts at `list_off` and has `limit` slots.
+/// `ptr_size` other than 8 is rejected gracefully (empty result / `None`).
+///
+/// `macho_objc_classes` searches thin Mach-O 64 `Image` sections named `__objc_classlist`,
+/// builds a bounded virtual-address span from the image sections (64 MiB cap), and parses
+/// each class-list section. Fat/universal outer images and non-Mach-O images return empty.
+namespace engine
+
+priv const OBJC_MAX_CLASSES: u64 = 4096
+priv const OBJC_MAX_SCAN_SLOTS: u64 = 65_536
+priv const OBJC_MAX_METHODS: u64 = 1024
+priv const OBJC_MAX_STRING: u64 = 4096
+priv const OBJC_MAX_LIST_COUNT: u64 = 65_535
+priv const OBJC_MAX_METHOD_ENTSIZE: u64 = 1024
+priv const OBJC_MAX_LIST_ENTSIZE: u64 = 4096
+priv const OBJC_MAX_IMAGE_SPAN: u64 = 64 * 1024 * 1024
+priv const OBJC_POINTER_MASK: u64 = 0xFFFF_FFFF_FFFF_FFF8
+priv const OBJC_METHOD_RELATIVE_FLAG: u32 = 0x8000_0000
+priv const OBJC_METHOD_ENTSIZE_MASK: u32 = 0xFFFF_FFFC
+priv const OBJC_METHOD_ENTSIZE_MIN: u64 = 24
+
+/// One Objective-C method entry from a pointer-format `method_list_t`.
+@derive(Eq, Show)
+pub struct ObjcMethod {
+    pub name: str
+    pub types: str
+    pub imp: u64
+}
+
+/// One Objective-C class recovered from a `class_t` structure.
+@derive(Eq, Show)
+pub struct ObjcClass {
+    pub addr: u64
+    pub name: str
+    pub superclass_name: str
+    pub superclass_addr: u64
+    pub methods: Vec<ObjcMethod>
+    pub ivar_count: u64
+    pub protocol_count: u64
+}
+
+/// Parses a nil-terminated class-list pointer array at offset 0 of a raw memory buffer.
+///
+/// `base` is the virtual address corresponding to `data[0]`. Every class pointer must lie
+/// inside `[base, base + data.len)`; pointers outside the buffer, misaligned pointers, and
+/// malformed classes are skipped. `ptr_size` must be 8 for the 64-bit layout.
+pub fn parse_objc_classlist(data: [u8], base: u64, ptr_size: u8) -> Vec<ObjcClass> {
+    let out: Vec<ObjcClass> = Vec.new()
+    if ptr_size != 8 { return out }
+    let slots = data.len / 8
+    objc_parse_classes(data, base, 0, ptr_size, slots, true)
+}
+
+/// Parses `limit` class pointer slots starting at `list_off` in a raw memory buffer.
+///
+/// Zero slots (padding) and duplicate pointers are skipped; `limit` counts pointer slots,
+/// not classes. The returned list is capped at 4096 classes. `ptr_size` must be 8.
+pub fn parse_objc_classes_at(
+    data: [u8],
+    base: u64,
+    list_off: u64,
+    ptr_size: u8,
+    limit: u64,
+) -> Vec<ObjcClass> {
+    objc_parse_classes(data, base, list_off, ptr_size, limit, false)
+}
+
+/// Reads one Objective-C class from a raw memory buffer at virtual address `addr`.
+///
+/// Returns `.None` when `addr` is misaligned/out of bounds, the class data pointer or
+/// `class_ro_t` cannot be resolved, or no valid class name string can be read.
+pub fn objc_class_at(data: [u8], base: u64, ptr_size: u8, addr: u64) -> Option<ObjcClass> {
+    if ptr_size != 8 { return .None }
+    if addr == 0 || (addr & 7) != 0 { return .None }
+    let .Some(off) = objc_va_to_off(data.len, base, addr) else { return .None }
+    if off > data.len || data.len - off < 16 { return .None }
+    let superclass_addr = binfmt.u64_le(data, off + 8) ?? 0
+    let .Some(ro) = objc_read_class_ro(data, base, off) else { return .None }
+    let superclass_name = if superclass_addr == 0 {
+        ""
+    } else {
+        objc_class_name_at(data, base, superclass_addr & OBJC_POINTER_MASK)
+    }
+    let methods = objc_parse_methods(data, base, ro.methods)
+    let ivar_count = objc_ivar_count(data, base, ro.ivars)
+    let protocol_count = objc_protocol_count(data, base, ro.protocols)
+    .Some(ObjcClass {
+        addr
+        name: ro.name
+        superclass_name
+        superclass_addr
+        methods
+        ivar_count
+        protocol_count
+    })
+}
+
+/// Extracts Objective-C classes from a thin Mach-O 64 `Image`.
+///
+/// Locates sections named `__objc_classlist`, reads their bytes through `Image.read_at`,
+/// and resolves pointers across the image's sections. Non-Mach-O images, fat images (whose
+/// section offsets are slice-relative), and images without a class-list section return
+/// empty. A synthetic section span larger than 64 MiB is refused rather than allocated.
+pub fn macho_objc_classes(img: Image) -> Vec<ObjcClass> {
+    let out: Vec<ObjcClass> = Vec.new()
+    if img.info.format != .MachO64 { return out }
+    let bytes = img.data.view_of()
+    let .Some(file) = binfmt.parse_macho64(bytes) else { return out }
+    if file.slice_offset != 0 { return out }
+    let found = for i in 0..img.sections.len() {
+        if img.sections[i].name == "__objc_classlist" { break true }
+    } else {
+        false
+    }
+    if !found { return out }
+
+    let min_addr: u64 = 0
+    let max_end: u64 = 0
+    let have_section = false
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.size == 0 { continue }
+        let .Some(end) = binfmt.checked_add(s.addr, s.size) else { continue }
+        if !have_section || s.addr < min_addr { min_addr = s.addr }
+        if !have_section || end > max_end { max_end = end }
+        have_section = true
+    }
+    if !have_section || max_end <= min_addr { return out }
+    let span = max_end - min_addr
+    if span > OBJC_MAX_IMAGE_SPAN { return out }
+
+    let mem = std.Vec.zeroed_u8(span)
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.size == 0 || s.kind == "ZEROFILL" { continue }
+        if s.addr < min_addr { continue }
+        let delta = s.addr - min_addr
+        if delta >= span || s.size > span - delta { continue }
+        let .Some(sec_bytes) = img.read_at(s.addr, s.size) else { continue }
+        if sec_bytes.len() != s.size { continue }
+        std.Vec.copy_from_slice(mut mem, delta, sec_bytes.view_of(), 0, s.size)
+    }
+
+    let seen = Set.new<u64>()
+    for i in 0..img.sections.len() {
+        if out.len() >= OBJC_MAX_CLASSES { break }
+        let s = img.sections[i]
+        if s.name != "__objc_classlist" { continue }
+        if s.size == 0 || s.addr < min_addr { continue }
+        let .Some(_list) = img.read_at(s.addr, s.size) else { continue }
+        let list_off = s.addr - min_addr
+        let limit = s.size / 8
+        let parsed = objc_parse_classes(mem.view_of(), min_addr, list_off, 8, limit, false)
+        for j in 0..parsed.len() {
+            if out.len() >= OBJC_MAX_CLASSES { break }
+            let cls = parsed[j]
+            if seen.contains(cls.addr) { continue }
+            let _ = seen.insert(cls.addr)
+            out.push(cls.clone())
+        }
+    }
+    out
+}
+
+priv struct ObjcRo {
+    name: str
+    methods: u64
+    protocols: u64
+    ivars: u64
+}
+
+priv fn objc_parse_classes(
+    data: [u8],
+    base: u64,
+    list_off: u64,
+    ptr_size: u8,
+    limit: u64,
+    stop_at_zero: bool,
+) -> Vec<ObjcClass> {
+    let out: Vec<ObjcClass> = Vec.new()
+    if ptr_size != 8 { return out }
+    if (list_off & 7) != 0 || list_off > data.len { return out }
+    let slots = if limit > OBJC_MAX_SCAN_SLOTS { OBJC_MAX_SCAN_SLOTS } else { limit }
+    let seen = Set.new<u64>()
+    for i in 0..slots {
+        if out.len() >= OBJC_MAX_CLASSES { break }
+        let slot_off = list_off + i * 8
+        if slot_off > data.len || data.len - slot_off < 8 { break }
+        let ptr = binfmt.u64_le(data, slot_off) ?? break
+        if ptr == 0 {
+            if stop_at_zero { break }
+            continue
+        }
+        if (ptr & 7) != 0 { continue }
+        if seen.contains(ptr) { continue }
+        let _ = seen.insert(ptr)
+        let .Some(cls) = objc_class_at(data, base, ptr_size, ptr) else { continue }
+        out.push(cls)
+    }
+    out
+}
+
+priv fn objc_read_class_ro(data: [u8], base: u64, class_off: u64) -> Option<ObjcRo> {
+    if objc_ro_from_field(data, base, class_off, 32) is .Some(ro) { return .Some(ro) }
+    objc_ro_from_field(data, base, class_off, 24)
+}
+
+priv fn objc_ro_from_field(
+    data: [u8],
+    base: u64,
+    class_off: u64,
+    field_off: u64,
+) -> Option<ObjcRo> {
+    let .Some(raw) = binfmt.u64_le(data, class_off + field_off) else { return .None }
+    if raw == 0 { return .None }
+    let ro_addr = raw & OBJC_POINTER_MASK
+    if ro_addr == 0 { return .None }
+    objc_read_ro(data, base, ro_addr)
+}
+
+priv fn objc_read_ro(data: [u8], base: u64, ro_addr: u64) -> Option<ObjcRo> {
+    if (ro_addr & 7) != 0 { return .None }
+    let .Some(off) = objc_va_to_off(data.len, base, ro_addr) else { return .None }
+    if off > data.len || data.len - off < 24 { return .None }
+    // Modern 64-bit class_ro_t: ivarLayout at +16, name at +24.
+    let name_ptr_a = binfmt.u64_le(data, off + 24) ?? 0
+    if name_ptr_a != 0 {
+        if objc_cstr_at(data, base, name_ptr_a, OBJC_MAX_STRING) is .Some(name) {
+            if !name.is_empty() {
+                return .Some(ObjcRo {
+                    name
+                    methods: binfmt.u64_le(data, off + 32) ?? 0
+                    protocols: binfmt.u64_le(data, off + 40) ?? 0
+                    ivars: binfmt.u64_le(data, off + 48) ?? 0
+                })
+            }
+        }
+    }
+    // Older/compact layout: name at +16, followed by methods/protocols/ivars.
+    let name_ptr_b = binfmt.u64_le(data, off + 16) ?? 0
+    if name_ptr_b == 0 { return .None }
+    let .Some(name_b) = objc_cstr_at(data, base, name_ptr_b, OBJC_MAX_STRING) else { return .None }
+    if name_b.is_empty() { return .None }
+    .Some(ObjcRo {
+        name: name_b
+        methods: binfmt.u64_le(data, off + 24) ?? 0
+        protocols: binfmt.u64_le(data, off + 32) ?? 0
+        ivars: binfmt.u64_le(data, off + 40) ?? 0
+    })
+}
+
+priv fn objc_class_name_at(data: [u8], base: u64, addr: u64) -> str {
+    if addr == 0 || (addr & 7) != 0 { return "" }
+    let .Some(off) = objc_va_to_off(data.len, base, addr) else { return "" }
+    let .Some(ro) = objc_read_class_ro(data, base, off) else { return "" }
+    ro.name
+}
+
+priv fn objc_parse_methods(data: [u8], base: u64, list_addr: u64) -> Vec<ObjcMethod> {
+    let out: Vec<ObjcMethod> = Vec.new()
+    if list_addr == 0 || (list_addr & 7) != 0 { return out }
+    let .Some(off) = objc_va_to_off(data.len, base, list_addr) else { return out }
+    if off > data.len || data.len - off < 8 { return out }
+    let flags = binfmt.u32_le(data, off) ?? 0
+    if (flags & OBJC_METHOD_RELATIVE_FLAG) != 0 { return out }
+    let entsize = (flags & OBJC_METHOD_ENTSIZE_MASK).to_u64()
+    if entsize < OBJC_METHOD_ENTSIZE_MIN || entsize > OBJC_MAX_METHOD_ENTSIZE { return out }
+    let declared = (binfmt.u32_le(data, off + 4) ?? 0).to_u64()
+    if declared == 0 { return out }
+    let max_by_len = (data.len - off - 8) / entsize
+    let count = if declared < max_by_len { declared } else { max_by_len }
+    let n = if count > OBJC_MAX_METHODS { OBJC_MAX_METHODS } else { count }
+    for i in 0..n {
+        let entry = off + 8 + i * entsize
+        let name_ptr = binfmt.u64_le(data, entry) ?? 0
+        let types_ptr = binfmt.u64_le(data, entry + 8) ?? 0
+        let imp = binfmt.u64_le(data, entry + 16) ?? 0
+        let .Some(name) = objc_cstr_at(data, base, name_ptr, OBJC_MAX_STRING) else { continue }
+        if name.is_empty() { continue }
+        let .Some(types) = objc_cstr_at(data, base, types_ptr, OBJC_MAX_STRING) else { continue }
+        out.push(ObjcMethod { name, types, imp })
+    }
+    out
+}
+
+priv fn objc_ivar_count(data: [u8], base: u64, list_addr: u64) -> u64 {
+    if list_addr == 0 || (list_addr & 7) != 0 { return 0 }
+    let .Some(off) = objc_va_to_off(data.len, base, list_addr) else { return 0 }
+    if off > data.len || data.len - off < 8 { return 0 }
+    let entsize = (binfmt.u32_le(data, off) ?? 0).to_u64()
+    let count = (binfmt.u32_le(data, off + 4) ?? 0).to_u64()
+    if count == 0 { return 0 }
+    if entsize < 8 || entsize > OBJC_MAX_LIST_ENTSIZE { return 0 }
+    if count > OBJC_MAX_LIST_COUNT { return 0 }
+    let max_by_len = (data.len - off - 8) / entsize
+    if count > max_by_len { return 0 }
+    count
+}
+
+priv fn objc_protocol_count(data: [u8], base: u64, list_addr: u64) -> u64 {
+    if list_addr == 0 || (list_addr & 7) != 0 { return 0 }
+    let .Some(off) = objc_va_to_off(data.len, base, list_addr) else { return 0 }
+    if off > data.len || data.len - off < 8 { return 0 }
+    let count = binfmt.u64_le(data, off) ?? 0
+    if count == 0 || count > OBJC_MAX_LIST_COUNT { return 0 }
+    let max_by_len = (data.len - off - 8) / 8
+    if count > max_by_len { return 0 }
+    count
+}
+
+priv fn objc_cstr_at(data: [u8], base: u64, addr: u64, max_len: u64) -> Option<str> {
+    if addr == 0 { return .None }
+    let .Some(off) = objc_va_to_off(data.len, base, addr) else { return .None }
+    let avail = data.len - off
+    let window = if max_len >= avail { avail } else { max_len + 1 }
+    let stop = off + window
+    let end = std.bytes.find_byte(data, off, stop, 0)
+    if end >= stop { return .None }
+    let len = end - off
+    if len > max_len { return .None }
+    .Some(std.text.from_utf8_lossy(data[off..end]))
+}
+
+priv fn objc_va_to_off(data_len: u64, base: u64, addr: u64) -> Option<u64> {
+    if addr < base { return .None }
+    let off = addr - base
+    if off >= data_len { return .None }
+    .Some(off)
+}
