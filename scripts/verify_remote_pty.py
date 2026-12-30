@@ -313,6 +313,26 @@ def main():
         pump(0.5)
         fnscreen = bytes(out).decode("utf-8", errors="replace")
         checks["tui_remote_functions"] = "main" in fnscreen
+
+        # Remote :dbg status and Debug pane render gracefully (no session is fine).
+        mark = len(out)
+        os.write(master, b":")
+        pump(0.2)
+        os.write(master, b"dbg status")
+        pump(0.2)
+        os.write(master, b"\n")
+        pump(0.8)
+        dbg_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+        checks["tui_remote_dbg_status"] = (
+            "remote debug" in dbg_text and "no live debug session" in dbg_text
+        )
+        mark = len(out)
+        os.write(master, b"d")
+        pump(0.5)
+        dbg_pane = bytes(out[mark:]).decode("utf-8", errors="replace")
+        checks["tui_remote_dbg_pane"] = (
+            "[Debug]" in dbg_pane and "Debug (remote)" in dbg_pane
+        )
         os.write(master, b"q")
         pump(0.5)
         try:
