@@ -9,8 +9,9 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `e8f183e`
-  `[WS 34.6] Add SPARC to ESIL lifter and tests` (waves 25-34 integrated; v0.5.0 tagged).
+- Latest feature commit before this handoff update: `a7ef0d1`
+  `[WS 35.1] Extend MCP decompile dispatch and add DWARF types, JVM disassembly and AArch64 dataflow tools`
+  (waves 25-35 integrated; v0.5.0 tagged, post-tag commits on main).
 - Version: **0.5.0** in `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
@@ -24,9 +25,12 @@ not release documentation; remove/trim before publishing a release site.
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1906 tests passing), both binaries built, both headless PTY scripts passing, corpus
-  (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP arg fuzz (161 tools, 992 calls)
-  passing, secret scan ok; 161 MCP tools.
+  (1959 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP arg fuzz (164 tools, 1010 calls)
+  passing, secret scan ok; 164 MCP tools.
+- Wave 35 integrated: MCP arch-aware `decompile` (ARM/Thumb/MIPS/RISC-V/WASM) + `dwarf_types`,
+  `java_disassemble`, `aarch64_dataflow`; TUI multi-arch Pseudo pane; AArch64 mini assembler;
+  Intel 8051 decoder; PE certificate table parser; RISC-V dataflow; PowerPC decompiler.
 - Wave 34 integrated: SPARC dispatch + AVX-512 fallback; MCP `firmware_hints`/`dex_class_data`;
   remote `/rpc/debug/backtrace` + `/rpc/data_xrefs` with TUI remote `:dbg bt`/data xrefs;
   ARM/Thumb, MIPS and WASM decompilers; JVM bytecode disassembler; SPARC ESIL lifter; DWARF
@@ -659,3 +663,15 @@ The user asked to pick back up with **build workflows** next session. Suggested 
   WASM pseudo-C decompilers; JVM bytecode disassembler; SPARC ESIL lifter; DWARF type parser.
 - Next: wire remaining new engines into loader/MCP/TUI (raw firmware, DWARF types, JVM
   bytecode, decompilers) and continue rizin parity breadth (arches/formats/analysis).
+
+## Session milestone (2026-12-30, wave 35 complete)
+
+- Gate: 1959 tests, 0 lint findings, 164 MCP tools, corpus 122/122, parser fuzz 480, MCP arg
+  fuzz 164 tools/1010 calls/alive/state unchanged, both PTYs + secret scan green.
+- Wave 35 landed: MCP arch-aware decompile + `dwarf_types`/`java_disassemble`/
+  `aarch64_dataflow`; TUI Pseudo pane extended to ARM/Thumb/MIPS/RISC-V/WASM; AArch64 mini
+  assembler; 8051 decoder; PE certificate table parser; RISC-V dataflow; PPC structured
+  decompiler.
+- Next: plugin MCP management/runtime (Blood-native; pkg/lua unavailable in 0.0.25), PPC/WASM
+  MCP/TUI decompile integration, 8051/SPARC/AVX-512 MCP dispatch exposure, broader rizin
+  arch/format/analysis parity, more TUI panes/dialogs, 0.6.0 target.

@@ -295,6 +295,18 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-34.7 | `WS-34.7-wasm-decompile.md` | WASM function pseudo-C decompiler (`engine/wasm_decompile.blood`) | DONE |
 | WS-34.8 | `WS-34.8-dwarf-types.md` | DWARF type DIE parser (`engine/dwarf_types.blood`) | DONE |
 
+### Wave 35 — MCP/TUI multi-arch decompiler integration, AArch64 assembler, 8051, PE certs, RISC-V dataflow, PPC decompiler (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-35.1 | `WS-35.1-mcp-wave34-integration.md` | arch-aware MCP `decompile` + `dwarf_types`, `java_disassemble`, `aarch64_dataflow` (164 tools) | DONE |
+| WS-35.2 | `WS-35.2-tui-multi-decompile.md` | TUI Pseudo pane for ARM/Thumb/MIPS/RISC-V/WASM | DONE |
+| WS-35.3 | `WS-35.3-aarch64-assembler.md` | AArch64 mini assembler (`engine/aarch64_asm.blood`) | DONE |
+| WS-35.4 | `WS-35.4-8051-decoder.md` | Intel 8051 disassembler (`engine/mcs51.blood`) | DONE |
+| WS-35.5 | `WS-35.5-pe-certificate-table.md` | PE attribute certificate table parser (`engine/pe_cert.blood`) | DONE |
+| WS-35.6 | `WS-35.6-dataflow-riscv.md` | RISC-V dataflow/liveness analysis (`engine/dataflow_riscv.blood`) | DONE |
+| WS-35.7 | `WS-35.7-decompile-ppc.md` | PowerPC structured pseudo-C decompiler (`engine/decompile_ppc.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
