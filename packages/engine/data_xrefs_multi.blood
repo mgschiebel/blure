@@ -1,0 +1,928 @@
+/// Multi-architecture data/string cross-reference scanning over analyzed functions.
+///
+/// Extends `find_data_xrefs` (x86-64 delegates to the existing scanner) to AArch64, ARM/Thumb,
+/// RISC-V, MIPS and PowerPC. The approximation is deterministic and bounded:
+///
+/// - Only instruction operands that resolve without guessing register values are recorded:
+///   PC-relative literals/branches-to-data, architecture address-materialization pairs, and
+///   memory operands whose base register was tracked to a constant earlier in the same block.
+///   Untracked registers (`sp`, `gp`, `r2`/TOC, ...) are skipped; no address is fabricated.
+/// - AArch64: `adr`/`adrp`+`add`/`sub` immediate, `ldr`/`ldrsw` literal, and tracked-base
+///   `[xN]`/`[xN, #imm]` memory operands.
+/// - ARM/Thumb: `ldr*` literal `[pc, #imm]` (ARM PC = addr+8, Thumb PC = align(addr+4, 4)),
+///   `adr` and `add`/`sub rD, pc, #imm`, plus tracked-base memory operands.
+/// - RISC-V: `auipc`+`addi`/`addiw`/memory PC-relative pairs, `lui`+`addi`/memory absolute
+///   pairs, and compressed `c.lw`/`c.ld`/`c.sw`/`c.sd` only when the base register is known.
+/// - MIPS: `lui`+`addiu`/`addi`/memory absolute pairs, plus tracked-base loads/stores.
+/// - PowerPC: `lis`+`addi`/memory absolute pairs, plus tracked-base loads/stores.
+/// - A target is recorded only when it is a known `TextString` address or lies in a mapped
+///   non-executable section, matching the x86 scanner's classification. Results are sorted and
+///   deduplicated by `(from, to, kind, mnemonic)`. Functions (4096), instructions (200000) and
+///   results (4096) are capped like the x86 scanner. Unsupported architectures return empty;
+///   truncated/malformed bytes and ranges stop the scan without trapping.
+namespace engine
+
+@derive(Copy)
+priv struct DxmReg {
+    value: u64
+    pc_rel: bool
+}
+
+@derive(Copy)
+priv struct DxmScan {
+    budget: u64 = DATA_XREF_MAX_INSNS
+}
+
+/// Finds data/string cross-references across supported architectures.
+pub fn scan_data_xrefs_multi(img: Image, analysis: Analysis) -> Vec<DataXref> {
+    if img.info.arch is .X86_64 {
+        return find_data_xrefs(img, analysis)
+    }
+    let out: Vec<DataXref> = Vec.new()
+    let arch = img.info.arch
+    let supported = arch is .AArch64 || arch is .Arm || arch is .Thumb || arch is .Riscv32
+        || arch is .Riscv64 || arch is .Mips || arch is .Ppc
+    if !supported {
+        return out
+    }
+    let strings = Map.new<u64, bool>()
+    for i in 0..img.strings.len() {
+        strings.insert(img.strings[i].addr, true)
+    }
+    let st = DxmScan { budget: DATA_XREF_MAX_INSNS }
+    let max_fns = if analysis.functions.len() < DATA_XREF_MAX_FUNCTIONS {
+        analysis.functions.len()
+    } else {
+        DATA_XREF_MAX_FUNCTIONS
+    }
+    let fi: u64 = 0
+    while fi < max_fns && out.len() < DATA_XREF_MAX_XREFS && st.budget > 0 {
+        let f = analysis.functions[fi]
+        fi += 1
+        if f.blocks.len() > 0 {
+            for b in 0..f.blocks.len() {
+                if out.len() >= DATA_XREF_MAX_XREFS || st.budget == 0 {
+                    break
+                }
+                let blk = f.blocks[b]
+                if blk.size == 0 {
+                    continue
+                }
+                let .Some(end) = dx_range_end(blk.addr, blk.size) else { continue }
+                dxm_scan_range(img, blk.addr, end, strings, arch, mut st, mut out)
+            }
+        } else if f.size > 0 {
+            let .Some(end) = dx_range_end(f.addr, f.size) else { continue }
+            dxm_scan_range(img, f.addr, end, strings, arch, mut st, mut out)
+        }
+    }
+    dx_sort_dedup(out)
+}
+
+priv fn dxm_scan_range(
+    img: Image,
+    start: u64,
+    end: u64,
+    strings: Map<u64, bool>,
+    arch: Arch,
+    mut st: DxmScan,
+    mut out: Vec<DataXref>,
+) {
+    let regs = Map.new<str, DxmReg>()
+    let cur = start
+    while cur < end && st.budget > 0 && out.len() < DATA_XREF_MAX_XREFS {
+        let .Some(insn) = dxm_decode_at(img, arch, cur) else { break }
+        if insn.size == 0 {
+            break
+        }
+        st.budget -= 1
+        dxm_handle_insn(img, arch, insn, strings, mut regs, mut out)
+        let .Some(next) = dx_range_end(cur, insn.size) else { break }
+        if next <= cur {
+            break
+        }
+        cur = next
+    }
+}
+
+priv fn dxm_decode_at(img: Image, arch: Arch, addr: u64) -> Option<Instruction> {
+    if arch is .AArch64 {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_aarch64(buf.view_of(), addr)
+    } else if arch is .Arm {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_arm(buf.view_of(), addr)
+    } else if arch is .Thumb {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_thumb(buf.view_of(), addr)
+    } else if arch is .Riscv32 {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_riscv32(buf.view_of(), addr)
+    } else if arch is .Riscv64 {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_riscv64(buf.view_of(), addr)
+    } else if arch is .Mips {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_mips(buf.view_of(), addr)
+    } else if arch is .Ppc {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_ppc(buf.view_of(), addr)
+    } else {
+        .None
+    }
+}
+
+priv fn dxm_handle_insn(
+    img: Image,
+    arch: Arch,
+    insn: Instruction,
+    strings: Map<u64, bool>,
+    mut regs: Map<str, DxmReg>,
+    mut out: Vec<DataXref>,
+) {
+    if arch is .AArch64 {
+        dxm_a64_insn(img, insn, strings, mut regs, mut out)
+    } else if arch is .Arm || arch is .Thumb {
+        dxm_arm_insn(img, arch, insn, strings, mut regs, mut out)
+    } else if arch is .Riscv32 || arch is .Riscv64 {
+        dxm_rv_insn(img, insn, strings, mut regs, mut out)
+    } else if arch is .Mips {
+        dxm_mips_insn(img, insn, strings, mut regs, mut out)
+    } else if arch is .Ppc {
+        dxm_ppc_insn(img, insn, strings, mut regs, mut out)
+    }
+}
+
+/// Parses an unsigned `0x` hex or decimal literal, allowing a leading `#`.
+priv fn dxm_parse_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let body = if t.byte(0) == '#' && t.len() > 1 {
+        t[1..].trim()
+    } else {
+        t
+    }
+    if body.is_empty() {
+        return .None
+    }
+    if body.starts_with("0x") {
+        dx_parse_hex(body)
+    } else {
+        dx_parse_dec(body)
+    }
+}
+
+/// Parses a signed `0x` hex or decimal literal with optional leading `#`/`+`/`-`.
+priv fn dxm_parse_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let unsigned = if t.byte(0) == '#' && t.len() > 1 {
+        t[1..].trim()
+    } else {
+        t
+    }
+    if unsigned.is_empty() {
+        return .None
+    }
+    let neg = unsigned.byte(0) == '-'
+    let body = if neg || unsigned.byte(0) == '+' {
+        if unsigned.len() <= 1 {
+            return .None
+        }
+        unsigned[1..].trim()
+    } else {
+        unsigned
+    }
+    let .Some(mag) = dxm_parse_u64(body) else { return .None }
+    if mag > std.i64.MAX.to_u64() {
+        return .None
+    }
+    if neg {
+        .Some(0 - mag.to_i64())
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn dxm_sext(raw: u64, bits: u64) -> i64 {
+    if bits == 0 || bits >= 64 {
+        return raw.to_i64()
+    }
+    let one: u64 = 1
+    let sign = one << (bits - 1)
+    if (raw & sign) != 0 {
+        let full = one << bits
+        let mag = (full - (raw & (full - 1))).to_i64()
+        0 - mag
+    } else {
+        (raw & (sign - 1)).to_i64()
+    }
+}
+
+priv fn dxm_align_down(v: u64, align: u64) -> u64 {
+    if align == 0 {
+        v
+    } else {
+        (v / align) * align
+    }
+}
+
+priv fn dxm_pc_base(addr: u64, bias: i64, align: u64) -> Option<u64> {
+    let .Some(pc) = dx_add_signed(addr, bias) else { return .None }
+    .Some(dxm_align_down(pc, align))
+}
+
+priv fn dxm_clear_reg(mut regs: Map<str, DxmReg>, name: str) {
+    if name.is_empty() {
+        return
+    }
+    let _ = regs.remove(name.clone())
+}
+
+priv fn dxm_set_reg(mut regs: Map<str, DxmReg>, name: str, value: u64, pc_rel: bool) {
+    if name.is_empty() {
+        return
+    }
+    let _ = regs.remove(name.clone())
+    regs.insert(name.clone(), DxmReg { value, pc_rel })
+}
+
+/// Parses a `[base]` or `[base, #imm]` lattice operand (AArch64/ARM style).
+priv fn dxm_bracket_mem(ops: str, aarch64: bool) -> Option<(str, i64)> {
+    let lb = ops.find("[") ?? 9999
+    if lb >= ops.len() {
+        return .None
+    }
+    let rb = ops.find("]") ?? 9999
+    if rb <= lb || rb >= ops.len() {
+        return .None
+    }
+    let inside = ops[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let comma = inside.find(",") ?? inside.len()
+    let base = inside[0..comma].trim()
+    let ok = if aarch64 {
+        dxm_a64_gpr(base)
+    } else {
+        dxm_arm_gpr(base)
+    }
+    if !ok {
+        return .None
+    }
+    if comma >= inside.len() {
+        return .Some((base.clone(), 0))
+    }
+    let rest = inside[comma + 1..].trim()
+    if !rest.starts_with("#") {
+        return .None
+    }
+    let .Some(disp) = dxm_parse_i64(rest) else { return .None }
+    .Some((base.clone(), disp))
+}
+
+/// Parses an `<imm>(base)` operand (RISC-V/MIPS/PPC style); the memory operand is last.
+priv fn dxm_paren_mem(ops: str) -> Option<(str, i64)> {
+    let parts = ops.split(",")
+    if parts.len() == 0 {
+        return .None
+    }
+    let last = parts[parts.len() - 1].trim()
+    let lp = last.find("(") ?? 9999
+    if lp >= last.len() || lp == 0 {
+        return .None
+    }
+    let rp = last.find(")") ?? 9999
+    if rp <= lp || rp >= last.len() || rp + 1 != last.len() {
+        return .None
+    }
+    let imm_txt = last[0..lp].trim()
+    let base = last[lp + 1..rp].trim()
+    if imm_txt.is_empty() || base.is_empty() {
+        return .None
+    }
+    let .Some(imm) = dxm_parse_i64(imm_txt) else { return .None }
+    .Some((base.clone(), imm))
+}
+
+// ── AArch64 ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn dxm_a64_gpr(s: str) -> bool {
+    let t = s.trim()
+    if t == "sp" || t == "xzr" || t == "wzr" || t == "lr" || t == "pc" {
+        return true
+    }
+    if t.len() < 2 {
+        return false
+    }
+    let c = t.byte(0)
+    if c != 'x' && c != 'w' {
+        return false
+    }
+    for i in 1..t.len() {
+        let d = t.byte(i)
+        if d < '0' || d > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dxm_a64_dest(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.starts_with("st") || m.starts_with("b") || m == "ret" || m == "cmp" || m == "cmn"
+        || m == "tst" || m == "nop" || m == "svc" || m == "brk" || m == "clrex" {
+        return .None
+    }
+    let ops = insn.operands
+    if ops.contains("[") || ops.starts_with("{") {
+        return .None
+    }
+    let comma = ops.find(",") ?? ops.len()
+    let first = ops[0..comma].trim()
+    if dxm_a64_gpr(first) {
+        .Some(first.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn dxm_a64_insn(
+    img: Image,
+    insn: Instruction,
+    strings: Map<u64, bool>,
+    mut regs: Map<str, DxmReg>,
+    mut out: Vec<DataXref>,
+) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "adr" || m == "adrp" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if dxm_parse_u64(parts[1].trim()) is .Some(t) {
+                if m == "adr" {
+                    dx_record(img, insn, t, DataRefKind.RipRelative, strings, mut out)
+                }
+                dxm_set_reg(mut regs, rd, t, true)
+            } else {
+                dxm_clear_reg(mut regs, rd)
+            }
+        }
+        return
+    }
+    if (m == "add" || m == "adds" || m == "sub" || m == "subs") && !ops.contains("[") {
+        let parts = ops.split(",")
+        if parts.len() >= 3 && parts[2].trim().starts_with("#") {
+            let rd = parts[0].trim()
+            let rn = parts[1].trim()
+            if dxm_parse_i64(parts[2].trim()) is .Some(raw) {
+                let delta = if m.starts_with("sub") { 0 - raw } else { raw }
+                if regs.lookup(rn) is .Some(base) {
+                    if dx_add_signed(base.value, delta) is .Some(target) {
+                        let kind = if base.pc_rel {
+                            DataRefKind.RipRelative
+                        } else {
+                            DataRefKind.AbsoluteMem
+                        }
+                        dx_record(img, insn, target, kind, strings, mut out)
+                        dxm_set_reg(mut regs, rd, target, base.pc_rel)
+                        return
+                    }
+                }
+            }
+            dxm_clear_reg(mut regs, rd)
+            return
+        }
+    }
+    if m == "ldr" || m == "ldrsw" {
+        if !ops.contains("[") {
+            let parts = ops.split(",")
+            if parts.len() >= 2 {
+                if dxm_parse_u64(parts[1].trim()) is .Some(t) {
+                    dx_record(img, insn, t, DataRefKind.RipRelative, strings, mut out)
+                }
+            }
+        } else if dxm_bracket_mem(ops, true) is .Some(pair) {
+            let (base, disp) = pair
+            if regs.lookup(base) is .Some(rv) {
+                if dx_add_signed(rv.value, disp) is .Some(t) {
+                    let kind = if rv.pc_rel {
+                        DataRefKind.RipRelative
+                    } else {
+                        DataRefKind.AbsoluteMem
+                    }
+                    dx_record(img, insn, t, kind, strings, mut out)
+                }
+            }
+        }
+        if dxm_a64_dest(insn) is .Some(rd) {
+            dxm_clear_reg(mut regs, rd)
+        }
+        return
+    }
+    if ops.contains("[") && (m.starts_with("ld") || m.starts_with("st")) {
+        if dxm_bracket_mem(ops, true) is .Some(pair) {
+            let (base, disp) = pair
+            if regs.lookup(base) is .Some(rv) {
+                if dx_add_signed(rv.value, disp) is .Some(t) {
+                    let kind = if rv.pc_rel {
+                        DataRefKind.RipRelative
+                    } else {
+                        DataRefKind.AbsoluteMem
+                    }
+                    dx_record(img, insn, t, kind, strings, mut out)
+                }
+            }
+        }
+    }
+    if dxm_a64_dest(insn) is .Some(rd) {
+        dxm_clear_reg(mut regs, rd)
+    }
+}
+
+// ── ARM / Thumb ─────────────────────────────────────────────────────────────────────────────
+
+priv fn dxm_arm_gpr(s: str) -> bool {
+    let t = s.trim()
+    if t == "sp" || t == "lr" || t == "pc" {
+        return true
+    }
+    if t.len() < 2 || t.byte(0) != 'r' {
+        return false
+    }
+    for i in 1..t.len() {
+        let d = t.byte(i)
+        if d < '0' || d > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dxm_arm_dest(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.starts_with("str") || m.starts_with("stm") || m.starts_with("push")
+        || m.starts_with("pop") || m.starts_with("b") || m.starts_with("cmp")
+        || m.starts_with("cmn") || m.starts_with("tst") || m.starts_with("teq")
+        || m.starts_with("nop") || m.starts_with("svc") {
+        return .None
+    }
+    let ops = insn.operands
+    if ops.contains("[") || ops.starts_with("{") {
+        return .None
+    }
+    let comma = ops.find(",") ?? ops.len()
+    let first = ops[0..comma].trim()
+    if dxm_arm_gpr(first) {
+        .Some(first.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn dxm_arm_insn(
+    img: Image,
+    arch: Arch,
+    insn: Instruction,
+    strings: Map<u64, bool>,
+    mut regs: Map<str, DxmReg>,
+    mut out: Vec<DataXref>,
+) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    let bias: i64 = if arch is .Thumb { 4 } else { 8 }
+    if m.starts_with("adr") {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if dxm_parse_u64(parts[1].trim()) is .Some(t) {
+                dx_record(img, insn, t, DataRefKind.RipRelative, strings, mut out)
+                dxm_set_reg(mut regs, rd, t, true)
+            } else {
+                dxm_clear_reg(mut regs, rd)
+            }
+        }
+        return
+    }
+    if (m.starts_with("add") || m.starts_with("sub")) && !ops.contains("[") {
+        let parts = ops.split(",")
+        if parts.len() >= 3 && parts[2].trim().starts_with("#") {
+            let rd = parts[0].trim()
+            let rn = parts[1].trim()
+            if dxm_parse_i64(parts[2].trim()) is .Some(raw) {
+                let delta = if m.starts_with("sub") { 0 - raw } else { raw }
+                if rn == "pc" {
+                    if dxm_pc_base(insn.addr, bias, 4) is .Some(base) {
+                        if dx_add_signed(base, delta) is .Some(target) {
+                            dx_record(img, insn, target, DataRefKind.RipRelative, strings, mut out)
+                            dxm_set_reg(mut regs, rd, target, true)
+                            return
+                        }
+                    }
+                    dxm_clear_reg(mut regs, rd)
+                    return
+                }
+                if regs.lookup(rn) is .Some(base) {
+                    if dx_add_signed(base.value, delta) is .Some(target) {
+                        let kind = if base.pc_rel {
+                            DataRefKind.RipRelative
+                        } else {
+                            DataRefKind.AbsoluteMem
+                        }
+                        dx_record(img, insn, target, kind, strings, mut out)
+                        dxm_set_reg(mut regs, rd, target, base.pc_rel)
+                        return
+                    }
+                }
+            }
+            dxm_clear_reg(mut regs, rd)
+            return
+        }
+    }
+    if m.starts_with("ldr") {
+        if dxm_bracket_mem(ops, false) is .Some(pair) {
+            let (base, disp) = pair
+            if base == "pc" {
+                if dxm_pc_base(insn.addr, bias, 4) is .Some(pcbase) {
+                    if dx_add_signed(pcbase, disp) is .Some(target) {
+                        dx_record(img, insn, target, DataRefKind.RipRelative, strings, mut out)
+                    }
+                }
+            } else if regs.lookup(base) is .Some(rv) {
+                if dx_add_signed(rv.value, disp) is .Some(target) {
+                    let kind = if rv.pc_rel {
+                        DataRefKind.RipRelative
+                    } else {
+                        DataRefKind.AbsoluteMem
+                    }
+                    dx_record(img, insn, target, kind, strings, mut out)
+                }
+            }
+        }
+        if dxm_arm_dest(insn) is .Some(rd) {
+            dxm_clear_reg(mut regs, rd)
+        }
+        return
+    }
+    if dxm_arm_dest(insn) is .Some(rd) {
+        dxm_clear_reg(mut regs, rd)
+    }
+}
+
+// ── RISC-V ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn dxm_rv_is_load(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "ld" || m == "lbu" || m == "lhu" || m == "lwu"
+        || m == "c.lw" || m == "c.ld" || m == "c.lwsp" || m == "c.ldsp"
+}
+
+priv fn dxm_rv_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd" || m == "c.sw" || m == "c.sd"
+        || m == "c.swsp" || m == "c.sdsp"
+}
+
+priv fn dxm_rv_is_mem(m: str) -> bool {
+    dxm_rv_is_load(m) || dxm_rv_is_store(m)
+}
+
+priv fn dxm_rv_dest(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if dxm_rv_is_store(m) || m == "ret" || m == "ecall" || m == "ebreak" || m == "fence"
+        || m == "fence.i" || m == "beq" || m == "bne" || m == "blt" || m == "bge"
+        || m == "bltu" || m == "bgeu" || m == "c.beqz" || m == "c.bnez" || m == "c.j"
+        || m == "c.jr" || m == "jalr" || m == "jal" {
+        return .None
+    }
+    let ops = insn.operands
+    if ops.is_empty() {
+        return .None
+    }
+    let comma = ops.find(",") ?? ops.len()
+    let first = ops[0..comma].trim()
+    if first.is_empty() {
+        .None
+    } else {
+        .Some(first.clone())
+    }
+}
+
+priv fn dxm_rv_insn(
+    img: Image,
+    insn: Instruction,
+    strings: Map<u64, bool>,
+    mut regs: Map<str, DxmReg>,
+    mut out: Vec<DataXref>,
+) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "auipc" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if dxm_parse_u64(parts[1].trim()) is .Some(raw) {
+                let imm = dxm_sext(raw & 0xFFFFF, 20) * 4096
+                if dx_add_signed(insn.addr, imm) is .Some(target) {
+                    dxm_set_reg(mut regs, rd, target, true)
+                    return
+                }
+            }
+            dxm_clear_reg(mut regs, rd)
+        }
+        return
+    }
+    if m == "lui" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if dxm_parse_u64(parts[1].trim()) is .Some(raw) {
+                let value = (raw & 0xFFFFF) << 12
+                dxm_set_reg(mut regs, rd, value, false)
+            } else {
+                dxm_clear_reg(mut regs, rd)
+            }
+        }
+        return
+    }
+    if m == "addi" || m == "addiw" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let rs1 = parts[1].trim()
+            if dxm_parse_i64(parts[2].trim()) is .Some(imm) {
+                if regs.lookup(rs1) is .Some(base) {
+                    if dx_add_signed(base.value, imm) is .Some(target) {
+                        let kind = if base.pc_rel {
+                            DataRefKind.RipRelative
+                        } else {
+                            DataRefKind.AbsoluteMem
+                        }
+                        dx_record(img, insn, target, kind, strings, mut out)
+                        dxm_set_reg(mut regs, rd, target, base.pc_rel)
+                        return
+                    }
+                }
+            }
+            dxm_clear_reg(mut regs, rd)
+            return
+        }
+    }
+    if dxm_rv_is_mem(m) {
+        if dxm_paren_mem(ops) is .Some(pair) {
+            let (base, imm) = pair
+            if regs.lookup(base) is .Some(rv) {
+                if dx_add_signed(rv.value, imm) is .Some(target) {
+                    let kind = if rv.pc_rel {
+                        DataRefKind.RipRelative
+                    } else {
+                        DataRefKind.AbsoluteMem
+                    }
+                    dx_record(img, insn, target, kind, strings, mut out)
+                }
+            }
+        }
+        if dxm_rv_is_load(m) {
+            let parts = ops.split(",")
+            if parts.len() > 0 {
+                dxm_clear_reg(mut regs, parts[0].trim())
+            }
+        }
+        return
+    }
+    if dxm_rv_dest(insn) is .Some(rd) {
+        dxm_clear_reg(mut regs, rd)
+    }
+}
+
+// ── MIPS ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn dxm_mips_is_load(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "lbu" || m == "lhu" || m == "lwu" || m == "ld"
+}
+
+priv fn dxm_mips_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd"
+}
+
+priv fn dxm_mips_is_mem(m: str) -> bool {
+    dxm_mips_is_load(m) || dxm_mips_is_store(m)
+}
+
+priv fn dxm_mips_dest(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if dxm_mips_is_store(m) || m.starts_with("b") || m == "j" || m == "jr" || m == "jal"
+        || m == "jalr" || m == "nop" || m == "syscall" || m == "break" || m == "sync" {
+        return .None
+    }
+    let ops = insn.operands
+    if ops.is_empty() {
+        return .None
+    }
+    let comma = ops.find(",") ?? ops.len()
+    let first = ops[0..comma].trim()
+    if first.is_empty() {
+        .None
+    } else {
+        .Some(first.clone())
+    }
+}
+
+priv fn dxm_mips_insn(
+    img: Image,
+    insn: Instruction,
+    strings: Map<u64, bool>,
+    mut regs: Map<str, DxmReg>,
+    mut out: Vec<DataXref>,
+) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "lui" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rt = parts[0].trim()
+            if dxm_parse_u64(parts[1].trim()) is .Some(raw) {
+                let value = (raw & 0xFFFF) << 16
+                dxm_set_reg(mut regs, rt, value, false)
+            } else {
+                dxm_clear_reg(mut regs, rt)
+            }
+        }
+        return
+    }
+    if m == "addiu" || m == "addi" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rt = parts[0].trim()
+            let rs = parts[1].trim()
+            if dxm_parse_i64(parts[2].trim()) is .Some(imm) {
+                if regs.lookup(rs) is .Some(base) {
+                    if dx_add_signed(base.value, imm) is .Some(target) {
+                        let kind = if base.pc_rel {
+                            DataRefKind.RipRelative
+                        } else {
+                            DataRefKind.AbsoluteMem
+                        }
+                        dx_record(img, insn, target, kind, strings, mut out)
+                        dxm_set_reg(mut regs, rt, target, base.pc_rel)
+                        return
+                    }
+                }
+            }
+            dxm_clear_reg(mut regs, rt)
+            return
+        }
+    }
+    if dxm_mips_is_mem(m) {
+        if dxm_paren_mem(ops) is .Some(pair) {
+            let (base, imm) = pair
+            if regs.lookup(base) is .Some(rv) {
+                if dx_add_signed(rv.value, imm) is .Some(target) {
+                    let kind = if rv.pc_rel {
+                        DataRefKind.RipRelative
+                    } else {
+                        DataRefKind.AbsoluteMem
+                    }
+                    dx_record(img, insn, target, kind, strings, mut out)
+                }
+            }
+        }
+        if dxm_mips_is_load(m) {
+            let parts = ops.split(",")
+            if parts.len() > 0 {
+                dxm_clear_reg(mut regs, parts[0].trim())
+            }
+        }
+        return
+    }
+    if dxm_mips_dest(insn) is .Some(rd) {
+        dxm_clear_reg(mut regs, rd)
+    }
+}
+
+// ── PowerPC ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn dxm_ppc_is_store(m: str) -> bool {
+    m == "stw" || m == "stwu" || m == "stb" || m == "stbu" || m == "sth" || m == "sthu"
+        || m == "std"
+}
+
+priv fn dxm_ppc_is_mem(m: str) -> bool {
+    m == "lwz" || m == "lwzu" || m == "lbz" || m == "lbzu" || m == "lhz" || m == "lhzu"
+        || m == "lha" || m == "lhau" || m == "ld" || dxm_ppc_is_store(m)
+}
+
+priv fn dxm_ppc_reg(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 2 || t.byte(0) != 'r' {
+        return false
+    }
+    for i in 1..t.len() {
+        let d = t.byte(i)
+        if d < '0' || d > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dxm_ppc_dest(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if dxm_ppc_is_store(m) || m.starts_with("b") || m.starts_with("cmp") || m == "nop" {
+        return .None
+    }
+    let ops = insn.operands
+    if ops.is_empty() {
+        return .None
+    }
+    let comma = ops.find(",") ?? ops.len()
+    let first = ops[0..comma].trim()
+    if dxm_ppc_reg(first) {
+        .Some(first.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn dxm_ppc_insn(
+    img: Image,
+    insn: Instruction,
+    strings: Map<u64, bool>,
+    mut regs: Map<str, DxmReg>,
+    mut out: Vec<DataXref>,
+) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "lis" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if dxm_parse_i64(parts[1].trim()) is .Some(v) {
+                if v >= -65536 && v <= 65535 {
+                    let raw16: u64 = if v < 0 {
+                        (65536 + v).to_u64()
+                    } else {
+                        v.to_u64()
+                    }
+                    let value = (raw16 & 0xFFFF) << 16
+                    dxm_set_reg(mut regs, rd, value, false)
+                    return
+                }
+            }
+            dxm_clear_reg(mut regs, rd)
+        }
+        return
+    }
+    if m == "addi" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let ra = parts[1].trim()
+            if dxm_parse_i64(parts[2].trim()) is .Some(imm) {
+                if regs.lookup(ra) is .Some(base) {
+                    if dx_add_signed(base.value, imm) is .Some(target) {
+                        let kind = if base.pc_rel {
+                            DataRefKind.RipRelative
+                        } else {
+                            DataRefKind.AbsoluteMem
+                        }
+                        dx_record(img, insn, target, kind, strings, mut out)
+                        dxm_set_reg(mut regs, rd, target, base.pc_rel)
+                        return
+                    }
+                }
+            }
+            dxm_clear_reg(mut regs, rd)
+            return
+        }
+    }
+    if dxm_ppc_is_mem(m) {
+        if dxm_paren_mem(ops) is .Some(pair) {
+            let (base, imm) = pair
+            if regs.lookup(base) is .Some(rv) {
+                if dx_add_signed(rv.value, imm) is .Some(target) {
+                    let kind = if rv.pc_rel {
+                        DataRefKind.RipRelative
+                    } else {
+                        DataRefKind.AbsoluteMem
+                    }
+                    dx_record(img, insn, target, kind, strings, mut out)
+                }
+            }
+        }
+        if !dxm_ppc_is_store(m) {
+            let parts = ops.split(",")
+            if parts.len() > 0 {
+                dxm_clear_reg(mut regs, parts[0].trim())
+            }
+        }
+        return
+    }
+    if dxm_ppc_dest(insn) is .Some(rd) {
+        dxm_clear_reg(mut regs, rd)
+    }
+}
