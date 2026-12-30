@@ -1,0 +1,2513 @@
+/// Structured pseudo-C control-flow renderer for analyzed Motorola 68000 functions.
+///
+/// M68k counterpart to `decompile.blood`/`decompile_sparc.blood`: decodes big-endian 16-bit
+/// opcode words with `decode_m68k` (plus a local MOVEM decoder because `m68k.blood` leaves the
+/// MOVEM opcode group as `???`), translates common integer, memory, shift, compare/branch and
+/// call instructions into C-like statements, structures simple if/if-else diamonds and natural
+/// loops (including DBRA/DBcc loops) from the CFG, and falls back to `goto loc_<hex>;` labels for
+/// irreducible flow and missing targets. Reuses `DecompiledFunction` and the shared CFG/state
+/// helpers from `decompile.blood`.
+///
+/// Operand forms follow `m68k.blood`:
+/// - registers `d0`-`d7` and `a0`-`a7` (`a7` is the stack pointer; `a6`/`a5` are frame pointers
+///   when used with `link`/`unlk` or displacement operands). Immediates are `#<decimal>` or
+///   `#$<hex>` and render as `0x<hex>` (negative `#-N` as `-0x<hex>`).
+/// - memory: `(aN)`, `(aN)+`, `-(aN)`, `$d16(aN)`, `($d8,aN,dX.w|.l)`, `$d16.w`, `$d32`,
+///   `$d16(pc)`, `($d8,pc,dX.w|.l)`, `sr`, `ccr`. Memory renders as `mem[<base> +/- 0x<disp>]`
+///   with postincrement/predecrement side effects emitted as separate `aN += ...;`/`aN -= ...;`
+///   statements. PC-relative operands resolve to absolute addresses.
+/// - MOVEM lists render as `d0-d7/a0-a6` style ranges; `movem` to/from `-(a7)`/`(a7)+` renders a
+///   `push(...)`/`pop(...)` shorthand plus explicit `mem[...]` transfers and stack adjustment.
+/// - `andi`/`ori`/`eori` targeting `sr`/`ccr` render as `sr &= ...;`/`sr |= ...;`/`sr ^= ...;`.
+/// Compare-only instructions (`cmp`/`cmpi`/`cmpa`/`tst`) emit no statement and fold into the
+/// following conditional branch/DBcc condition. Unsupported instructions become comment lines;
+/// malformed bytes become `<undecodable>` comments. Caps and truncation markers are the shared
+/// decompiler limits.
+namespace engine
+
+priv const DM68K_MAX_OPERAND: u64 = 64
+priv const DM68K_MAX_TEXT: u64 = 128
+priv const DM68K_MAX_NUM: u64 = 24
+
+@derive(Copy, Eq)
+priv enum DMKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum DMMem {
+    Indirect
+    PostInc
+    PreDec
+    Disp
+    Indexed
+    AbsW
+    AbsL
+    PcDisp
+    PcIndexed
+}
+
+/// One parsed 68k operand.
+priv struct DMOp {
+    kind: DMKind
+    /// Register name for `.Reg`; base register or `"pc"` for memory operands.
+    reg: str
+    mem: DMMem
+    /// Immediate magnitude/raw value or absolute address for `.Mem`.
+    value: u64
+    /// Signed displacement for `Disp`/`Indexed`/`Pc*`.
+    disp: i64
+    /// Index register name (`d2`/`a2`) for indexed memory.
+    idx: str
+    idx_long: bool
+    /// True when an immediate operand carried a leading `-`.
+    imm_neg: bool
+}
+
+/// Deferred postincrement/predecrement side-effect statements for one instruction.
+priv struct DMEff {
+    pre: Vec<str>
+    post: Vec<str>
+}
+
+priv fn dm68k_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+priv fn dm68k_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn dm68k_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > DM68K_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if dm68k_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses unsigned `$hex`, `0xhex` or decimal text (bounded).
+priv fn dm68k_parse_unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > DM68K_MAX_NUM {
+        return .None
+    }
+    if text.byte(0) == '$' {
+        return dm68k_parse_digits(text[1..], 16)
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return dm68k_parse_digits(text[2..], 16)
+    }
+    dm68k_parse_digits(text, 10)
+}
+
+/// Parses a `#` immediate body into `(magnitude, negative)`; limited to 32 bits.
+priv fn dm68k_parse_imm_text(text: str) -> Option<(u64, bool)> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DM68K_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > DM68K_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = dm68k_parse_unsigned(t) else { return .None }
+    if mag > 0xffffffff {
+        return .None
+    }
+    .Some((mag, neg))
+}
+
+/// Parses a displacement literal (signed 8/16-bit); non-negative hex text sign-extends.
+priv fn dm68k_parse_disp(text: str, bits: u64) -> Option<i64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DM68K_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > DM68K_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = dm68k_parse_unsigned(t) else { return .None }
+    let limit: u64 = if bits == 16 { 0x10000 } else { 0x100 }
+    let half: u64 = limit / 2
+    if neg {
+        if mag > half {
+            return .None
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    if mag >= limit {
+        return .None
+    }
+    if mag >= half {
+        return .Some(mag.to_i64() - limit.to_i64())
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn dm68k_imm_text(v: u64, neg: bool) -> str {
+    if neg {
+        if v == 0 {
+            return "0"
+        }
+        return "-0x${hex_u64(v)}"
+    }
+    "0x${hex_u64(v)}"
+}
+
+priv fn dm68k_imm_op_text(op: DMOp) -> str {
+    dm68k_imm_text(op.value, op.imm_neg)
+}
+
+priv fn dm68k_is_reg(text: str, kind: u8) -> bool {
+    if text.len() != 2 || text.byte(0) != kind {
+        return false
+    }
+    let d = text.byte(1)
+    d >= '0' && d <= '7'
+}
+
+priv fn dm68k_is_data_reg(text: str) -> bool {
+    dm68k_is_reg(text, 'd')
+}
+
+priv fn dm68k_is_addr_reg(text: str) -> bool {
+    dm68k_is_reg(text, 'a')
+}
+
+priv fn dm68k_is_index(text: str) -> bool {
+    if text.len() != 4 || text.byte(2) != '.' {
+        return false
+    }
+    let suffix = text.byte(3)
+    if suffix != 'w' && suffix != 'l' {
+        return false
+    }
+    dm68k_is_data_reg(text[0..2]) || dm68k_is_addr_reg(text[0..2])
+}
+
+priv fn dm68k_reg_op(name: str) -> DMOp {
+    DMOp {
+        kind: .Reg,
+        reg: name.clone(),
+        mem: .Indirect,
+        value: 0,
+        disp: 0,
+        idx: "",
+        idx_long: false,
+        imm_neg: false,
+    }
+}
+
+priv fn dm68k_imm_op(v: u64, neg: bool) -> DMOp {
+    DMOp {
+        kind: .Imm,
+        reg: "",
+        mem: .Indirect,
+        value: v,
+        disp: 0,
+        idx: "",
+        idx_long: false,
+        imm_neg: neg,
+    }
+}
+
+priv fn dm68k_mem_op(mem: DMMem, reg: str, disp: i64, value: u64, idx: str, idx_long: bool) -> DMOp {
+    DMOp {
+        kind: .Mem,
+        reg: reg.clone(),
+        mem,
+        value,
+        disp,
+        idx: idx.clone(),
+        idx_long,
+        imm_neg: false,
+    }
+}
+
+/// Splits top-level comma-separated operand text, respecting parentheses.
+priv fn dm68k_split_top(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > DM68K_MAX_TEXT {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Splits formatted m68k operands on top-level commas (parentheses group indexed operands).
+priv fn dm68k_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = pc_sanitize(text.trim().clone(), DM68K_MAX_TEXT)
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(t[start..t.len()].trim().clone())
+    out
+}
+
+/// Parses one operand in the textual forms `decode_m68k` emits.
+priv fn dm68k_parse_op(text: str) -> Option<DMOp> {
+    let n = text.len()
+    if n == 0 || n > DM68K_MAX_OPERAND {
+        return .None
+    }
+    if text == "sr" || text == "ccr" {
+        return .Some(dm68k_reg_op(text))
+    }
+    let first = text.byte(0)
+    if first == '#' {
+        let rest = text[1..n].trim().clone()
+        let .Some(pair) = dm68k_parse_imm_text(rest) else { return .None }
+        return .Some(dm68k_imm_op(pair.0, pair.1))
+    }
+    if first == '-' {
+        if n >= 5 {
+            if text.byte(1) == '(' && text.byte(n - 1) == ')' {
+                let inner = text[2..n - 1].trim().clone()
+                if dm68k_is_addr_reg(inner) {
+                    return .Some(dm68k_mem_op(.PreDec, inner, 0, 0, "", false))
+                }
+            }
+        }
+        return .None
+    }
+    if first == '(' {
+        if text.byte(n - 1) == '+' {
+            if n >= 5 {
+                if text.byte(n - 2) == ')' {
+                    let inner = text[1..n - 2].trim().clone()
+                    if dm68k_is_addr_reg(inner) {
+                        return .Some(dm68k_mem_op(.PostInc, inner, 0, 0, "", false))
+                    }
+                }
+            }
+            return .None
+        }
+        if text.byte(n - 1) != ')' {
+            return .None
+        }
+        let inner = text[1..n - 1].trim().clone()
+        if inner.is_empty() {
+            return .None
+        }
+        let .Some(parts) = dm68k_split_top(inner, 3) else { return .None }
+        if parts.len() == 1 {
+            if dm68k_is_addr_reg(parts[0]) {
+                return .Some(dm68k_mem_op(.Indirect, parts[0], 0, 0, "", false))
+            }
+            return .None
+        }
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(disp) = dm68k_parse_disp(parts[0], 8) else { return .None }
+        let base = parts[1]
+        let is_pc = base == "pc"
+        if !is_pc && !dm68k_is_addr_reg(base) {
+            return .None
+        }
+        let index = parts[2]
+        if !dm68k_is_index(index) {
+            return .None
+        }
+        let idx_name = index[0..2].clone()
+        let idx_long = index.byte(3) == 'l'
+        if is_pc {
+            return .Some(dm68k_mem_op(.PcIndexed, "pc", disp, 0, idx_name, idx_long))
+        }
+        return .Some(dm68k_mem_op(.Indexed, base, disp, 0, idx_name, idx_long))
+    }
+    let open: u64 = 0
+    let has_open = false
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '(' {
+            if has_open {
+                return .None
+            }
+            open = i
+            has_open = true
+        } else if b == ')' {
+            if i != n - 1 {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if has_open {
+        if text.byte(n - 1) != ')' {
+            return .None
+        }
+        let prefix = text[0..open].trim().clone()
+        let inner = text[open + 1..n - 1].trim().clone()
+        if prefix.is_empty() || inner.is_empty() {
+            return .None
+        }
+        let .Some(disp) = dm68k_parse_disp(prefix, 16) else { return .None }
+        if inner == "pc" {
+            return .Some(dm68k_mem_op(.PcDisp, "pc", disp, 0, "", false))
+        }
+        if dm68k_is_addr_reg(inner) {
+            return .Some(dm68k_mem_op(.Disp, inner, disp, 0, "", false))
+        }
+        return .None
+    }
+    if first == '$' {
+        if n > 3 && text.ends_with(".w") {
+            let head = text[0..n - 2].trim().clone()
+            if head.len() < 2 || head.byte(0) != '$' {
+                return .None
+            }
+            let .Some(v) = dm68k_parse_unsigned(head) else { return .None }
+            if v > 0xffff {
+                return .None
+            }
+            let se = if v >= 0x8000 { 0xffff0000 | v } else { v }
+            return .Some(dm68k_mem_op(.AbsW, "", 0, se, "", false))
+        }
+        let .Some(v) = dm68k_parse_unsigned(text) else { return .None }
+        if v > 0xffffffff {
+            return .None
+        }
+        return .Some(dm68k_mem_op(.AbsL, "", 0, v, "", false))
+    }
+    if dm68k_is_data_reg(text) || dm68k_is_addr_reg(text) {
+        return .Some(dm68k_reg_op(text))
+    }
+    .None
+}
+
+/// Splits `base[.b|.w|.l]` into `(base, size_code)`; size 0=b, 1=w, 2=l, 3=none.
+priv fn dm68k_split_suffix(m: str) -> (str, u64) {
+    let n = m.len()
+    if n >= 2 && m.ends_with(".b") {
+        return (m[0..n - 2].clone(), 0)
+    }
+    if n >= 2 && m.ends_with(".w") {
+        return (m[0..n - 2].clone(), 1)
+    }
+    if n >= 2 && m.ends_with(".l") {
+        return (m[0..n - 2].clone(), 2)
+    }
+    (m.clone(), 3)
+}
+
+priv fn dm68k_size_bytes(size: u64) -> u64 {
+    if size == 0 {
+        1
+    } else if size == 1 {
+        2
+    } else {
+        4
+    }
+}
+
+/// Architectural pre/post increment step (byte accesses to a7 step by two).
+priv fn dm68k_step_bytes(size: u64, reg: str) -> u64 {
+    if size == 0 && reg == "a7" {
+        return 2
+    }
+    dm68k_size_bytes(size)
+}
+
+priv fn dm68k_pc_base(insn: Instruction) -> u64 {
+    ((insn.addr & 0xffffffff) + 2) & 0xffffffff
+}
+
+priv fn dm68k_pc_abs(insn: Instruction, disp: i64) -> Option<u64> {
+    let t = dm68k_pc_base(insn).to_i64() + disp
+    if t < 0 {
+        return .None
+    }
+    .Some(t.to_u64() & 0xffffffff)
+}
+
+priv fn dm68k_append_disp(text: str, disp: i64) -> str {
+    let out = text.clone()
+    if disp < 0 {
+        out.push(" - 0x")
+        out.push(hex_u64(dm68k_abs_i64(disp)))
+    } else if disp > 0 {
+        out.push(" + 0x")
+        out.push(hex_u64(disp.to_u64()))
+    }
+    out
+}
+
+/// Renders a memory operand as `mem[...]`, recording postincrement/predecrement effects.
+priv fn dm68k_mem_expr(op: DMOp, insn: Instruction, size: u64, mut eff: DMEff) -> Option<str> {
+    if op.mem is .Indirect {
+        return .Some("mem[${op.reg}]")
+    }
+    if op.mem is .Disp {
+        return .Some("mem[${dm68k_append_disp(op.reg, op.disp)}]")
+    }
+    if op.mem is .Indexed {
+        let base = "${op.reg} + ${op.idx}"
+        return .Some("mem[${dm68k_append_disp(base, op.disp)}]")
+    }
+    if op.mem is .AbsW || op.mem is .AbsL {
+        return .Some("mem[0x${hex_u64(op.value & 0xffffffff)}]")
+    }
+    if op.mem is .PostInc {
+        let step = dm68k_step_bytes(size, op.reg)
+        eff.post.push("${op.reg} += 0x${hex_u64(step)};")
+        return .Some("mem[${op.reg}]")
+    }
+    if op.mem is .PreDec {
+        let step = dm68k_step_bytes(size, op.reg)
+        eff.pre.push("${op.reg} -= 0x${hex_u64(step)};")
+        return .Some("mem[${op.reg}]")
+    }
+    if op.mem is .PcDisp {
+        let .Some(abs) = dm68k_pc_abs(insn, op.disp) else { return .None }
+        return .Some("mem[0x${hex_u64(abs)}]")
+    }
+    if op.mem is .PcIndexed {
+        let .Some(abs) = dm68k_pc_abs(insn, op.disp) else { return .None }
+        return .Some("mem[0x${hex_u64(abs)} + ${op.idx}]")
+    }
+    .None
+}
+
+/// Address expression (no `mem[]` wrapper) for `lea`, `pea`, `jsr` and `jmp`.
+priv fn dm68k_addr_expr(op: DMOp, insn: Instruction) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(op.reg.clone())
+    }
+    if op.kind is .Mem {
+        if op.mem is .Indirect {
+            return .Some(op.reg.clone())
+        }
+        if op.mem is .Disp {
+            return .Some(dm68k_append_disp(op.reg, op.disp))
+        }
+        if op.mem is .Indexed {
+            let base = "${op.reg} + ${op.idx}"
+            return .Some(dm68k_append_disp(base, op.disp))
+        }
+        if op.mem is .AbsW || op.mem is .AbsL {
+            return .Some("0x${hex_u64(op.value & 0xffffffff)}")
+        }
+        if op.mem is .PcDisp {
+            let .Some(abs) = dm68k_pc_abs(insn, op.disp) else { return .None }
+            return .Some("0x${hex_u64(abs)}")
+        }
+        if op.mem is .PcIndexed {
+            let .Some(abs) = dm68k_pc_abs(insn, op.disp) else { return .None }
+            return .Some("0x${hex_u64(abs)} + ${op.idx}")
+        }
+    }
+    .None
+}
+
+priv fn dm68k_op_expr(op: DMOp, insn: Instruction, size: u64, mut eff: DMEff) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(op.reg.clone())
+    }
+    if op.kind is .Imm {
+        return .Some(dm68k_imm_op_text(op))
+    }
+    if op.kind is .Mem {
+        return dm68k_mem_expr(op, insn, size, mut eff)
+    }
+    .None
+}
+
+/// Side-effect-free operand expression for compare conditions.
+priv fn dm68k_pure_expr(text: str, insn: Instruction, size: u64) -> Option<str> {
+    let .Some(op) = dm68k_parse_op(text) else { return .None }
+    if (op.kind is .Mem) && ((op.mem is .PostInc) || (op.mem is .PreDec)) {
+        return .None
+    }
+    let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+    dm68k_op_expr(op, insn, size, mut eff)
+}
+
+/// Direct control-flow target from `Instruction.target`, else an absolute `$` operand.
+priv fn dm68k_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = dm68k_ops(insn.operands)
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.is_empty() || last.byte(0) == '-' || last.byte(0) == '#' {
+        return .None
+    }
+    let .Some(v) = dm68k_parse_unsigned(last) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Extracts `(lhs, rhs)` from `cmp`/`cmpi`/`cmpa`/`tst`; lhs is the logical left operand.
+priv fn dm68k_parse_compare(insn: Instruction) -> Option<(str, str)> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let split = dm68k_split_suffix(m)
+    let base = split.0
+    let size = split.1
+    let ops = dm68k_ops(insn.operands)
+    if base == "cmp" || base == "cmpi" || base == "cmpa" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(lhs) = dm68k_pure_expr(ops[1], insn, size) else { return .None }
+        let .Some(rhs) = dm68k_pure_expr(ops[0], insn, size) else { return .None }
+        return .Some((lhs, rhs))
+    }
+    if base == "tst" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(lhs) = dm68k_pure_expr(ops[0], insn, size) else { return .None }
+        return .Some((lhs, "0"))
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare/tst (skipping only nops).
+priv fn dm68k_find_compare(before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dm68k_parse_compare(insn) is .Some(pair) {
+            return .Some(pair)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn dm68k_is_cond_branch(base: str) -> bool {
+    base == "bhi" || base == "bls" || base == "bcc" || base == "bcs" || base == "bne"
+        || base == "beq" || base == "bvc" || base == "bvs" || base == "bpl" || base == "bmi"
+        || base == "bge" || base == "blt" || base == "bgt" || base == "ble" || base == "bhs"
+        || base == "blo"
+}
+
+priv fn dm68k_is_db(base: str) -> bool {
+    base == "dbt" || base == "dbra" || base == "dbhi" || base == "dbls" || base == "dbcc"
+        || base == "dbcs" || base == "dbne" || base == "dbeq" || base == "dbvc"
+        || base == "dbvs" || base == "dbpl" || base == "dbmi" || base == "dbge"
+        || base == "dblt" || base == "dbgt" || base == "dble"
+}
+
+priv fn dm68k_branch_cc(base: str) -> str {
+    if base == "bhs" {
+        return "cc"
+    }
+    if base == "blo" {
+        return "cs"
+    }
+    if base.len() > 1 {
+        return base[1..base.len()].clone()
+    }
+    ""
+}
+
+/// Builds `(condition, inverse)` for a condition code from a compare pair.
+priv fn dm68k_cc_pair(cc: str, lhs: str, rhs: str) -> Option<(str, str)> {
+    if cc == "eq" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if cc == "ne" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if cc == "lt" || cc == "mi" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if cc == "ge" || cc == "pl" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    if cc == "gt" || cc == "hi" {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if cc == "le" || cc == "ls" {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    if cc == "cc" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    if cc == "cs" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a conditional branch using the preceding compare.
+priv fn dm68k_branch_cond(base: str, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let cc = dm68k_branch_cc(base)
+    if cc.is_empty() {
+        return .None
+    }
+    let .Some(cmp) = dm68k_find_compare(before, term_i) else { return .None }
+    dm68k_cc_pair(cc, cmp.0, cmp.1)
+}
+
+/// Builds `(condition, inverse)` for DBcc: branch when cc is false after decrementing Dn low word.
+priv fn dm68k_dbcc_cond(base: str, last: Instruction, before: [Instruction], term_i: u64) -> (str, str, bool) {
+    let ops = dm68k_ops(last.operands)
+    if ops.len() != 2 {
+        return (base.clone(), dc_not(base), false)
+    }
+    let dn = pc_sanitize(ops[0].trim().clone(), DC_MAX_OPERAND)
+    if !dm68k_is_data_reg(dn) {
+        return (base.clone(), dc_not(base), false)
+    }
+    if base == "dbra" {
+        return ("--${dn} != -1", "--${dn} == -1", true)
+    }
+    if base == "dbt" {
+        return ("0", "1", true)
+    }
+    let cc = if base.len() > 2 { base[2..base.len()].clone() } else { "" }
+    let .Some(cmp) = dm68k_find_compare(before, term_i) else {
+        return ("--${dn} != -1", "--${dn} == -1", false)
+    }
+    let .Some(pair) = dm68k_cc_pair(cc, cmp.0, cmp.1) else {
+        return ("--${dn} != -1", "--${dn} == -1", false)
+    }
+    let cond = "${pair.1} && (--${dn} != -1)"
+    let inv = "${pair.0} || (--${dn} == -1)"
+    (cond, inv, true)
+}
+
+priv fn dm68k_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dm68k_emit_eff_pre(mut st: DCState, eff: DMEff, indent: u64) {
+    for i in 0..eff.pre.len() {
+        dm68k_line(mut st, indent, eff.pre[i])
+    }
+}
+
+priv fn dm68k_emit_eff_post(mut st: DCState, eff: DMEff, indent: u64) {
+    for i in 0..eff.post.len() {
+        dm68k_line(mut st, indent, eff.post[i])
+    }
+}
+
+priv fn dm68k_emit_assign_eff(
+    mut st: DCState,
+    dst: str,
+    rhs: str,
+    eff: DMEff,
+    indent: u64,
+) {
+    dm68k_emit_eff_pre(mut st, eff, indent)
+    dc_emit_assign(mut st, dst, rhs, indent)
+    dm68k_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dm68k_emit_op_assign_eff(
+    mut st: DCState,
+    dst: str,
+    op: str,
+    rhs: str,
+    eff: DMEff,
+    indent: u64,
+) {
+    dm68k_emit_eff_pre(mut st, eff, indent)
+    dm68k_line(mut st, indent, "${dst} ${op}= ${rhs};")
+    dm68k_emit_eff_post(mut st, eff, indent)
+}
+
+/// Parses a MOVEM register list such as `d0-d7/a0-a6` into register names ascending.
+priv fn dm68k_list_regs(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = pc_sanitize(text.trim().clone(), DM68K_MAX_OPERAND)
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= t.len() {
+        let at_end = i == t.len()
+        if at_end || t.byte(i) == '/' {
+            if i > start {
+                let part = t[start..i].trim().clone()
+                dm68k_list_push_part(part, mut out)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn dm68k_reg_index(s: str) -> Option<u64> {
+    if s.len() != 2 {
+        return .None
+    }
+    let letter = s.byte(0)
+    if letter != 'd' && letter != 'a' {
+        return .None
+    }
+    let d = s.byte(1)
+    if d < '0' || d > '7' {
+        return .None
+    }
+    let base: u64 = if letter == 'd' { 0 } else { 8 }
+    .Some(base + (d - '0').to_u64())
+}
+
+priv fn dm68k_reg_index_name(idx: u64) -> str {
+    if idx < 8 {
+        return "d${idx}"
+    }
+    "a${idx - 8}"
+}
+
+priv fn dm68k_list_push_part(part: str, mut out: Vec<str>) {
+    if out.len() >= 16 {
+        return
+    }
+    let dash = part.find("-") ?? 9999
+    if dash < part.len() {
+        let lo = part[0..dash].trim().clone()
+        let hi = part[dash + 1..part.len()].trim().clone()
+        let .Some(a) = dm68k_reg_index(lo) else { return }
+        let .Some(b) = dm68k_reg_index(hi) else { return }
+        if a > b || (a >= 8) != (b >= 8) {
+            return
+        }
+        let k = a
+        while k <= b && out.len() < 16 {
+            out.push(dm68k_reg_index_name(k))
+            k += 1
+        }
+        return
+    }
+    if dm68k_reg_index(part) is .Some(_) {
+        out.push(part.clone())
+    }
+}
+
+priv fn dm68k_opt_is_mem(opt: Option<DMOp>) -> bool {
+    let .Some(op) = opt else { return false }
+    op.kind is .Mem
+}
+
+/// Memory expression for register `i` of a MOVEM block at `off` bytes past the EA.
+priv fn dm68k_movem_mem_at(memop: DMOp, insn: Instruction, off: u64) -> Option<str> {
+    if memop.mem is .Indirect {
+        let base = dm68k_append_disp(memop.reg, off.to_i64())
+        return .Some("mem[${base}]")
+    }
+    if memop.mem is .Disp {
+        let base = dm68k_append_disp(memop.reg, memop.disp + off.to_i64())
+        return .Some("mem[${base}]")
+    }
+    if memop.mem is .Indexed {
+        let inner = "${memop.reg} + ${memop.idx}"
+        let base = dm68k_append_disp(inner, memop.disp + off.to_i64())
+        return .Some("mem[${base}]")
+    }
+    if memop.mem is .AbsW || memop.mem is .AbsL {
+        let addr = (memop.value & 0xffffffff) + off
+        return .Some("mem[0x${hex_u64(addr & 0xffffffff)}]")
+    }
+    if memop.mem is .PcDisp || memop.mem is .PcIndexed {
+        let .Some(abs) = dm68k_pc_abs(insn, memop.disp + off.to_i64()) else { return .None }
+        if memop.mem is .PcIndexed {
+            return .Some("mem[0x${hex_u64(abs)} + ${memop.idx}]")
+        }
+        return .Some("mem[0x${hex_u64(abs)}]")
+    }
+    .None
+}
+
+/// Emits MOVEM as a comment plus push/pop shorthand and explicit memory transfers.
+priv fn dm68k_emit_movem(mut st: DCState, insn: Instruction, raw_m: str, size: u64, indent: u64) {
+    let ops = dm68k_ops(insn.operands)
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let first = dm68k_parse_op(ops[0])
+    let second = dm68k_parse_op(ops[1])
+    if dm68k_opt_is_mem(second) {
+        let .Some(m) = second else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm68k_emit_movem_apply(mut st, insn, raw_m, size, indent, m, ops[0].trim().clone(), true)
+        return
+    }
+    if dm68k_opt_is_mem(first) {
+        let .Some(m) = first else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm68k_emit_movem_apply(mut st, insn, raw_m, size, indent, m, ops[1].trim().clone(), false)
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn dm68k_emit_movem_apply(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    size: u64,
+    indent: u64,
+    memop: DMOp,
+    list_text: str,
+    is_store: bool,
+) {
+    let is_load = !is_store
+    let regs = dm68k_list_regs(list_text)
+    if regs.len() == 0 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let kind_label = if is_store { "push" } else { "pop" }
+    let ops_text = pc_sanitize(insn.operands.trim().clone(), DM68K_MAX_TEXT)
+    dm68k_line(mut st, indent, "// ${raw_m} ${ops_text} (${kind_label})")
+    let bytes = if size == 1 { 2 } else { 4 }
+    let delta = regs.len() * bytes
+    let base = memop.reg.clone()
+    let is_push = is_store && (memop.mem is .PreDec)
+    let is_pop = is_load && (memop.mem is .PostInc)
+    if base == "a7" && is_push {
+        dm68k_line(mut st, indent, "push(${list_text});")
+    }
+    if base == "a7" && is_pop {
+        dm68k_line(mut st, indent, "pop(${list_text});")
+    }
+    if is_push {
+        dm68k_line(mut st, indent, "${base} -= 0x${hex_u64(delta)};")
+        for i in 0..regs.len() {
+            if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+                st.stop = true
+                return
+            }
+            let off = i * bytes
+            let addr = if off == 0 {
+                "mem[${base}]"
+            } else {
+                "mem[${base} + 0x${hex_u64(off)}]"
+            }
+            dc_emit_assign(mut st, addr, regs[i], indent)
+        }
+        return
+    }
+    if is_pop {
+        for i in 0..regs.len() {
+            if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+                st.stop = true
+                return
+            }
+            let off = i * bytes
+            let addr = if off == 0 {
+                "mem[${base}]"
+            } else {
+                "mem[${base} + 0x${hex_u64(off)}]"
+            }
+            dc_emit_assign(mut st, regs[i], addr, indent)
+        }
+        dm68k_line(mut st, indent, "${base} += 0x${hex_u64(delta)};")
+        return
+    }
+    for i in 0..regs.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let off = i * bytes
+        let .Some(addr) = dm68k_movem_mem_at(memop, insn, off) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if is_store {
+            dc_emit_assign(mut st, addr, regs[i], indent)
+        } else {
+            dc_emit_assign(mut st, regs[i], addr, indent)
+        }
+    }
+}
+
+/// Translates one decoded 68000 instruction into pseudo-C statements.
+priv fn dm68k_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let split = dm68k_split_suffix(raw_m)
+    let base = split.0
+    let size = split.1
+    if base == "nop" {
+        return
+    }
+    if base == "movem" {
+        dm68k_emit_movem(mut st, insn, raw_m, size, indent)
+        return
+    }
+    if base == "rts" || base == "rte" || base == "rtr" {
+        dm68k_line(mut st, indent, "return;")
+        return
+    }
+    if base == "cmp" || base == "cmpi" || base == "cmpa" || base == "tst" {
+        return
+    }
+    let ops = dm68k_ops(insn.operands)
+    if base == "bra" || base == "bsr" {
+        let target_opt = dm68k_target(insn)
+        if target_opt is .Some(t) {
+            if base == "bsr" {
+                dm68k_line(mut st, indent, "call 0x${hex_u64(t)};")
+            } else {
+                dm68k_line(mut st, indent, "goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+            }
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dm68k_is_cond_branch(base) {
+        let target_opt = dm68k_target(insn)
+        if target_opt is .Some(t) {
+            dm68k_line(mut st, indent, "if (${base}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dm68k_is_db(base) {
+        let target_opt = dm68k_target(insn)
+        if target_opt is .Some(t) {
+            dm68k_line(mut st, indent, "if (${base}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "jsr" || base == "jmp" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(addr) = dm68k_addr_expr(op, insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if base == "jsr" {
+            if addr.starts_with("0x") {
+                dm68k_line(mut st, indent, "call ${addr};")
+            } else if dm68k_target(insn) is .Some(t) {
+                dm68k_line(mut st, indent, "call 0x${hex_u64(t)};")
+            } else {
+                dm68k_line(mut st, indent, "call ${addr};")
+            }
+            return
+        }
+        if addr.starts_with("0x") {
+            if dm68k_target(insn) is .Some(t) {
+                dm68k_line(mut st, indent, "goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+            } else {
+                dm68k_line(mut st, indent, "goto ${addr};")
+                st.structured = false
+            }
+        } else {
+            dm68k_line(mut st, indent, "goto ${addr};")
+            st.structured = false
+        }
+        return
+    }
+    if base == "move" || base == "movea" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs) = dm68k_op_expr(src, insn, size, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dm68k_op_expr(dst, insn, size, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if (src.kind is .Reg) && (dst.kind is .Reg) && rhs == dst_text {
+            return
+        }
+        dm68k_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+        return
+    }
+    if base == "moveq" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if (src.kind is .Imm) && (dst.kind is .Reg) {
+            dc_emit_assign(mut st, dst.reg, dm68k_imm_op_text(src), indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if base == "lea" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(addr) = dm68k_addr_expr(src, insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if (dst.kind is .Reg) && (dst.reg == "sr" || dst.reg == "ccr") {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Reg {
+            dc_emit_assign(mut st, dst.reg, addr, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if base == "pea" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(addr) = dm68k_addr_expr(src, insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm68k_line(mut st, indent, "push(${addr});")
+        return
+    }
+    if base == "clr" || base == "neg" || base == "negx" || base == "not" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst_text) = dm68k_op_expr(dst, insn, size, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if base == "clr" {
+            dm68k_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+            return
+        }
+        if base == "not" {
+            dm68k_emit_assign_eff(mut st, dst_text, "~${dst_text}", eff, indent)
+            return
+        }
+        dm68k_emit_assign_eff(mut st, dst_text, "-${dst_text}", eff, indent)
+        return
+    }
+    if base == "addq" || base == "subq" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(count) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(count.kind is .Imm) || (dst.kind is .Imm) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst_text) = dm68k_op_expr(dst, insn, size, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let sym = if base == "addq" { "+" } else { "-" }
+        dm68k_emit_op_assign_eff(mut st, dst_text, sym, dm68k_imm_op_text(count), eff, indent)
+        return
+    }
+    if base == "add" || base == "addi" || base == "sub" || base == "subi"
+        || base == "and" || base == "andi" || base == "or" || base == "ori"
+        || base == "eor" || base == "eori" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs) = dm68k_op_expr(src, insn, size, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dm68k_op_expr(dst, insn, size, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let is_and = base == "and" || base == "andi"
+        let is_or = base == "or" || base == "ori"
+        let is_xor = base == "eor" || base == "eori"
+        let is_sub = base == "sub" || base == "subi"
+        if (src.kind is .Imm) && (src.value == 0) {
+            if is_and {
+                dm68k_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+            }
+            return
+        }
+        if (src.kind is .Reg) && (dst.kind is .Reg) && rhs == dst_text && (is_sub || is_xor) {
+            dm68k_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+            return
+        }
+        let sym = if is_and {
+            "&"
+        } else if is_or {
+            "|"
+        } else if is_xor {
+            "^"
+        } else if is_sub {
+            "-"
+        } else {
+            "+"
+        }
+        dm68k_emit_op_assign_eff(mut st, dst_text, sym, rhs, eff, indent)
+        return
+    }
+    if base == "lsl" || base == "lsr" || base == "asl" || base == "asr" {
+        let sym = if base == "lsl" || base == "asl" { "<<" } else { ">>" }
+        if ops.len() == 2 {
+            let .Some(count) = dm68k_parse_op(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(dst) = dm68k_parse_op(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if !(dst.kind is .Reg) || !dm68k_is_data_reg(dst.reg) {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+            let .Some(count_text) = dm68k_op_expr(count, insn, 2, mut eff) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if (count.kind is .Imm) && (count.value == 0) {
+                return
+            }
+            dm68k_emit_op_assign_eff(mut st, dst.reg, sym, count_text, eff, indent)
+            return
+        }
+        if ops.len() == 1 {
+            let .Some(dst) = dm68k_parse_op(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+            let .Some(dst_text) = dm68k_op_expr(dst, insn, size, mut eff) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dm68k_emit_op_assign_eff(mut st, dst_text, sym, "0x1", eff, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if base == "mulu" || base == "muls" || base == "divu" || base == "divs" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm68k_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm68k_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(dst.kind is .Reg) || !dm68k_is_data_reg(dst.reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DMEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs) = dm68k_op_expr(src, insn, 1, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let sym = if base == "mulu" || base == "muls" { "*" } else { "/" }
+        dm68k_emit_op_assign_eff(mut st, dst.reg, sym, rhs, eff, indent)
+        return
+    }
+    if base == "link" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let frame = pc_sanitize(ops[0].trim().clone(), DC_MAX_OPERAND)
+        if !dm68k_is_addr_reg(frame) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let disp_text = ops[1].trim().clone()
+        let .Some(op) = dm68k_parse_op(disp_text) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Imm) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let signed: i64 = if op.imm_neg { 0 - op.value.to_i64() } else { op.value.to_i64() }
+        dm68k_line(mut st, indent, "a7 -= 0x4;")
+        dm68k_line(mut st, indent, "mem[a7] = ${frame};")
+        dm68k_line(mut st, indent, "${frame} = a7;")
+        if signed < 0 {
+            dm68k_line(mut st, indent, "a7 -= 0x${hex_u64(dm68k_abs_i64(signed))};")
+        } else if signed > 0 {
+            dm68k_line(mut st, indent, "a7 += 0x${hex_u64(signed.to_u64())};")
+        }
+        return
+    }
+    if base == "unlk" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let frame = pc_sanitize(ops[0].trim().clone(), DC_MAX_OPERAND)
+        if !dm68k_is_addr_reg(frame) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm68k_line(mut st, indent, "a7 = ${frame};")
+        dm68k_line(mut st, indent, "${frame} = mem[a7];")
+        dm68k_line(mut st, indent, "a7 += 0x4;")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding (with a local MOVEM fallback) and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dm68k_word(bytes: [u8], index: u64) -> Option<u64> {
+    let off = index * 2
+    if off + 2 > bytes.len() {
+        return .None
+    }
+    let hi = bytes[off].to_u64()
+    let lo = bytes[off + 1].to_u64()
+    .Some((hi << 8) | lo)
+}
+
+priv fn dm68k_hex_pad(v: u64, digits: u64) -> str {
+    let s = hex_u64(v)
+    let out = ""
+    let n = s.len()
+    let pad: u64 = if n < digits { digits - n } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn dm68k_index_reg(w: u64) -> str {
+    let is_addr = (w & 0x8000) != 0
+    let reg = (w >> 12) & 7
+    let long = (w & 0x0800) != 0
+    let base = if is_addr { "a${reg}" } else { "d${reg}" }
+    let sfx = if long { ".l" } else { ".w" }
+    "${base}${sfx}"
+}
+
+priv fn dm68k_dollar(text: str) -> str {
+    let out = "$"
+    out.push(text)
+    out
+}
+
+priv fn dm68k_format_ea(bytes: [u8], word_off: u64, mode: u64, reg: u64) -> Option<(str, u64)> {
+    if mode == 2 {
+        return .Some(("(a${reg})", 0))
+    }
+    if mode == 3 {
+        return .Some(("(a${reg})+", 0))
+    }
+    if mode == 4 {
+        return .Some(("-(a${reg})", 0))
+    }
+    if mode == 5 {
+        let w = dm68k_word(bytes, word_off)?
+        let disp = dm68k_dollar(dm68k_hex_pad(w & 0xFFFF, 4))
+        return .Some(("${disp}(a${reg})", 1))
+    }
+    if mode == 6 {
+        let w = dm68k_word(bytes, word_off)?
+        let disp = dm68k_hex_pad(w & 0xFF, 2)
+        let idx = dm68k_index_reg(w)
+        return .Some(("(${dm68k_dollar(disp)},a${reg},${idx})", 1))
+    }
+    if mode == 7 {
+        if reg == 0 {
+            let w = dm68k_word(bytes, word_off)?
+            let disp = dm68k_dollar(dm68k_hex_pad(w & 0xFFFF, 4))
+            return .Some(("${disp}.w", 1))
+        }
+        if reg == 1 {
+            let hi = dm68k_word(bytes, word_off)?
+            let lo = dm68k_word(bytes, word_off + 1)?
+            let val = (hi << 16) | lo
+            let addr = dm68k_dollar(dm68k_hex_pad(val, 8))
+            return .Some((addr, 2))
+        }
+        if reg == 2 {
+            let w = dm68k_word(bytes, word_off)?
+            let disp = dm68k_dollar(dm68k_hex_pad(w & 0xFFFF, 4))
+            return .Some(("${disp}(pc)", 1))
+        }
+        if reg == 3 {
+            let w = dm68k_word(bytes, word_off)?
+            let disp = dm68k_hex_pad(w & 0xFF, 2)
+            let idx = dm68k_index_reg(w)
+            return .Some(("(${dm68k_dollar(disp)},pc,${idx})", 1))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn dm68k_movem_min_bytes(op: u64) -> u64 {
+    let mode = (op >> 3) & 7
+    let reg = op & 7
+    if mode == 7 && reg == 1 {
+        return 8
+    }
+    if mode == 5 || mode == 6 || (mode == 7 && (reg == 0 || reg == 2 || reg == 3)) {
+        return 6
+    }
+    4
+}
+
+/// Formats a MOVEM register mask as standard ranges (`d0-d7/a0-a6`).
+priv fn dm68k_reg_list(mask: u64, reversed: bool) -> str {
+    let idxs: Vec<u64> = Vec.new()
+    let r: u64 = 0
+    while r < 16 {
+        let bit = if reversed { 15 - r } else { r }
+        if (mask & (1 << bit)) != 0 {
+            idxs.push(r)
+        }
+        r += 1
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < idxs.len() {
+        let first = idxs[i]
+        let j = i + 1
+        while j < idxs.len() {
+            let prev = idxs[j - 1]
+            let cur = idxs[j]
+            if cur == prev + 1 && (cur / 8) == (first / 8) {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if !out.is_empty() {
+            out.push("/")
+        }
+        out.push(dm68k_reg_index_name(first))
+        if j > i + 1 {
+            out.push("-")
+            out.push(dm68k_reg_index_name(idxs[j - 1]))
+        }
+        i = j
+    }
+    out
+}
+
+priv fn dm68k_decode_movem(bytes: [u8], addr: u64, op: u64) -> Option<Instruction> {
+    if (op & 0xFB80) != 0x4880 {
+        return .None
+    }
+    let mask = dm68k_word(bytes, 1)?
+    let is_load = ((op >> 10) & 1) != 0
+    let long = ((op >> 6) & 1) != 0
+    let mode = (op >> 3) & 7
+    let reg = op & 7
+    if mode == 0 || mode == 1 {
+        return .None
+    }
+    if is_load && mode == 4 {
+        return .None
+    }
+    if !is_load && mode == 3 {
+        return .None
+    }
+    let .Some(ea_pair) = dm68k_format_ea(bytes, 2, mode, reg) else { return .None }
+    let list = dm68k_reg_list(mask, mode == 4)
+    if list.is_empty() {
+        return .None
+    }
+    let mnemonic = if long { "movem.l" } else { "movem.w" }
+    let operands = if is_load {
+        "${ea_pair.0},${list}"
+    } else {
+        "${list},${ea_pair.0}"
+    }
+    let words = 2 + ea_pair.1
+    let size = words * 2
+    if size > bytes.len() || size > 10 {
+        return .None
+    }
+    let bs = std.slice.to_vec(bytes[0..size])
+    .Some(Instruction {
+        addr,
+        size,
+        bytes: bs,
+        mnemonic,
+        operands,
+        target: .None,
+    })
+}
+
+priv fn dm68k_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 10) else { return .None }
+    let .Some(insn) = decode_m68k(buf.view_of(), addr) else { return .None }
+    if insn.mnemonic == "???" && buf.len() >= 2 {
+        let b = buf.view_of()
+        let op = (b[0].to_u64() << 8) | b[1].to_u64()
+        if (op & 0xFB80) == 0x4880 {
+            if buf.len() < dm68k_movem_min_bytes(op) {
+                return .None
+            }
+            if dm68k_decode_movem(b, addr, op) is .Some(mi) {
+                return .Some(mi)
+            }
+        }
+    }
+    .Some(insn)
+}
+
+priv fn dm68k_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let base = dm68k_split_suffix(m).0
+    base == "bra" || base == "jmp" || base == "rts" || base == "rte" || base == "rtr"
+}
+
+priv fn dm68k_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dm68k_decode_insn(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let split = dm68k_split_suffix(m)
+        let base = split.0
+        if base == "rts" || base == "rte" || base == "rtr" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if base == "bra" || base == "jmp" {
+            if dm68k_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if dm68k_is_db(base) {
+            if dm68k_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                let p = dm68k_dbcc_cond(base, last, insns.view_of(), last_i)
+                cond = p.0
+                inv_cond = p.1
+                if !p.2 {
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        } else if dm68k_is_cond_branch(base) {
+            if dm68k_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if dm68k_branch_cond(base, insns.view_of(), last_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = base.clone()
+                    inv_cond = dc_not(cond)
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dm68k_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dm68k_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dm68k_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dm68k_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_sparc.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dm68k_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dm68k_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dm68k_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dm68k_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dm68k_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dm68k_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dm68k_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dm68k_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dm68k_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dm68k_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dm68k_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dm68k_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dm68k_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dm68k_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dm68k_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dm68k_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dm68k_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dm68k_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dm68k_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dm68k_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dm68k_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dm68k_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    let is_db = lcode.term_idx < lcode.insns.len()
+                        && dm68k_is_db(dm68k_split_suffix(pc_sanitize(
+                            lcode.insns[lcode.term_idx].mnemonic.trim().clone(),
+                            DC_MAX_MNEMONIC,
+                        )).0)
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    if is_db {
+                        st.out.push("do {\n")
+                    } else {
+                        st.out.push("while (")
+                        st.out.push(cond)
+                        st.out.push(") {\n")
+                    }
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dm68k_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        if is_db {
+                            st.out.push("} while (")
+                            st.out.push(cond)
+                            st.out.push(");\n")
+                        } else {
+                            st.out.push("}\n")
+                        }
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dm68k_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dm68k_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dm68k_decode_block(img, b.addr, b.size)
+        dm68k_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dm68k_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dm68k_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dm68k_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dm68k_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dm68k_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dm68k_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dm68k_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dm68k_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dm68k_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dm68k_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// M68k-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges and MOVEM instructions are decoded.
+priv fn dm68k_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dm68k_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dm68k_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dm68k_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dm68k_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dm68k_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dm68k_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dm68k_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed Motorola 68000 function into bounded, structured pseudo-C.
+pub fn decompile_m68k_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .M68k) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dm68k_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dm68k_render_once(img, ctx, f, seed0)
+    let res = dm68k_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the 68000 function containing `addr` (convenience wrapper).
+pub fn decompile_m68k_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_m68k_function(img, analysis, i)
+}
