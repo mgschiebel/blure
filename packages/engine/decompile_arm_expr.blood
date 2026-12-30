@@ -1,0 +1,3068 @@
+/// Expression, width/cast, call, local and type helpers for the ARM/Thumb decompiler.
+///
+/// Tracks a bounded per-block register expression environment (32-bit ARM/Thumb GPRs), folds
+/// single-use temporary definitions when it is safe to do so, builds parenthesized simplified
+/// expressions for ALU/move/shift/load instructions, renders byte/halfword load-store casts and
+/// extend casts, resolves AAPCS32 calls (r0-r3 arguments, r0 return) through image symbols and
+/// analysis function names, and recovers conservative stack locals, pointer hints, parameters
+/// and return widths from a bounded linear scan. Malformed operands return `.None`/fallback text
+/// and never trap.
+///
+/// shortcut: register expressions are folded inside one basic block only and never across
+/// calls, stores, memory barriers or dependency writes; stack locals require an sp-frame
+/// (push/pop or sp adjustment) to preserve raw `mem[sp + off]` output for frameless code;
+/// upgrade if cross-block expression propagation or full frame-pointer offset folding is needed.
+namespace engine
+
+priv const DARMX_MAX_EXPR: u64 = 160
+priv const DARMX_MAX_INSNS: u64 = 4096
+priv const DARMX_MAX_LOCALS: u64 = 256
+priv const DARMX_ARG_MASK: u64 = 0xF
+
+priv struct DARMXExpr {
+    text: str
+    width: u16
+    deps: u64
+    has_load: bool
+    has_const: bool
+    const_val: u64
+}
+
+priv struct DARMXSlot {
+    idx: u64
+    expr: DARMXExpr
+}
+
+priv struct DARMXEnv {
+    exprs: Vec<DARMXSlot>
+    cmp_has: bool
+    cmp_kind: str
+    cmp_lhs: str
+    cmp_rhs: str
+}
+
+@derive(Copy)
+priv struct DARMXRW {
+    reads: u64
+    writes: u64
+    is_call: bool
+    is_store: bool
+    is_load: bool
+    is_barrier: bool
+    unknown: bool
+}
+
+priv struct DARMXLocal {
+    base_idx: u16
+    offset: i64
+    name: str
+    ty: InferredType
+}
+
+priv struct DARMCtx {
+    call_names: Vec<(u64, str)>
+    locals: Vec<DARMXLocal>
+    params: Vec<(u64, InferredType)>
+    param_mask: u64
+    has_return: bool
+    return_type: InferredType
+    frame_sp: bool
+}
+
+@derive(Copy)
+priv struct DARMXLocalState {
+    base_idx: u16
+    offset: i64
+    width: u16
+    has_signed: bool
+    has_unsigned: bool
+    saved: bool
+    pointer: bool
+}
+
+priv struct DARMXScan {
+    locals: Vec<DARMXLocalState>
+    written_mask: u64
+    param_seen: u64
+    param_ptr: u64
+    ret_ty: InferredType
+    has_ret: bool
+    sp_frame: bool
+    frame_regs: u64
+    derived_ptr: u64
+    budget: u64
+}
+
+priv struct DARMXMem {
+    base: str
+    base_idx: u64
+    base_text: str
+    base_deps: u64
+    off: i64
+    has_imm: bool
+    local: bool
+    local_name: str
+    local_width: u16
+    addr: str
+    deps: u64
+    wb: bool
+    wb_op: str
+    wb_rhs: str
+    wb_idx: u64
+}
+
+priv struct DARMXDef {
+    dst_idx: u64
+    dst: str
+    expr: DARMXExpr
+}
+
+priv fn darmx_bit(idx: u64) -> u64 {
+    let b: u64 = 1
+    b << idx
+}
+
+priv fn darmx_mask_bits(bits: u64) -> u64 {
+    if bits >= 64 {
+        return std.u64.MAX
+    }
+    let b: u64 = 1
+    (b << bits) - 1
+}
+
+priv fn darmx_zext_bits(v: u64, bits: u64) -> u64 {
+    if bits >= 64 || bits == 0 {
+        return v
+    }
+    v & darmx_mask_bits(bits)
+}
+
+priv fn darmx_sext_bits(v: u64, bits: u64) -> u64 {
+    if bits >= 64 || bits == 0 {
+        return v
+    }
+    let m = darmx_mask_bits(bits)
+    let x = v & m
+    let sign: u64 = 1 << (bits - 1)
+    if (x & sign) != 0 {
+        return x | (std.u64.MAX ^ m)
+    }
+    x
+}
+
+priv fn darmx_reg_name(idx: u64) -> str {
+    if idx == 12 {
+        return "r12"
+    }
+    if idx == 13 {
+        return "sp"
+    }
+    if idx == 14 {
+        return "lr"
+    }
+    if idx == 15 {
+        return "pc"
+    }
+    "r${idx}"
+}
+
+priv fn darmx_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Parses an ARM/Thumb GPR name (r0-r15, sp, lr, pc, ip) into its index.
+priv fn darmx_reg_idx(op: str) -> Option<u64> {
+    let t = op.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t == "sp" {
+        return .Some(13)
+    }
+    if t == "lr" {
+        return .Some(14)
+    }
+    if t == "pc" {
+        return .Some(15)
+    }
+    if t == "ip" {
+        return .Some(12)
+    }
+    if t.len() < 2 || t.len() > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 1..t.len() {
+        let c = t.byte(i)
+        if !darmx_is_digit(c) {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v > 15 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn darmx_op_is_reg(op: str, idx: u64) -> bool {
+    if darmx_reg_idx(darm_op_text(op)) is .Some(v) {
+        return v == idx
+    }
+    false
+}
+
+priv fn darmx_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Finds all GPR tokens mentioned in an operand/string (used for conservative invalidation).
+priv fn darmx_regs_in_text(text: str) -> u64 {
+    let mask: u64 = 0
+    let t = text
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c >= 'a' && c <= 'z' {
+            let start = i
+            while i < t.len() && darmx_ident_char(t.byte(i)) {
+                i += 1
+            }
+            let tok = t[start..i].trim().clone()
+            if darmx_reg_idx(tok) is .Some(idx) {
+                mask = mask | darmx_bit(idx)
+            }
+        } else {
+            i += 1
+        }
+    }
+    mask
+}
+
+priv fn darmx_ops_regs(ops: [str], start: u64) -> u64 {
+    let mask: u64 = 0
+    for i in start..ops.len() {
+        mask = mask | darmx_regs_in_text(ops[i])
+    }
+    mask
+}
+
+/// Strips a trailing `.w` width suffix and maps addw/subw to canonical add/sub.
+priv fn darmx_norm(m: str) -> str {
+    let base = m.trim().clone()
+    if base.len() > 2 && base.ends_with(".w") {
+        let s = base[0..base.len() - 2].trim().clone()
+        return darmx_norm_short(s)
+    }
+    darmx_norm_short(base)
+}
+
+priv fn darmx_norm_short(s: str) -> str {
+    if s == "addw" {
+        return "add"
+    }
+    if s == "subw" {
+        return "sub"
+    }
+    s.clone()
+}
+
+/// Maps flag-setting ARM/Thumb ALU spellings to their canonical operation name.
+priv fn darmx_canon(m: str) -> str {
+    if m == "movs" {
+        return "mov"
+    }
+    if m == "mvns" {
+        return "mvn"
+    }
+    if m == "adds" {
+        return "add"
+    }
+    if m == "subs" {
+        return "sub"
+    }
+    if m == "rsbs" {
+        return "rsb"
+    }
+    if m == "ands" {
+        return "and"
+    }
+    if m == "orrs" {
+        return "orr"
+    }
+    if m == "orns" {
+        return "orn"
+    }
+    if m == "eors" {
+        return "eor"
+    }
+    if m == "bics" {
+        return "bic"
+    }
+    if m == "muls" {
+        return "mul"
+    }
+    if m == "lsls" {
+        return "lsl"
+    }
+    if m == "lsrs" {
+        return "lsr"
+    }
+    if m == "asrs" {
+        return "asr"
+    }
+    if m == "rors" {
+        return "ror"
+    }
+    m.clone()
+}
+
+priv fn darmx_is_flag_alu(mb: str) -> bool {
+    mb == "adds" || mb == "subs" || mb == "ands" || mb == "eors"
+}
+
+priv fn darmx_clone_expr(e: DARMXExpr) -> DARMXExpr {
+    DARMXExpr {
+        text: e.text.clone(),
+        width: e.width,
+        deps: e.deps,
+        has_load: e.has_load,
+        has_const: e.has_const,
+        const_val: e.const_val,
+    }
+}
+
+priv fn darmx_fmt_const(v: u64) -> str {
+    if v == 0 {
+        return "0"
+    }
+    "0x${hex_u64(v)}"
+}
+
+priv fn darmx_mk_const(v: u64, width: u16) -> DARMXExpr {
+    let w: u64 = if width == 0 { 32 } else { width.to_u64() }
+    let masked = darmx_zext_bits(v, w)
+    DARMXExpr {
+        text: darmx_fmt_const(masked),
+        width,
+        deps: 0,
+        has_load: false,
+        has_const: true,
+        const_val: masked,
+    }
+}
+
+priv fn darmx_mk_atom(text: str, deps: u64, width: u16) -> DARMXExpr {
+    DARMXExpr {
+        text: text.clone(),
+        width,
+        deps,
+        has_load: false,
+        has_const: false,
+        const_val: 0,
+    }
+}
+
+priv fn darmx_is_atom(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == ' ' || c == '(' || c == ')' || c == '+' || c == '*' || c == '/' || c == '%'
+                || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '?' || c == ':'
+                || c == '!' || c == '~' || c == ',' {
+                return false
+            }
+            if c == '-' && i > 0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// True for a string already wrapped in a single outer pair of parentheses.
+priv fn darmx_fully_wrapped(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '(' || s.byte(s.len() - 1) != ')' {
+        return false
+    }
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            if depth == 0 && i + 1 < s.len() {
+                return false
+            }
+        }
+    }
+    depth == 0
+}
+
+priv fn darmx_paren(s: str) -> str {
+    if darmx_is_atom(s) || darmx_fully_wrapped(s) {
+        return s.clone()
+    }
+    let out = "("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn darmx_combine(a: str, op: str, b: str) -> str {
+    let out = ""
+    out.push(darmx_paren(a))
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(darmx_paren(b))
+    out
+}
+
+priv fn darmx_cast_text(ty: str, expr: str) -> str {
+    let out = "("
+    out.push(ty)
+    out.push(")")
+    if darmx_is_atom(expr) || darmx_fully_wrapped(expr) {
+        out.push(expr)
+    } else {
+        out.push("(")
+        out.push(expr)
+        out.push(")")
+    }
+    out
+}
+
+/// Applies a C cast type, folding constants at the cast width.
+priv fn darmx_apply_cast(ty: str, x: DARMXExpr, width: u16) -> DARMXExpr {
+    if ty.is_empty() {
+        let out = darmx_clone_expr(x)
+        out.width = width
+        return out
+    }
+    if x.has_const {
+        let v = x.const_val
+        let out_v = if ty == "int8_t" {
+            darmx_sext_bits(v, 8)
+        } else if ty == "uint8_t" {
+            darmx_zext_bits(v, 8)
+        } else if ty == "int16_t" {
+            darmx_sext_bits(v, 16)
+        } else if ty == "uint16_t" {
+            darmx_zext_bits(v, 16)
+        } else if ty == "int32_t" {
+            darmx_sext_bits(v, 32)
+        } else if ty == "uint32_t" {
+            darmx_zext_bits(v, 32)
+        } else {
+            v
+        }
+        return darmx_mk_const(out_v, width)
+    }
+    DARMXExpr {
+        text: darmx_cast_text(ty, x.text),
+        width,
+        deps: x.deps,
+        has_load: x.has_load,
+        has_const: false,
+        const_val: 0,
+    }
+}
+
+priv fn darmx_not_expr(x: DARMXExpr) -> DARMXExpr {
+    if x.has_const {
+        return darmx_mk_const(std.u64.MAX ^ x.const_val, 32)
+    }
+    DARMXExpr {
+        text: "~${darmx_paren(x.text)}",
+        width: 32,
+        deps: x.deps,
+        has_load: x.has_load,
+        has_const: false,
+        const_val: 0,
+    }
+}
+
+priv fn darmx_neg_expr(x: DARMXExpr) -> DARMXExpr {
+    if x.has_const {
+        return darmx_mk_const(0u64.wrapping_sub(x.const_val), 32)
+    }
+    DARMXExpr {
+        text: "-${darmx_paren(x.text)}",
+        width: 32,
+        deps: x.deps,
+        has_load: x.has_load,
+        has_const: false,
+        const_val: 0,
+    }
+}
+
+/// Builds a simplified normalized binary ALU expression (op: add/sub/and/or/xor/mul).
+priv fn darmx_alu_expr(op: str, a: DARMXExpr, b: DARMXExpr) -> DARMXExpr {
+    let deps = a.deps | b.deps
+    let load = a.has_load || b.has_load
+    if op == "add" || op == "sub" {
+        if b.has_const && b.const_val == 0 {
+            return darmx_clone_expr(a)
+        }
+        if op == "add" && a.has_const && a.const_val == 0 {
+            return darmx_clone_expr(b)
+        }
+        if op == "sub" && a.text == b.text && !a.text.is_empty() {
+            return darmx_mk_const(0, 32)
+        }
+        if op == "sub" && a.has_const && a.const_val == 0 {
+            return darmx_neg_expr(b)
+        }
+        if a.has_const && b.has_const {
+            let v = if op == "add" {
+                a.const_val.wrapping_add(b.const_val)
+            } else {
+                a.const_val.wrapping_sub(b.const_val)
+            }
+            return darmx_mk_const(v, 32)
+        }
+        let sym = if op == "add" { "+" } else { "-" }
+        return DARMXExpr {
+            text: darmx_combine(a.text, sym, b.text),
+            width: 32,
+            deps,
+            has_load: load,
+            has_const: false,
+            const_val: 0,
+        }
+    }
+    if op == "and" || op == "or" || op == "xor" {
+        let same = a.text == b.text && !a.text.is_empty()
+        if op == "and" {
+            if same {
+                return darmx_clone_expr(a)
+            }
+            if (a.has_const && a.const_val == 0) || (b.has_const && b.const_val == 0) {
+                return darmx_mk_const(0, 32)
+            }
+        }
+        if op == "or" && same {
+            return darmx_clone_expr(a)
+        }
+        if op == "xor" && same {
+            return darmx_mk_const(0, 32)
+        }
+        if op == "or" || op == "xor" {
+            if b.has_const && b.const_val == 0 {
+                return darmx_clone_expr(a)
+            }
+            if op == "or" && a.has_const && a.const_val == 0 {
+                return darmx_clone_expr(b)
+            }
+        }
+        if a.has_const && b.has_const {
+            let v = if op == "and" {
+                a.const_val & b.const_val
+            } else if op == "or" {
+                a.const_val | b.const_val
+            } else {
+                a.const_val ^ b.const_val
+            }
+            return darmx_mk_const(v, 32)
+        }
+        let sym = if op == "and" {
+            "&"
+        } else if op == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        return DARMXExpr {
+            text: darmx_combine(a.text, sym, b.text),
+            width: 32,
+            deps,
+            has_load: load,
+            has_const: false,
+            const_val: 0,
+        }
+    }
+    if op == "mul" {
+        if (a.has_const && a.const_val == 0) || (b.has_const && b.const_val == 0) {
+            return darmx_mk_const(0, 32)
+        }
+        if b.has_const && b.const_val == 1 {
+            return darmx_clone_expr(a)
+        }
+        if a.has_const && a.const_val == 1 {
+            return darmx_clone_expr(b)
+        }
+        if a.has_const && b.has_const {
+            return darmx_mk_const(a.const_val.wrapping_mul(b.const_val), 32)
+        }
+        return DARMXExpr {
+            text: darmx_combine(a.text, "*", b.text),
+            width: 32,
+            deps,
+            has_load: load,
+            has_const: false,
+            const_val: 0,
+        }
+    }
+    darmx_clone_expr(a)
+}
+
+/// Applies a shift (lsl/lsr/asr/ror) to an expression by a resolved shift amount.
+priv fn darmx_shift_expr(kind: str, a: DARMXExpr, amt: DARMXExpr) -> DARMXExpr {
+    if amt.has_const && (amt.const_val & 0xff) == 0 {
+        return darmx_clone_expr(a)
+    }
+    if kind == "ror" {
+        return DARMXExpr {
+            text: "ror(${darmx_paren(a.text)}, ${amt.text})",
+            width: 32,
+            deps: a.deps | amt.deps,
+            has_load: a.has_load,
+            has_const: false,
+            const_val: 0,
+        }
+    }
+    if !a.has_const || !amt.has_const {
+        let sym = if kind == "lsl" { "<<" } else { ">>" }
+        return DARMXExpr {
+            text: darmx_combine(a.text, sym, amt.text),
+            width: 32,
+            deps: a.deps | amt.deps,
+            has_load: a.has_load,
+            has_const: false,
+            const_val: 0,
+        }
+    }
+    let sh = amt.const_val & 31
+    let av = darmx_zext_bits(a.const_val, 32)
+    let v: u64 = if kind == "lsl" {
+        av << sh
+    } else if kind == "lsr" {
+        av >> sh
+    } else {
+        let sv = darmx_sext_bits(a.const_val, 32).to_i64()
+        let r = sv >> sh.to_i64()
+        r.to_u64()
+    }
+    darmx_mk_const(v, 32)
+}
+
+priv fn darmx_imm_expr(op: str) -> Option<DARMXExpr> {
+    let .Some(v) = darm_parse_imm(op) else { return .None }
+    .Some(darmx_mk_const(v, 32))
+}
+
+priv fn darmx_signed_imm_expr(op: str) -> Option<DARMXExpr> {
+    let .Some(v) = darm_parse_signed(op) else { return .None }
+    if v < 0 {
+        let out = "-0x${hex_u64(darm_abs_i64(v))}"
+        return .Some(darmx_mk_atom(out, 0, 32))
+    }
+    .Some(darmx_mk_const(v.to_u64(), 32))
+}
+
+priv fn darmx_env_new() -> DARMXEnv {
+    DARMXEnv { exprs: Vec.new(), cmp_has: false, cmp_kind: "", cmp_lhs: "", cmp_rhs: "" }
+}
+
+priv fn darmx_env_lookup(env: DARMXEnv, idx: u64) -> Option<DARMXExpr> {
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].idx == idx {
+            return .Some(darmx_clone_expr(env.exprs[i].expr))
+        }
+    }
+    .None
+}
+
+priv fn darmx_env_set(mut env: DARMXEnv, idx: u64, e: DARMXExpr) {
+    let kept: Vec<DARMXSlot> = Vec.new()
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].idx != idx {
+            kept.push(DARMXSlot { idx: env.exprs[i].idx, expr: darmx_clone_expr(env.exprs[i].expr) })
+        }
+    }
+    kept.push(DARMXSlot { idx, expr: darmx_clone_expr(e) })
+    env.exprs = kept
+}
+
+priv fn darmx_env_clear(mut env: DARMXEnv, idx: u64) {
+    let kept: Vec<DARMXSlot> = Vec.new()
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].idx != idx {
+            kept.push(DARMXSlot { idx: env.exprs[i].idx, expr: darmx_clone_expr(env.exprs[i].expr) })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn darmx_env_clear_mask(mut env: DARMXEnv, mask: u64) {
+    let kept: Vec<DARMXSlot> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let s = env.exprs[i]
+        if (mask & darmx_bit(s.idx)) == 0 {
+            kept.push(DARMXSlot { idx: s.idx, expr: darmx_clone_expr(s.expr) })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn darmx_env_clear_loads(mut env: DARMXEnv) {
+    let kept: Vec<DARMXSlot> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let s = env.exprs[i]
+        if !s.expr.has_load {
+            kept.push(DARMXSlot { idx: s.idx, expr: darmx_clone_expr(s.expr) })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn darmx_env_clear_cmp(mut env: DARMXEnv) {
+    env.cmp_has = false
+    env.cmp_kind = ""
+    env.cmp_lhs = ""
+    env.cmp_rhs = ""
+}
+
+priv fn darmx_env_set_cmp(mut env: DARMXEnv, kind: str, lhs: str, rhs: str) {
+    if lhs.is_empty() || rhs.is_empty() {
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    env.cmp_has = true
+    env.cmp_kind = kind.clone()
+    env.cmp_lhs = lhs.clone()
+    env.cmp_rhs = rhs.clone()
+}
+
+/// Resolves an operand text through the block expression environment.
+priv fn darmx_resolve_op(env: DARMXEnv, op: str) -> DARMXExpr {
+    let t = op.trim()
+    if darmx_reg_idx(t) is .Some(idx) {
+        if darmx_env_lookup(env, idx) is .Some(e) {
+            if (e.deps & darmx_bit(idx)) != 0 {
+                return darmx_mk_atom(darmx_reg_name(idx), darmx_bit(idx), 32)
+            }
+            return e
+        }
+        return darmx_mk_atom(darmx_reg_name(idx), darmx_bit(idx), 32)
+    }
+    if darmx_imm_expr(t) is .Some(e) {
+        return e
+    }
+    if darmx_signed_imm_expr(t) is .Some(e) {
+        return e
+    }
+    let clean = darm_op_text(t)
+    darmx_mk_atom(clean, darmx_regs_in_text(clean), 32)
+}
+
+/// Resolves an addressing register, avoiding nested memory expressions as a base/index.
+priv fn darmx_resolve_addr_reg(env: DARMXEnv, op: str) -> DARMXExpr {
+    let t = op.trim()
+    if darmx_reg_idx(t) is .Some(idx) {
+        if darmx_env_lookup(env, idx) is .Some(e) {
+            if e.has_load || (e.deps & darmx_bit(idx)) != 0 {
+                return darmx_mk_atom(darmx_reg_name(idx), darmx_bit(idx), 32)
+            }
+            return e
+        }
+    }
+    darmx_resolve_op(env, op)
+}
+
+/// Builds the right-hand operand at `idx`, folding an optional trailing shift modifier.
+priv fn darmx_rhs_expr(env: DARMXEnv, ops: [str], idx: u64) -> Option<DARMXExpr> {
+    if idx >= ops.len() {
+        return .None
+    }
+    let base = darmx_resolve_op(env, ops[idx])
+    if base.text.is_empty() {
+        return .None
+    }
+    if ops.len() == idx + 1 {
+        return .Some(base)
+    }
+    if ops.len() != idx + 2 {
+        return .None
+    }
+    let st = pc_sanitize(ops[idx + 1].trim().clone(), DC_MAX_OPERAND)
+    let kind = if st.starts_with("lsl") {
+        "lsl"
+    } else if st.starts_with("lsr") {
+        "lsr"
+    } else if st.starts_with("asr") {
+        "asr"
+    } else if st.starts_with("ror") {
+        "ror"
+    } else {
+        return .None
+    }
+    let amt_txt = st[3..].trim().clone()
+    let amt = darmx_resolve_op(env, amt_txt)
+    if amt.text.is_empty() {
+        return .None
+    }
+    .Some(darmx_shift_expr(kind, base, amt))
+}
+
+// ── memory operand resolution ─────────────────────────────────────────────────────────────
+
+priv fn darmx_ty_bits(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+priv fn darmx_local_lookup(xctx: DARMCtx, base_idx: u16, disp: i64) -> Option<(str, u16)> {
+    for i in 0..xctx.locals.len() {
+        let l = xctx.locals[i]
+        if l.base_idx == base_idx && l.offset == disp {
+            let bits = darmx_ty_bits(l.ty)
+            return .Some((l.name.clone(), if bits == 0 { 32 } else { bits }))
+        }
+    }
+    .None
+}
+
+priv fn darmx_resolve_mem(
+    env: DARMXEnv,
+    mem_text: str,
+    post_text: str,
+    has_post: bool,
+    xctx: DARMCtx,
+) -> Option<DARMXMem> {
+    let .Some(mem) = darm_parse_mem(mem_text) else { return .None }
+    let base_idx = darmx_reg_idx(darm_op_text(mem.base)) ?? 16
+    let base_expr = darmx_resolve_addr_reg(env, mem.base)
+    let base_text = if base_idx < 16 { base_expr.text.clone() } else { darm_op_text(mem.base) }
+    let mut_wb = mem.wb
+    let wb_op = mem.wb_op.clone()
+    let wb_rhs = mem.wb_rhs.clone()
+    let wb_idx = base_idx
+    if has_post {
+        let pt = post_text.trim().clone()
+        if pt.is_empty() {
+            return .None
+        }
+        if darm_parse_signed(pt) is .Some(pd) {
+            if pd != 0 {
+                mut_wb = true
+            }
+        } else if darmx_reg_idx(darm_op_text(pt)) is .Some(_) {
+            mut_wb = true
+        } else {
+            return .None
+        }
+    }
+    let mut_wb_op = wb_op
+    let mut_wb_rhs = wb_rhs
+    if has_post {
+        let pt = post_text.trim().clone()
+        if darm_parse_signed(pt) is .Some(pd) {
+            if pd < 0 {
+                mut_wb_op = "-="
+                mut_wb_rhs = "0x${hex_u64(darm_abs_i64(pd))}"
+            } else if pd > 0 {
+                mut_wb_op = "+="
+                mut_wb_rhs = "0x${hex_u64(pd.to_u64())}"
+            }
+        } else if darmx_reg_idx(darm_op_text(pt)) is .Some(_) {
+            let re = darmx_resolve_op(env, pt)
+            mut_wb_op = "+="
+            mut_wb_rhs = re.text
+        }
+    }
+
+    let mut_local = false
+    let mut_local_name = ""
+    let mut_local_width: u16 = 0
+    let mut_addr = ""
+    let mut_deps: u64 = base_expr.deps
+    if mem.has_imm && base_idx < 16 {
+        if darmx_local_lookup(xctx, base_idx.to_u16(), mem.off) is .Some(loc) {
+            mut_local = true
+            mut_local_name = loc.0.clone()
+            mut_local_width = loc.1
+            mut_addr = loc.0.clone()
+        }
+    }
+    if !mut_local {
+        if mem.has_imm {
+            if mem.off == 0 {
+                mut_addr = "mem[${base_text}]"
+            } else {
+                let btext = if base_idx < 16 { darmx_paren(base_text) } else { base_text.clone() }
+                mut_addr = darm_mem_expr(btext, mem.off)
+            }
+        } else {
+            if mem.reg_base.is_empty() {
+                return .None
+            }
+            let reg_e = darmx_resolve_addr_reg(env, mem.reg_base)
+            let off_e = darmx_clone_expr(reg_e)
+            if !mem.reg_shift.is_empty() {
+                let st = pc_sanitize(mem.reg_shift.trim().clone(), DC_MAX_OPERAND)
+                let kind = if st.starts_with("lsl") {
+                    "lsl"
+                } else if st.starts_with("lsr") {
+                    "lsr"
+                } else if st.starts_with("asr") {
+                    "asr"
+                } else if st.starts_with("ror") {
+                    "ror"
+                } else {
+                    return .None
+                }
+                let amt = darmx_resolve_op(env, st[3..].trim().clone())
+                off_e = darmx_shift_expr(kind, reg_e, amt)
+            }
+            let sym = if mem.reg_neg { "-" } else { "+" }
+            let comb = darmx_combine(base_text, sym, off_e.text)
+            mut_addr = "mem[${comb}]"
+            mut_deps = base_expr.deps | off_e.deps
+        }
+    }
+    .Some(DARMXMem {
+        base: darm_op_text(mem.base),
+        base_idx,
+        base_text,
+        base_deps: base_expr.deps,
+        off: mem.off,
+        has_imm: mem.has_imm,
+        local: mut_local,
+        local_name: mut_local_name,
+        local_width: mut_local_width,
+        addr: mut_addr,
+        deps: mut_deps,
+        wb: mut_wb,
+        wb_op: mut_wb_op,
+        wb_rhs: mut_wb_rhs,
+        wb_idx,
+    })
+}
+
+priv fn darmx_mem_from_ops(env: DARMXEnv, ops: [str], xctx: DARMCtx) -> Option<DARMXMem> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    if ops.len() == 2 {
+        return darmx_resolve_mem(env, ops[1], "", false, xctx)
+    }
+    darmx_resolve_mem(env, ops[1], ops[2], true, xctx)
+}
+
+// ── instruction read/write classification ────────────────────────────────────────────────
+
+priv fn darmx_mem_wb_ops(ops: [str]) -> bool {
+    if ops.len() < 2 {
+        return false
+    }
+    if darm_parse_mem(ops[1]) is .Some(mem) {
+        if mem.wb {
+            return true
+        }
+    }
+    if ops.len() == 3 {
+        if darm_parse_signed(ops[2]) is .Some(_) {
+            return true
+        }
+        if darmx_reg_idx(darm_op_text(ops[2])) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Classifies one instruction's GPR reads/writes and barriers for folding and type scanning.
+priv fn darmx_rw(insn: Instruction) -> DARMXRW {
+    let reads: u64 = 0
+    let writes: u64 = 0
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        return DARMXRW {
+            reads,
+            writes,
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: true,
+            unknown: true,
+        }
+    }
+    let split = darm_split_cond(raw_m)
+    let cond = split.1
+    let mb = darmx_norm(split.0)
+    let nb = darmx_canon(mb)
+    let ops = darm_split_ops(insn.operands)
+    let all = darmx_ops_regs(ops.view_of(), 0)
+    let dst_idx = if ops.len() > 0 {
+        darmx_reg_idx(darm_op_text(ops[0])) ?? 999
+    } else {
+        999
+    }
+    if nb == "nop" {
+        return DARMXRW {
+            reads,
+            writes,
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: false,
+            unknown: false,
+        }
+    }
+    if cond != "" && nb != "b" && nb != "bl" && nb != "bx" && nb != "blx" && nb != "cbz"
+        && nb != "cbnz" {
+        return DARMXRW {
+            reads: all,
+            writes: if dst_idx < 16 { darmx_bit(dst_idx) } else { 0 },
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb == "cmp" || nb == "cmn" || nb == "tst" || nb == "teq" {
+        return DARMXRW {
+            reads: all,
+            writes,
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: false,
+            unknown: false,
+        }
+    }
+    if nb == "b" || nb == "cbz" || nb == "cbnz" {
+        return DARMXRW {
+            reads: all,
+            writes,
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb == "bx" {
+        return DARMXRW {
+            reads: all,
+            writes,
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb == "bl" || nb == "blx" {
+        let mut_w = darmx_bit(0) | darmx_bit(1) | darmx_bit(2) | darmx_bit(3) | darmx_bit(12)
+            | darmx_bit(14)
+        let mut_r: u64 = 0
+        if nb == "blx" {
+            mut_r = all
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: mut_w,
+            is_call: true,
+            is_store: false,
+            is_load: false,
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb == "push" || nb == "pop" {
+        let mut_r = darmx_bit(13)
+        let mut_w = darmx_bit(13)
+        if darm_reg_list(ops.view_of(), 0) is .Some(regs) {
+            for i in 0..regs.len() {
+                if darmx_reg_idx(regs[i]) is .Some(idx) {
+                    if nb == "push" {
+                        mut_r = mut_r | darmx_bit(idx)
+                    } else {
+                        mut_w = mut_w | darmx_bit(idx)
+                    }
+                }
+            }
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: mut_w,
+            is_call: false,
+            is_store: nb == "push",
+            is_load: nb == "pop",
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb.starts_with("ldm") || nb.starts_with("stm") {
+        let mut_r: u64 = 0
+        let mut_w: u64 = 0
+        let is_load = nb.starts_with("ldm")
+        if darm_parse_multi(ops.view_of()) is .Some(multi) {
+            if darmx_reg_idx(multi.0) is .Some(bi) {
+                mut_r = mut_r | darmx_bit(bi)
+                if multi.1 {
+                    mut_w = mut_w | darmx_bit(bi)
+                }
+            }
+            for i in 0..multi.2.len() {
+                if darmx_reg_idx(multi.2[i]) is .Some(ri) {
+                    if is_load {
+                        mut_w = mut_w | darmx_bit(ri)
+                    } else {
+                        mut_r = mut_r | darmx_bit(ri)
+                    }
+                }
+            }
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: mut_w,
+            is_call: false,
+            is_store: !is_load,
+            is_load,
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb == "ldrd" || nb == "strd" {
+        let is_load = nb == "ldrd"
+        let mut_r: u64 = 0
+        let mut_w: u64 = 0
+        if ops.len() == 3 {
+            if darmx_reg_idx(darm_op_text(ops[0])) is .Some(i) {
+                if is_load {
+                    mut_w = mut_w | darmx_bit(i)
+                } else {
+                    mut_r = mut_r | darmx_bit(i)
+                }
+            }
+            if darmx_reg_idx(darm_op_text(ops[1])) is .Some(i) {
+                if is_load {
+                    mut_w = mut_w | darmx_bit(i)
+                } else {
+                    mut_r = mut_r | darmx_bit(i)
+                }
+            }
+            if darm_parse_mem(ops[2]) is .Some(mem) {
+                mut_r = mut_r | darmx_regs_in_text(mem.base)
+                if !mem.has_imm {
+                    mut_r = mut_r | darmx_regs_in_text(mem.reg_base)
+                }
+                if mem.wb {
+                    mut_w = mut_w | darmx_regs_in_text(mem.base)
+                }
+            }
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: mut_w,
+            is_call: false,
+            is_store: !is_load,
+            is_load,
+            is_barrier: true,
+            unknown: false,
+        }
+    }
+    if nb == "mov" || nb == "mvn" || nb == "movw" || nb == "movt" || nb == "sxtb" || nb == "sxth"
+        || nb == "uxtb" || nb == "uxth" {
+        let mut_r = darmx_ops_regs(ops.view_of(), 1)
+        if nb == "movt" && dst_idx < 16 {
+            mut_r = mut_r | darmx_bit(dst_idx)
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: if dst_idx < 16 { darmx_bit(dst_idx) } else { 0 },
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: false,
+            unknown: false,
+        }
+    }
+    if nb == "mul" || nb == "mla" {
+        let mut_r = darmx_ops_regs(ops.view_of(), 1)
+        if nb == "mul" && ops.len() == 2 && dst_idx < 16 {
+            mut_r = mut_r | darmx_bit(dst_idx)
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: if dst_idx < 16 { darmx_bit(dst_idx) } else { 0 },
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: false,
+            unknown: false,
+        }
+    }
+    if nb == "add" || nb == "sub" || nb == "rsb" || nb == "and" || nb == "orr" || nb == "orn"
+        || nb == "eor" || nb == "bic" || nb == "lsl" || nb == "lsr" || nb == "asr"
+        || nb == "ror" {
+        let mut_r = darmx_ops_regs(ops.view_of(), 1)
+        if ops.len() == 2 && dst_idx < 16 && nb != "rsb" {
+            mut_r = mut_r | darmx_bit(dst_idx)
+        }
+        if (nb == "lsl" || nb == "lsr" || nb == "asr" || nb == "ror") && ops.len() == 2
+            && dst_idx < 16 {
+            mut_r = mut_r | darmx_bit(dst_idx)
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: if dst_idx < 16 { darmx_bit(dst_idx) } else { 0 },
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: false,
+            unknown: false,
+        }
+    }
+    let is_load = nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb" || nb == "ldrsh"
+    let is_store = nb == "str" || nb == "strb" || nb == "strh"
+    if (is_load || is_store) && (ops.len() == 2 || ops.len() == 3) {
+        let mut_r = darmx_ops_regs(ops.view_of(), 1)
+        if is_store {
+            mut_r = mut_r | darmx_ops_regs(ops.view_of(), 0)
+        }
+        let mut_w: u64 = 0
+        if is_load && dst_idx < 16 {
+            mut_w = mut_w | darmx_bit(dst_idx)
+        }
+        if darmx_mem_wb_ops(ops.view_of()) {
+            if darm_parse_mem(ops[1]) is .Some(mem) {
+                if darmx_reg_idx(darm_op_text(mem.base)) is .Some(bi) {
+                    mut_w = mut_w | darmx_bit(bi)
+                }
+            }
+        }
+        return DARMXRW {
+            reads: mut_r,
+            writes: mut_w,
+            is_call: false,
+            is_store,
+            is_load,
+            is_barrier: is_store,
+            unknown: false,
+        }
+    }
+    if nb == "adc" || nb == "sbc" || nb == "rsc" || nb == "mrs" {
+        return DARMXRW {
+            reads: all,
+            writes: if dst_idx < 16 { darmx_bit(dst_idx) } else { 0 },
+            is_call: false,
+            is_store: false,
+            is_load: false,
+            is_barrier: true,
+            unknown: true,
+        }
+    }
+    DARMXRW {
+        reads: all,
+        writes,
+        is_call: false,
+        is_store: false,
+        is_load: false,
+        is_barrier: true,
+        unknown: true,
+    }
+}
+
+// ── local frame scanning and type hints ──────────────────────────────────────────────────
+
+priv fn darmx_local_update(
+    mut st: DARMXScan,
+    base_idx: u16,
+    offset: i64,
+    width: u16,
+    signed_seen: bool,
+    unsigned_seen: bool,
+    saved: bool,
+) {
+    let found: Option<u64> = .None
+    for i in 0..st.locals.len() {
+        if st.locals[i].base_idx == base_idx && st.locals[i].offset == offset {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(idx) {
+        let s = st.locals[idx]
+        if width > s.width {
+            s.width = width
+        }
+        if signed_seen {
+            s.has_signed = true
+        }
+        if unsigned_seen {
+            s.has_unsigned = true
+        }
+        if saved {
+            s.saved = true
+        }
+        st.locals[idx] = s
+    } else {
+        st.locals.push(DARMXLocalState {
+            base_idx,
+            offset,
+            width,
+            has_signed: signed_seen,
+            has_unsigned: unsigned_seen,
+            saved,
+            pointer: false,
+        })
+    }
+}
+
+priv fn darmx_local_mark_pointer(mut st: DARMXScan, base_idx: u16, offset: i64) {
+    let found: Option<u64> = .None
+    for i in 0..st.locals.len() {
+        if st.locals[i].base_idx == base_idx && st.locals[i].offset == offset {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(idx) {
+        let s = st.locals[idx]
+        s.pointer = true
+        st.locals[idx] = s
+    } else {
+        st.locals.push(DARMXLocalState {
+            base_idx,
+            offset,
+            width: 0,
+            has_signed: false,
+            has_unsigned: false,
+            saved: false,
+            pointer: true,
+        })
+    }
+}
+
+priv fn darmx_mem_bits_mem(nb: str) -> u16 {
+    if nb == "ldrb" || nb == "ldrsb" || nb == "strb" {
+        return 8
+    }
+    if nb == "ldrh" || nb == "ldrsh" || nb == "strh" {
+        return 16
+    }
+    32
+}
+
+priv fn darmx_is_saved_reg(idx: u64) -> bool {
+    (idx >= 4 && idx <= 11) || idx == 14
+}
+
+priv fn darmx_scan_mem_info(ops: [str]) -> Option<(u64, i64, bool)> {
+    if ops.len() < 2 || ops.len() > 3 {
+        return .None
+    }
+    let .Some(mem) = darm_parse_mem(ops[1]) else { return .None }
+    if !mem.has_imm {
+        return .None
+    }
+    let .Some(base_idx) = darmx_reg_idx(darm_op_text(mem.base)) else { return .None }
+    .Some((base_idx, mem.off, true))
+}
+
+priv fn darmx_scan_insn(insn: Instruction, mut st: DARMXScan) {
+    let rw = darmx_rw(insn)
+    for i in 0..4 {
+        let bit = darmx_bit(i)
+        if (rw.reads & bit) != 0 && (st.written_mask & bit) == 0 {
+            st.param_seen = st.param_seen | bit
+        }
+    }
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let split = darm_split_cond(raw_m)
+    let mb = darmx_norm(split.0)
+    let nb = darmx_canon(mb)
+    let ops = darm_split_ops(insn.operands)
+    let is_load = nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb" || nb == "ldrsh"
+    let is_store = nb == "str" || nb == "strb" || nb == "strh"
+    if nb == "push" || nb == "pop" {
+        st.sp_frame = true
+    }
+    if (nb == "add" || nb == "sub") && ops.len() >= 2 && darm_op_text(ops[0]) == "sp" {
+        st.sp_frame = true
+    }
+    if is_load || is_store {
+        if darmx_scan_mem_info(ops.view_of()) is .Some(info) {
+            let base_idx = info.0
+            let off = info.1
+            if base_idx == 13 && !st.sp_frame {
+                // Frameless sp access stays raw mem[sp + off].
+            } else if base_idx == 13 || (st.frame_regs & darmx_bit(base_idx)) != 0 {
+                let width = darmx_mem_bits_mem(nb)
+                let sg = nb == "ldrsb" || nb == "ldrsh"
+                let ug = nb == "ldrb" || nb == "ldrh"
+                let mut_saved = false
+                let mut_is_ptr = false
+                if is_store && ops.len() >= 1 {
+                    let val_idx = darmx_reg_idx(darm_op_text(ops[0])) ?? 999
+                    if val_idx < 16 && darmx_is_saved_reg(val_idx) {
+                        mut_saved = true
+                    }
+                    if val_idx < 16 && (st.derived_ptr & darmx_bit(val_idx)) != 0 {
+                        mut_is_ptr = true
+                    }
+                }
+                if is_load && ops.len() >= 1 {
+                    let dest_idx = darmx_reg_idx(darm_op_text(ops[0])) ?? 999
+                    if dest_idx < 16 && darmx_is_saved_reg(dest_idx) {
+                        mut_saved = true
+                    }
+                }
+                darmx_local_update(mut st, base_idx.to_u16(), off, width, sg, ug, mut_saved)
+                if mut_is_ptr {
+                    darmx_local_mark_pointer(mut st, base_idx.to_u16(), off)
+                }
+                if base_idx >= 0 && base_idx <= 3 {
+                    let bit = darmx_bit(base_idx)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            } else if base_idx >= 0 && base_idx <= 3 {
+                let bit = darmx_bit(base_idx)
+                if (st.written_mask & bit) == 0 {
+                    st.param_seen = st.param_seen | bit
+                    st.param_ptr = st.param_ptr | bit
+                }
+            }
+        }
+    }
+    if (is_load || is_store) && ops.len() >= 2 && ops.len() <= 3 {
+        if darm_parse_mem(ops[1]) is .Some(rmem) && !rmem.has_imm {
+            if darmx_reg_idx(darm_op_text(rmem.base)) is .Some(bi) {
+                if bi <= 3 {
+                    let bit = darmx_bit(bi)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            }
+        }
+    }
+    // Frame pointer / address-derived register tracking: mov rd, sp; add rd, sp|fp, #imm.
+    if (nb == "mov" || nb == "add") && ops.len() >= 2 {
+        if darmx_reg_idx(darm_op_text(ops[0])) is .Some(rd) && rd != 13 && rd != 15 {
+            let src_idx = darmx_reg_idx(darm_op_text(ops[1])) ?? 999
+            let is_base = src_idx == 13 || (src_idx < 16 && (st.frame_regs & darmx_bit(src_idx)) != 0)
+            if nb == "mov" && is_base && ops.len() == 2 {
+                st.frame_regs = st.frame_regs | darmx_bit(rd)
+                st.derived_ptr = st.derived_ptr | darmx_bit(rd)
+            } else if nb == "add" && is_base && ops.len() >= 3 {
+                if darm_parse_signed(ops[2]) is .Some(_) {
+                    st.derived_ptr = st.derived_ptr | darmx_bit(rd)
+                }
+            }
+        }
+    }
+    if (rw.writes & darmx_bit(0)) != 0 && ops.len() >= 1 {
+        let dst = darm_op_text(ops[0])
+        if darmx_reg_idx(dst) is .Some(0) {
+            if is_load {
+                if nb == "ldrb" {
+                    st.ret_ty = .UInt(8)
+                } else if nb == "ldrsb" {
+                    st.ret_ty = .Int(8)
+                } else if nb == "ldrh" {
+                    st.ret_ty = .UInt(16)
+                } else if nb == "ldrsh" {
+                    st.ret_ty = .Int(16)
+                } else {
+                    st.ret_ty = .Int(32)
+                }
+                st.has_ret = true
+            } else if !rw.is_call {
+                st.ret_ty = .Int(32)
+                st.has_ret = true
+            }
+        }
+    }
+    st.written_mask = st.written_mask | rw.writes
+}
+
+priv fn darmx_scan_block(img: Image, start: u64, size: u64, mut st: DARMXScan) {
+    let cur = start
+    let end = if size > std.u64.MAX - start { std.u64.MAX } else { start + size }
+    while cur < end && st.budget > 0 {
+        let .Some(buf) = img.read_upto(cur, 4) else { break }
+        let decoded: Option<Instruction> = if img.info.arch is .Thumb {
+            decode_thumb(buf.view_of(), cur)
+        } else {
+            decode_arm(buf.view_of(), cur)
+        }
+        let .Some(insn) = decoded else { break }
+        if insn.size == 0 || insn.size > end - cur {
+            break
+        }
+        st.budget -= 1
+        darmx_scan_insn(insn, mut st)
+        cur += insn.size
+    }
+}
+
+priv fn darmx_call_name(addr: u64, xctx: DARMCtx) -> Option<str> {
+    for i in 0..xctx.call_names.len() {
+        if xctx.call_names[i].0 == addr {
+            return .Some(xctx.call_names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn darmx_i64_hex(v: i64) -> str {
+    if v < 0 {
+        let mag = darm_abs_i64(v)
+        "-0x${hex_u64(mag)}"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+priv fn darmx_local_name(base_idx: u16, offset: i64) -> str {
+    if base_idx == 13 {
+        "local_${darmx_i64_hex(offset)}"
+    } else {
+        "local_r${base_idx}_${darmx_i64_hex(offset)}"
+    }
+}
+
+priv fn darmx_build_ctx(img: Image, analysis: Analysis, g: FlowGraph) -> DARMCtx {
+    let names: Vec<(u64, str)> = Vec.new()
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if s.addr != 0 && !s.import && !s.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == s.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(s.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((s.addr, clean))
+            }
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        let func = analysis.functions[i]
+        if func.addr != 0 && !func.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == func.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(func.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((func.addr, clean))
+            }
+        }
+    }
+    let st = DARMXScan {
+        locals: Vec.new(),
+        written_mask: 0,
+        param_seen: 0,
+        param_ptr: 0,
+        ret_ty: InferredType.Unknown,
+        has_ret: false,
+        sp_frame: false,
+        frame_regs: 0,
+        derived_ptr: 0,
+        budget: DARMX_MAX_INSNS,
+    }
+    for i in 0..g.blocks.len() {
+        if st.budget == 0 {
+            break
+        }
+        let b = g.blocks[i]
+        darmx_scan_block(img, b.addr, b.size, mut st)
+    }
+    let sp_locals: Vec<DARMXLocal> = Vec.new()
+    let other_locals: Vec<DARMXLocal> = Vec.new()
+    for i in 0..st.locals.len() {
+        if sp_locals.len() + other_locals.len() >= DARMX_MAX_LOCALS {
+            break
+        }
+        let l = st.locals[i]
+        if l.saved || (l.width == 0 && !l.pointer) {
+            continue
+        }
+        let ty: InferredType = if l.pointer {
+            .Pointer(32)
+        } else if l.has_unsigned && !l.has_signed {
+            .UInt(l.width)
+        } else {
+            .Int(l.width)
+        }
+        let rec = DARMXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: darmx_local_name(l.base_idx, l.offset),
+            ty,
+        }
+        if l.base_idx == 13 {
+            sp_locals.push(rec)
+        } else {
+            other_locals.push(rec)
+        }
+    }
+    sp_locals.sort_by_key { l => l.offset }
+    other_locals.sort_by_key { l => l.offset }
+    let locals: Vec<DARMXLocal> = Vec.new()
+    for i in 0..sp_locals.len() {
+        let l = sp_locals[i]
+        locals.push(DARMXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    for i in 0..other_locals.len() {
+        let l = other_locals[i]
+        locals.push(DARMXLocal {
+            base_idx: l.base_idx,
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..4 {
+        let bit = darmx_bit(i)
+        if (st.param_seen & bit) != 0 {
+            let ty: InferredType = if (st.param_ptr & bit) != 0 {
+                .Pointer(32)
+            } else {
+                .Int(32)
+            }
+            params.push((i, ty))
+        }
+    }
+    DARMCtx {
+        call_names: names,
+        locals,
+        params,
+        param_mask: st.param_seen & DARMX_ARG_MASK,
+        has_return: st.has_ret,
+        return_type: st.ret_ty,
+        frame_sp: st.sp_frame,
+    }
+}
+
+priv fn darmx_type_section(xctx: DARMCtx) -> str {
+    let out = ""
+    if xctx.has_return {
+        out.push("    // return: ")
+        out.push(dc_type_name(xctx.return_type))
+        out.push("\n")
+    }
+    for i in 0..xctx.params.len() {
+        let p = xctx.params[i]
+        out.push("    // param r")
+        out.push("${p.0}")
+        out.push(": ")
+        out.push(dc_type_name(p.1))
+        out.push("\n")
+    }
+    let count: u64 = 0
+    for i in 0..xctx.locals.len() {
+        if count >= DC_MAX_TYPEDECLS {
+            break
+        }
+        let l = xctx.locals[i]
+        let tname = dc_type_name(l.ty)
+        out.push("    ")
+        out.push(tname)
+        if !tname.ends_with("*") {
+            out.push(" ")
+        }
+        out.push(l.name)
+        out.push(";\n")
+        count += 1
+    }
+    out
+}
+
+// ── branch conditions and calls ──────────────────────────────────────────────────────────
+
+priv fn darmx_cc_op(cc: str) -> str {
+    if cc == "eq" {
+        "=="
+    } else if cc == "ne" {
+        "!="
+    } else if cc == "lt" || cc == "cc" || cc == "lo" {
+        "<"
+    } else if cc == "le" || cc == "ls" {
+        "<="
+    } else if cc == "gt" || cc == "hi" {
+        ">"
+    } else if cc == "ge" || cc == "cs" || cc == "hs" {
+        ">="
+    } else {
+        ""
+    }
+}
+
+priv fn darmx_cond_for_cc(cc: str, cmp: (str, str, str)) -> str {
+    let kind = cmp.0
+    let lhs = cmp.1
+    let rhs = cmp.2
+    if kind == "tst" {
+        if cc == "eq" {
+            return "(${lhs} & ${rhs}) == 0"
+        }
+        if cc == "ne" {
+            return "(${lhs} & ${rhs}) != 0"
+        }
+        return "b${cc}(${lhs}, ${rhs})"
+    }
+    if kind == "teq" {
+        if cc == "eq" {
+            return "(${lhs} ^ ${rhs}) == 0"
+        }
+        if cc == "ne" {
+            return "(${lhs} ^ ${rhs}) != 0"
+        }
+        return "b${cc}(${lhs}, ${rhs})"
+    }
+    if kind == "cmn" {
+        if cc == "eq" {
+            return "(${lhs} + ${rhs}) == 0"
+        }
+        if cc == "ne" {
+            return "(${lhs} + ${rhs}) != 0"
+        }
+        return "b${cc}(${lhs}, ${rhs})"
+    }
+    let op = darmx_cc_op(cc)
+    if op.is_empty() {
+        return "b${cc}(${lhs}, ${rhs})"
+    }
+    let l = darmx_paren(lhs)
+    let r = darmx_paren(rhs)
+    "${l} ${op} ${r}"
+}
+
+priv fn darmx_simple_branch_cond(m: str, ops: [str], env: DARMXEnv) -> Option<(str, str)> {
+    if m == "cbz" || m == "cbnz" {
+        if ops.len() < 2 {
+            return .None
+        }
+        let e = darmx_resolve_op(env, ops[0])
+        if e.text.is_empty() {
+            return .None
+        }
+        let reg = darmx_paren(e.text)
+        if m == "cbz" {
+            return .Some(("${reg} == 0", "${reg} != 0"))
+        }
+        return .Some(("${reg} != 0", "${reg} == 0"))
+    }
+    .None
+}
+
+priv fn darmx_capture_cmp(
+    mut env: DARMXEnv,
+    kind: str,
+    ops: [str],
+    lhs_idx: u64,
+    rhs_idx: u64,
+) {
+    if lhs_idx >= ops.len() || rhs_idx >= ops.len() {
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    let lhs = darmx_resolve_op(env, ops[lhs_idx])
+    let .Some(rhs) = darmx_rhs_expr(env, ops, rhs_idx) else {
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    if lhs.text.is_empty() || rhs.text.is_empty() {
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    darmx_env_set_cmp(mut env, kind, lhs.text, rhs.text)
+}
+
+priv fn darmx_call_args(env: DARMXEnv, xctx: DARMCtx) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let stop = false
+    for i in 0..4 {
+        if stop {
+            break
+        }
+        let bit = darmx_bit(i)
+        if darmx_env_lookup(env, i) is .Some(_) {
+            let e = darmx_resolve_op(env, darmx_reg_name(i))
+            if !e.text.is_empty() {
+                args.push(e.text)
+            } else {
+                stop = true
+            }
+        } else if (xctx.param_mask & bit) != 0 {
+            args.push(darmx_reg_name(i))
+        } else {
+            stop = true
+        }
+    }
+    args
+}
+
+priv fn darmx_join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+priv fn darmx_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn darmx_call_text(name: str, env: DARMXEnv, xctx: DARMCtx) -> str {
+    let args = darmx_call_args(env, xctx)
+    let out = "r0 = "
+    out.push(name)
+    out.push("(")
+    out.push(darmx_join_args(args))
+    out.push(");")
+    out
+}
+
+priv fn darmx_indirect_target(addr_expr: DARMXExpr, xctx: DARMCtx) -> str {
+    if addr_expr.has_const {
+        if darmx_call_name(addr_expr.const_val, xctx) is .Some(n) {
+            return n
+        }
+        return "sub_${hex_u64(addr_expr.const_val)}"
+    }
+    if darmx_is_atom(addr_expr.text) {
+        return addr_expr.text.clone()
+    }
+    "(*${darmx_paren(addr_expr.text)})"
+}
+
+// ── pure builders and environment update ─────────────────────────────────────────────────
+
+priv fn darmx_make_def(dst_idx: u64, expr: DARMXExpr) -> DARMXDef {
+    DARMXDef {
+        dst_idx,
+        dst: darmx_reg_name(dst_idx),
+        expr: darmx_clone_expr(expr),
+    }
+}
+
+priv fn darmx_self_base(env: DARMXEnv, dst_idx: u64) -> DARMXExpr {
+    if darmx_env_lookup(env, dst_idx) is .Some(e) {
+        if !e.has_const && (e.deps & darmx_bit(dst_idx)) == 0 {
+            return e
+        }
+    }
+    darmx_mk_atom(darmx_reg_name(dst_idx), darmx_bit(dst_idx), 32)
+}
+
+priv fn darmx_load_ty(nb: str) -> str {
+    if nb == "ldrb" {
+        return "uint8_t"
+    }
+    if nb == "ldrsb" {
+        return "int8_t"
+    }
+    if nb == "ldrh" {
+        return "uint16_t"
+    }
+    if nb == "ldrsh" {
+        return "int16_t"
+    }
+    ""
+}
+
+priv fn darmx_store_ty(nb: str) -> str {
+    if nb == "strb" {
+        return "uint8_t"
+    }
+    if nb == "strh" {
+        return "uint16_t"
+    }
+    ""
+}
+
+priv fn darmx_load_expr(env: DARMXEnv, nb: str, ops: [str], xctx: DARMCtx) -> Option<DARMXExpr> {
+    let .Some(mem) = darmx_mem_from_ops(env, ops, xctx) else { return .None }
+    let width = darmx_mem_bits_mem(nb)
+    let ty = darmx_load_ty(nb)
+    if mem.local {
+        if mem.local_width >= width {
+            return .Some(DARMXExpr {
+                text: mem.local_name.clone(),
+                width,
+                deps: 0,
+                has_load: true,
+                has_const: false,
+                const_val: 0,
+            })
+        }
+        return .Some(darmx_apply_cast(ty, darmx_mk_atom(mem.local_name, 0, width), width))
+    }
+    let me = DARMXExpr {
+        text: mem.addr.clone(),
+        width,
+        deps: mem.deps,
+        has_load: true,
+        has_const: false,
+        const_val: 0,
+    }
+    .Some(darmx_apply_cast(ty, me, width))
+}
+
+/// Builds the destination expression for a pure register-defining instruction.
+priv fn darmx_build_def(
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    env: DARMXEnv,
+    xctx: DARMCtx,
+) -> Option<DARMXDef> {
+    if ops.len() < 2 {
+        return .None
+    }
+    let .Some(dst_idx) = darmx_reg_idx(darm_op_text(ops[0])) else { return .None }
+    if dst_idx == 15 {
+        return .None
+    }
+    let _ = insn
+    if nb == "mov" {
+        if ops.len() < 2 || ops.len() > 3 {
+            return .None
+        }
+        let .Some(rhs) = darmx_rhs_expr(env, ops, 1) else { return .None }
+        if rhs.text.is_empty() {
+            return .None
+        }
+        return .Some(darmx_make_def(dst_idx, rhs))
+    }
+    if nb == "mvn" {
+        if ops.len() < 2 || ops.len() > 3 {
+            return .None
+        }
+        let .Some(rhs) = darmx_rhs_expr(env, ops, 1) else { return .None }
+        if rhs.text.is_empty() {
+            return .None
+        }
+        return .Some(darmx_make_def(dst_idx, darmx_not_expr(rhs)))
+    }
+    if nb == "movw" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(imm) = darm_parse_imm(ops[1]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        return .Some(darmx_make_def(dst_idx, darmx_mk_const(imm, 32)))
+    }
+    if nb == "movt" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(imm) = darm_parse_imm(ops[1]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        if darmx_env_lookup(env, dst_idx) is .Some(old) {
+            if old.has_const {
+                let val = (old.const_val & 0xffff) | (imm << 16)
+                return .Some(darmx_make_def(dst_idx, darmx_mk_const(val, 32)))
+            }
+        }
+        let keep = "(${darmx_reg_name(dst_idx)} & 0xffff) | 0x${hex_u64(imm << 16)}"
+        return .Some(darmx_make_def(dst_idx, darmx_mk_atom(keep, darmx_bit(dst_idx), 32)))
+    }
+    if nb == "add" || nb == "sub" || nb == "rsb" || nb == "and" || nb == "orr" || nb == "orn"
+        || nb == "eor" || nb == "bic" {
+        if ops.len() < 2 || ops.len() > 4 {
+            return .None
+        }
+        if nb == "rsb" && ops.len() == 2 {
+            let .Some(rhs) = darmx_rhs_expr(env, ops, 1) else { return .None }
+            return .Some(darmx_make_def(dst_idx, darmx_neg_expr(rhs)))
+        }
+        let self_op = nb != "rsb" && (ops.len() == 2 || darm_op_text(ops[1]) == darmx_reg_name(dst_idx))
+        let src1_raw = if ops.len() == 2 { darmx_reg_name(dst_idx) } else { darm_op_text(ops[1]) }
+        let rhs_idx: u64 = if ops.len() == 2 { 1 } else { 2 }
+        let .Some(rhs) = darmx_rhs_expr(env, ops, rhs_idx) else { return .None }
+        if rhs.text.is_empty() {
+            return .None
+        }
+        let mut_src1 = if self_op {
+            darmx_self_base(env, dst_idx)
+        } else {
+            darmx_resolve_op(env, src1_raw)
+        };
+        let expr: DARMXExpr = if nb == "add" {
+            darmx_alu_expr("add", mut_src1, rhs)
+        } else if nb == "sub" {
+            darmx_alu_expr("sub", mut_src1, rhs)
+        } else if nb == "and" {
+            darmx_alu_expr("and", mut_src1, rhs)
+        } else if nb == "orr" {
+            darmx_alu_expr("or", mut_src1, rhs)
+        } else if nb == "orn" {
+            darmx_alu_expr("or", mut_src1, darmx_not_expr(rhs))
+        } else if nb == "eor" {
+            darmx_alu_expr("xor", mut_src1, rhs)
+        } else if nb == "bic" {
+            darmx_alu_expr("and", mut_src1, darmx_not_expr(rhs))
+        } else {
+            darmx_alu_expr("sub", rhs, mut_src1)
+        }
+        let _ = src1_raw
+        return .Some(darmx_make_def(dst_idx, expr))
+    }
+    if nb == "mul" || nb == "mla" {
+        if nb == "mul" {
+            if ops.len() == 2 {
+                let a = darmx_resolve_op(env, ops[0])
+                let b = darmx_resolve_op(env, ops[1])
+                return .Some(darmx_make_def(dst_idx, darmx_alu_expr("mul", a, b)))
+            }
+            if ops.len() == 3 {
+                let a = darmx_resolve_op(env, ops[1])
+                let b = darmx_resolve_op(env, ops[2])
+                return .Some(darmx_make_def(dst_idx, darmx_alu_expr("mul", a, b)))
+            }
+            return .None
+        }
+        if ops.len() != 4 {
+            return .None
+        }
+        let a = darmx_resolve_op(env, ops[1])
+        let b = darmx_resolve_op(env, ops[2])
+        let c = darmx_resolve_op(env, ops[3])
+        return .Some(darmx_make_def(dst_idx, darmx_alu_expr("add", darmx_alu_expr("mul", a, b), c)))
+    }
+    if nb == "lsl" || nb == "lsr" || nb == "asr" || nb == "ror" {
+        if ops.len() != 2 && ops.len() != 3 {
+            return .None
+        }
+        let src_op = if ops.len() == 2 { darmx_reg_name(dst_idx) } else { darm_op_text(ops[1]) }
+        let amt_op = if ops.len() == 2 { ops[1] } else { ops[2] }
+        let src = darmx_resolve_op(env, src_op)
+        let amt = darmx_resolve_op(env, amt_op)
+        if src.text.is_empty() || amt.text.is_empty() {
+            return .None
+        }
+        return .Some(darmx_make_def(dst_idx, darmx_shift_expr(nb, src, amt)))
+    }
+    if nb == "sxtb" || nb == "sxth" || nb == "uxtb" || nb == "uxth" {
+        if ops.len() < 2 {
+            return .None
+        }
+        let ty = if nb == "sxtb" {
+            "int8_t"
+        } else if nb == "sxth" {
+            "int16_t"
+        } else if nb == "uxtb" {
+            "uint8_t"
+        } else {
+            "uint16_t"
+        }
+        let src = darmx_resolve_op(env, ops[1])
+        if src.text.is_empty() {
+            return .None
+        }
+        let w: u16 = if ty == "int8_t" || ty == "uint8_t" { 8 } else { 16 }
+        return .Some(darmx_make_def(dst_idx, darmx_apply_cast(ty, src, w)))
+    }
+    if nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb" || nb == "ldrsh" {
+        let e = darmx_load_expr(env, nb, ops, xctx) ?? return .None
+        return .Some(darmx_make_def(dst_idx, e))
+    }
+    .None
+}
+
+priv fn darmx_mark_wb(env: DARMXMem) -> u64 {
+    if env.wb && env.wb_idx < 16 {
+        return env.wb_idx
+    }
+    999
+}
+
+priv fn darmx_clear_wb(mut env: DARMXEnv, ops: [str], xctx: DARMCtx) {
+    if darmx_mem_from_ops(env, ops, xctx) is .Some(mem) {
+        if mem.wb && mem.wb_idx < 16 {
+            darmx_env_clear(mut env, mem.wb_idx)
+        }
+    }
+}
+
+priv fn darmx_prepare(insn: Instruction, mut env: DARMXEnv, xctx: DARMCtx) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        return
+    }
+    let split = darm_split_cond(raw_m)
+    let cond = split.1
+    let mb = darmx_norm(split.0)
+    let nb = darmx_canon(mb)
+    let ops = darm_split_ops(insn.operands)
+    if nb == "nop" {
+        return
+    }
+    if cond != "" && nb != "b" && nb != "bl" && nb != "bx" && nb != "blx" && nb != "cbz"
+        && nb != "cbnz" {
+        if ops.len() > 0 {
+            if darmx_reg_idx(darm_op_text(ops[0])) is .Some(dst) {
+                darmx_env_clear(mut env, dst)
+            }
+        }
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    if nb == "cmp" || nb == "cmn" || nb == "tst" || nb == "teq" {
+        darmx_capture_cmp(mut env, nb, ops.view_of(), 0, 1)
+        return
+    }
+    if darmx_is_flag_alu(mb) {
+        let kind = if mb == "subs" {
+            "cmp"
+        } else if mb == "adds" {
+            "cmn"
+        } else if mb == "ands" {
+            "tst"
+        } else {
+            "teq"
+        }
+        if ops.len() == 2 {
+            darmx_capture_cmp(mut env, kind, ops.view_of(), 0, 1)
+        } else if ops.len() >= 3 {
+            darmx_capture_cmp(mut env, kind, ops.view_of(), 1, 2)
+        } else {
+            darmx_env_clear_cmp(mut env)
+        }
+    }
+    if nb == "mov" && ops.len() == 2 {
+        if darm_op_text(ops[0]) == darm_op_text(ops[1])
+            && darmx_reg_idx(darm_op_text(ops[0])) is .Some(_) {
+            return
+        }
+    }
+    let built = darmx_build_def(insn, nb, ops.view_of(), env, xctx)
+    if built is .Some(def) {
+        darmx_env_set(mut env, def.dst_idx, def.expr)
+        if nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb" || nb == "ldrsh" {
+            darmx_clear_wb(mut env, ops.view_of(), xctx)
+        }
+        return
+    }
+    if nb == "str" || nb == "strb" || nb == "strh" {
+        darmx_env_clear_loads(mut env)
+        if darmx_mem_from_ops(env, ops.view_of(), xctx) is .Some(mem) {
+            if mem.wb && mem.wb_idx < 16 {
+                darmx_env_clear(mut env, mem.wb_idx)
+            }
+        }
+        return
+    }
+    if nb == "ldrd" || nb == "strd" {
+        if nb == "strd" {
+            darmx_env_clear_loads(mut env)
+        } else if ops.len() == 3 {
+            if darmx_reg_idx(darm_op_text(ops[0])) is .Some(r1) {
+                darmx_env_clear(mut env, r1)
+            }
+            if darmx_reg_idx(darm_op_text(ops[1])) is .Some(r2) {
+                darmx_env_clear(mut env, r2)
+            }
+        }
+        if ops.len() == 3 {
+            if darm_parse_mem(ops[2]) is .Some(mem) && mem.wb {
+                if darmx_reg_idx(darm_op_text(mem.base)) is .Some(bi) {
+                    darmx_env_clear(mut env, bi)
+                }
+            }
+        }
+        return
+    }
+    if nb == "push" || nb == "pop" || nb.starts_with("ldm") || nb.starts_with("stm") {
+        let is_load = nb == "pop" || nb.starts_with("ldm")
+        if nb == "push" || nb.starts_with("stm") {
+            darmx_env_clear_loads(mut env)
+        }
+        darmx_env_clear(mut env, 13)
+        if nb == "push" || nb == "pop" {
+            if darm_reg_list(ops.view_of(), 0) is .Some(regs) {
+                for i in 0..regs.len() {
+                    if darmx_reg_idx(regs[i]) is .Some(ri) {
+                        if is_load {
+                            darmx_env_clear(mut env, ri)
+                        }
+                    }
+                }
+            }
+        } else if darm_parse_multi(ops.view_of()) is .Some(multi) {
+            if darmx_reg_idx(multi.0) is .Some(bi) {
+                darmx_env_clear(mut env, bi)
+            }
+            for i in 0..multi.2.len() {
+                if darmx_reg_idx(multi.2[i]) is .Some(ri) {
+                    if is_load {
+                        darmx_env_clear(mut env, ri)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if nb == "bl" || nb == "blx" {
+        let clobber = darmx_bit(0) | darmx_bit(1) | darmx_bit(2) | darmx_bit(3) | darmx_bit(12)
+            | darmx_bit(14)
+        darmx_env_clear_mask(mut env, clobber)
+        darmx_env_clear_loads(mut env)
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    if nb == "bx" || nb == "b" || nb == "cbz" || nb == "cbnz" {
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    if nb == "svc" || nb == "mrs" || nb == "it" || nb == "itt" || nb == "ite" {
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    if nb == "mov" || nb == "mvn" || nb == "movw" || nb == "movt" || nb == "add" || nb == "sub"
+        || nb == "rsb" || nb == "and" || nb == "orr" || nb == "orn" || nb == "eor"
+        || nb == "bic" || nb == "mul" || nb == "mla" || nb == "lsl" || nb == "lsr"
+        || nb == "asr" || nb == "ror" || nb == "sxtb" || nb == "sxth" || nb == "uxtb"
+        || nb == "uxth" || nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb"
+        || nb == "ldrsh" {
+        // Malformed supported op: invalidate any destination register.
+        if ops.len() > 0 {
+            if darmx_reg_idx(darm_op_text(ops[0])) is .Some(dst) {
+                darmx_env_clear(mut env, dst)
+            }
+        }
+        darmx_env_clear_cmp(mut env)
+        return
+    }
+    // Unknown / commented instruction: conservatively invalidate every register it mentions.
+    darmx_env_clear_mask(mut env, darmx_regs_in_text(insn.operands))
+    darmx_env_clear_cmp(mut env)
+    darmx_env_clear_loads(mut env)
+}
+
+// ── statement emission ───────────────────────────────────────────────────────────────────
+
+priv fn darmx_emit_wb(mut st: DCState, mem: DARMXMem, indent: u64) {
+    if !mem.wb || mem.base.is_empty() || mem.wb_rhs.is_empty() {
+        return
+    }
+    darmx_line(mut st, indent, "${mem.base} ${mem.wb_op} ${mem.wb_rhs};")
+}
+
+priv fn darmx_emit_alu(
+    mut st: DCState,
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    indent: u64,
+    env: DARMXEnv,
+) {
+    if ops.len() < 2 || ops.len() > 4 {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let dst = darm_op_text(ops[0])
+    let .Some(dst_idx) = darmx_reg_idx(dst) else {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    if ops.len() == 2 && nb == "rsb" {
+        let .Some(rhs) = darmx_rhs_expr(env, ops, 1) else {
+            dc_comment_insn(mut st, insn, nb, indent)
+            return
+        }
+        let expr = darmx_neg_expr(rhs)
+        if expr.text != dst {
+            dc_emit_assign(mut st, dst, expr.text, indent)
+        }
+        return
+    }
+    let self_op = nb != "rsb" && (ops.len() == 2 || darm_op_text(ops[1]) == dst)
+    let src1_raw = if ops.len() == 2 { dst.clone() } else { darm_op_text(ops[1]) }
+    let rhs_idx: u64 = if ops.len() == 2 { 1 } else { 2 }
+    let .Some(rhs) = darmx_rhs_expr(env, ops, rhs_idx) else {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    if rhs.text.is_empty() {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let rhs_is_dst = darm_op_text(ops[rhs_idx]) == dst
+    let rhs_zero = rhs.has_const && rhs.const_val == 0
+    if self_op {
+        if nb == "sub" || nb == "eor" {
+            if rhs_is_dst {
+                dc_emit_assign(mut st, dst, "0", indent)
+                return
+            }
+        }
+        if (nb == "add" || nb == "sub" || nb == "orr" || nb == "eor") && rhs_zero {
+            return
+        }
+        if nb == "and" && rhs_zero {
+            dc_emit_assign(mut st, dst, "0", indent)
+            return
+        }
+        if nb == "bic" {
+            if rhs_zero {
+                return
+            }
+            darmx_line(mut st, indent, "${dst} &= ~${darmx_paren(rhs.text)};")
+            return
+        }
+        if nb == "orn" {
+            if rhs_zero {
+                return
+            }
+            darmx_line(mut st, indent, "${dst} |= ~${darmx_paren(rhs.text)};")
+            return
+        }
+        let cop = if nb == "add" {
+            "+="
+        } else if nb == "sub" {
+            "-="
+        } else if nb == "and" {
+            "&="
+        } else if nb == "orr" {
+            "|="
+        } else {
+            "^="
+        }
+        darmx_line(mut st, indent, "${dst} ${cop} ${darmx_paren(rhs.text)};")
+        return
+    }
+    let src1 = darmx_resolve_op(env, src1_raw)
+    let expr: DARMXExpr = if nb == "add" {
+        darmx_alu_expr("add", src1, rhs)
+    } else if nb == "sub" {
+        darmx_alu_expr("sub", src1, rhs)
+    } else if nb == "rsb" {
+        darmx_alu_expr("sub", rhs, src1)
+    } else if nb == "and" {
+        darmx_alu_expr("and", src1, rhs)
+    } else if nb == "orr" {
+        darmx_alu_expr("or", src1, rhs)
+    } else if nb == "orn" {
+        darmx_alu_expr("or", src1, darmx_not_expr(rhs))
+    } else if nb == "eor" {
+        darmx_alu_expr("xor", src1, rhs)
+    } else {
+        darmx_alu_expr("and", src1, darmx_not_expr(rhs))
+    }
+    let _ = dst_idx
+    if expr.text != dst {
+        dc_emit_assign(mut st, dst, expr.text, indent)
+    }
+}
+
+priv fn darmx_emit_mul(
+    mut st: DCState,
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    indent: u64,
+    env: DARMXEnv,
+) {
+    let dst = if ops.len() > 0 { darm_op_text(ops[0]) } else { "" }
+    if dst.is_empty() || darmx_reg_idx(dst) is .None {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    if nb == "mla" && ops.len() == 4 {
+        let a = darmx_resolve_op(env, ops[1])
+        let b = darmx_resolve_op(env, ops[2])
+        let c = darmx_resolve_op(env, ops[3])
+        let expr = darmx_alu_expr("add", darmx_alu_expr("mul", a, b), c)
+        if expr.text != dst {
+            dc_emit_assign(mut st, dst, expr.text, indent)
+        }
+        return
+    }
+    if nb == "mla" || (ops.len() != 2 && ops.len() != 3) {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    if ops.len() == 2 {
+        let a = darmx_resolve_op(env, dst)
+        let b = darmx_resolve_op(env, ops[1])
+        let expr = darmx_alu_expr("mul", a, b)
+        if expr.text != dst {
+            dc_emit_assign(mut st, dst, expr.text, indent)
+        }
+        return
+    }
+    let a = darmx_resolve_op(env, ops[1])
+    let b = darmx_resolve_op(env, ops[2])
+    let expr = darmx_alu_expr("mul", a, b)
+    if expr.text != dst {
+        dc_emit_assign(mut st, dst, expr.text, indent)
+    }
+}
+
+priv fn darmx_emit_shift(
+    mut st: DCState,
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    indent: u64,
+    env: DARMXEnv,
+) {
+    if ops.len() != 2 && ops.len() != 3 {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let dst = darm_op_text(ops[0])
+    if dst.is_empty() || darmx_reg_idx(dst) is .None {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let src_op = if ops.len() == 2 { dst.clone() } else { darm_op_text(ops[1]) }
+    let amt_op = if ops.len() == 2 { ops[1] } else { ops[2] }
+    let src = darmx_resolve_op(env, src_op)
+    let amt = darmx_resolve_op(env, amt_op)
+    if src.text.is_empty() || amt.text.is_empty() {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let expr = darmx_shift_expr(nb, src, amt)
+    if expr.text != dst {
+        dc_emit_assign(mut st, dst, expr.text, indent)
+    }
+}
+
+priv fn darmx_emit_mem(
+    mut st: DCState,
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    indent: u64,
+    env: DARMXEnv,
+    xctx: DARMCtx,
+) {
+    if ops.len() < 2 || ops.len() > 3 {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let reg = darm_op_text(ops[0])
+    if reg.is_empty() || darmx_reg_idx(reg) is .None {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let .Some(mem) = darmx_mem_from_ops(env, ops, xctx) else {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let width = darmx_mem_bits_mem(nb)
+    let is_load = nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb" || nb == "ldrsh"
+    if is_load {
+        let ty = darmx_load_ty(nb)
+        let val = if mem.local {
+            if mem.local_width >= width {
+                mem.local_name.clone()
+            } else {
+                darmx_apply_cast(ty, darmx_mk_atom(mem.local_name, 0, width), width).text
+            }
+        } else {
+            let me = DARMXExpr {
+                text: mem.addr.clone(),
+                width,
+                deps: mem.deps,
+                has_load: true,
+                has_const: false,
+                const_val: 0,
+            }
+            darmx_apply_cast(ty, me, width).text
+        }
+        dc_emit_assign(mut st, reg, val, indent)
+    } else {
+        let src = darmx_resolve_op(env, ops[0])
+        let ty = darmx_store_ty(nb)
+        let val = if mem.local && mem.local_width >= width {
+            darmx_clone_expr(src)
+        } else if !ty.is_empty() {
+            darmx_apply_cast(ty, src, width)
+        } else {
+            darmx_clone_expr(src)
+        }
+        dc_emit_assign(mut st, mem.addr, val.text, indent)
+    }
+    darmx_emit_wb(mut st, mem, indent)
+}
+
+priv fn darmx_emit_pair(
+    mut st: DCState,
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    indent: u64,
+    env: DARMXEnv,
+    xctx: DARMCtx,
+) {
+    if ops.len() != 3 {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let r1 = darm_op_text(ops[0])
+    let r2 = darm_op_text(ops[1])
+    if r1.is_empty() || r2.is_empty() || darmx_reg_idx(r1) is .None
+        || darmx_reg_idx(r2) is .None {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let .Some(mem) = darmx_resolve_mem(env, ops[2], "", false, xctx) else {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    if !mem.has_imm {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let e1 = if mem.local {
+        mem.addr.clone()
+    } else {
+        darm_mem_expr(darmx_paren(mem.base_text), mem.off)
+    }
+    let mut_e2 = ""
+    if mem.local {
+        if darmx_local_lookup(xctx, mem.base_idx.to_u16(), mem.off + 4) is .Some(loc2) {
+            mut_e2 = loc2.0.clone()
+        } else {
+            mut_e2 = darm_mem_expr(darmx_paren(mem.base_text), mem.off + 4)
+        }
+    } else {
+        mut_e2 = darm_mem_expr(darmx_paren(mem.base_text), mem.off + 4)
+    }
+    let e2_text = mut_e2
+    if nb == "ldrd" {
+        dc_emit_assign(mut st, r1, e1, indent)
+        dc_emit_assign(mut st, r2, e2_text, indent)
+    } else {
+        let v1 = darmx_resolve_op(env, ops[0])
+        let v2 = darmx_resolve_op(env, ops[1])
+        dc_emit_assign(mut st, e1, v1.text, indent)
+        dc_emit_assign(mut st, e2_text, v2.text, indent)
+    }
+    darmx_emit_wb(mut st, mem, indent)
+}
+
+priv fn darmx_emit_multi(
+    mut st: DCState,
+    insn: Instruction,
+    nb: str,
+    ops: [str],
+    indent: u64,
+    env: DARMXEnv,
+) {
+    let is_load = nb.starts_with("ldm")
+    let mode = darm_multi_mode(nb)
+    if mode == 0 {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let .Some(multi) = darm_parse_multi(ops) else {
+        dc_comment_insn(mut st, insn, nb, indent)
+        return
+    }
+    let base_reg = multi.0
+    let wb = multi.1
+    let regs = multi.2
+    let base_e = darmx_resolve_op(env, base_reg)
+    let base_text = darmx_paren(base_e.text)
+    let n = regs.len().to_i64()
+    for i in 0..regs.len() {
+        let k = i.to_i64()
+        let off: i64 = if mode == 1 {
+            4 * k
+        } else if mode == 2 {
+            4 * (k + 1)
+        } else if mode == 3 {
+            0 - 4 * (n - 1 - k)
+        } else {
+            0 - 4 * (n - k)
+        }
+        let addr = darm_mem_expr(base_text, off)
+        if is_load {
+            dc_emit_assign(mut st, regs[i], addr, indent)
+        } else {
+            let v = darmx_resolve_op(env, regs[i])
+            dc_emit_assign(mut st, addr, v.text, indent)
+        }
+    }
+    if wb {
+        let delta = 4 * n
+        let mag = delta.to_u64()
+        if mode == 1 || mode == 2 {
+            darmx_line(mut st, indent, "${base_reg} += 0x${hex_u64(mag)};")
+        } else {
+            darmx_line(mut st, indent, "${base_reg} -= 0x${hex_u64(mag)};")
+        }
+    }
+}
+
+priv fn darmx_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    env: DARMXEnv,
+    xctx: DARMCtx,
+) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let split = darm_split_cond(raw_m)
+    let cond = split.1
+    let mb = darmx_norm(split.0)
+    let nb = darmx_canon(mb)
+    let ops = darm_split_ops(insn.operands)
+    if nb == "nop" {
+        return
+    }
+    if cond != "" && nb != "b" && nb != "bl" && nb != "bx" && nb != "blx" && nb != "cbz"
+        && nb != "cbnz" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if nb == "cmp" || nb == "cmn" || nb == "tst" || nb == "teq" {
+        if ops.len() < 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if nb == "svc" || nb == "mrs" || nb == "it" || nb == "itt" || nb == "ite" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if nb == "bl" && cond == "" {
+        if darm_target(insn) is .Some(t) {
+            let name = darmx_call_name(t, xctx) ?? "sub_${hex_u64(t)}"
+            darmx_line(mut st, indent, darmx_call_text(name, env, xctx))
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if nb == "bx" && cond == "" {
+        if ops.len() >= 1 && darm_op_text(ops[0]) == "lr" {
+            darmx_line(mut st, indent, "return;")
+            return
+        }
+        if ops.len() >= 1 {
+            let reg = darm_op_text(ops[0])
+            if !reg.is_empty() {
+                darmx_line(mut st, indent, "goto ${reg};")
+                st.structured = false
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if nb == "blx" && cond == "" {
+        if ops.len() >= 1 {
+            let target = darmx_resolve_op(env, ops[0])
+            if !target.text.is_empty() {
+                let name = darmx_indirect_target(target, xctx)
+                darmx_line(mut st, indent, darmx_call_text(name, env, xctx))
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if nb == "b" {
+        if cond != "" {
+            if darm_target(insn) is .Some(t) {
+                darmx_line(mut st, indent, "if (${raw_m}) goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+            } else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+            }
+            return
+        }
+        if darm_target(insn) is .Some(t) {
+            darmx_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if nb == "cbz" || nb == "cbnz" {
+        let cond_pair = darmx_simple_branch_cond(nb, ops.view_of(), env)
+        let ctext = if cond_pair is .Some(pair) { pair.0 } else { raw_m.clone() }
+        if darm_target(insn) is .Some(t) {
+            darmx_line(mut st, indent, "if (${ctext}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if nb == "push" || nb == "pop" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let arg = pc_sanitize(ops[0].trim().clone(), DARM_MAX_MEM_OPERAND)
+        if arg.len() < 3 || arg.byte(0) != '{' || arg.byte(arg.len() - 1) != '}' {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if nb == "push" {
+            darmx_line(mut st, indent, "push(${arg});")
+        } else {
+            darmx_line(mut st, indent, "pop(${arg});")
+            let has_pc = false
+            if darm_reg_list(ops.view_of(), 0) is .Some(regs) {
+                for i in 0..regs.len() {
+                    if regs[i] == "pc" {
+                        has_pc = true
+                    }
+                }
+            }
+            if has_pc {
+                darmx_line(mut st, indent, "return;")
+            }
+        }
+        return
+    }
+    if nb == "mov" || nb == "mvn" || nb == "movw" || nb == "movt" {
+        if ops.len() == 2 && nb == "mov" {
+            if darm_op_text(ops[0]) == darm_op_text(ops[1])
+                && darmx_reg_idx(darm_op_text(ops[0])) is .Some(_) {
+                return
+            }
+        }
+        if nb == "mov" && darm_op_text(ops[0]) == "pc" && darm_op_text(ops[1]) == "lr" {
+            darmx_line(mut st, indent, "return;")
+            return
+        }
+        if nb == "mov" && darm_op_text(ops[0]) == "pc" {
+            let rhs = darmx_resolve_op(env, ops[1])
+            if rhs.text == "lr" {
+                darmx_line(mut st, indent, "return;")
+            } else if !rhs.text.is_empty() {
+                darmx_line(mut st, indent, "goto ${rhs.text};")
+                st.structured = false
+            } else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+            }
+            return
+        }
+        if ops.len() == 2 && nb == "movt" {
+            let dst = darm_op_text(ops[0])
+            if darm_parse_imm(ops[1]) is .Some(imm) && imm <= 0xffff {
+                if darmx_env_lookup(env, darmx_reg_idx(dst) ?? 999) is .Some(old) {
+                    if old.has_const {
+                        dc_emit_assign(mut st, dst, darmx_fmt_const((old.const_val & 0xffff) | (imm << 16)), indent)
+                        return
+                    }
+                }
+            }
+        }
+        let built = darmx_build_def(insn, nb, ops.view_of(), env, xctx)
+        if built is .Some(def) {
+            if nb == "mov" && def.expr.text == def.dst && !def.expr.has_load {
+                return
+            }
+            dc_emit_assign(mut st, def.dst, def.expr.text, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if nb == "add" || nb == "sub" || nb == "rsb" || nb == "and" || nb == "orr" || nb == "orn"
+        || nb == "eor" || nb == "bic" {
+        darmx_emit_alu(mut st, insn, nb, ops.view_of(), indent, env)
+        return
+    }
+    if nb == "mul" || nb == "mla" {
+        darmx_emit_mul(mut st, insn, nb, ops.view_of(), indent, env)
+        return
+    }
+    if nb == "lsl" || nb == "lsr" || nb == "asr" || nb == "ror" {
+        darmx_emit_shift(mut st, insn, nb, ops.view_of(), indent, env)
+        return
+    }
+    if nb == "sxtb" || nb == "sxth" || nb == "uxtb" || nb == "uxth" {
+        let built = darmx_build_def(insn, nb, ops.view_of(), env, xctx)
+        if built is .Some(def) {
+            dc_emit_assign(mut st, def.dst, def.expr.text, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb" || nb == "ldrsh"
+        || nb == "str" || nb == "strb" || nb == "strh" {
+        darmx_emit_mem(mut st, insn, nb, ops.view_of(), indent, env, xctx)
+        return
+    }
+    if nb == "ldrd" || nb == "strd" {
+        darmx_emit_pair(mut st, insn, nb, ops.view_of(), indent, env, xctx)
+        return
+    }
+    if nb.starts_with("ldm") || nb.starts_with("stm") {
+        darmx_emit_multi(mut st, insn, nb, ops.view_of(), indent, env)
+        if nb.starts_with("ldm") {
+            if darm_parse_multi(ops.view_of()) is .Some(multi) {
+                for ri in 0..multi.2.len() {
+                    if multi.2[ri] == "pc" {
+                        darmx_line(mut st, indent, "return;")
+                    }
+                }
+            }
+        }
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ── single-use temporary folding plan ────────────────────────────────────────────────────
+
+/// Returns the destination register index for a pure side-effect-free register definition.
+priv fn darmx_pure_dst(insn: Instruction) -> Option<u64> {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let split = darm_split_cond(raw_m)
+    if split.1 != "" {
+        return .None
+    }
+    let mb = darmx_norm(split.0)
+    let nb = darmx_canon(mb)
+    let pure = nb == "mov" || nb == "mvn" || nb == "movw" || nb == "add" || nb == "sub"
+        || nb == "rsb" || nb == "and" || nb == "orr" || nb == "orn" || nb == "eor"
+        || nb == "bic" || nb == "mul" || nb == "mla" || nb == "lsl" || nb == "lsr"
+        || nb == "asr" || nb == "ror" || nb == "sxtb" || nb == "sxth" || nb == "uxtb"
+        || nb == "uxth" || nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb"
+        || nb == "ldrsh"
+    if !pure {
+        return .None
+    }
+    let ops = darm_split_ops(insn.operands)
+    if ops.len() < 2 {
+        return .None
+    }
+    let dst_txt = darm_op_text(ops[0])
+    let .Some(dst) = darmx_reg_idx(dst_txt) else { return .None }
+    if dst == 13 || dst == 14 || dst == 15 {
+        return .None
+    }
+    // In-place compound updates (and movt/self mov) are kept as statements.
+    if nb == "movt" {
+        return .None
+    }
+    if ops.len() == 2 {
+        if (nb == "add" || nb == "sub" || nb == "and" || nb == "orr" || nb == "orn" || nb == "eor"
+            || nb == "bic" || nb == "mul" || nb == "lsl" || nb == "lsr" || nb == "asr"
+            || nb == "ror") && darm_op_text(ops[1]) == dst_txt {
+            return .None
+        }
+    }
+    if ops.len() >= 3 && darm_op_text(ops[1]) == dst_txt {
+        return .None
+    }
+    .Some(dst)
+}
+
+priv fn darmx_is_inplace(insn: Instruction, idx: u64) -> bool {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let split = darm_split_cond(raw_m)
+    let mb = darmx_norm(split.0)
+    let nb = darmx_canon(mb)
+    if nb == "mov" || nb == "mvn" || nb == "sxtb" || nb == "sxth" || nb == "uxtb"
+        || nb == "uxth" || nb == "ldr" || nb == "ldrb" || nb == "ldrh" || nb == "ldrsb"
+        || nb == "ldrsh" || nb == "movw" {
+        return false
+    }
+    let ops = darm_split_ops(insn.operands)
+    if ops.len() < 2 {
+        return false
+    }
+    let dst = darm_op_text(ops[0])
+    if darmx_reg_idx(dst) is .None {
+        return false
+    }
+    if ops.len() == 2 && (nb == "add" || nb == "sub" || nb == "and" || nb == "orr" || nb == "orn"
+        || nb == "eor" || nb == "bic" || nb == "mul" || nb == "lsl" || nb == "lsr"
+        || nb == "asr" || nb == "ror" || nb == "rsb") {
+        return darmx_op_is_reg(ops[0], idx) || darmx_op_is_reg(ops[1], idx)
+    }
+    if ops.len() >= 3 {
+        return darmx_op_is_reg(ops[1], idx)
+    }
+    false
+}
+
+/// Finds the single read of `idx` after `def_i` before its next write; `.None` if zero/multi-use.
+priv fn darmx_find_single_use(insns: [Instruction], def_i: u64, idx: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let bit = darmx_bit(idx)
+    for k in (def_i + 1)..insns.len() {
+        let rw = darmx_rw(insns[k])
+        if (rw.reads & bit) != 0 {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(k)
+        }
+        if (rw.writes & bit) != 0 {
+            return found
+        }
+    }
+    found
+}
+
+priv fn darmx_dead_after(insns: [Instruction], use_i: u64, idx: u64) -> bool {
+    if idx == 12 {
+        return true
+    }
+    let bit = darmx_bit(idx)
+    for k in (use_i + 1)..insns.len() {
+        let rw = darmx_rw(insns[k])
+        if (rw.writes & bit) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn darmx_defer_safe(insns: [Instruction], def_i: u64, use_i: u64) -> bool {
+    let src_mask = darmx_rw(insns[def_i]).reads
+    for k in (def_i + 1)..use_i {
+        let rw = darmx_rw(insns[k])
+        if rw.is_barrier || rw.is_call || rw.is_store || rw.unknown {
+            return false
+        }
+        if (rw.writes & src_mask) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Decides which single-use temporary definitions fold into their consumer.
+priv fn darmx_make_plan(insns: [Instruction]) -> Vec<bool> {
+    let skip: Vec<bool> = Vec.new()
+    for i in 0..insns.len() {
+        skip.push(false)
+    }
+    for i in 0..insns.len() {
+        let .Some(dst) = darmx_pure_dst(insns[i]) else { continue }
+        let .Some(use_i) = darmx_find_single_use(insns, i, dst) else { continue }
+        if use_i >= insns.len() {
+            continue
+        }
+        if darmx_is_inplace(insns[use_i], dst) {
+            continue
+        }
+        if !darmx_dead_after(insns, use_i, dst) {
+            continue
+        }
+        if !darmx_defer_safe(insns, i, use_i) {
+            continue
+        }
+        skip[i] = true
+    }
+    skip
+}
+
+/// Emits one decoded block's statements with expression propagation and skip plan.
+priv fn darmx_emit_block_statements(
+    mut st: DCState,
+    code: DCBlockCode,
+    indent: u64,
+    xctx: DARMCtx,
+) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    let plan = darmx_make_plan(code.insns.view_of())
+    let env = darmx_env_new()
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            if !plan[i] {
+                darmx_emit_stmt(mut st, code.insns[i], indent, env, xctx)
+            }
+            darmx_prepare(code.insns[i], mut env, xctx)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
