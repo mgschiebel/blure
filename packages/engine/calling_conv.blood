@@ -1,0 +1,1387 @@
+/// Calling-convention / argument-usage recovery.
+///
+/// Pure, bounded and deterministic analysis over an existing `Analysis`: for one function it
+/// recovers the de-facto integer argument registers read before being written at entry, the
+/// integer return registers written before a `ret`, a void-return heuristic, incoming stack
+/// argument slots read relative to the stack pointer, and per-call-site argument usage.
+///
+/// Supported architectures: x86-64 (SysV64), AArch64, ARM/Thumb, MIPS (O32), PowerPC (SysV),
+/// RISC-V (LP64). Unsupported architectures return `.None` / an empty list. Instructions are
+/// decoded with the engine's existing decoders; malformed or truncated input stops decoding and
+/// never traps.
+///
+/// Register names are canonical: x86-64 aliases map to 64-bit names (`edi` -> `rdi`), AArch64
+/// `wN`/`xN` map to `xN`, and RISC-V/MIPS/ARM/PPC use the decoder's ABI names. Argument and return
+/// register lists are emitted in ABI assignment order and deduplicated.
+///
+/// Heuristics (deliberately simple, local and bounded):
+/// - Entry arguments: scan decoded instructions from the function start; an ABI argument
+///   register counts as used when it is read before its first write. Zeroing idioms (`xor r, r`,
+///   `sub r, r`, `and r, r` on x86-64) are treated as pure writes.
+/// - Return values: for every `ret` (per architecture), scan backward in the same block (at most
+///   `CC_MAX_RET_WINDOW` instructions, stopping at a previous call) for writes to ABI return
+///   registers. `void_return` is true when none are found.
+/// - Call sites: for every call instruction in a block, scan backward up to
+///   `CC_MAX_SETUP_INSNS` instructions within the same block (stopping at a previous call) and
+///   collect ABI argument registers mentioned in the setup instructions. Distinct stack slots
+///   written relative to the stack pointer at non-negative offsets in that window give
+///   `stack_bytes` (`slots * pointer_width`); `arg_count` is the number of argument registers
+///   plus those stack slots.
+/// - Stack arguments: distinct incoming stack argument slots read relative to the stack pointer
+///   (`stack_args`). For x86-64, reads at `rsp` displacements `>= 8` map to slot
+///   `(disp - 8) / slot_size`; for the other supported architectures, reads at `sp`
+///   displacement `>= 0` map to slot `disp / slot_size`. Only simple constant-displacement
+///   forms (`[rsp + 0x8]`, `[sp]`, `[sp, #0x8]`, `0x8(sp)`) are recognized.
+///
+/// shortcut: at most `CC_MAX_INSNS_PER_FUNC` decoded instructions per function,
+/// `CC_MAX_CALL_SITES` call sites per function and `CC_MAX_SETUP_INSNS` setup instructions per
+/// call site; upgrade if very large functions or long setup sequences need full coverage.
+namespace engine
+
+priv const CC_MAX_FUNCS: u64 = 4096
+priv const CC_MAX_INSNS_PER_BLOCK: u64 = 4096
+priv const CC_MAX_INSNS_PER_FUNC: u64 = 8192
+priv const CC_MAX_CALL_SITES: u64 = 256
+priv const CC_MAX_SETUP_INSNS: u64 = 64
+priv const CC_MAX_RET_WINDOW: u64 = 128
+priv const CC_MAX_NAME: u64 = 256
+priv const CC_MAX_STACK_BYTES: u64 = 4096
+priv const CC_MAX_STACK_SLOTS: u64 = 256
+priv const CC_MAX_STACK_DISP: i64 = 0x10000
+
+/// Classification of how one ABI argument register is touched in the scanned entry range.
+@derive(Copy, Eq, Show)
+pub enum ArgRegUsage {
+    Unused
+    Read
+    Write
+    ReadWrite
+}
+
+/// Argument usage inferred at one call site.
+@derive(Eq, Show)
+pub struct CallSiteArgs {
+    pub call_addr: u64
+    pub target: Option<u64>
+    /// ABI argument registers live/set up in the same block before the call, in ABI order.
+    pub registers_used: Vec<str>
+    /// Slot-aligned outgoing stack argument bytes (distinct stack slots written * pointer width).
+    pub stack_bytes: u64
+    /// `registers_used.len()` plus the number of distinct stack argument slots.
+    pub arg_count: u64
+}
+
+/// Recovered de-facto calling convention and argument/return usage of one function.
+@derive(Eq, Show)
+pub struct FunctionConvention {
+    pub func_addr: u64
+    pub name: str
+    pub abi: AbiKind
+    pub arg_regs_used: Vec<str>
+    pub return_regs_used: Vec<str>
+    pub void_return: bool
+    pub stack_args: u64
+    pub call_sites: Vec<CallSiteArgs>
+}
+
+/// One decoded basic block (or linear function range) with its instructions.
+priv struct CcBlock {
+    addr: u64
+    insns: Vec<Instruction>
+}
+
+/// Register reads/writes of one instruction.
+priv struct CcRW {
+    reads: Vec<str>
+    writes: Vec<str>
+}
+
+priv const CC_RV_REG: [str; 32] = [
+    "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
+    "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4",
+    "t5", "t6",
+]
+
+priv const CC_ARM_REG: [str; 16] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
+    "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc",
+]
+
+priv const CC_MIPS_REG: [str; 32] = [
+    "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
+    "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+    "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+    "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+]
+
+/// Recovers the convention of `analysis.functions[func_index]`; `.None` for unsupported
+/// architectures, bad indexes, empty/non-decodable functions and malformed input.
+pub fn recover_function_convention(
+    img: Image,
+    analysis: Analysis,
+    func_index: u64,
+) -> Option<FunctionConvention> {
+    if !cc_supported(img.info.arch) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index].clone()
+    let kind = default_abi(img.info.arch)
+    let info = abi_info(kind)
+    if info.pointer_bits == 0 {
+        return .None
+    }
+    let blocks = cc_decode_function(img, f)
+    if blocks.len() == 0 {
+        return .None
+    }
+    let total: u64 = 0
+    for i in 0..blocks.len() {
+        total += blocks[i].insns.len()
+    }
+    if total == 0 {
+        return .None
+    }
+
+    let usage = cc_entry_usage(img.info.arch, info.arg_regs, blocks)
+    let arg_regs_used: Vec<str> = Vec.new()
+    for i in 0..info.arg_regs.len() {
+        let u = usage[i]
+        if u is .Read || u is .ReadWrite {
+            arg_regs_used.push(info.arg_regs[i].clone())
+        }
+    }
+    let return_regs_used = cc_return_regs(img.info.arch, info.return_regs, blocks)
+    let void_return = return_regs_used.len() == 0
+    let stack_args = cc_stack_args(img.info.arch, info.pointer_bits, blocks)
+    let call_sites = cc_call_sites(img.info.arch, info.arg_regs, info.pointer_bits, blocks)
+
+    .Some(FunctionConvention {
+        func_addr: f.addr,
+        name: cc_function_name(img, f),
+        abi: kind,
+        arg_regs_used,
+        return_regs_used,
+        void_return,
+        stack_args,
+        call_sites,
+    })
+}
+
+/// Recovers the convention of the function containing `addr`, or `.None`.
+pub fn recover_convention_at(img: Image, analysis: Analysis, addr: u64) -> Option<FunctionConvention> {
+    let .Some(i) = Analysis.function_at(analysis, addr) else { return .None }
+    recover_function_convention(img, analysis, i)
+}
+
+/// Recovers conventions for all analyzed functions, sorted by address and capped at 4096.
+pub fn recover_all_conventions(img: Image, analysis: Analysis) -> Vec<FunctionConvention> {
+    let out: Vec<FunctionConvention> = Vec.new()
+    if !cc_supported(img.info.arch) {
+        return out
+    }
+    let n = analysis.functions.len()
+    let cap = if n < CC_MAX_FUNCS { n } else { CC_MAX_FUNCS }
+    for i in 0..cap {
+        if recover_function_convention(img, analysis, i) is .Some(c) {
+            out.push(c)
+        }
+    }
+    out.sort_by_key { c => c.func_addr }
+    out
+}
+
+priv fn cc_supported(arch: Arch) -> bool {
+    match arch {
+        .X86_64 => true
+        .AArch64 => true
+        .Arm => true
+        .Thumb => true
+        .Mips => true
+        .Ppc => true
+        .Riscv32 => true
+        .Riscv64 => true
+        _ => false
+    }
+}
+
+/// Decodes the function's blocks (or its linear address range when it has no blocks).
+priv fn cc_decode_function(img: Image, f: Function) -> Vec<CcBlock> {
+    let ranges: Vec<BasicBlock> = Vec.new()
+    if f.blocks.len() > 0 {
+        for i in 0..f.blocks.len() {
+            ranges.push(f.blocks[i])
+        }
+        ranges.sort_by_key { b => b.addr }
+    } else if f.size > 0 {
+        ranges.push(BasicBlock { addr: f.addr, size: f.size })
+    }
+
+    let out: Vec<CcBlock> = Vec.new()
+    let budget: u64 = CC_MAX_INSNS_PER_FUNC
+    for ri in 0..ranges.len() {
+        if budget == 0 {
+            break
+        }
+        let blk = ranges[ri]
+        if blk.size == 0 {
+            continue
+        }
+        if blk.addr > std.u64.MAX - blk.size {
+            continue
+        }
+        let end = blk.addr + blk.size
+        let cur = blk.addr
+        let insns: Vec<Instruction> = Vec.new()
+        while cur < end && insns.len() < CC_MAX_INSNS_PER_BLOCK && budget > 0 {
+            let decoded = disassemble(img, cur, 1)
+            if decoded.len() == 0 {
+                break
+            }
+            let insn = decoded[0].clone()
+            if insn.size == 0 || insn.size > end - cur {
+                break
+            }
+            insns.push(insn)
+            cur += decoded[0].size
+            budget -= 1
+        }
+        if insns.len() > 0 {
+            out.push(CcBlock { addr: blk.addr, insns })
+        }
+    }
+    out
+}
+
+/// Splits formatted operands on top-level commas (keeping bracketed/braced/parenthesized text).
+priv fn cc_split_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '[' || c == '{' || c == '(' {
+            depth += 1
+        } else if c == ']' || c == '}' || c == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if c == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(t[start..].trim().clone())
+    out
+}
+
+priv fn cc_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn cc_add_reg(mut out: Vec<str>, r: str) {
+    if r != "rip" && !out.contains(r) {
+        out.push(r.clone())
+    }
+}
+
+priv fn cc_collect_regs(arch: Arch, text: str, mut out: Vec<str>) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !cc_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && cc_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            if cc_canon_reg(arch, text[start..i]) is .Some(r) {
+                cc_add_reg(mut out, r)
+            }
+        }
+    }
+}
+
+priv fn cc_collect_ops(arch: Arch, ops: Vec<str>, start: u64, mut out: Vec<str>) {
+    let i = start
+    while i < ops.len() {
+        cc_collect_regs(arch, ops[i], mut out)
+        i += 1
+    }
+}
+
+priv fn cc_collect_reads(arch: Arch, ops: Vec<str>, mut out: Vec<str>) {
+    cc_collect_ops(arch, ops, 0, mut out)
+}
+
+priv fn cc_whole_reg(arch: Arch, op: str) -> Option<str> {
+    let t = op.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t.contains("[") || t.contains("(") || t.contains("{") || t.contains("#") || t.contains(",")
+        || t.contains(" ")
+    {
+        return .None
+    }
+    cc_canon_reg(arch, t)
+}
+
+priv fn cc_canon_reg(arch: Arch, tok: str) -> Option<str> {
+    match arch {
+        .X86_64 => canonical_x86_reg(tok),
+        .AArch64 => cc_a64_canon(tok),
+        .Riscv32 => cc_rv_canon(tok),
+        .Riscv64 => cc_rv_canon(tok),
+        .Arm => cc_arm_canon(tok),
+        .Thumb => cc_arm_canon(tok),
+        .Mips => cc_mips_canon(tok),
+        .Ppc => cc_ppc_canon(tok),
+        _ => .None,
+    }
+}
+
+priv fn cc_parse_dec(tok: str) -> Option<u64> {
+    if tok.len() == 0 || tok.len() > 3 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+priv fn cc_a64_canon(tok: str) -> Option<str> {
+    if tok == "sp" {
+        return .Some("sp")
+    }
+    if tok == "xzr" || tok == "wzr" || tok == "wsp" {
+        return .None
+    }
+    if tok.len() < 2 {
+        return .None
+    }
+    let c = tok.byte(0)
+    if c != 'x' && c != 'w' {
+        return .None
+    }
+    let .Some(v) = cc_parse_dec(tok[1..tok.len()]) else { return .None }
+    if v > 30 {
+        return .None
+    }
+    .Some("x${v}")
+}
+
+priv fn cc_rv_canon(tok: str) -> Option<str> {
+    if tok == "fp" {
+        return .Some("s0")
+    }
+    if tok.len() >= 2 && tok.byte(0) == 'x' {
+        if cc_parse_dec(tok[1..tok.len()]) is .Some(v) {
+            if v < 32 {
+                return .Some(CC_RV_REG[v].clone())
+            }
+        }
+        return .None
+    }
+    for i in 0..32 {
+        if CC_RV_REG[i] == tok {
+            return .Some(CC_RV_REG[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cc_arm_canon(tok: str) -> Option<str> {
+    for i in 0..16 {
+        if CC_ARM_REG[i] == tok {
+            return .Some(CC_ARM_REG[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cc_mips_canon(tok: str) -> Option<str> {
+    for i in 0..32 {
+        if CC_MIPS_REG[i] == tok {
+            return .Some(CC_MIPS_REG[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn cc_ppc_canon(tok: str) -> Option<str> {
+    if tok.len() < 2 || tok.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(v) = cc_parse_dec(tok[1..tok.len()]) else { return .None }
+    if v > 31 {
+        return .None
+    }
+    .Some("r${v}")
+}
+
+/// Reads/writes of all canonical GPRs mentioned by one instruction.
+priv fn cc_insn_rw(arch: Arch, mnemonic: str, operands: str) -> CcRW {
+    let ops = cc_split_ops(operands)
+    match arch {
+        .X86_64 => cc_x86_rw(mnemonic, ops),
+        .AArch64 => cc_a64_rw(mnemonic, ops),
+        .Riscv32 => cc_rv_rw(mnemonic, ops),
+        .Riscv64 => cc_rv_rw(mnemonic, ops),
+        .Arm => cc_arm_rw(mnemonic, ops),
+        .Thumb => cc_arm_rw(mnemonic, ops),
+        .Mips => cc_mips_rw(mnemonic, ops),
+        .Ppc => cc_ppc_rw(mnemonic, ops),
+        _ => CcRW { reads: Vec.new(), writes: Vec.new() },
+    }
+}
+
+priv fn cc_x86_write_only(m: str) -> bool {
+    m.starts_with("mov") || m == "lea" || m == "pop" || m == "in" || m == "popcnt"
+        || m == "bsf" || m == "bsr" || m == "tzcnt" || m == "lzcnt"
+}
+
+priv fn cc_x86_rmw(m: str) -> bool {
+    m == "add" || m == "adc" || m == "sub" || m == "sbb" || m == "and" || m == "or"
+        || m == "xor" || m == "imul" || m == "shl" || m == "shr" || m == "sar" || m == "rol"
+        || m == "ror" || m == "rcl" || m == "rcr" || m == "inc" || m == "dec" || m == "neg"
+        || m == "not" || m == "bts" || m == "btr" || m == "btc" || m == "bswap" || m == "shld"
+        || m == "shrd"
+}
+
+priv fn cc_x86_rw(m: str, ops: Vec<str>) -> CcRW {
+    let reads: Vec<str> = Vec.new()
+    let writes: Vec<str> = Vec.new()
+    if m == "call" {
+        cc_collect_reads(.X86_64, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if cc_x86_write_only(m) || m.starts_with("set") {
+        if ops.len() > 0 {
+            if cc_whole_reg(.X86_64, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+            } else {
+                cc_collect_regs(.X86_64, ops[0], mut reads)
+            }
+        }
+        cc_collect_ops(.X86_64, ops, 1, mut reads)
+        return CcRW { reads, writes }
+    }
+    if cc_x86_rmw(m) || m.starts_with("cmov") {
+        if ops.len() > 0 {
+            if cc_whole_reg(.X86_64, ops[0]) is .Some(r) {
+                let zeroing = m == "xor" || m == "sub" || m == "and"
+                if zeroing && ops.len() > 1 {
+                    if cc_whole_reg(.X86_64, ops[1]) is .Some(r2) {
+                        if r2 == r {
+                            cc_add_reg(mut writes, r)
+                            cc_collect_ops(.X86_64, ops, 2, mut reads)
+                            return CcRW { reads, writes }
+                        }
+                    }
+                }
+                cc_add_reg(mut reads, r)
+                cc_add_reg(mut writes, r)
+            } else {
+                cc_collect_regs(.X86_64, ops[0], mut reads)
+            }
+        }
+        cc_collect_ops(.X86_64, ops, 1, mut reads)
+        return CcRW { reads, writes }
+    }
+    if m == "xchg" || m == "xadd" || m == "cmpxchg" {
+        for i in 0..ops.len() {
+            if cc_whole_reg(.X86_64, ops[i]) is .Some(r) {
+                cc_add_reg(mut reads, r)
+                cc_add_reg(mut writes, r)
+            } else {
+                cc_collect_regs(.X86_64, ops[i], mut reads)
+            }
+        }
+        return CcRW { reads, writes }
+    }
+    cc_collect_reads(.X86_64, ops, mut reads)
+    CcRW { reads, writes }
+}
+
+priv fn cc_a64_read_only(m: str) -> bool {
+    m == "b" || m.starts_with("b.") || m == "bl" || m == "blr" || m == "br" || m == "ret"
+        || m == "eret" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m == "cmp"
+        || m == "cmn" || m == "tst" || m == "ccmp" || m == "ccmn" || m == "svc" || m == "hvc"
+        || m == "smc" || m == "brk" || m == "hlt" || m == "nop" || m == "dmb" || m == "dsb"
+        || m == "isb" || m == "clrex" || m == "yield" || m == "wfe" || m == "wfi" || m == "sev"
+        || m == "prfm"
+}
+
+priv fn cc_a64_pair_load(m: str) -> bool {
+    m == "ldp" || m == "ldnp" || m == "ldpsw" || m == "ldaxp" || m == "ldxp"
+}
+
+priv fn cc_a64_rw(m: str, ops: Vec<str>) -> CcRW {
+    let reads: Vec<str> = Vec.new()
+    let writes: Vec<str> = Vec.new()
+    if cc_a64_read_only(m) {
+        cc_collect_reads(.AArch64, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if m.starts_with("st") {
+        cc_collect_reads(.AArch64, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if m.starts_with("ld") {
+        if cc_a64_pair_load(m) && ops.len() >= 2 {
+            if cc_whole_reg(.AArch64, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+            } else {
+                cc_collect_regs(.AArch64, ops[0], mut reads)
+            }
+            if cc_whole_reg(.AArch64, ops[1]) is .Some(r2) {
+                cc_add_reg(mut writes, r2)
+            } else {
+                cc_collect_regs(.AArch64, ops[1], mut reads)
+            }
+            cc_collect_ops(.AArch64, ops, 2, mut reads)
+            return CcRW { reads, writes }
+        }
+        if ops.len() > 0 {
+            if cc_whole_reg(.AArch64, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+                cc_collect_ops(.AArch64, ops, 1, mut reads)
+                return CcRW { reads, writes }
+            }
+        }
+        cc_collect_reads(.AArch64, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if ops.len() > 0 {
+        if cc_whole_reg(.AArch64, ops[0]) is .Some(r) {
+            cc_add_reg(mut writes, r)
+            cc_collect_ops(.AArch64, ops, 1, mut reads)
+            return CcRW { reads, writes }
+        }
+    }
+    cc_collect_reads(.AArch64, ops, mut reads)
+    CcRW { reads, writes }
+}
+
+priv fn cc_rv_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd"
+}
+
+priv fn cc_rv_read_only(m: str) -> bool {
+    m == "beq" || m == "bne" || m == "blt" || m == "bge" || m == "bltu" || m == "bgeu"
+        || m == "fence" || m == "fence.i" || m == "ecall" || m == "ebreak" || m == "ret"
+        || m == "sret" || m == "mret" || m == "wfi" || m == "nop"
+}
+
+priv fn cc_rv_rw(m: str, ops: Vec<str>) -> CcRW {
+    let reads: Vec<str> = Vec.new()
+    let writes: Vec<str> = Vec.new()
+    if cc_rv_read_only(m) {
+        cc_collect_reads(.Riscv64, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if cc_rv_is_store(m) {
+        cc_collect_reads(.Riscv64, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if m == "jal" || m == "jalr" {
+        if ops.len() > 0 {
+            if cc_whole_reg(.Riscv64, ops[0]) is .Some(r) {
+                if r != "zero" {
+                    cc_add_reg(mut writes, r)
+                }
+            }
+            cc_collect_ops(.Riscv64, ops, 1, mut reads)
+        }
+        return CcRW { reads, writes }
+    }
+    if ops.len() > 0 {
+        if cc_whole_reg(.Riscv64, ops[0]) is .Some(r) {
+            if r != "zero" {
+                cc_add_reg(mut writes, r)
+            }
+            cc_collect_ops(.Riscv64, ops, 1, mut reads)
+            return CcRW { reads, writes }
+        }
+    }
+    cc_collect_reads(.Riscv64, ops, mut reads)
+    CcRW { reads, writes }
+}
+
+priv fn cc_arm_known_base(s: str) -> bool {
+    if s == "nop" || s == "b" || s == "bl" || s == "blx" || s == "bx" || s == "mov"
+        || s == "mvn" || s == "movw" || s == "movt" || s == "add" || s == "adc" || s == "sub"
+        || s == "sbc" || s == "rsb" || s == "rsc" || s == "and" || s == "orr" || s == "eor"
+        || s == "bic" || s == "mul" || s == "mla" || s == "mls" || s == "umull" || s == "smull"
+        || s == "cmp" || s == "cmn" || s == "tst" || s == "teq" || s == "ldr" || s == "ldrb"
+        || s == "ldrh" || s == "ldrsb" || s == "ldrsh" || s == "str" || s == "strb" || s == "strh"
+        || s == "ldm" || s == "ldmia" || s == "ldmib" || s == "ldmda" || s == "ldmdb"
+        || s == "stm" || s == "stmia" || s == "stmib" || s == "stmda" || s == "stmdb"
+        || s == "push" || s == "pop" || s == "svc" || s == "mrs" || s == "msr" || s == "clz"
+        || s == "sdiv" || s == "udiv" || s == "lsl" || s == "lsr" || s == "asr" || s == "ror"
+        || s == "rrx" || s == "neg" || s == "rev" || s == "uxtb" || s == "uxth" || s == "sxtb"
+        || s == "sxth"
+    {
+        true
+    } else {
+        false
+    }
+}
+
+priv fn cc_arm_base(m: str) -> str {
+    let s = m.clone()
+    if s.len() >= 2 && (s.ends_with(".w") || s.ends_with(".n")) {
+        s = s[0..s.len() - 2].clone()
+    }
+    if s.len() > 2 {
+        let tail = s[s.len() - 2..s.len()].clone()
+        if arm_is_cond_name(tail) {
+            let p = s[0..s.len() - 2].clone()
+            if cc_arm_known_base(p) {
+                s = p
+            } else if p.len() > 1 && p.ends_with("s") && cc_arm_known_base(p[0..p.len() - 1]) {
+                s = p
+            }
+        }
+    }
+    if s.len() > 2 && s.ends_with("s") {
+        let p = s[0..s.len() - 1].clone()
+        if cc_arm_known_base(p) {
+            return p
+        }
+    }
+    s
+}
+
+priv fn cc_arm_rw(m: str, ops: Vec<str>) -> CcRW {
+    let reads: Vec<str> = Vec.new()
+    let writes: Vec<str> = Vec.new()
+    let base = cc_arm_base(m)
+    if base == "cmp" || base == "cmn" || base == "tst" || base == "teq" || base == "b"
+        || base == "bl" || base == "blx" || base == "bx" || base == "svc" || base == "nop"
+    {
+        cc_collect_reads(.Arm, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if base == "push" || base == "str" || base == "strb" || base == "strh" || base == "stm"
+        || base == "stmia" || base == "stmib" || base == "stmda" || base == "stmdb"
+    {
+        cc_collect_reads(.Arm, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if base == "pop" || base == "ldm" || base == "ldmia" || base == "ldmib" || base == "ldmda"
+        || base == "ldmdb"
+    {
+        let writes_buf = writes
+        for i in 0..ops.len() {
+            let op = ops[i].trim().clone()
+            if op.starts_with("{") {
+                cc_collect_regs(.Arm, op, mut writes_buf)
+            } else {
+                cc_collect_regs(.Arm, op, mut reads)
+            }
+        }
+        return CcRW { reads, writes: writes_buf }
+    }
+    if base == "ldr" || base == "ldrb" || base == "ldrh" || base == "ldrsb" || base == "ldrsh" {
+        if ops.len() > 0 {
+            if cc_whole_reg(.Arm, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+                cc_collect_ops(.Arm, ops, 1, mut reads)
+                return CcRW { reads, writes }
+            }
+        }
+        cc_collect_reads(.Arm, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if ops.len() > 0 {
+        if cc_whole_reg(.Arm, ops[0]) is .Some(r) {
+            cc_add_reg(mut writes, r)
+            cc_collect_ops(.Arm, ops, 1, mut reads)
+            return CcRW { reads, writes }
+        }
+    }
+    cc_collect_reads(.Arm, ops, mut reads)
+    CcRW { reads, writes }
+}
+
+priv fn cc_mips_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "swl" || m == "swr" || m == "sdl" || m == "sdr"
+        || m == "swc1" || m == "swc2" || m == "sdc1" || m == "sdc2" || m == "sc" || m == "scd"
+}
+
+priv fn cc_mips_read_only(m: str) -> bool {
+    m == "beq" || m == "bne" || m == "blez" || m == "bgtz" || m == "bltz" || m == "bgez"
+        || m == "beql" || m == "bnel" || m == "blezl" || m == "bgtzl" || m == "bltzl"
+        || m == "bgezl" || m == "bltzal" || m == "bgezal" || m == "j" || m == "jr"
+        || m == "syscall" || m == "break" || m == "nop" || m == "sync" || m == "mult"
+        || m == "multu" || m == "div" || m == "divu" || m == "madd" || m == "maddu"
+        || m == "msub" || m == "msubu" || m == "mtlo" || m == "mthi" || m == "trap"
+}
+
+priv fn cc_mips_rw(m: str, ops: Vec<str>) -> CcRW {
+    let reads: Vec<str> = Vec.new()
+    let writes: Vec<str> = Vec.new()
+    if cc_mips_read_only(m) {
+        cc_collect_reads(.Mips, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if cc_mips_is_store(m) {
+        cc_collect_reads(.Mips, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if m == "jal" || m == "jalr" || m == "bal" {
+        if m == "jalr" && ops.len() > 0 {
+            if cc_whole_reg(.Mips, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+            }
+            cc_collect_ops(.Mips, ops, 1, mut reads)
+        }
+        return CcRW { reads, writes }
+    }
+    if m == "mfhi" || m == "mflo" {
+        if ops.len() > 0 {
+            if cc_whole_reg(.Mips, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+            }
+        }
+        return CcRW { reads, writes }
+    }
+    if ops.len() > 0 {
+        if cc_whole_reg(.Mips, ops[0]) is .Some(r) {
+            cc_add_reg(mut writes, r)
+            cc_collect_ops(.Mips, ops, 1, mut reads)
+            return CcRW { reads, writes }
+        }
+    }
+    cc_collect_reads(.Mips, ops, mut reads)
+    CcRW { reads, writes }
+}
+
+priv fn cc_ppc_base(m: str) -> str {
+    if m.len() > 1 && m.ends_with(".") {
+        return m[0..m.len() - 1].clone()
+    }
+    m.clone()
+}
+
+priv fn cc_ppc_read_only(m: str) -> bool {
+    m == "b" || m == "ba" || m == "bl" || m == "bla" || m == "bc" || m == "bcl" || m == "bt"
+        || m == "btl" || m == "bf" || m == "bfl" || m == "bctr" || m == "bcctr"
+        || m == "bctrl" || m == "blr" || m == "blrl" || m == "bclr" || m == "bclrl"
+        || m == "cmpw" || m == "cmpd" || m == "cmplw" || m == "cmpld" || m == "cmpi"
+        || m == "cmpli" || m == "cmpdi" || m == "cmpldi" || m == "cmpwi" || m == "cmpwi"
+        || m == "cmplwi" || m == "trap" || m == "tw" || m == "td" || m == "nop"
+        || m == "sync" || m == "isync" || m == "mtctr" || m == "mtlr" || m == "mflr"
+        || m == "mfctr" || m == "mfspr" || m == "mtspr"
+}
+
+priv fn cc_ppc_rw(m: str, ops: Vec<str>) -> CcRW {
+    let reads: Vec<str> = Vec.new()
+    let writes: Vec<str> = Vec.new()
+    let base = cc_ppc_base(m)
+    if cc_ppc_read_only(base) {
+        cc_collect_reads(.Ppc, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if base.starts_with("st") {
+        cc_collect_reads(.Ppc, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if base == "li" || base == "lis" || base.starts_with("l") {
+        if ops.len() > 0 {
+            if cc_whole_reg(.Ppc, ops[0]) is .Some(r) {
+                cc_add_reg(mut writes, r)
+                cc_collect_ops(.Ppc, ops, 1, mut reads)
+                return CcRW { reads, writes }
+            }
+        }
+        cc_collect_reads(.Ppc, ops, mut reads)
+        return CcRW { reads, writes }
+    }
+    if ops.len() > 0 {
+        if cc_whole_reg(.Ppc, ops[0]) is .Some(r) {
+            cc_add_reg(mut writes, r)
+            cc_collect_ops(.Ppc, ops, 1, mut reads)
+            return CcRW { reads, writes }
+        }
+    }
+    cc_collect_reads(.Ppc, ops, mut reads)
+    CcRW { reads, writes }
+}
+
+/// Classifies every ABI argument register's entry usage (read-before-write is an argument).
+priv fn cc_entry_usage(arch: Arch, arg_regs: Vec<str>, blocks: Vec<CcBlock>) -> Vec<ArgRegUsage> {
+    let n = arg_regs.len()
+    let ever_read: Vec<bool> = Vec.new()
+    let ever_write: Vec<bool> = Vec.new()
+    let read_before_write: Vec<bool> = Vec.new()
+    for i in 0..n {
+        ever_read.push(false)
+        ever_write.push(false)
+        read_before_write.push(false)
+    }
+    for bi in 0..blocks.len() {
+        let insns = blocks[bi].insns
+        for ii in 0..insns.len() {
+            let insn = insns[ii]
+            let rw = cc_insn_rw(arch, insn.mnemonic, insn.operands)
+            for ri in 0..rw.reads.len() {
+                if cc_reg_index(arg_regs, rw.reads[ri]) is .Some(idx) {
+                    ever_read[idx] = true
+                    if !ever_write[idx] {
+                        read_before_write[idx] = true
+                    }
+                }
+            }
+            for wi in 0..rw.writes.len() {
+                if cc_reg_index(arg_regs, rw.writes[wi]) is .Some(idx) {
+                    ever_write[idx] = true
+                }
+            }
+        }
+    }
+    let out: Vec<ArgRegUsage> = Vec.new()
+    for i in 0..n {
+        let u: ArgRegUsage = if read_before_write[i] && ever_write[i] {
+            .ReadWrite
+        } else if read_before_write[i] {
+            .Read
+        } else if ever_read[i] && ever_write[i] {
+            .ReadWrite
+        } else if ever_read[i] {
+            .Read
+        } else if ever_write[i] {
+            .Write
+        } else {
+            .Unused
+        }
+        out.push(u)
+    }
+    out
+}
+
+priv fn cc_reg_index(regs: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..regs.len() {
+        if regs[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cc_return_regs(arch: Arch, return_regs: Vec<str>, blocks: Vec<CcBlock>) -> Vec<str> {
+    let n = return_regs.len()
+    let used: Vec<bool> = Vec.new()
+    for i in 0..n {
+        used.push(false)
+    }
+    for bi in 0..blocks.len() {
+        let insns = blocks[bi].insns
+        for ii in 0..insns.len() {
+            let insn = insns[ii]
+            if !cc_is_ret(arch, insn.mnemonic, insn.operands) {
+                continue
+            }
+            let k: u64 = 0
+            while k < ii && k < CC_MAX_RET_WINDOW {
+                let idx = ii - 1 - k
+                let prev = insns[idx]
+                if cc_is_call(arch, prev.mnemonic, prev.operands) {
+                    break
+                }
+                let rw = cc_insn_rw(arch, prev.mnemonic, prev.operands)
+                for wi in 0..rw.writes.len() {
+                    if cc_reg_index(return_regs, rw.writes[wi]) is .Some(ri) {
+                        used[ri] = true
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..n {
+        if used[i] {
+            out.push(return_regs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cc_is_call(arch: Arch, m: str, ops: str) -> bool {
+    let t = ops.trim()
+    match arch {
+        .X86_64 => m == "call",
+        .AArch64 => m == "bl" || m == "blr",
+        .Arm => cc_arm_base(m) == "bl" || cc_arm_base(m) == "blx",
+        .Thumb => cc_arm_base(m) == "bl" || cc_arm_base(m) == "blx",
+        .Mips => m == "jal" || m == "jalr" || m == "bal",
+        .Ppc => {
+            let b = cc_ppc_base(m)
+            b == "bl" || b == "bla" || b == "bctrl" || b == "blrl" || b == "bcl" || b == "btl"
+                || b == "bfl"
+        }
+        .Riscv32 => {
+            (m == "jal" && !t.starts_with("zero")) || (m == "jalr" && !t.starts_with("zero"))
+        }
+        .Riscv64 => {
+            (m == "jal" && !t.starts_with("zero")) || (m == "jalr" && !t.starts_with("zero"))
+        }
+        _ => false,
+    }
+}
+
+priv fn cc_is_ret(arch: Arch, m: str, ops: str) -> bool {
+    let t = ops.trim()
+    match arch {
+        .X86_64 => m.starts_with("ret") || m == "iretq" || m == "iret",
+        .AArch64 => m == "ret" || m == "eret",
+        .Arm => {
+            let b = cc_arm_base(m)
+            (b == "bx" && t == "lr") || (b == "pop" && t.contains("pc"))
+                || (b == "mov" && t.starts_with("pc"))
+                || (b == "ldr" && t.starts_with("pc"))
+        }
+        .Thumb => {
+            let b = cc_arm_base(m)
+            (b == "bx" && t == "lr") || (b == "pop" && t.contains("pc"))
+                || (b == "mov" && t.starts_with("pc"))
+                || (b == "ldr" && t.starts_with("pc"))
+        }
+        .Mips => m == "jr" && t == "ra",
+        .Ppc => {
+            let b = cc_ppc_base(m)
+            b == "blr" || b == "bclr" || b == "bclrl"
+        }
+        .Riscv32 => m == "ret",
+        .Riscv64 => m == "ret",
+        _ => false,
+    }
+}
+
+priv fn cc_call_sites(
+    arch: Arch,
+    arg_regs: Vec<str>,
+    pointer_bits: u16,
+    blocks: Vec<CcBlock>,
+) -> Vec<CallSiteArgs> {
+    let out: Vec<CallSiteArgs> = Vec.new()
+    let slot_width = cc_slot_width(pointer_bits)
+    for bi in 0..blocks.len() {
+        if out.len() >= CC_MAX_CALL_SITES {
+            break
+        }
+        let insns = blocks[bi].insns
+        for ii in 0..insns.len() {
+            if out.len() >= CC_MAX_CALL_SITES {
+                break
+            }
+            let insn = insns[ii]
+            if !cc_is_call(arch, insn.mnemonic, insn.operands) {
+                continue
+            }
+            let found: Vec<str> = Vec.new()
+            let stack_slots: Vec<u64> = Vec.new()
+            let k: u64 = 0
+            while k < ii && k < CC_MAX_SETUP_INSNS {
+                let idx = ii - 1 - k
+                let prev = insns[idx]
+                if cc_is_call(arch, prev.mnemonic, prev.operands) {
+                    break
+                }
+                let rw = cc_insn_rw(arch, prev.mnemonic, prev.operands)
+                for ri in 0..rw.reads.len() {
+                    cc_mark_arg_reg(arg_regs, rw.reads[ri], mut found)
+                }
+                for wi in 0..rw.writes.len() {
+                    cc_mark_arg_reg(arg_regs, rw.writes[wi], mut found)
+                }
+                if cc_stack_store_disp(arch, prev.mnemonic, prev.operands) is .Some(d) {
+                    if d >= 0 && d <= CC_MAX_STACK_BYTES.to_i64() {
+                        let slot = d.to_u64() / slot_width
+                        if stack_slots.len() < CC_MAX_STACK_SLOTS && !stack_slots.contains(slot) {
+                            stack_slots.push(slot)
+                        }
+                    }
+                }
+                k += 1
+            }
+            let ordered: Vec<str> = Vec.new()
+            for ai in 0..arg_regs.len() {
+                if found.contains(arg_regs[ai]) {
+                    ordered.push(arg_regs[ai].clone())
+                }
+            }
+            let slots = stack_slots.len()
+            let stack_bytes = slots * slot_width
+            out.push(CallSiteArgs {
+                call_addr: insn.addr,
+                target: insn.target,
+                registers_used: ordered.clone(),
+                stack_bytes,
+                arg_count: ordered.len() + slots,
+            })
+        }
+    }
+    out.sort_by_key { s => s.call_addr }
+    out
+}
+
+priv fn cc_mark_arg_reg(arg_regs: Vec<str>, reg: str, mut out: Vec<str>) {
+    if cc_reg_index(arg_regs, reg) is .Some(_) {
+        if !out.contains(reg) {
+            out.push(reg.clone())
+        }
+    }
+}
+
+priv fn cc_slot_width(pointer_bits: u16) -> u64 {
+    if pointer_bits >= 64 {
+        8
+    } else if pointer_bits >= 32 {
+        4
+    } else {
+        8
+    }
+}
+
+/// Number of distinct incoming stack argument slots from simple sp-relative reads.
+priv fn cc_stack_args(arch: Arch, pointer_bits: u16, blocks: Vec<CcBlock>) -> u64 {
+    let slot_width = cc_slot_width(pointer_bits)
+    let slots: Vec<u64> = Vec.new()
+    for bi in 0..blocks.len() {
+        if slots.len() >= CC_MAX_STACK_SLOTS {
+            break
+        }
+        let insns = blocks[bi].insns
+        for ii in 0..insns.len() {
+            if slots.len() >= CC_MAX_STACK_SLOTS {
+                break
+            }
+            let insn = insns[ii]
+            let ops = cc_split_ops(insn.operands)
+            let .Some(d) = cc_stack_load_disp(arch, insn.mnemonic, ops) else { continue }
+            if d < 0 || d > CC_MAX_STACK_DISP {
+                continue
+            }
+            let slot: u64 = if arch is .X86_64 {
+                if d < 8 {
+                    continue
+                }
+                ((d - 8) / slot_width.to_i64()).to_u64()
+            } else {
+                (d / slot_width.to_i64()).to_u64()
+            }
+            if !slots.contains(slot) {
+                slots.push(slot)
+            }
+        }
+    }
+    slots.len()
+}
+
+/// Interval of a stack-relative write at a call site, when the instruction stores to the stack.
+priv fn cc_stack_store_disp(arch: Arch, m: str, operands: str) -> Option<i64> {
+    let ops = cc_split_ops(operands)
+    if arch is .X86_64 {
+        if ops.len() == 0 {
+            return .None
+        }
+        if !ops[0].contains("[") {
+            return .None
+        }
+        if m == "lea" || m == "cmp" || m == "test" || m == "push" || m == "call" || m == "jmp"
+            || m == "ret" || m.starts_with("j") || m.starts_with("cmov") || m.starts_with("set")
+        {
+            return .None
+        }
+        return cc_stack_mem_disp(.X86_64, ops[0])
+    }
+    if (arch is .AArch64) || (arch is .Arm) || (arch is .Thumb) {
+        let base = if arch is .AArch64 { m.clone() } else { cc_arm_base(m) }
+        if base.starts_with("st") && ops.len() > 0 {
+            let last = ops.len() - 1
+            if cc_stack_mem_disp(arch, ops[last]) is .Some(d) {
+                return .Some(d)
+            }
+        }
+        return .None
+    }
+    if (arch is .Riscv32) || (arch is .Riscv64) {
+        if cc_rv_is_store(m) {
+            for i in 0..ops.len() {
+                if cc_stack_mem_disp(arch, ops[i]) is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+        return .None
+    }
+    if arch is .Mips {
+        if cc_mips_is_store(m) {
+            for i in 0..ops.len() {
+                if cc_stack_mem_disp(arch, ops[i]) is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Displacement of a stack-relative load/read, when the instruction reads stack memory.
+priv fn cc_stack_load_disp(arch: Arch, m: str, ops: Vec<str>) -> Option<i64> {
+    if arch is .X86_64 {
+        for i in 0..ops.len() {
+            if cc_stack_mem_disp(.X86_64, ops[i]) is .Some(d) {
+                if cc_x86_operand_read(m, i) {
+                    return .Some(d)
+                }
+            }
+        }
+        return .None
+    }
+    if arch is .AArch64 {
+        if m.starts_with("ld") && ops.len() > 0 {
+            let last = ops.len() - 1
+            if cc_stack_mem_disp(.AArch64, ops[last]) is .Some(d) {
+                return .Some(d)
+            }
+        }
+        return .None
+    }
+    if (arch is .Arm) || (arch is .Thumb) {
+        let base = cc_arm_base(m)
+        if (base.starts_with("ldr") || base.starts_with("ldm")) && ops.len() > 0 {
+            let last = ops.len() - 1
+            if cc_stack_mem_disp(arch, ops[last]) is .Some(d) {
+                return .Some(d)
+            }
+        }
+        return .None
+    }
+    if (arch is .Riscv32) || (arch is .Riscv64) {
+        if m.starts_with("l") && m != "lui" {
+            for i in 0..ops.len() {
+                if cc_stack_mem_disp(arch, ops[i]) is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+        return .None
+    }
+    if arch is .Mips {
+        if m.starts_with("l") && m != "lui" {
+            for i in 0..ops.len() {
+                if cc_stack_mem_disp(arch, ops[i]) is .Some(d) {
+                    return .Some(d)
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn cc_x86_operand_read(m: str, idx: u64) -> bool {
+    if m == "lea" || m == "call" || m == "jmp" || m == "ret" || m.starts_with("j") {
+        return false
+    }
+    if idx > 0 {
+        return true
+    }
+    if cc_x86_write_only(m) || m.starts_with("set") {
+        return false
+    }
+    true
+}
+
+/// Parses a stack-pointer-relative memory operand to its displacement.
+priv fn cc_stack_mem_disp(arch: Arch, op: str) -> Option<i64> {
+    let t = op.trim()
+    if arch is .X86_64 {
+        let open = t.find("[") ?? 9999
+        if open >= t.len() {
+            return .None
+        }
+        let close_rel = t[open + 1..t.len()].find("]") ?? 9999
+        if close_rel >= t.len() {
+            return .None
+        }
+        let close = open + 1 + close_rel
+        let inside = t[open + 1..close].trim().clone()
+        if !inside.starts_with("rsp") {
+            return .None
+        }
+        if inside.len() > 3 {
+            let c = inside.byte(3)
+            if c != ' ' && c != '+' && c != '-' {
+                return .None
+            }
+        }
+        let rest = inside[3..inside.len()].trim().clone()
+        if rest.is_empty() {
+            return .Some(0)
+        }
+        if rest.starts_with("+") || rest.starts_with("-") {
+            return cc_parse_i64(rest)
+        }
+        return .None
+    }
+    if (arch is .AArch64) || (arch is .Arm) || (arch is .Thumb) {
+        if !t.starts_with("[") {
+            return .None
+        }
+        let close = t.find("]") ?? 9999
+        if close >= t.len() {
+            return .None
+        }
+        let after = t[close + 1..t.len()].trim().clone()
+        if !after.is_empty() {
+            return .None
+        }
+        let inside = t[1..close].trim().clone()
+        let parts = cc_split_ops(inside)
+        if parts.len() == 0 {
+            return .None
+        }
+        if parts[0].trim() != "sp" {
+            return .None
+        }
+        if parts.len() == 1 {
+            return .Some(0)
+        }
+        if parts.len() != 2 {
+            return .None
+        }
+        let p1 = parts[1].trim().clone()
+        if !p1.starts_with("#") {
+            return .None
+        }
+        return cc_parse_i64(p1[1..p1.len()].trim())
+    }
+    if (arch is .Riscv32) || (arch is .Riscv64) || (arch is .Mips) {
+        if !t.ends_with(")") {
+            return .None
+        }
+        let open = t.find("(") ?? 9999
+        if open >= t.len() {
+            return .None
+        }
+        let base = t[open + 1..t.len() - 1].trim()
+        if base != "sp" {
+            return .None
+        }
+        let disp_text = t[0..open].trim().clone()
+        if disp_text.is_empty() {
+            return .Some(0)
+        }
+        return cc_parse_i64(disp_text)
+    }
+    .None
+}
+
+priv fn cc_parse_i64(text: str) -> Option<i64> {
+    let s = text.trim().clone()
+    if s.is_empty() {
+        return .None
+    }
+    let neg = false
+    let body = s.clone()
+    if body.starts_with("-") {
+        neg = true
+        body = body[1..body.len()].trim().clone()
+    } else if body.starts_with("+") {
+        body = body[1..body.len()].trim().clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    let mag: u64 = 0
+    if body.starts_with("0x") || body.starts_with("0X") {
+        let digits = body[2..body.len()]
+        if digits.is_empty() || digits.len() > 16 {
+            return .None
+        }
+        let i: u64 = 0
+        while i < digits.len() {
+            let .Some(n) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+            mag = mag * 16 + n.to_u64()
+            i += 1
+        }
+    } else {
+        if body.len() > 19 {
+            return .None
+        }
+        let i: u64 = 0
+        while i < body.len() {
+            let b = body.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            mag = mag * 10 + (b - '0').to_u64()
+            i += 1
+        }
+    }
+    if mag > 0x7FFFFFFFFFFFFFFF {
+        return .None
+    }
+    let val = mag.to_i64()
+    if neg {
+        .Some(0 - val)
+    } else {
+        .Some(val)
+    }
+}
+
+priv fn cc_function_name(img: Image, f: Function) -> str {
+    let raw = f.name.trim().clone()
+    if raw.is_empty() {
+        for i in 0..img.symbols.len() {
+            let sym = img.symbols[i]
+            let sn = sym.name.trim()
+            if sym.addr == f.addr && !sn.is_empty() {
+                return cc_sanitize_name(sn)
+            }
+        }
+        return "sub_${hex_u64(f.addr)}"
+    }
+    cc_sanitize_name(raw)
+}
+
+priv fn cc_sanitize_name(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if out.len() >= CC_MAX_NAME {
+            break
+        }
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("?")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    if out.len() > CC_MAX_NAME {
+        let end = std.text.floor_char_boundary(out, CC_MAX_NAME)
+        return out[0..end].clone()
+    }
+    out
+}
