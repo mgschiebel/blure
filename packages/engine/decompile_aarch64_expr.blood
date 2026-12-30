@@ -1,0 +1,2140 @@
+/// Expression, width, call, local and type helpers for the AArch64 decompiler.
+///
+/// Keeps a bounded exact-width register environment per basic block, propagates simple
+/// expression trees through ALU/load/store/move instructions, renders AArch64-specific w/x
+/// width casts and bitfield aliases (`lsl`/`lsr`/`asr`/`sxtw`/`uxtw`/...), resolves AAPCS64
+/// call arguments from x0-x7/w0-w7 and direct call names from symbols/analysis, and recovers
+/// conservative stack locals and parameter/return hints from a linear bounded scan.
+///
+/// Everything here is pure and bounded: expressions longer than `DA64X_MAX_EXPR` are dropped
+/// instead of propagated, type recovery stops at `DA64X_MAX_INSNS` instructions, and malformed
+/// operand text/truncated bytes return `.None`/fallback text instead of trapping.
+///
+/// shortcut: stack locals are tracked only for plain `[sp, #disp]`/`[x29, #disp]` accesses
+/// (no register-indexed offsets); upgrade if indexed local addressing needs promotion.
+namespace engine
+
+priv const DA64X_MAX_EXPR: u64 = 160
+priv const DA64X_MAX_INSNS: u64 = 4096
+priv const DA64X_MAX_LOCALS: u64 = 256
+priv const DA64X_ARG64: [str; 8] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
+priv const DA64X_ARG32: [str; 8] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"]
+
+priv struct DA64XExpr {
+    key: str
+    text: str
+    width: u16
+}
+
+priv struct DA64XEnv {
+    exprs: Vec<DA64XExpr>
+    cmp_has: bool
+    cmp_kind: str
+    cmp_lhs: str
+    cmp_rhs: str
+    cmp_lhs_bits: u16
+    cmp_rhs_bits: u16
+    cmp_lhs_reg: bool
+    cmp_rhs_reg: bool
+}
+
+priv struct DA64XLocal {
+    offset: i64
+    name: str
+    ty: InferredType
+}
+
+priv struct DA64XCtx {
+    locals: Vec<DA64XLocal>
+    params: Vec<(u64, InferredType)>
+    frame_base: str
+    call_names: Vec<(u64, str)>
+}
+
+priv struct DA64XRecovered {
+    func_addr: u64
+    locals: Vec<InferredLocal>
+    params: Vec<(u64, InferredType)>
+    return_type: InferredType
+    frame_base: str
+}
+
+priv struct DA64XRegState {
+    key: str
+    ty: InferredType
+    origin: Option<i64>
+}
+
+@derive(Copy)
+priv struct DA64XLocalState {
+    offset: i64
+    ty: InferredType
+    size: u64
+    reads: bool
+    writes: bool
+}
+
+priv struct DA64XParamState {
+    index: u64
+    key: str
+    read: bool
+    written: bool
+    ty: InferredType
+}
+
+priv struct DA64XScan {
+    regs: Vec<DA64XRegState>
+    locals: Vec<DA64XLocalState>
+    params: Vec<DA64XParamState>
+    ret_ty: InferredType
+    ret_seq: u64
+    seq: u64
+}
+
+priv struct DA64XBitfield {
+    op: str
+    dst: str
+    src: str
+    shift: u64
+    immr: u64
+    imms: u64
+    bits: u64
+}
+
+priv fn da64x_env_new() -> DA64XEnv {
+    DA64XEnv {
+        exprs: Vec.new(),
+        cmp_has: false,
+        cmp_kind: "",
+        cmp_lhs: "",
+        cmp_rhs: "",
+        cmp_lhs_bits: 0,
+        cmp_rhs_bits: 0,
+        cmp_lhs_reg: false,
+        cmp_rhs_reg: false,
+    }
+}
+
+// ── register and expression primitives ───────────────────────────────────────────────────
+
+/// Parses an AArch64 GPR name into `(canonical xN/sp, width bits)`.
+priv fn da64x_reg_parse(op: str) -> Option<(str, u16)> {
+    let t = op.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if t == "sp" || t == "wsp" {
+        return .Some(("sp", if t == "sp" { 64 } else { 32 }))
+    }
+    if t == "fp" || t == "lr" {
+        return .Some((if t == "fp" { "x29" } else { "x30" }, 64))
+    }
+    if t == "xzr" || t == "wzr" {
+        return .None
+    }
+    let n = t.len()
+    if n < 2 || n > 3 {
+        return .None
+    }
+    let first = t.byte(0)
+    if first != 'x' && first != 'w' {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 1..n {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        val = val * 10 + (c - '0').to_u64()
+    }
+    if val > 30 {
+        return .None
+    }
+    .Some(("x${val}", if first == 'x' { 64 } else { 32 }))
+}
+
+priv fn da64x_is_zero_reg(op: str) -> bool {
+    let t = op.trim()
+    t == "xzr" || t == "wzr"
+}
+
+priv fn da64x_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Whether `text` contains `needle` as a whole identifier token.
+priv fn da64x_has_token(text: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && !da64x_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < text.len() && da64x_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start && text[start..i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn da64x_is_atom(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == ' ' || c == '(' || c == ')' || c == '+' || c == '*' || c == '/' || c == '%'
+                || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '?' || c == ':'
+                || c == '!' || c == '~' || c == ',' || c == '-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// True for a string already wrapped in a single outer pair of parentheses.
+priv fn da64x_fully_wrapped(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '(' || s.byte(s.len() - 1) != ')' {
+        return false
+    }
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            if depth == 0 && i + 1 < s.len() {
+                return false
+            }
+        }
+    }
+    depth == 0
+}
+
+priv fn da64x_paren(s: str) -> str {
+    if da64x_is_atom(s) || da64x_fully_wrapped(s) {
+        return s.clone()
+    }
+    let out = "("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn da64x_combine(a: str, op: str, b: str) -> str {
+    let out = da64x_paren(a)
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(da64x_paren(b))
+    out
+}
+
+priv fn da64x_cast_expr(ty: str, expr: str) -> str {
+    let out = "("
+    out.push(ty)
+    out.push(")")
+    if da64x_is_atom(expr) {
+        out.push(expr)
+    } else {
+        out.push("(")
+        out.push(expr)
+        out.push(")")
+    }
+    out
+}
+
+priv fn da64x_signed_type(bits: u16) -> str {
+    if bits == 8 {
+        "int8_t"
+    } else if bits == 16 {
+        "int16_t"
+    } else if bits == 32 {
+        "int32_t"
+    } else {
+        "int64_t"
+    }
+}
+
+priv fn da64x_unsigned_type(bits: u16) -> str {
+    if bits == 8 {
+        "uint8_t"
+    } else if bits == 16 {
+        "uint16_t"
+    } else if bits == 32 {
+        "uint32_t"
+    } else {
+        "uint64_t"
+    }
+}
+
+priv fn da64x_parse_literal(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() || t.len() > 20 {
+        return .None
+    }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        if t.len() < 3 || t.len() > 18 {
+            return .None
+        }
+        let val: u64 = 0
+        for i in 2..t.len() {
+            let .Some(n) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+            if val > (std.u64.MAX - n.to_u64()) / 16 {
+                return .None
+            }
+            val = val * 16 + n.to_u64()
+        }
+        return .Some(val)
+    }
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+priv fn da64x_lookup_expr(env: DA64XEnv, key: str) -> Option<DA64XExpr> {
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key == key {
+            return .Some(DA64XExpr {
+                key: env.exprs[i].key.clone(),
+                text: env.exprs[i].text.clone(),
+                width: env.exprs[i].width,
+            })
+        }
+    }
+    .None
+}
+
+priv fn da64x_lookup_text(env: DA64XEnv, key: str) -> Option<str> {
+    if da64x_lookup_expr(env, key) is .Some(e) {
+        return .Some(e.text.clone())
+    }
+    .None
+}
+
+priv fn da64x_expr_refs_key(text: str, key: str) -> bool {
+    if da64x_has_token(text, key) {
+        return true
+    }
+    if key.starts_with("x") {
+        let w = "w"
+        w.push(key[1..].trim().clone())
+        if da64x_has_token(text, w) {
+            return true
+        }
+    }
+    if key == "sp" && da64x_has_token(text, "wsp") {
+        return true
+    }
+    false
+}
+
+priv fn da64x_set_expr(mut env: DA64XEnv, op: str, text: str, width: u16) {
+    let .Some(pair) = da64x_reg_parse(op) else { return }
+    let key = pair.0
+    let kept: Vec<DA64XExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if e.key != key {
+            kept.push(DA64XExpr { key: e.key.clone(), text: e.text.clone(), width: e.width })
+        }
+    }
+    env.exprs = kept
+    // A self-referential expression would double-count after the register is updated.
+    if !text.is_empty() && text.len() <= DA64X_MAX_EXPR && !da64x_expr_refs_key(text, key) {
+        env.exprs.push(DA64XExpr { key: key.clone(), text: text.clone(), width })
+    }
+}
+
+priv fn da64x_clear_key(mut env: DA64XEnv, op: str) {
+    let .Some(pair) = da64x_reg_parse(op) else { return }
+    let key = pair.0
+    let kept: Vec<DA64XExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if e.key != key {
+            kept.push(DA64XExpr { key: e.key.clone(), text: e.text.clone(), width: e.width })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn da64x_clear_cmp(mut env: DA64XEnv) {
+    env.cmp_has = false
+    env.cmp_kind = ""
+    env.cmp_lhs = ""
+    env.cmp_rhs = ""
+    env.cmp_lhs_bits = 0
+    env.cmp_rhs_bits = 0
+    env.cmp_lhs_reg = false
+    env.cmp_rhs_reg = false
+}
+
+priv fn da64x_is_caller_saved(key: str) -> bool {
+    if !key.starts_with("x") {
+        return false
+    }
+    let .Some(pair) = da64x_reg_parse(key) else { return false }
+    let canon = pair.0
+    if canon == "x30" {
+        return true
+    }
+    for i in 0..19 {
+        if canon == "x${i}" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn da64x_clear_caller_saved(mut env: DA64XEnv) {
+    let kept: Vec<DA64XExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if !da64x_is_caller_saved(e.key) {
+            kept.push(DA64XExpr { key: e.key.clone(), text: e.text.clone(), width: e.width })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn da64x_clear_operand_regs(mut env: DA64XEnv, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !da64x_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && da64x_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = text[start..i]
+            if da64x_reg_parse(tok) is .Some(_) {
+                da64x_clear_key(mut env, tok)
+            }
+        }
+    }
+}
+
+/// Source operand text with environment substitution and w/x width casts.
+priv fn da64x_src_text(op: str, env: DA64XEnv, ctx: DA64XCtx) -> str {
+    let _ = ctx
+    let t = op.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if da64x_is_zero_reg(t) {
+        return "0"
+    }
+    if da64x_reg_parse(t) is .Some(pair) {
+        let canon = pair.0
+        let rw = pair.1
+        if da64x_lookup_expr(env, canon) is .Some(e) {
+            if e.width == 0 || e.width == rw {
+                return e.text
+            }
+            if rw == 32 && e.width == 64 {
+                return da64x_cast_expr("uint32_t", e.text)
+            }
+            if rw == 64 && e.width == 32 {
+                return da64x_cast_expr("uint64_t", e.text)
+            }
+            return e.text
+        }
+        return pc_sanitize(t, DC_MAX_OPERAND)
+    }
+    da64_op_text(t)
+}
+
+/// Source operand text for compare conditions, avoiding self-referential expressions.
+priv fn da64x_cond_text(op: str, env: DA64XEnv, ctx: DA64XCtx) -> str {
+    let t = op.trim()
+    if da64x_reg_parse(t) is .Some(pair) {
+        let canon = pair.0
+        if da64x_lookup_expr(env, canon) is .Some(e) {
+            if da64x_has_token(e.text, t) {
+                return pc_sanitize(t, DC_MAX_OPERAND)
+            }
+        }
+    }
+    da64x_src_text(t, env, ctx)
+}
+
+/// Right-hand operand at `idx`, folding a shift modifier and substituting the environment.
+priv fn da64x_rhs_expr(
+    ops: [str],
+    idx: u64,
+    env: DA64XEnv,
+    ctx: DA64XCtx,
+    cond_use: bool,
+) -> Option<str> {
+    if idx >= ops.len() {
+        return .None
+    }
+    let base = if cond_use {
+        da64x_cond_text(ops[idx], env, ctx)
+    } else {
+        da64x_src_text(ops[idx], env, ctx)
+    }
+    if base.is_empty() {
+        return .None
+    }
+    if ops.len() == idx + 1 {
+        return .Some(base)
+    }
+    if ops.len() != idx + 2 {
+        return .None
+    }
+    let st = pc_sanitize(ops[idx + 1].trim().clone(), DC_MAX_OPERAND)
+    let kind: u64 = if st.starts_with("lsl") {
+        1
+    } else if st.starts_with("lsr") {
+        2
+    } else if st.starts_with("asr") {
+        3
+    } else if st.starts_with("ror") {
+        4
+    } else {
+        return .None
+    }
+    let .Some(amt) = da64_parse_imm(st[3..].trim().clone()) else { return .None }
+    if amt == 0 {
+        return .Some(base)
+    }
+    let b = da64x_paren(base)
+    if kind == 1 {
+        return .Some("(${b} << ${amt})")
+    }
+    if kind == 2 || kind == 3 {
+        return .Some("(${b} >> ${amt})")
+    }
+    .Some("ror(${b}, ${amt})")
+}
+
+// ── locals / memory rendering ────────────────────────────────────────────────────────────
+
+priv fn da64x_local_name(offset: i64) -> str {
+    if offset < 0 {
+        let mag = (0 - (offset + 1)).to_u64() + 1
+        "local_-0x${hex_u64(mag)}"
+    } else {
+        "local_0x${hex_u64(offset.to_u64())}"
+    }
+}
+
+priv fn da64x_local_match(base: str, disp: i64, ctx: DA64XCtx) -> Option<str> {
+    if ctx.frame_base.is_empty() || base != ctx.frame_base {
+        return .None
+    }
+    for i in 0..ctx.locals.len() {
+        if ctx.locals[i].offset == disp {
+            return .Some(ctx.locals[i].name.clone())
+        }
+    }
+    .None
+}
+
+priv fn da64x_mem_base_text(base: str, env: DA64XEnv) -> str {
+    if base == "sp" || base == "x29" || base == "wsp" {
+        return base.clone()
+    }
+    if da64x_reg_parse(base) is .Some(pair) {
+        let canon = pair.0
+        if da64x_lookup_expr(env, canon) is .Some(e) {
+            if da64x_parse_literal(e.text) is .None {
+                return e.text
+            }
+        }
+    }
+    base.clone()
+}
+
+priv fn da64x_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Memory expression for `base + disp + add`, using a recovered local name when possible.
+priv fn da64x_mem_ref(
+    base: str,
+    disp: i64,
+    add: i64,
+    env: DA64XEnv,
+    ctx: DA64XCtx,
+) -> str {
+    let d = disp + add
+    if add == 0 {
+        if da64x_local_match(base, disp, ctx) is .Some(l) {
+            return l
+        }
+    } else if da64x_local_match(base, d, ctx) is .Some(l) {
+        return l
+    }
+    let bt = da64x_mem_base_text(base, env)
+    let out = "mem["
+    out.push(bt)
+    if d != 0 {
+        if d < 0 {
+            out.push(" - 0x")
+        } else {
+            out.push(" + 0x")
+        }
+        out.push(hex_u64(da64x_abs_i64(d)))
+    }
+    out.push("]")
+    out
+}
+
+priv fn da64x_load_cast(m: str, expr: str) -> str {
+    if m == "ldrsb" || m == "ldursb" {
+        return da64x_cast_expr("int8_t", expr)
+    }
+    if m == "ldrsh" || m == "ldursh" {
+        return da64x_cast_expr("int16_t", expr)
+    }
+    if m == "ldrsw" || m == "ldursw" {
+        return da64x_cast_expr("int32_t", expr)
+    }
+    if m == "ldrb" || m == "ldurb" {
+        return da64x_cast_expr("uint8_t", expr)
+    }
+    if m == "ldrh" || m == "ldurh" {
+        return da64x_cast_expr("uint16_t", expr)
+    }
+    expr.clone()
+}
+
+// ── bitfield aliases (decoder emits ubfm/sbfm/bfm canonically) ───────────────────────────
+
+priv fn da64x_bitfield(insn: Instruction) -> Option<DA64XBitfield> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = da64_split_ops(insn.operands)
+    if ops.len() != 4 {
+        return .None
+    }
+    let dst = da64_op_text(ops[0])
+    let src = da64_op_text(ops[1])
+    if dst.is_empty() || src.is_empty() {
+        return .None
+    }
+    let .Some(immr) = da64_parse_imm(ops[2]) else { return .None }
+    let .Some(imms) = da64_parse_imm(ops[3]) else { return .None }
+    let .Some(dpair) = da64x_reg_parse(dst) else { return .None }
+    let bits = dpair.1.to_u64()
+    if immr >= bits || imms >= bits {
+        return .None
+    }
+    let mut_bf = DA64XBitfield {
+        op: "",
+        dst: dst.clone(),
+        src: src.clone(),
+        shift: 0,
+        immr,
+        imms,
+        bits,
+    }
+    if m == "ubfm" {
+        if immr == 0 && imms == bits - 1 {
+            mut_bf.op = "mov"
+        } else if immr == bits - 1 && imms == 0 {
+            // Not a real canonical shift; leave commented.
+            mut_bf.op = ""
+        } else if imms + 1 == immr {
+            mut_bf.op = "lsl"
+            mut_bf.shift = bits - immr
+        } else if imms == bits - 1 {
+            mut_bf.op = "lsr"
+            mut_bf.shift = immr
+        } else if immr == 0 && imms == 7 {
+            mut_bf.op = "uxtb"
+        } else if immr == 0 && imms == 15 {
+            mut_bf.op = "uxth"
+        } else if immr == 0 && imms == 31 && bits == 64 {
+            mut_bf.op = "uxtw"
+        }
+    } else if m == "sbfm" {
+        if immr == 0 && imms == bits - 1 {
+            // SBFM full-width sign-extension of the same width is a no-op.
+            mut_bf.op = "mov"
+        } else if imms == bits - 1 {
+            mut_bf.op = "asr"
+            mut_bf.shift = immr
+        } else if immr == 0 && imms == 7 {
+            mut_bf.op = "sxtb"
+        } else if immr == 0 && imms == 15 {
+            mut_bf.op = "sxth"
+        } else if immr == 0 && imms == 31 && bits == 64 {
+            mut_bf.op = "sxtw"
+        }
+    }
+    .Some(mut_bf)
+}
+
+priv fn da64x_bitfield_expr(bf: DA64XBitfield, env: DA64XEnv, ctx: DA64XCtx) -> str {
+    let src = da64x_src_text(bf.src, env, ctx)
+    let bits16 = bf.bits.to_u16()
+    if bf.op == "mov" {
+        return src
+    }
+    if bf.op == "lsl" {
+        if bf.shift == 0 {
+            return src
+        }
+        let out = da64x_paren(src)
+        out.push(" << ")
+        out.push("0x")
+        out.push(hex_u64(bf.shift))
+        return out
+    }
+    if bf.op == "lsr" {
+        if bf.shift == 0 {
+            return src
+        }
+        let out = da64x_paren(src)
+        out.push(" >> ")
+        out.push("0x")
+        out.push(hex_u64(bf.shift))
+        return out
+    }
+    if bf.op == "asr" {
+        let signed_src = da64x_cast_expr(da64x_signed_type(bits16), src)
+        if bf.shift == 0 {
+            return signed_src
+        }
+        let out = signed_src
+        out.push(" >> ")
+        out.push("0x")
+        out.push(hex_u64(bf.shift))
+        return out
+    }
+    if bf.op == "sxtw" {
+        return da64x_cast_expr("int32_t", src)
+    }
+    if bf.op == "uxtw" {
+        return da64x_cast_expr("uint32_t", src)
+    }
+    if bf.op == "sxtb" {
+        return da64x_cast_expr("int8_t", src)
+    }
+    if bf.op == "sxth" {
+        return da64x_cast_expr("int16_t", src)
+    }
+    if bf.op == "uxtb" {
+        return da64x_cast_expr("uint8_t", src)
+    }
+    if bf.op == "uxth" {
+        return da64x_cast_expr("uint16_t", src)
+    }
+    src
+}
+
+// ── call helpers ─────────────────────────────────────────────────────────────────────────
+
+priv fn da64x_call_name(addr: u64, ctx: DA64XCtx) -> Option<str> {
+    for i in 0..ctx.call_names.len() {
+        if ctx.call_names[i].0 == addr {
+            return .Some(ctx.call_names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn da64x_param_has(ctx: DA64XCtx, idx: u64) -> bool {
+    for i in 0..ctx.params.len() {
+        if ctx.params[i].0 == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn da64x_call_args(env: DA64XEnv, ctx: DA64XCtx) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let stop = false
+    for i in 0..8 {
+        if stop {
+            break
+        }
+        let found: Option<str> = .None
+        if da64x_lookup_expr(env, DA64X_ARG64[i]) is .Some(e) {
+            if e.width == 0 || e.width == 64 {
+                found = .Some(e.text.clone())
+            } else if da64x_lookup_expr(env, DA64X_ARG32[i]) is .Some(e32) {
+                found = .Some(e32.text.clone())
+            } else {
+                found = .Some(e.text.clone())
+            }
+        } else if da64x_lookup_expr(env, DA64X_ARG32[i]) is .Some(e32) {
+            found = .Some(e32.text.clone())
+        }
+        if found is .Some(t) {
+            args.push(t)
+        } else if da64x_param_has(ctx, i) {
+            args.push(DA64X_ARG64[i].clone())
+        } else {
+            stop = true
+        }
+    }
+    args
+}
+
+priv fn da64x_join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+// ── environment update per instruction ───────────────────────────────────────────────────
+
+priv fn da64x_same_reg(a: str, b: str) -> bool {
+    if a.trim() == b.trim() {
+        return true
+    }
+    if da64x_reg_parse(a) is .Some(pa) && da64x_reg_parse(b) is .Some(pb) {
+        return pa.0 == pb.0
+    }
+    false
+}
+
+priv fn da64x_zero_operand(op: str) -> bool {
+    if da64_is_zero_reg(op) {
+        return true
+    }
+    if da64_parse_imm(op) is .Some(v) {
+        return v == 0
+    }
+    false
+}
+
+priv fn da64x_op_bits(op: str, ctx: DA64XCtx) -> u16 {
+    let _ = ctx
+    let t = op.trim()
+    if t.is_empty() || da64x_is_zero_reg(t) {
+        return 0
+    }
+    if da64x_reg_parse(t) is .Some(pair) {
+        return pair.1
+    }
+    0
+}
+
+priv fn da64x_capture_cmp(mut env: DA64XEnv, kind: str, lhs_raw: str, rhs_raw: str, ops: [str], idx_l: u64, idx_r: u64, ctx: DA64XCtx) {
+    if idx_r >= ops.len() {
+        return
+    }
+    let lhs = da64x_cond_text(lhs_raw, env, ctx)
+    let .Some(rhs) = da64x_rhs_expr(ops, idx_r, env, ctx, true) else { return }
+    if lhs.is_empty() || rhs.is_empty() {
+        return
+    }
+    env.cmp_has = true
+    env.cmp_kind = kind.clone()
+    env.cmp_lhs = lhs
+    env.cmp_rhs = rhs
+    env.cmp_lhs_bits = da64x_op_bits(lhs_raw, ctx)
+    env.cmp_rhs_bits = da64x_op_bits(ops[idx_r], ctx)
+    env.cmp_lhs_reg = da64x_reg_parse(lhs_raw) is .Some(_)
+    env.cmp_rhs_reg = da64x_reg_parse(ops[idx_r]) is .Some(_)
+    let _ = idx_l
+}
+
+priv fn da64x_alu_update(m: str, ops: Vec<str>, mut env: DA64XEnv, ctx: DA64XCtx) {
+    if ops.len() < 3 {
+        return
+    }
+    let dst = da64_op_text(ops[0])
+    if dst.is_empty() || da64x_is_zero_reg(dst) {
+        return
+    }
+    let .Some(pair) = da64x_reg_parse(dst) else { return }
+    let dw = pair.1
+    let src1_raw = ops[1].trim().clone()
+    let src1 = da64x_src_text(src1_raw, env, ctx)
+    let .Some(rhs) = da64x_rhs_expr(ops, 2, env, ctx, false) else { return }
+    let is_add = m == "add" || m == "adds"
+    let is_sub = m == "sub" || m == "subs"
+    let is_and = m == "and" || m == "ands"
+    let is_or = m == "orr"
+    let is_eor = m == "eor"
+    let same = da64x_same_reg(ops[1], ops[0]) && ops.len() == 3
+    if (is_sub || is_eor) && da64x_same_reg(ops[1], ops[2]) {
+        da64x_set_expr(mut env, dst, "0", dw)
+        return
+    }
+    if is_and && (da64x_zero_operand(ops[1]) || da64x_zero_operand(ops[2])) {
+        da64x_set_expr(mut env, dst, "0", dw)
+        return
+    }
+    if is_add && da64x_zero_operand(ops[1]) {
+        da64x_set_expr(mut env, dst, rhs, dw)
+        return
+    }
+    if (is_add || is_sub) && da64x_zero_operand(ops[2]) {
+        if !same {
+            da64x_set_expr(mut env, dst, src1, dw)
+        }
+        return
+    }
+    if (is_and || is_or) && da64x_same_reg(ops[1], ops[2]) {
+        if !same {
+            da64x_set_expr(mut env, dst, src1, dw)
+        }
+        return
+    }
+    if (is_or || is_eor) && da64x_zero_operand(ops[1]) {
+        da64x_set_expr(mut env, dst, rhs, dw)
+        return
+    }
+    if (is_or || is_eor) && da64x_zero_operand(ops[2]) {
+        if !same {
+            da64x_set_expr(mut env, dst, src1, dw)
+        }
+        return
+    }
+    let op = if is_add {
+        "+"
+    } else if is_sub {
+        "-"
+    } else if is_and {
+        "&"
+    } else if is_or {
+        "|"
+    } else {
+        "^"
+    }
+    let combined = da64x_combine(src1, op, rhs)
+    da64x_set_expr(mut env, dst, combined, dw)
+}
+
+priv fn da64x_prepare(insn: Instruction, mut env: DA64XEnv, ctx: DA64XCtx) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = da64_split_ops(insn.operands)
+    let keep_cmp = false
+    if m == "nop" || m == "ret" || m == "br" || m == "brk" || m == "svc" || m == "hlt" {
+        return
+    }
+    if m == "cmp" || m == "cmn" || m == "tst" {
+        if ops.len() >= 2 {
+            da64x_capture_cmp(mut env, m, ops[0], ops[1], ops.view_of(), 0, 1, ctx)
+        } else {
+            da64x_clear_cmp(mut env)
+        }
+        return
+    }
+    if m == "adds" || m == "subs" || m == "ands" {
+        if ops.len() >= 3 {
+            let kind = if m == "subs" {
+                "cmp"
+            } else if m == "adds" {
+                "cmn"
+            } else {
+                "tst"
+            }
+            da64x_capture_cmp(mut env, kind, ops[1], ops[2], ops.view_of(), 1, 2, ctx)
+            da64x_alu_update(m, ops, mut env, ctx)
+        }
+        return
+    }
+    if m == "add" || m == "sub" || m == "and" || m == "orr" || m == "eor" || m == "bic" || m == "bics"
+        || m == "neg" || m == "mvn" {
+        if m == "neg" || m == "mvn" {
+            if ops.len() >= 2 {
+                let dst = da64_op_text(ops[0])
+                if da64x_reg_parse(dst) is .Some(pair) {
+                    let src = da64x_src_text(ops[1], env, ctx)
+                    let op = if m == "neg" { "-" } else { "~" }
+                    let mut_expr = op.clone()
+                    mut_expr.push(da64x_paren(src))
+                    da64x_set_expr(mut env, dst, mut_expr, pair.1)
+                }
+            }
+        } else if m == "bic" || m == "bics" {
+            if ops.len() >= 3 {
+                let dst = da64_op_text(ops[0])
+                if da64x_reg_parse(dst) is .Some(pair) {
+                    let src1 = da64x_src_text(ops[1], env, ctx)
+                    if da64x_rhs_expr(ops.view_of(), 2, env, ctx, false) is .Some(rhs) {
+                        let inv = "~${da64x_paren(rhs)}"
+                        da64x_set_expr(mut env, dst, da64x_combine(src1, "&", inv), pair.1)
+                    }
+                }
+            }
+        } else {
+            da64x_alu_update(m, ops, mut env, ctx)
+        }
+        return
+    }
+    if m == "mov" {
+        if ops.len() == 2 {
+            let dst = da64_op_text(ops[0])
+            if da64x_reg_parse(dst) is .Some(pair) {
+                let src = da64x_src_text(ops[1], env, ctx)
+                if src.is_empty() {
+                    return
+                }
+                let sw = da64x_op_bits(ops[1], ctx)
+                let rhs = if sw > 0 && pair.1 < sw && pair.1 < 64 {
+                    da64x_cast_expr(da64x_unsigned_type(pair.1), src)
+                } else {
+                    src
+                }
+                if !da64x_same_reg(ops[0], ops[1]) || da64x_reg_parse(ops[1]) is .None {
+                    da64x_set_expr(mut env, dst, rhs, pair.1)
+                }
+            }
+        }
+        return
+    }
+    if m == "movz" || m == "movn" || m == "movk" {
+        if ops.len() >= 2 && ops.len() <= 3 {
+            let dst = da64_op_text(ops[0])
+            let .Some(dpair) = da64x_reg_parse(dst) else { return }
+            let .Some(imm) = da64_parse_imm(ops[1]) else { return }
+            if imm > 0xffff {
+                return
+            }
+            let bits = dpair.1.to_u64()
+            let sh: u64 = 0
+            let sh_ok = if ops.len() == 3 {
+                let s = pc_sanitize(ops[2].trim().clone(), DC_MAX_OPERAND)
+                if s.starts_with("lsl") && da64_parse_imm(s[3..].trim().clone()) is .Some(a) {
+                    sh = a
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+            if !sh_ok || sh >= bits || sh % 16 != 0 {
+                return
+            }
+            let mask: u64 = if bits == 32 { 0xffffffff } else { std.u64.MAX }
+            let field = (imm << sh) & mask
+            let val: u64 = if m == "movz" {
+                field
+            } else if m == "movn" {
+                (mask ^ field) & mask
+            } else {
+                let old_opt = da64x_lookup_text(env, dpair.0)
+                let old_lit: Option<u64> = if old_opt is .Some(t) { da64x_parse_literal(t) } else { .None }
+                if old_lit is .Some(oldv) {
+                    let keep = (mask ^ (0xffff << sh)) & mask
+                    (oldv & keep) | field
+                } else {
+                    let keep = (mask ^ (0xffff << sh)) & mask
+                    let rhs = "(${dst} & 0x${hex_u64(keep)}) | 0x${hex_u64(field)}"
+                    da64x_set_expr(mut env, dst, rhs, dpair.1)
+                    return
+                }
+            }
+            da64x_set_expr(mut env, dst, "0x${hex_u64(val)}", dpair.1)
+        }
+        return
+    }
+    if m == "adr" || m == "adrp" {
+        if ops.len() == 2 {
+            let dst = da64_op_text(ops[0])
+            let addr = da64_op_text(ops[1])
+            if da64x_reg_parse(dst) is .Some(pair) && !addr.is_empty() {
+                da64x_set_expr(mut env, dst, addr, pair.1)
+            }
+        }
+        return
+    }
+    if m == "lsl" || m == "lslv" || m == "lsr" || m == "lsrv" || m == "asr" || m == "asrv"
+        || m == "ror" || m == "rorv" {
+        if ops.len() == 3 {
+            let dst = da64_op_text(ops[0])
+            if da64x_reg_parse(dst) is .Some(pair) {
+                let src = da64x_src_text(ops[1], env, ctx)
+                let amt = da64_op_text(ops[2])
+                if amt == "0x0" || amt == "0" {
+                    da64x_set_expr(mut env, dst, src, pair.1)
+                } else if m == "lsl" || m == "lslv" {
+                    da64x_set_expr(mut env, dst, da64x_combine(src, "<<", amt), pair.1)
+                } else if m == "ror" || m == "rorv" {
+                    let out = "ror(${da64x_paren(src)}, ${amt})"
+                    da64x_set_expr(mut env, dst, out, pair.1)
+                } else if m == "asr" || m == "asrv" {
+                    let signed_src = da64x_cast_expr(da64x_signed_type(pair.1), src)
+                    da64x_set_expr(mut env, dst, da64x_combine(signed_src, ">>", amt), pair.1)
+                } else {
+                    da64x_set_expr(mut env, dst, da64x_combine(src, ">>", amt), pair.1)
+                }
+            }
+        }
+        return
+    }
+    if m == "sbfm" || m == "ubfm" || m == "bfm" || m == "sxtw" || m == "uxtw" || m == "sxtb"
+        || m == "sxth" || m == "uxtb" || m == "uxth" {
+        if m == "sxtw" || m == "uxtw" || m == "sxtb" || m == "sxth" || m == "uxtb" || m == "uxth" {
+            if ops.len() == 2 {
+                let dst = da64_op_text(ops[0])
+                if da64x_reg_parse(dst) is .Some(pair) {
+                    let src = da64x_src_text(ops[1], env, ctx)
+                    let ty = if m == "sxtw" {
+                        "int32_t"
+                    } else if m == "uxtw" {
+                        "uint32_t"
+                    } else if m == "sxtb" {
+                        "int8_t"
+                    } else if m == "sxth" {
+                        "int16_t"
+                    } else if m == "uxtb" {
+                        "uint8_t"
+                    } else {
+                        "uint16_t"
+                    }
+                    da64x_set_expr(mut env, dst, da64x_cast_expr(ty, src), pair.1)
+                }
+            }
+            return
+        }
+        if da64x_bitfield(insn) is .Some(bf) {
+            if !bf.op.is_empty() {
+                let expr = da64x_bitfield_expr(bf, env, ctx)
+                if da64x_reg_parse(bf.dst) is .Some(pair) {
+                    da64x_set_expr(mut env, bf.dst, expr, pair.1)
+                }
+            } else {
+                da64x_clear_key(mut env, bf.dst)
+            }
+        }
+        return
+    }
+    if m == "mul" || m == "madd" || m == "smaddl" || m == "umaddl" || m == "msub" || m == "smsubl"
+        || m == "umsubl" || m == "udiv" || m == "sdiv" || m == "smulh" || m == "umulh" {
+        if ops.len() == 3 || ops.len() == 4 {
+            let dst = da64_op_text(ops[0])
+            if da64x_reg_parse(dst) is .Some(pair) {
+                let a = da64x_src_text(ops[1], env, ctx)
+                let b = da64x_src_text(ops[2], env, ctx)
+                let inner = if m == "udiv" || m == "sdiv" {
+                    da64x_combine(a, "/", b)
+                } else {
+                    da64x_combine(a, "*", b)
+                }
+                if ops.len() == 4 {
+                    let c = da64x_src_text(ops[3], env, ctx)
+                    if m == "msub" || m == "smsubl" || m == "umsubl" {
+                        da64x_set_expr(mut env, dst, da64x_combine(c, "-", inner), pair.1)
+                    } else {
+                        da64x_set_expr(mut env, dst, da64x_combine(inner, "+", c), pair.1)
+                    }
+                } else {
+                    da64x_set_expr(mut env, dst, inner, pair.1)
+                }
+            }
+        }
+        return
+    }
+    if m == "csel" || m == "csinc" || m == "csinv" || m == "csneg" {
+        if ops.len() == 4 {
+            let dst = da64_op_text(ops[0])
+            if da64x_reg_parse(dst) is .Some(pair) {
+                let t = da64x_src_text(ops[1], env, ctx)
+                let f = da64x_src_text(ops[2], env, ctx)
+                let cc = da64_op_text(ops[3])
+                if env.cmp_has && !cc.is_empty() {
+                    let cond = da64_cond_for_cc(cc, (env.cmp_kind.clone(), env.cmp_lhs.clone(), env.cmp_rhs.clone()))
+                    if !cond.is_empty() && !cond.starts_with("b.") {
+                        let out = "(${cond}) ? ${t} : ${f}"
+                        da64x_set_expr(mut env, dst, out, pair.1)
+                        return
+                    }
+                }
+                da64x_clear_key(mut env, dst)
+            }
+        }
+        return
+    }
+    if m == "bl" || m.starts_with("blr") {
+        da64x_clear_caller_saved(mut env)
+        return
+    }
+    let is_load = m == "ldr" || m == "ldrb" || m == "ldrh" || m == "ldrsb" || m == "ldrsh"
+        || m == "ldrsw" || m == "ldur" || m == "ldurb" || m == "ldurh" || m == "ldursb"
+        || m == "ldursh" || m == "ldursw" || m == "ldar" || m == "ldarb" || m == "ldarh"
+        || m == "ldxr" || m == "ldaxr" || m == "ldxrb" || m == "ldaxrb" || m == "ldxrh"
+        || m == "ldaxrh"
+    let is_store = m == "str" || m == "strb" || m == "strh" || m == "stur" || m == "sturb"
+        || m == "sturh" || m == "stlr" || m == "stlrb" || m == "stlrh"
+    let is_pair_load = m == "ldp" || m == "ldnp" || m == "ldpsw"
+    let is_pair_store = m == "stp" || m == "stnp"
+    if is_load || is_store || is_pair_load || is_pair_store {
+        let base = ""
+        let disp: i64 = 0
+        if is_pair_load || is_pair_store {
+            if ops.len() >= 3 && da64_parse_mem(ops[2]) is .Some(mem) {
+                base = mem.0.clone()
+                disp = mem.1
+            }
+        } else if ops.len() >= 2 && ops[1].trim().starts_with("[") {
+            if da64_parse_mem(ops[1]) is .Some(mem) {
+                base = mem.0.clone()
+                disp = mem.1
+            }
+        }
+        if is_store || is_pair_store {
+            let wb_delta: i64 = 0
+            let wb_has = false
+            if is_pair_store {
+                if ops.len() >= 3 {
+                    if da64_parse_mem(ops[2]) is .Some(mem) && mem.2 {
+                        wb_delta = mem.3
+                        wb_has = true
+                    }
+                }
+                if ops.len() == 4 {
+                    if da64_parse_signed(ops[3]) is .Some(pd) {
+                        wb_delta = pd
+                        wb_has = true
+                    }
+                }
+            } else {
+                if ops.len() >= 2 && da64_parse_mem(ops[1]) is .Some(mem) && mem.2 {
+                    wb_delta = mem.3
+                    wb_has = true
+                }
+                if ops.len() == 3 {
+                    if da64_parse_signed(ops[2]) is .Some(pd) {
+                        wb_delta = pd
+                        wb_has = true
+                    }
+                }
+            }
+            if wb_has && !base.is_empty() && wb_delta != 0 {
+                let old = da64x_lookup_text(env, canon_of(base)) ?? base.clone()
+                let op = if wb_delta < 0 { "-" } else { "+" }
+                let comb = da64x_combine(old, op, "0x${hex_u64(da64x_abs_i64(wb_delta))}")
+                da64x_set_expr(mut env, base, comb, 64)
+            }
+            return
+        }
+        if is_pair_load {
+            if ops.len() >= 2 {
+                let e1 = da64x_mem_ref(base, disp, 0, env, ctx)
+                let elem: i64 = if m == "ldpsw" || ops[0].trim().starts_with("w") { 4 } else { 8 }
+                let e2 = da64x_mem_ref(base, disp, elem, env, ctx)
+                let r1 = if m == "ldpsw" { da64x_cast_expr("int32_t", e1) } else { e1 }
+                let r2 = if m == "ldpsw" { da64x_cast_expr("int32_t", e2) } else { e2 }
+                if da64x_reg_parse(da64_op_text(ops[0])) is .Some(p) {
+                    da64x_set_expr(mut env, da64_op_text(ops[0]), r1, p.1)
+                }
+                if da64x_reg_parse(da64_op_text(ops[1])) is .Some(p) {
+                    da64x_set_expr(mut env, da64_op_text(ops[1]), r2, p.1)
+                }
+                let wb_delta: i64 = 0
+                let wb_has = if ops.len() >= 3 && da64_parse_mem(ops[2]) is .Some(mem) && mem.2 {
+                    wb_delta = mem.3
+                    true
+                } else {
+                    false
+                }
+                if ops.len() == 4 {
+                    if da64_parse_signed(ops[3]) is .Some(pd) {
+                        wb_delta = pd
+                        wb_has = true
+                    }
+                }
+                if wb_has && wb_delta != 0 && !base.is_empty() {
+                    let old = da64x_lookup_text(env, canon_of(base)) ?? base.clone()
+                    let op = if wb_delta < 0 { "-" } else { "+" }
+                    let comb = da64x_combine(old, op, "0x${hex_u64(da64x_abs_i64(wb_delta))}")
+                    da64x_set_expr(mut env, base, comb, 64)
+                }
+            }
+            return
+        }
+        if is_load {
+            if ops.len() >= 1 {
+                let reg = da64_op_text(ops[0])
+                if da64x_reg_parse(reg) is .Some(pair) {
+                    let expr = if ops.len() >= 2 && !ops[1].trim().starts_with("[") {
+                        let addr = da64_op_text(ops[1])
+                        "mem[${addr}]"
+                    } else {
+                        let mem = da64x_mem_ref(base, disp, 0, env, ctx)
+                        da64x_load_cast(m, mem)
+                    }
+                    da64x_set_expr(mut env, reg, expr, pair.1)
+                }
+                let wb_delta: i64 = 0
+                let wb_has = if ops.len() >= 2 && da64_parse_mem(ops[1]) is .Some(mem) && mem.2 {
+                    wb_delta = mem.3
+                    true
+                } else {
+                    false
+                }
+                if ops.len() == 3 {
+                    if da64_parse_signed(ops[2]) is .Some(pd) {
+                        wb_delta = pd
+                        wb_has = true
+                    }
+                }
+                if wb_has && wb_delta != 0 && !base.is_empty() {
+                    let old = da64x_lookup_text(env, canon_of(base)) ?? base.clone()
+                    let op = if wb_delta < 0 { "-" } else { "+" }
+                    let comb = da64x_combine(old, op, "0x${hex_u64(da64x_abs_i64(wb_delta))}")
+                    da64x_set_expr(mut env, base, comb, 64)
+                }
+            }
+            return
+        }
+    }
+    if m == "stp" || m == "stnp" || m == "ldp" || m == "ldnp" || m == "ldpsw" {
+        return
+    }
+    // Fallback: invalidate all registers mentioned in a source/destination unknown instruction.
+    if m.starts_with("b.") || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" {
+        da64x_clear_cmp(mut env)
+        return
+    }
+    let _ = keep_cmp
+    da64x_clear_operand_regs(mut env, insn.operands)
+}
+
+priv fn canon_of(op: str) -> str {
+    if da64x_reg_parse(op) is .Some(pair) {
+        return pair.0
+    }
+    op.trim().clone()
+}
+
+// ── type recovery (bounded linear AArch64 scan) ──────────────────────────────────────────
+
+priv fn da64x_range_end(start: u64, size: u64) -> Option<u64> {
+    if start > std.u64.MAX - size {
+        return .None
+    }
+    .Some(start + size)
+}
+
+priv fn da64x_size_type(size: u64) -> InferredType {
+    if size == 1 {
+        return .Int(8)
+    }
+    if size == 2 {
+        return .Int(16)
+    }
+    if size == 4 {
+        return .Int(32)
+    }
+    if size == 8 {
+        return .Int(64)
+    }
+    .Unknown
+}
+
+priv fn da64x_type_width(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+priv fn da64x_merge_type(a: InferredType, b: InferredType) -> InferredType {
+    if b is .Unknown {
+        return a
+    }
+    if a is .Unknown {
+        return b
+    }
+    if b is .Pointer(w) {
+        return .Pointer(w)
+    }
+    if a is .Pointer(w) {
+        return .Pointer(w)
+    }
+    if b is .Float(w) {
+        return .Float(w)
+    }
+    if a is .Float(w) {
+        return .Float(w)
+    }
+    let aw = da64x_type_width(a)
+    let bw = da64x_type_width(b)
+    let w = if aw >= bw { aw } else { bw }
+    .Int(w)
+}
+
+priv fn da64x_decode_insns(img: Image, f: Function) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let ranges: Vec<BasicBlock> = Vec.new()
+    if f.blocks.len() > 0 {
+        for b in 0..f.blocks.len() {
+            ranges.push(f.blocks[b])
+        }
+    } else if f.size > 0 {
+        ranges.push(BasicBlock { addr: f.addr, size: f.size })
+    }
+    for r in 0..ranges.len() {
+        if out.len() >= DA64X_MAX_INSNS {
+            break
+        }
+        let blk = ranges[r]
+        let .Some(end) = da64x_range_end(blk.addr, blk.size) else { continue }
+        let cur_addr = blk.addr
+        while cur_addr < end && out.len() < DA64X_MAX_INSNS {
+            let .Some(buf) = img.read_upto(cur_addr, 4) else { break }
+            let .Some(insn) = decode_aarch64(buf.view_of(), cur_addr) else { break }
+            if insn.size == 0 || insn.size > std.u64.MAX - cur_addr {
+                break
+            }
+            if cur_addr + insn.size > end {
+                break
+            }
+            let step = insn.size
+            out.push(insn)
+            cur_addr += step
+        }
+    }
+    out
+}
+
+priv fn da64x_mem_base_only(op: str) -> Option<str> {
+    let t = op.trim()
+    if !t.starts_with("[") {
+        return .None
+    }
+    let end = t.len()
+    for i in 1..t.len() {
+        let c = t.byte(i)
+        if c == ',' || c == ']' {
+            end = i
+            break
+        }
+    }
+    let base = t[1..end].trim().clone()
+    if base.is_empty() {
+        return .None
+    }
+    .Some(base)
+}
+
+priv fn da64x_is_pair(m: str) -> bool {
+    m == "ldp" || m == "ldnp" || m == "ldpsw" || m == "stp" || m == "stnp"
+}
+
+priv fn da64x_is_load(m: str) -> bool {
+    m == "ldr" || m == "ldrb" || m == "ldrh" || m == "ldrsb" || m == "ldrsh" || m == "ldrsw"
+        || m == "ldur" || m == "ldurb" || m == "ldurh" || m == "ldursb" || m == "ldursh"
+        || m == "ldursw" || m == "ldar" || m == "ldarb" || m == "ldarh" || m == "ldxr"
+        || m == "ldaxr" || m == "ldxrb" || m == "ldaxrb" || m == "ldxrh" || m == "ldaxrh"
+        || m == "ldp" || m == "ldnp" || m == "ldpsw"
+}
+
+priv fn da64x_is_store(m: str) -> bool {
+    m == "str" || m == "strb" || m == "strh" || m == "stur" || m == "sturb" || m == "sturh"
+        || m == "stlr" || m == "stlrb" || m == "stlrh" || m == "stp" || m == "stnp"
+}
+
+priv fn da64x_mem_bits(m: str, reg: str) -> u16 {
+    if m.ends_with("b") || m == "ldrb" || m == "strb" || m == "ldurb" || m == "sturb"
+        || m == "ldrsb" || m == "ldursb" || m == "stlrb" {
+        return 8
+    }
+    if m.ends_with("h") || m == "ldrh" || m == "strh" || m == "ldurh" || m == "sturh"
+        || m == "ldrsh" || m == "ldursh" || m == "stlrh" {
+        return 16
+    }
+    if m == "ldrsw" || m == "ldursw" || m == "ldpsw" {
+        return 32
+    }
+    if reg.trim().starts_with("w") {
+        return 32
+    }
+    64
+}
+
+priv fn da64x_reg_ty(scan: DA64XScan, key: str) -> InferredType {
+    for i in 0..scan.regs.len() {
+        if scan.regs[i].key == key {
+            return scan.regs[i].ty
+        }
+    }
+    .Unknown
+}
+
+priv fn da64x_reg_origin(scan: DA64XScan, key: str) -> Option<i64> {
+    for i in 0..scan.regs.len() {
+        if scan.regs[i].key == key {
+            return scan.regs[i].origin
+        }
+    }
+    .None
+}
+
+priv fn da64x_set_reg(key: str, ty: InferredType, origin: Option<i64>, mut st: DA64XScan) {
+    let found = for i in 0..st.regs.len() {
+        if st.regs[i].key == key {
+            st.regs[i] = DA64XRegState { key: key.clone(), ty, origin }
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        st.regs.push(DA64XRegState { key: key.clone(), ty, origin })
+    }
+    if key == "x0" {
+        st.seq += 1
+        st.ret_ty = ty
+        st.ret_seq = st.seq
+    }
+}
+
+priv fn da64x_local_ty(st: DA64XScan, offset: i64) -> InferredType {
+    for i in 0..st.locals.len() {
+        if st.locals[i].offset == offset {
+            return st.locals[i].ty
+        }
+    }
+    .Unknown
+}
+
+priv fn da64x_update_local(mut st: DA64XScan, offset: i64, ty: InferredType, size_bits: u16, is_read: bool, is_write: bool) {
+    if st.locals.len() >= DA64X_MAX_LOCALS {
+        return
+    }
+    let size_bytes = (size_bits / 8).to_u64()
+    for i in 0..st.locals.len() {
+        if st.locals[i].offset == offset {
+            let old_ty = st.locals[i].ty
+            let old_size = st.locals[i].size
+            let old_reads = st.locals[i].reads
+            let old_writes = st.locals[i].writes
+            st.locals[i] = DA64XLocalState {
+                offset,
+                ty: da64x_merge_type(old_ty, ty),
+                size: if old_size >= size_bytes { old_size } else { size_bytes },
+                reads: old_reads || is_read,
+                writes: old_writes || is_write,
+            }
+            return
+        }
+    }
+    st.locals.push(DA64XLocalState {
+        offset,
+        ty,
+        size: size_bytes,
+        reads: is_read,
+        writes: is_write,
+    })
+}
+
+priv fn da64x_param_has_reg(scan: DA64XScan, key: str) -> bool {
+    for i in 0..scan.params.len() {
+        if scan.params[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn da64x_mark_param_read(key: str, bits: u16, is_ptr: bool, mut st: DA64XScan) {
+    for i in 0..st.params.len() {
+        if st.params[i].key == key {
+            if st.params[i].written {
+                return
+            }
+            let idx = st.params[i].index
+            let pkey = st.params[i].key.clone()
+            let pty = st.params[i].ty
+            let use_ty = if is_ptr {
+                InferredType.Pointer(64)
+            } else if bits > 0 {
+                InferredType.Int(bits)
+            } else {
+                InferredType.Unknown
+            }
+            st.params[i] = DA64XParamState {
+                index: idx,
+                key: pkey,
+                read: true,
+                written: false,
+                ty: da64x_merge_type(pty, use_ty),
+            }
+            return
+        }
+    }
+}
+
+priv fn da64x_mark_param_written(key: str, mut st: DA64XScan) {
+    for i in 0..st.params.len() {
+        if st.params[i].key == key {
+            let idx = st.params[i].index
+            let pkey = st.params[i].key.clone()
+            let pr = st.params[i].read
+            let pty = st.params[i].ty
+            st.params[i] = DA64XParamState {
+                index: idx,
+                key: pkey,
+                read: pr,
+                written: true,
+                ty: pty,
+            }
+            return
+        }
+    }
+}
+
+priv fn da64x_type_for_write(m: str, ops: [str], k: u64, scan: DA64XScan, local_ty: InferredType) -> InferredType {
+    let op = ops[k].trim().clone()
+    let bits = da64x_op_bits(op, DA64XCtx {
+        locals: Vec.new(),
+        params: Vec.new(),
+        frame_base: "",
+        call_names: Vec.new(),
+    })
+    if m == "adr" || m == "adrp" {
+        return .Pointer(64)
+    }
+    if m == "mov" {
+        if k == 0 && ops.len() >= 2 {
+            let src = ops[1].trim().clone()
+            if src.starts_with("[") {
+                return .Int(if bits > 0 { bits } else { 64 })
+            }
+            if da64x_reg_parse(src) is .Some(pair) {
+                let sty = da64x_reg_ty(scan, pair.0)
+                if sty is .Pointer(w) {
+                    return .Pointer(w)
+                }
+                if !(sty is .Unknown) {
+                    return sty
+                }
+                return .Int(pair.1)
+            }
+            if da64_parse_imm(da64_op_text(src)) is .Some(_) {
+                return .Int(if bits > 0 { bits } else { 64 })
+            }
+        }
+    }
+    if m == "add" || m == "sub" || m == "orr" || m == "adds" || m == "subs" {
+        for j in 1..ops.len() {
+            let src = ops[j].trim().clone()
+            if src == "sp" || src == "x29" || src == "fp" {
+                return .Pointer(64)
+            }
+            if da64x_reg_parse(src) is .Some(pair) {
+                let sty = da64x_reg_ty(scan, pair.0)
+                if sty is .Pointer(w) {
+                    return .Pointer(w)
+                }
+            }
+        }
+    }
+    if m == "movz" || m == "movn" || m == "movk" {
+        if m == "movk" {
+            let canon = ""
+            if da64x_reg_parse(op) is .Some(p) {
+                canon = p.0
+            }
+            let old = da64x_reg_ty(scan, canon)
+            if !(old is .Unknown) {
+                return old
+            }
+        }
+        return .Int(if bits > 0 { bits } else { 64 })
+    }
+    if m == "sxtw" || m == "sxtb" || m == "sxth" || m == "uxtw" || m == "uxtb" || m == "uxth" {
+        return .Int(if bits > 0 { bits } else { 64 })
+    }
+    if da64x_is_load(m) || m == "ldp" || m == "ldnp" || m == "ldpsw" {
+        if !(local_ty is .Unknown) {
+            return local_ty
+        }
+        return .Int(if bits > 0 { bits } else { 64 })
+    }
+    if m.starts_with("b") || m == "ret" || m == "nop" || m == "svc" || m == "brk" {
+        return .Unknown
+    }
+    if bits > 0 {
+        return .Int(bits)
+    }
+    .Unknown
+}
+
+priv fn da64x_record_reg_op(
+    m: str,
+    ops: [str],
+    k: u64,
+    is_write: bool,
+    is_read: bool,
+    is_ptr: bool,
+    mut scan: DA64XScan,
+) {
+    let op = ops[k].trim().clone()
+    if op.is_empty() || da64x_is_zero_reg(op) {
+        return
+    }
+    let .Some(pair) = da64x_reg_parse(op) else { return }
+    let canon = pair.0
+    let bits = pair.1
+    if canon == "sp" {
+        return
+    }
+    if is_write {
+        let local_ty: InferredType = if da64x_is_load(m) && ops.len() >= 2 {
+            let mem = if m == "ldp" || m == "ldnp" || m == "ldpsw" { 2 } else { 1 }
+            if mem < ops.len() {
+                if da64_parse_mem(ops[mem]) is .Some(mm) {
+                    da64x_local_ty(scan, mm.1)
+                } else {
+                    .Unknown
+                }
+            } else {
+                .Unknown
+            }
+        } else {
+            .Unknown
+        }
+        let ty = da64x_type_for_write(m, ops, k, scan, local_ty)
+        let origin: Option<i64> = if da64x_is_load(m) && ops.len() >= 2 {
+            if da64_parse_mem(ops[1]) is .Some(mm) {
+                if da64x_local_ty(scan, mm.1) is .Unknown {
+                    .None
+                } else {
+                    .Some(mm.1)
+                }
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let is_arg = canon == "x0" || canon == "x1" || canon == "x2" || canon == "x3"
+            || canon == "x4" || canon == "x5" || canon == "x6" || canon == "x7"
+        if is_arg {
+            da64x_mark_param_written(canon, mut scan)
+        }
+        da64x_set_reg(canon, ty, origin, mut scan)
+    }
+    if is_read {
+        let is_arg = canon == "x0" || canon == "x1" || canon == "x2" || canon == "x3"
+            || canon == "x4" || canon == "x5" || canon == "x6" || canon == "x7"
+        if is_arg {
+            da64x_mark_param_read(canon, bits, is_ptr, mut scan)
+        }
+        if is_ptr {
+            let old = da64x_reg_ty(scan, canon)
+            let origin = da64x_reg_origin(scan, canon)
+            if !(old is .Pointer(_)) {
+                da64x_set_reg(canon, .Pointer(bits), origin, mut scan)
+            }
+            if origin is .Some(off) {
+                let lty = da64x_local_ty(scan, off)
+                if !(lty is .Pointer(_)) {
+                    da64x_update_local(mut scan, off, .Pointer(64), 64, true, false)
+                }
+            }
+        }
+    }
+}
+
+/// Per-operand read/write classification for bounded type recovery.
+priv fn da64x_op_rw(m: str, ops: [str], k: u64) -> (bool, bool) {
+    if m == "cmp" || m == "cmn" || m == "tst" || m == "cbz" || m == "cbnz" || m == "tbz"
+        || m == "tbnz" {
+        return (k == 0, false)
+    }
+    if m == "ret" || m == "br" || m == "b" || m.starts_with("b.") || m == "nop" || m == "svc"
+        || m == "brk" || m == "hlt" {
+        return (false, false)
+    }
+    if m == "bl" {
+        return (false, false)
+    }
+    if m.starts_with("blr") {
+        return (k == 0, false)
+    }
+    if da64x_is_store(m) {
+        return (true, false)
+    }
+    if da64x_is_load(m) {
+        if da64x_is_pair(m) {
+            return (false, k == 0 || k == 1)
+        }
+        return (false, k == 0)
+    }
+    if m == "movk" || m == "bfm" {
+        return (k == 0, k == 0)
+    }
+    if m == "stp" || m == "stnp" {
+        return (true, false)
+    }
+    let _ = ops
+    if k == 0 {
+        return (false, true)
+    }
+    (true, false)
+}
+
+priv fn da64x_recover(img: Image, f: Function) -> DA64XRecovered {
+    let insns = da64x_decode_insns(img, f)
+    // Choose frame base: prefer x29 when it is used as a memory base, else sp.
+    let frame_base = "sp"
+    for i in 0..insns.len() {
+        let ops = da64_split_ops(insns[i].operands)
+        for k in 0..ops.len() {
+            if da64x_mem_base_only(ops[k]) is .Some(base) {
+                if base == "x29" || base == "fp" {
+                    frame_base = "x29"
+                }
+            }
+        }
+    }
+
+    let params: Vec<DA64XParamState> = Vec.new()
+    for i in 0..8 {
+        params.push(DA64XParamState {
+            index: i,
+            key: DA64X_ARG64[i].clone(),
+            read: false,
+            written: false,
+            ty: .Unknown,
+        })
+    }
+    let scan = DA64XScan {
+        regs: Vec.new(),
+        locals: Vec.new(),
+        params,
+        ret_ty: .Unknown,
+        ret_seq: 0,
+        seq: 0,
+    }
+
+    for i in 0..insns.len() {
+        let insn = insns[i]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m.is_empty() || m == "nop" {
+            continue
+        }
+        let ops = da64_split_ops(insn.operands)
+        let is_pair = da64x_is_pair(m)
+        let is_load = da64x_is_load(m)
+        let is_store = da64x_is_store(m)
+        let mem_idx = if is_pair && ops.len() >= 3 {
+            2
+        } else {
+            1
+        }
+
+        // Memory base pointers and local accesses first (so loads observe local types).
+        for k in 0..ops.len() {
+            let base_opt = da64x_mem_base_only(ops[k])
+            let .Some(base_raw) = base_opt else { continue }
+            let .Some(base_pair) = da64x_reg_parse(base_raw) else { continue }
+            let base = base_pair.0
+            // Mark base register as pointer read.
+            let is_arg_base = base == "x0" || base == "x1" || base == "x2" || base == "x3"
+                || base == "x4" || base == "x5" || base == "x6" || base == "x7"
+            if is_arg_base {
+                da64x_mark_param_read(base, 64, true, mut scan)
+            }
+            let oldb = da64x_reg_ty(scan, base)
+            let origin = da64x_reg_origin(scan, base)
+            if !(oldb is .Pointer(_)) {
+                da64x_set_reg(base, .Pointer(64), origin, mut scan)
+                if origin is .Some(off) {
+                    da64x_update_local(mut scan, off, .Pointer(64), 64, true, false)
+                }
+            }
+            if k != mem_idx || !(is_load || is_store) {
+                continue
+            }
+            if da64_parse_mem(ops[k]) is .None {
+                continue
+            }
+            let mem = da64_parse_mem(ops[k]) ?? (base.clone(), 0, false, 0, false)
+            if mem.4 {
+                continue
+            }
+            if is_pair {
+                let r1 = if ops.len() > 0 { ops[0].trim().clone() } else { "" }
+                let r2 = if ops.len() > 1 { ops[1].trim().clone() } else { "" }
+                let saved_fp = (r1 == "x29" || r1 == "x30") && (r2 == "x29" || r2 == "x30")
+                if saved_fp && mem.0 == "sp" {
+                    continue
+                }
+            }
+            if mem.0 != frame_base && !(frame_base == "x29" && mem.0 == "fp") {
+                continue
+            }
+            let disp = mem.1
+            if is_pair {
+                let r1 = if ops.len() > 0 { ops[0].trim().clone() } else { "" }
+                let elem_bits = da64x_mem_bits(m, r1)
+                let elem_bytes = (elem_bits / 8).to_i64()
+                for s in 0..2 {
+                    let off = if s == 0 { disp } else { disp + elem_bytes }
+                    let ty = da64x_local_ty(scan, off)
+                    let new_ty = if !(ty is .Unknown) { ty } else { da64x_size_type((elem_bits / 8).to_u64()) }
+                    da64x_update_local(mut scan, off, new_ty, elem_bits, is_load, is_store)
+                }
+            } else {
+                let reg = if ops.len() > 0 { ops[0].trim().clone() } else { "" }
+                let bits = da64x_mem_bits(m, reg)
+                let ty: InferredType = if is_store {
+                    if da64x_reg_parse(reg) is .Some(rpair) {
+                        let rt = da64x_reg_ty(scan, rpair.0)
+                        if rt is .Pointer(_) {
+                            rt
+                        } else {
+                            InferredType.Int(bits)
+                        }
+                    } else {
+                        InferredType.Int(bits)
+                    }
+                } else {
+                    let existing = da64x_local_ty(scan, disp)
+                    if existing is .Unknown {
+                        InferredType.Int(bits)
+                    } else {
+                        existing
+                    }
+                }
+                da64x_update_local(mut scan, disp, ty, bits, is_load, is_store)
+            }
+        }
+
+        // Register operands: reads first so read-before-write params are observed.
+        for k in 0..ops.len() {
+            if ops[k].trim().starts_with("[") {
+                continue
+            }
+            if da64x_reg_parse(ops[k]) is .None {
+                continue
+            }
+            let (is_read, is_write) = da64x_op_rw(m, ops.view_of(), k)
+            if is_read {
+                da64x_record_reg_op(m, ops.view_of(), k, false, true, false, mut scan)
+            }
+            let _ = is_write
+        }
+        for k in 0..ops.len() {
+            if ops[k].trim().starts_with("[") {
+                continue
+            }
+            if da64x_reg_parse(ops[k]) is .None {
+                continue
+            }
+            let (is_read, is_write) = da64x_op_rw(m, ops.view_of(), k)
+            if is_write {
+                da64x_record_reg_op(m, ops.view_of(), k, true, false, false, mut scan)
+            }
+            let _ = is_read
+        }
+        // bl writes x30 link register (not an argument register).
+        if m == "bl" || m.starts_with("blr") {
+            let old = da64x_reg_ty(scan, "x30")
+            da64x_set_reg("x30", if old is .Unknown { .Int(64) } else { old }, .None, mut scan)
+        }
+    }
+
+    let locals: Vec<InferredLocal> = Vec.new()
+    let states = scan.locals
+    // Sort deterministically by offset.
+    sort_local_states(mut states)
+    for i in 0..states.len() {
+        if locals.len() >= DA64X_MAX_LOCALS {
+            break
+        }
+        let l = states[i]
+        let ty = if l.ty is .Unknown { da64x_size_type(l.size) } else { l.ty }
+        locals.push(InferredLocal {
+            stack_offset: l.offset,
+            name: da64x_local_name(l.offset),
+            ty,
+            written: l.writes,
+            read: l.reads,
+        })
+    }
+    let out_params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..scan.params.len() {
+        let p = scan.params[i]
+        if p.read {
+            let ty: InferredType = if p.ty is .Unknown { .Int(64) } else { p.ty }
+            out_params.push((p.index, ty))
+        }
+    }
+    let return_type: InferredType = if scan.ret_seq > 0 { scan.ret_ty } else { .Unknown }
+    DA64XRecovered {
+        func_addr: f.addr,
+        locals,
+        params: out_params,
+        return_type,
+        frame_base: frame_base.clone(),
+    }
+}
+
+priv fn sort_local_states(mut states: Vec<DA64XLocalState>) {
+    // Insertion sort keeps the bounded local list deterministic.
+    for i in 1..states.len() {
+        let key = DA64XLocalState {
+            offset: states[i].offset,
+            ty: states[i].ty,
+            size: states[i].size,
+            reads: states[i].reads,
+            writes: states[i].writes,
+        }
+        let j = i
+        while j > 0 && states[j - 1].offset > key.offset {
+            states[j] = DA64XLocalState {
+                offset: states[j - 1].offset,
+                ty: states[j - 1].ty,
+                size: states[j - 1].size,
+                reads: states[j - 1].reads,
+                writes: states[j - 1].writes,
+            }
+            j -= 1
+        }
+        states[j] = key
+    }
+}
+
+priv fn da64x_recover_types(img: Image, analysis: Analysis, func_index: u64) -> Option<DA64XRecovered> {
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    if !(img.info.arch is .AArch64) {
+        return .None
+    }
+    .Some(da64x_recover(img, analysis.functions[func_index]))
+}
+
+priv fn da64x_type_section(rec: DA64XRecovered) -> str {
+    let out = ""
+    if !(rec.return_type is .Unknown) {
+        out.push("    // return: ")
+        out.push(dc_type_name(rec.return_type))
+        out.push("\n")
+    }
+    for i in 0..rec.params.len() {
+        let idx = rec.params[i].0
+        let ty = rec.params[i].1
+        out.push("    // param x")
+        out.push("${idx}")
+        out.push(": ")
+        out.push(dc_type_name(ty))
+        out.push("\n")
+    }
+    let count: u64 = 0
+    for i in 0..rec.locals.len() {
+        if count >= DC_MAX_TYPEDECLS {
+            break
+        }
+        let l = rec.locals[i]
+        let tname = dc_type_name(l.ty)
+        out.push("    ")
+        out.push(tname)
+        if !tname.ends_with("*") {
+            out.push(" ")
+        }
+        out.push(l.name)
+        out.push(";\n")
+        count += 1
+    }
+    out
+}
+
+priv fn da64x_build_ctx(img: Image, analysis: Analysis, f: Function, rec: DA64XRecovered) -> DA64XCtx {
+    let locals: Vec<DA64XLocal> = Vec.new()
+    for i in 0..rec.locals.len() {
+        let l = rec.locals[i]
+        locals.push(DA64XLocal { offset: l.stack_offset, name: l.name.clone(), ty: l.ty })
+    }
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..rec.params.len() {
+        params.push((rec.params[i].0, rec.params[i].1))
+    }
+    let names: Vec<(u64, str)> = Vec.new()
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if s.addr != 0 && !s.import && !s.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == s.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(s.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((s.addr, clean))
+            }
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        let func = analysis.functions[i]
+        if func.addr != 0 && !func.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == func.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(func.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((func.addr, clean))
+            }
+        }
+    }
+    let _ = f
+    DA64XCtx {
+        locals,
+        params,
+        frame_base: rec.frame_base.clone(),
+        call_names: names,
+    }
+}
