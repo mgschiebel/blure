@@ -1,0 +1,2322 @@
+/// Expression, width/cast, call, branch-condition and stack-type helpers for PowerPC.
+///
+/// Tracks a bounded per-block symbolic environment for GPRs so known constants and simple
+/// expressions propagate into later ALU ops, loads/stores, compares and call arguments;
+/// self-referential updates are dropped to avoid cycles, and compound operands are
+/// parenthesized. Also decodes the handful of common PPC instructions the shared decoder does
+/// not cover (`rlwinm`/`rlwimi`, `extsb`/`extsh`/`extsw`, `mflr`/`mtlr`/`mfctr`/`mtctr`) from
+/// raw words. Stack locals are recovered from bounded linear scans of `r1` frame offsets;
+/// call targets resolve through image symbols and analysis function names.
+///
+/// shortcut: expression propagation is limited to one basic block and stack locals only cover
+/// plain `disp(r1)` accesses; upgrade if cross-block SSA or indexed frames are needed.
+namespace engine
+
+priv const DPPCX_MAX_EXPR: u64 = 160
+priv const DPPCX_MAX_INSNS: u64 = 4096
+priv const DPPCX_MAX_LOCALS: u64 = 256
+
+priv struct DPPCXExpr {
+    key: str
+    text: str
+    width: u16
+    origin: Option<i64>
+}
+
+priv struct DPPCXEnv {
+    exprs: Vec<DPPCXExpr>
+    cmp_has: bool
+    cmp_cr: u64
+    cmp_unsigned: bool
+    cmp_lhs: str
+    cmp_rhs: str
+    defined_args: u64
+}
+
+priv struct DPPCXVal {
+    text: str
+    origin: Option<i64>
+}
+
+priv struct DPPCXLocal {
+    offset: i64
+    name: str
+    ty: InferredType
+}
+
+@derive(Copy)
+priv struct DPPCXLocalState {
+    offset: i64
+    width: u16
+    has_signed: bool
+    has_unsigned: bool
+    pointer: bool
+}
+
+priv struct DPPCXScan {
+    locals: Vec<DPPCXLocalState>
+    written_mask: u64
+    param_seen: u64
+    param_ptr: u64
+    ret_ty: InferredType
+    has_ret: bool
+    budget: u64
+}
+
+priv struct DPPCXRecovered {
+    locals: Vec<DPPCXLocal>
+    params: Vec<(u64, InferredType)>
+    return_type: InferredType
+    has_return: bool
+}
+
+priv struct DPPCXCtx {
+    is64: bool
+    xlen: u16
+    call_names: Vec<(u64, str)>
+    locals: Vec<DPPCXLocal>
+    params: Vec<(u64, InferredType)>
+}
+
+// ── primitives ─────────────────────────────────────────────────────────────────────────────
+
+priv fn dppcx_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dppcx_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+priv fn dppcx_i64_text(v: i64) -> str {
+    if v < 0 {
+        "-0x${hex_u64(dppcx_abs_i64(v))}"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+priv fn dppcx_bit(idx: u64) -> u64 {
+    let b: u64 = 1
+    b << idx
+}
+
+priv fn dppcx_reg_idx(op: str) -> Option<u64> {
+    let t = op.trim()
+    if t.len() < 2 || t.len() > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 1..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v > 31 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn dppcx_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn dppcx_has_token(text: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && !dppcx_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < text.len() && dppcx_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start && text[start..i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dppcx_is_atom(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let depth: u64 = 0
+    let local_name = s.starts_with("local_")
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '[' {
+            depth += 1
+        } else if c == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 {
+            if c == ' ' || c == '(' || c == ')' || c == '+' || c == '*' || c == '/' || c == '%'
+                || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '?' || c == ':'
+                || c == '!' || c == '~' || c == ',' {
+                return false
+            }
+            if c == '-' && i > 0 && !local_name {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn dppcx_fully_wrapped(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '(' || s.byte(s.len() - 1) != ')' {
+        return false
+    }
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            if depth == 0 && i + 1 < s.len() {
+                return false
+            }
+        }
+    }
+    depth == 0
+}
+
+priv fn dppcx_paren(s: str) -> str {
+    if dppcx_is_atom(s) || dppcx_fully_wrapped(s) {
+        return s.clone()
+    }
+    let out = "("
+    out.push(s)
+    out.push(")")
+    out
+}
+
+priv fn dppcx_combine(a: str, op: str, b: str) -> str {
+    let out = ""
+    out.push(dppcx_paren(a))
+    out.push(" ")
+    out.push(op)
+    out.push(" ")
+    out.push(dppcx_paren(b))
+    out
+}
+
+priv fn dppcx_cast_expr(ty: str, expr: str) -> str {
+    let out = "("
+    out.push(ty)
+    out.push(")")
+    if dppcx_is_atom(expr) {
+        out.push(expr)
+    } else {
+        out.push("(")
+        out.push(expr)
+        out.push(")")
+    }
+    out
+}
+
+priv fn dppcx_apply_cast(ty: str, text: str) -> str {
+    if ty.is_empty() {
+        return text.clone()
+    }
+    if text.starts_with("(${ty})") {
+        return text.clone()
+    }
+    dppcx_cast_expr(ty, text)
+}
+
+priv fn dppcx_unsigned_type(bits: u16) -> str {
+    if bits == 8 {
+        "uint8_t"
+    } else if bits == 16 {
+        "uint16_t"
+    } else if bits == 32 {
+        "uint32_t"
+    } else {
+        "uint64_t"
+    }
+}
+
+priv fn dppcx_signed_type(bits: u16) -> str {
+    if bits == 8 {
+        "int8_t"
+    } else if bits == 16 {
+        "int16_t"
+    } else if bits == 32 {
+        "int32_t"
+    } else {
+        "int64_t"
+    }
+}
+
+priv fn dppcx_parse_u64_lit(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.is_empty() || t.len() > 20 || t.byte(0) == '-' {
+        return .None
+    }
+    if t.starts_with("0x") || t.starts_with("0X") {
+        if t.len() < 3 || t.len() > 18 {
+            return .None
+        }
+        let val: u64 = 0
+        for i in 2..t.len() {
+            let .Some(n) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+            if val > (std.u64.MAX - n.to_u64()) / 16 {
+                return .None
+            }
+            val = val * 16 + n.to_u64()
+        }
+        return .Some(val)
+    }
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+priv fn dppcx_is_const_text(text: str) -> bool {
+    let t = text.trim()
+    if t.len() > 1 && t.byte(0) == '-' {
+        return dppcx_parse_u64_lit(t[1..].trim().clone()) is .Some(_)
+    }
+    dppcx_parse_u64_lit(t) is .Some(_)
+}
+
+priv fn dppcx_is_zero_op(op: str) -> bool {
+    if dppc_parse_signed(op) is .Some(v) {
+        return v == 0
+    }
+    false
+}
+
+// ── expression environment ────────────────────────────────────────────────────────────────
+
+priv fn dppcx_env_new() -> DPPCXEnv {
+    DPPCXEnv {
+        exprs: Vec.new(),
+        cmp_has: false,
+        cmp_cr: 0,
+        cmp_unsigned: false,
+        cmp_lhs: "",
+        cmp_rhs: "",
+        defined_args: 0,
+    }
+}
+
+priv fn dppcx_lookup_expr(env: DPPCXEnv, key: str) -> Option<DPPCXExpr> {
+    for i in 0..env.exprs.len() {
+        if env.exprs[i].key == key {
+            let e = env.exprs[i]
+            return .Some(DPPCXExpr {
+                key: e.key.clone(),
+                text: e.text.clone(),
+                width: e.width,
+                origin: e.origin,
+            })
+        }
+    }
+    .None
+}
+
+priv fn dppcx_lookup_text(env: DPPCXEnv, key: str) -> Option<str> {
+    if dppcx_lookup_expr(env, key) is .Some(e) {
+        return .Some(e.text.clone())
+    }
+    .None
+}
+
+priv fn dppcx_clear_key(mut env: DPPCXEnv, key: str) {
+    let kept: Vec<DPPCXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        if e.key != key {
+            kept.push(DPPCXExpr {
+                key: e.key.clone(),
+                text: e.text.clone(),
+                width: e.width,
+                origin: e.origin,
+            })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn dppcx_set_expr(mut env: DPPCXEnv, key: str, text: str, width: u16, origin: Option<i64>) {
+    dppcx_clear_key(mut env, key)
+    if !text.is_empty() && text.len() <= DPPCX_MAX_EXPR && !dppcx_has_token(text, key) {
+        env.exprs.push(DPPCXExpr {
+            key: key.clone(),
+            text: text.clone(),
+            width,
+            origin,
+        })
+    }
+}
+
+priv fn dppcx_clear_cmp(mut env: DPPCXEnv) {
+    env.cmp_has = false
+    env.cmp_cr = 0
+    env.cmp_unsigned = false
+    env.cmp_lhs = ""
+    env.cmp_rhs = ""
+}
+
+priv fn dppcx_is_caller_saved(idx: u64) -> bool {
+    idx == 0 || (idx >= 3 && idx <= 12)
+}
+
+priv fn dppcx_clear_caller_saved(mut env: DPPCXEnv) {
+    let kept: Vec<DPPCXExpr> = Vec.new()
+    for i in 0..env.exprs.len() {
+        let e = env.exprs[i]
+        let drop = if dppcx_reg_idx(e.key) is .Some(idx) {
+            dppcx_is_caller_saved(idx)
+        } else {
+            false
+        }
+        if !drop {
+            kept.push(DPPCXExpr {
+                key: e.key.clone(),
+                text: e.text.clone(),
+                width: e.width,
+                origin: e.origin,
+            })
+        }
+    }
+    env.exprs = kept
+}
+
+priv fn dppcx_clear_operand_regs(mut env: DPPCXEnv, text: str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        while i < n && !dppcx_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && dppcx_ident_byte(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = text[start..i]
+            if dppcx_reg_idx(tok) is .Some(idx) {
+                dppcx_clear_key(mut env, "r${idx}")
+            }
+        }
+    }
+}
+
+priv fn dppcx_src_text(op: str, env: DPPCXEnv, ctx: DPPCXCtx) -> str {
+    let t = op.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if dppcx_reg_idx(t) is .Some(_) {
+        if dppcx_lookup_text(env, t) is .Some(txt) {
+            return txt
+        }
+        return pc_sanitize(t, DC_MAX_OPERAND)
+    }
+    if dppc_parse_signed(t) is .Some(_) {
+        return dppc_imm_text(t)
+    }
+    let _ = ctx
+    pc_sanitize(t, DC_MAX_OPERAND)
+}
+
+priv fn dppcx_assign_env(
+    mut env: DPPCXEnv,
+    dst_op: str,
+    text: str,
+    width: u16,
+    origin: Option<i64>,
+) {
+    let .Some(idx) = dppcx_reg_idx(dst_op) else { return }
+    let key = "r${idx}"
+    dppcx_set_expr(mut env, key, text, width, origin)
+    if idx >= 3 && idx <= 10 {
+        env.defined_args = env.defined_args | dppcx_bit(idx)
+    }
+}
+
+// ── memory/local/cast helpers ─────────────────────────────────────────────────────────────
+
+priv fn dppcx_type_bits(t: InferredType) -> u16 {
+    if t is .Int(w) {
+        return w
+    }
+    if t is .UInt(w) {
+        return w
+    }
+    if t is .Pointer(w) {
+        return w
+    }
+    if t is .Float(w) {
+        return w
+    }
+    0
+}
+
+priv fn dppcx_local_name(offset: i64) -> str {
+    "local_${dppcx_i64_text(offset)}"
+}
+
+priv fn dppcx_local_match(ctx: DPPCXCtx, offset: i64) -> Option<DPPCXLocal> {
+    for i in 0..ctx.locals.len() {
+        if ctx.locals[i].offset == offset {
+            let l = ctx.locals[i]
+            return .Some(DPPCXLocal {
+                offset: l.offset,
+                name: l.name.clone(),
+                ty: l.ty,
+            })
+        }
+    }
+    .None
+}
+
+/// Resolves a memory reference to a local name when it matches a recovered `r1` offset,
+/// otherwise renders `mem[base +/- disp]`. Returns `(text, local_width)`.
+priv fn dppcx_mem_ref(base: str, disp: i64, env: DPPCXEnv, ctx: DPPCXCtx) -> (str, u16) {
+    if dppc_is_zero_base(base) {
+        return (dppc_mem_expr(base, disp), 0)
+    }
+    let offset_opt: Option<i64> = if dppcx_reg_idx(base) is .Some(bi) {
+        if bi == 1 {
+            .Some(disp)
+        } else if dppcx_lookup_expr(env, base) is .Some(e) {
+            if e.origin is .Some(o) {
+                .Some(o + disp)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if offset_opt is .Some(off) {
+        if dppcx_local_match(ctx, off) is .Some(l) {
+            return (l.name.clone(), dppcx_type_bits(l.ty))
+        }
+    }
+    let base_text = if dppcx_reg_idx(base) is .Some(bi) {
+        if bi == 1 {
+            "r1"
+        } else if dppcx_lookup_expr(env, base) is .Some(e) {
+            if e.origin is .None && !dppcx_is_const_text(e.text) && e.text.len() <= 64 {
+                e.text.clone()
+            } else {
+                base.clone()
+            }
+        } else {
+            base.clone()
+        }
+    } else {
+        base.clone()
+    }
+    let out = "mem["
+    out.push(dppcx_paren(base_text))
+    if disp != 0 {
+        if disp < 0 {
+            out.push(" - 0x")
+        } else {
+            out.push(" + 0x")
+        }
+        out.push(hex_u64(dppcx_abs_i64(disp)))
+    }
+    out.push("]")
+    (out, 0)
+}
+
+priv fn dppcx_mem_bits(m: str) -> u16 {
+    let base = dppc_strip_dot(m)
+    if base == "lbz" || base == "lbzu" || base == "stb" || base == "stbu" {
+        return 8
+    }
+    if base == "lhz" || base == "lhzu" || base == "lha" || base == "lhau" || base == "sth"
+        || base == "sthu" {
+        return 16
+    }
+    if base == "lwz" || base == "lwzu" || base == "stw" || base == "stwu" {
+        return 32
+    }
+    64
+}
+
+priv fn dppcx_load_signed(m: str) -> bool {
+    let base = dppc_strip_dot(m)
+    base == "lha" || base == "lhau"
+}
+
+priv fn dppcx_load_unsigned(m: str) -> bool {
+    let base = dppc_strip_dot(m)
+    base == "lbz" || base == "lbzu" || base == "lhz" || base == "lhzu" || base == "lwz"
+        || base == "lwzu" || base == "ld" || base == "ldu"
+}
+
+priv fn dppcx_load_type(m: str, xlen: u16) -> InferredType {
+    let bits = dppcx_mem_bits(m)
+    let w: u16 = if bits > xlen { xlen } else { bits }
+    if dppcx_load_signed(m) {
+        return .Int(w)
+    }
+    .UInt(w)
+}
+
+priv fn dppcx_load_cast_ty(m: str, xlen: u16) -> str {
+    let bits = dppcx_mem_bits(m)
+    if bits >= xlen {
+        return ""
+    }
+    if dppcx_load_signed(m) {
+        dppcx_signed_type(bits)
+    } else {
+        dppcx_unsigned_type(bits)
+    }
+}
+
+priv fn dppcx_store_cast_ty(m: str, xlen: u16) -> str {
+    let bits = dppcx_mem_bits(m)
+    if bits >= xlen {
+        return ""
+    }
+    dppcx_unsigned_type(bits)
+}
+
+// ── pure ALU expression builder ───────────────────────────────────────────────────────────
+
+priv fn dppcx_add_const_text(base: str, v: i64) -> str {
+    if v == 0 {
+        return base.clone()
+    }
+    if v < 0 {
+        return dppcx_combine(base, "-", "0x${hex_u64(dppcx_abs_i64(v))}")
+    }
+    dppcx_combine(base, "+", "0x${hex_u64(v.to_u64())}")
+}
+
+priv fn dppcx_rlwinm_mask(mb: u64, me: u64) -> u64 {
+    let mask: u64 = 0
+    let one: u64 = 1
+    let b = mb
+    while b <= me && b < 32 {
+        mask = mask | (one << (31 - b))
+        b += 1
+    }
+    mask
+}
+
+priv fn dppcx_alu_val(
+    base: str,
+    ops: [str],
+    env: DPPCXEnv,
+    ctx: DPPCXCtx,
+) -> Option<DPPCXVal> {
+    if base == "li" || base == "lis" {
+        if ops.len() != 2 {
+            return .None
+        }
+        if base == "li" {
+            let .Some(_) = dppc_parse_signed(ops[1]) else { return .None }
+            return .Some(DPPCXVal { text: dppc_imm_text(ops[1]), origin: .None })
+        }
+        let .Some(v) = dppc_parse_signed(ops[1]) else { return .None }
+        let low: u64 = if v < 0 {
+            (v + 0x10000).to_u64() & 0xFFFF
+        } else {
+            v.to_u64() & 0xFFFF
+        }
+        let high = low << 16
+        return .Some(DPPCXVal { text: "0x${hex_u64(high)}", origin: .None })
+    }
+    if base == "mr" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let origin: Option<i64> = if dppcx_reg_idx(ops[1]) is .Some(_) {
+            if dppcx_lookup_expr(env, ops[1].trim()) is .Some(e) {
+                e.origin
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        return .Some(DPPCXVal { text: src, origin })
+    }
+    if base == "ori" || base == "oris" || base == "xori" || base == "xoris" || base == "andi"
+        || base == "andis" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let .Some(last) = dc_parse_imm(ops[2]) else { return .None }
+        let val = if base == "oris" || base == "xoris" || base == "andis" {
+            last << 16
+        } else {
+            last
+        }
+        let imm_text = "0x${hex_u64(val)}"
+        if base == "andi" || base == "andis" {
+            if val == 0 {
+                return .Some(DPPCXVal { text: "0", origin: .None })
+            }
+            return .Some(DPPCXVal { text: dppcx_combine(src, "&", imm_text), origin: .None })
+        }
+        if val == 0 {
+            return .Some(DPPCXVal { text: src, origin: .None })
+        }
+        if base == "ori" || base == "oris" {
+            return .Some(DPPCXVal { text: dppcx_combine(src, "|", imm_text), origin: .None })
+        }
+        return .Some(DPPCXVal { text: dppcx_combine(src, "^", imm_text), origin: .None })
+    }
+    if base == "addi" || base == "addis" || base == "addic" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let .Some(v0) = dppc_parse_signed(ops[2]) else { return .None }
+        let v: i64 = if base == "addis" { v0 * 0x10000 } else { v0 }
+        let origin: Option<i64> = if base == "addi" && ops[1].trim() == "r1" && v != 0 {
+            .Some(v)
+        } else {
+            .None
+        }
+        return .Some(DPPCXVal { text: dppcx_add_const_text(src, v), origin })
+    }
+    if base == "mulli" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let .Some(_) = dppc_parse_signed(ops[2]) else { return .None }
+        return .Some(DPPCXVal {
+            text: dppcx_combine(src, "*", dppc_imm_text(ops[2])),
+            origin: .None,
+        })
+    }
+    if base == "subfic" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let .Some(_) = dppc_parse_signed(ops[2]) else { return .None }
+        return .Some(DPPCXVal {
+            text: dppcx_combine(dppc_imm_text(ops[2]), "-", src),
+            origin: .None,
+        })
+    }
+    if base == "and" || base == "andc" || base == "or" || base == "orc" || base == "xor"
+        || base == "nand" || base == "nor" || base == "eqv" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src1 = dppcx_src_text(ops[1], env, ctx)
+        let src2 = dppcx_src_text(ops[2], env, ctx)
+        if src1.is_empty() || src2.is_empty() {
+            return .None
+        }
+        let same_raw = ops[1].trim() == ops[2].trim()
+        if base == "and" {
+            if same_raw {
+                return .Some(DPPCXVal { text: src1, origin: .None })
+            }
+            if dppcx_is_zero_op(ops[1]) || dppcx_is_zero_op(ops[2]) {
+                return .Some(DPPCXVal { text: "0", origin: .None })
+            }
+            return .Some(DPPCXVal { text: dppcx_combine(src1, "&", src2), origin: .None })
+        }
+        if base == "or" {
+            if same_raw {
+                return .Some(DPPCXVal { text: src1, origin: .None })
+            }
+            if dppcx_is_zero_op(ops[1]) {
+                return .Some(DPPCXVal { text: src2, origin: .None })
+            }
+            if dppcx_is_zero_op(ops[2]) {
+                return .Some(DPPCXVal { text: src1, origin: .None })
+            }
+            return .Some(DPPCXVal { text: dppcx_combine(src1, "|", src2), origin: .None })
+        }
+        if base == "xor" {
+            if same_raw {
+                return .Some(DPPCXVal { text: "0", origin: .None })
+            }
+            if dppcx_is_zero_op(ops[1]) {
+                return .Some(DPPCXVal { text: src2, origin: .None })
+            }
+            if dppcx_is_zero_op(ops[2]) {
+                return .Some(DPPCXVal { text: src1, origin: .None })
+            }
+            return .Some(DPPCXVal { text: dppcx_combine(src1, "^", src2), origin: .None })
+        }
+        if base == "andc" {
+            let inv = "~${dppcx_paren(src2)}"
+            return .Some(DPPCXVal { text: dppcx_combine(src1, "&", inv), origin: .None })
+        }
+        if base == "orc" {
+            let inv = "~${dppcx_paren(src2)}"
+            return .Some(DPPCXVal { text: dppcx_combine(src1, "|", inv), origin: .None })
+        }
+        let inner = if base == "nand" {
+            dppcx_combine(src1, "&", src2)
+        } else if base == "nor" {
+            dppcx_combine(src1, "|", src2)
+        } else {
+            dppcx_combine(src1, "^", src2)
+        }
+        return .Some(DPPCXVal { text: "~${dppcx_paren(inner)}", origin: .None })
+    }
+    if base == "add" || base == "addc" || base == "adde" || base == "addme" || base == "addze" {
+        if ops.len() < 3 {
+            return .None
+        }
+        let src1 = dppcx_src_text(ops[1], env, ctx)
+        let src2 = dppcx_src_text(ops[2], env, ctx)
+        if src1.is_empty() || src2.is_empty() {
+            return .None
+        }
+        if dppcx_is_zero_op(ops[2]) {
+            return .Some(DPPCXVal { text: src1, origin: .None })
+        }
+        if base == "add" && dppcx_is_zero_op(ops[1]) {
+            return .Some(DPPCXVal { text: src2, origin: .None })
+        }
+        return .Some(DPPCXVal { text: dppcx_combine(src1, "+", src2), origin: .None })
+    }
+    if base == "subf" || base == "subfc" || base == "subfe" || base == "subfme"
+        || base == "subfze" {
+        if ops.len() < 3 {
+            return .None
+        }
+        let src1 = dppcx_src_text(ops[1], env, ctx)
+        let src2 = dppcx_src_text(ops[2], env, ctx)
+        if src1.is_empty() || src2.is_empty() {
+            return .None
+        }
+        if dppcx_is_zero_op(ops[1]) {
+            return .Some(DPPCXVal { text: src2, origin: .None })
+        }
+        if dppcx_is_zero_op(ops[2]) {
+            return .Some(DPPCXVal { text: "-${dppcx_paren(src1)}", origin: .None })
+        }
+        return .Some(DPPCXVal { text: dppcx_combine(src2, "-", src1), origin: .None })
+    }
+    if base == "neg" {
+        if ops.len() < 2 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        return .Some(DPPCXVal { text: "-${dppcx_paren(src)}", origin: .None })
+    }
+    if base == "slw" || base == "srw" || base == "sraw" || base == "srawi" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src1 = dppcx_src_text(ops[1], env, ctx)
+        if src1.is_empty() {
+            return .None
+        }
+        let is_shift_imm = base == "srawi"
+        let src2 = if is_shift_imm {
+            let .Some(_) = dppc_parse_signed(ops[2]) else { return .None }
+            dppc_imm_text(ops[2])
+        } else {
+            let s = dppcx_src_text(ops[2], env, ctx)
+            if s.is_empty() {
+                return .None
+            }
+            s
+        }
+        let zero_shift = dppcx_is_zero_op(ops[2])
+        if base == "sraw" || base == "srawi" {
+            let sbase = dppcx_cast_expr("int32_t", src1)
+            if zero_shift {
+                return .Some(DPPCXVal { text: sbase, origin: .None })
+            }
+            let text = sbase
+            text.push(" >> ")
+            text.push(dppcx_paren(src2))
+            return .Some(DPPCXVal { text, origin: .None })
+        }
+        let base_src = if ctx.is64 {
+            dppcx_cast_expr("uint32_t", src1)
+        } else {
+            src1
+        }
+        if zero_shift {
+            return .Some(DPPCXVal { text: base_src, origin: .None })
+        }
+        let op = if base == "slw" { "<<" } else { ">>" }
+        let text = base_src
+        text.push(" ")
+        text.push(op)
+        text.push(" ")
+        text.push(dppcx_paren(src2))
+        return .Some(DPPCXVal { text, origin: .None })
+    }
+    if base == "mullw" || base == "divw" || base == "divwu" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let src1 = dppcx_src_text(ops[1], env, ctx)
+        let src2 = dppcx_src_text(ops[2], env, ctx)
+        if src1.is_empty() || src2.is_empty() {
+            return .None
+        }
+        let op = if base == "mullw" {
+            "*"
+        } else {
+            "/"
+        }
+        return .Some(DPPCXVal { text: dppcx_combine(src1, op, src2), origin: .None })
+    }
+    if base == "extsb" || base == "extsh" || base == "extsw" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let ty = if base == "extsb" {
+            "int8_t"
+        } else if base == "extsh" {
+            "int16_t"
+        } else {
+            "int32_t"
+        }
+        return .Some(DPPCXVal { text: dppcx_cast_expr(ty, src), origin: .None })
+    }
+    if base == "rlwinm" {
+        if ops.len() != 5 {
+            return .None
+        }
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if src.is_empty() {
+            return .None
+        }
+        let .Some(sh) = dppc_parse_signed(ops[2]) else { return .None }
+        let .Some(mb) = dppc_parse_signed(ops[3]) else { return .None }
+        let .Some(me) = dppc_parse_signed(ops[4]) else { return .None }
+        if sh < 0 || sh > 31 || mb < 0 || mb > 31 || me < 0 || me > 31 {
+            return .None
+        }
+        let shu = sh.to_u64()
+        let mbu = mb.to_u64()
+        let meu = me.to_u64()
+        let mask = dppcx_rlwinm_mask(mbu, meu)
+        if sh == 0 && mask == 0xffffffff {
+            return .Some(DPPCXVal { text: src, origin: .None })
+        }
+        let base_src = if ctx.is64 {
+            dppcx_cast_expr("uint32_t", src)
+        } else {
+            src
+        }
+        if sh == 0 {
+            if mask == 0 {
+                return .Some(DPPCXVal { text: "0", origin: .None })
+            }
+            return .Some(DPPCXVal {
+                text: dppcx_combine(base_src, "&", "0x${hex_u64(mask)}"),
+                origin: .None,
+            })
+        }
+        if mbu == 0 && meu == 31 - shu {
+            let text = base_src
+            text.push(" << 0x")
+            text.push(hex_u64(shu))
+            return .Some(DPPCXVal { text, origin: .None })
+        }
+        if mbu == 32 - shu && meu == 31 {
+            let amt = 32 - shu
+            let text = base_src
+            text.push(" >> 0x")
+            text.push(hex_u64(amt))
+            return .Some(DPPCXVal { text, origin: .None })
+        }
+        let left = base_src
+        left.push(" << 0x")
+        left.push(hex_u64(shu))
+        let rbase = if ctx.is64 {
+            dppcx_cast_expr("uint32_t", dppcx_src_text(ops[1], env, ctx))
+        } else {
+            dppcx_src_text(ops[1], env, ctx)
+        }
+        let right = rbase
+        right.push(" >> 0x")
+        right.push(hex_u64(32 - shu))
+        let rot = dppcx_combine(left, "|", right)
+        let text = if mask == 0xffffffff {
+            rot
+        } else {
+            dppcx_combine(rot, "&", "0x${hex_u64(mask)}")
+        }
+        return .Some(DPPCXVal { text, origin: .None })
+    }
+    .None
+}
+
+// ── compare/branch conditions ─────────────────────────────────────────────────────────────
+
+priv fn dppcx_cmp_unsigned_base(base: str) -> bool {
+    base == "cmplwi" || base == "cmpli" || base == "cmpldi" || base == "cmplw"
+        || base == "cmpld"
+}
+
+priv fn dppcx_capture_cmp(insn: Instruction, mut env: DPPCXEnv, ctx: DPPCXCtx) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let base = dppc_strip_dot(m)
+    if !dppc_is_cmp(base) {
+        return
+    }
+    let ops = dppc_ops(insn.operands)
+    let cr: u64 = 0
+    let lhs_i: u64 = 0
+    let rhs_i: u64 = 1
+    if ops.len() >= 3 {
+        let crt = dppc_op_text(ops[0])
+        if crt.len() < 3 || crt[0..2].clone() != "cr" {
+            dppcx_clear_cmp(mut env)
+            return
+        }
+        let .Some(v) = dc_parse_imm(crt[2..].trim().clone()) else {
+            dppcx_clear_cmp(mut env)
+            return
+        }
+        if v > 7 {
+            dppcx_clear_cmp(mut env)
+            return
+        }
+        cr = v
+        lhs_i = 1
+        rhs_i = 2
+    } else if ops.len() != 2 {
+        dppcx_clear_cmp(mut env)
+        return
+    }
+    let lhs = dppcx_src_text(ops[lhs_i], env, ctx)
+    let rhs = if dppc_cmp_imm(base) {
+        dppc_imm_text(ops[rhs_i])
+    } else {
+        dppcx_src_text(ops[rhs_i], env, ctx)
+    }
+    if lhs.is_empty() || rhs.is_empty() {
+        dppcx_clear_cmp(mut env)
+        return
+    }
+    env.cmp_has = true
+    env.cmp_cr = cr
+    env.cmp_unsigned = dppcx_cmp_unsigned_base(base)
+    env.cmp_lhs = lhs
+    env.cmp_rhs = rhs
+}
+
+priv fn dppcx_cmp_side(text: str, unsigned: bool, xlen: u16) -> str {
+    if !unsigned {
+        return dppcx_paren(text)
+    }
+    if dppcx_is_const_text(text) {
+        return text.clone()
+    }
+    let ty = if xlen == 32 {
+        "uint32_t"
+    } else {
+        "uint64_t"
+    }
+    dppcx_cast_expr(ty, text)
+}
+
+priv fn dppcx_cmp_pair(
+    bit: u64,
+    lhs: str,
+    rhs: str,
+    unsigned: bool,
+    xlen: u16,
+) -> Option<(str, str)> {
+    let l = dppcx_cmp_side(lhs, unsigned, xlen)
+    let r = dppcx_cmp_side(rhs, unsigned, xlen)
+    if bit == 0 {
+        return .Some(("${l} < ${r}", "${l} >= ${r}"))
+    }
+    if bit == 1 {
+        return .Some(("${l} > ${r}", "${l} <= ${r}"))
+    }
+    if bit == 2 {
+        return .Some(("${l} == ${r}", "${l} != ${r}"))
+    }
+    .None
+}
+
+priv fn dppcx_pair_truth(pair: (str, str), truth: bool) -> (str, str) {
+    if truth {
+        return (pair.0.clone(), pair.1.clone())
+    }
+    (pair.1.clone(), pair.0.clone())
+}
+
+/// Builds `(condition, inverse)` for a PPC conditional branch using the captured compare.
+priv fn dppcx_branch_cond(
+    m: str,
+    ops: [str],
+    env: DPPCXEnv,
+    ctx: DPPCXCtx,
+) -> Option<(str, str)> {
+    let base = dppc_strip_dot(m)
+    let is_alias = base == "beq" || base == "bne" || base == "blt" || base == "bge"
+        || base == "bgt" || base == "ble"
+    if is_alias {
+        let cr: u64 = 0
+        if ops.len() >= 2 {
+            let first = dppc_op_text(ops[0])
+            if first.len() >= 2 && first[0..2].clone() == "cr" {
+                let .Some(v) = dc_parse_imm(first[2..].trim().clone()) else { return .None }
+                if v > 7 {
+                    return .None
+                }
+                cr = v
+            } else if ops.len() != 1 {
+                // Alias operands are either `[crN,] target`; a non-cr first operand with two
+                // operands is malformed.
+                return .None
+            }
+        }
+        if !env.cmp_has || env.cmp_cr != cr {
+            return .None
+        }
+        let bit: u64 = if base == "blt" || base == "bge" {
+            0
+        } else if base == "bgt" || base == "ble" {
+            1
+        } else {
+            2
+        }
+        let truth = base == "beq" || base == "blt" || base == "bgt"
+        let .Some(pair) = dppcx_cmp_pair(
+            bit,
+            env.cmp_lhs,
+            env.cmp_rhs,
+            env.cmp_unsigned,
+            ctx.xlen,
+        ) else { return .None }
+        return .Some(dppcx_pair_truth(pair, truth))
+    }
+    let is_bt = base == "bt" || base == "btl"
+    let is_bf = base == "bf" || base == "bfl"
+    let is_bc = base == "bc" || base == "bcl"
+    if !is_bt && !is_bf && !is_bc {
+        return .None
+    }
+    let bi: u64 = 0
+    let truth: bool = is_bt
+    if is_bc {
+        if ops.len() < 2 {
+            return .None
+        }
+        let .Some(bo) = dc_parse_imm(dppc_op_text(ops[0])) else { return .None }
+        let bo_core = bo & 0x1C
+        if bo_core != 0x0C && bo_core != 0x04 {
+            return .None
+        }
+        truth = bo_core == 0x0C
+        let .Some(v) = dc_parse_imm(dppc_op_text(ops[1])) else { return .None }
+        bi = v
+    } else {
+        if ops.len() < 1 {
+            return .None
+        }
+        let .Some(v) = dc_parse_imm(dppc_op_text(ops[0])) else { return .None }
+        bi = v
+    }
+    if bi > 31 {
+        return .None
+    }
+    let cr = bi / 4
+    let bit = bi % 4
+    if !env.cmp_has || env.cmp_cr != cr {
+        return .None
+    }
+    let .Some(pair) = dppcx_cmp_pair(
+        bit,
+        env.cmp_lhs,
+        env.cmp_rhs,
+        env.cmp_unsigned,
+        ctx.xlen,
+    ) else { return .None }
+    .Some(dppcx_pair_truth(pair, truth))
+}
+
+// ── extended decoding for instructions the shared decoder omits ───────────────────────────
+
+priv fn dppcx_decode_ext(bytes: [u8], addr: u64, little_endian: bool) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w: u32 = if little_endian {
+        bytes[0].to_u32()
+            | (bytes[1].to_u32() << 8)
+            | (bytes[2].to_u32() << 16)
+            | (bytes[3].to_u32() << 24)
+    } else {
+        (bytes[0].to_u32() << 24)
+            | (bytes[1].to_u32() << 16)
+            | (bytes[2].to_u32() << 8)
+            | bytes[3].to_u32()
+    }
+    let op = (w >> 26) & 0x3F
+    let mnem: str = ""
+    let operands: str = ""
+    if op == 21 || op == 20 {
+        let rs = ((w >> 21) & 31).to_u64()
+        let ra = ((w >> 16) & 31).to_u64()
+        let sh = ((w >> 11) & 31).to_u64()
+        let mb = ((w >> 6) & 31).to_u64()
+        let me = ((w >> 1) & 31).to_u64()
+        let rc = (w & 1) != 0
+        let stem = if op == 21 { "rlwinm" } else { "rlwimi" }
+        mnem = if rc { "${stem}." } else { stem.clone() }
+        operands = "r${ra}, r${rs}, 0x${hex_u64(sh)}, 0x${hex_u64(mb)}, 0x${hex_u64(me)}"
+    } else if op == 31 {
+        let xo = (w >> 1) & 0x3FF
+        let rs = ((w >> 21) & 31).to_u64()
+        let ra = ((w >> 16) & 31).to_u64()
+        if xo == 954 || xo == 922 || xo == 986 {
+            let stem = if xo == 954 {
+                "extsb"
+            } else if xo == 922 {
+                "extsh"
+            } else {
+                "extsw"
+            }
+            let rc = (w & 1) != 0
+            mnem = if rc { "${stem}." } else { stem.clone() }
+            operands = "r${ra}, r${rs}"
+        } else if xo == 339 || xo == 467 {
+            let low = ((w >> 16) & 31).to_u64()
+            let high = ((w >> 11) & 31).to_u64()
+            let spr = (high << 5) | low
+            if spr == 8 || spr == 9 {
+                let r = ((w >> 21) & 31).to_u64()
+                if xo == 339 {
+                    mnem = if spr == 8 { "mflr" } else { "mfctr" }
+                } else {
+                    mnem = if spr == 8 { "mtlr" } else { "mtctr" }
+                }
+                operands = "r${r}"
+            }
+        }
+    }
+    if mnem.is_empty() {
+        return .None
+    }
+    .Some(Instruction {
+        addr,
+        size: 4,
+        bytes: std.slice.to_vec(bytes[0..4]),
+        mnemonic: mnem,
+        operands,
+        target: .None,
+    })
+}
+
+priv fn dppcx_decode_buf(buf: [u8], addr: u64, little_endian: bool) -> Option<Instruction> {
+    let base: Option<Instruction> = if little_endian {
+        decode_ppc(buf, addr)
+    } else {
+        decode_ppc_be(buf, addr)
+    }
+    let .Some(insn) = base else { return dppcx_decode_ext(buf, addr, little_endian) }
+    .Some(insn)
+}
+
+priv fn dppcx_decode_one(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    dppcx_decode_buf(buf.view_of(), addr, img.info.little_endian)
+}
+
+// ── calls ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn dppcx_call_name(addr: u64, ctx: DPPCXCtx) -> Option<str> {
+    for i in 0..ctx.call_names.len() {
+        if ctx.call_names[i].0 == addr {
+            return .Some(ctx.call_names[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn dppcx_param_has(ctx: DPPCXCtx, idx: u64) -> bool {
+    for i in 0..ctx.params.len() {
+        if ctx.params[i].0 == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dppcx_call_args(env: DPPCXEnv, ctx: DPPCXCtx) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    let stop = false
+    for i in 0..8 {
+        if stop {
+            break
+        }
+        let reg_key = "r${3 + i}"
+        let found: Option<str> = if dppcx_lookup_text(env, reg_key) is .Some(t) {
+            .Some(t)
+        } else if dppcx_param_has(ctx, i) {
+            .Some(reg_key)
+        } else if (env.defined_args & dppcx_bit(3 + i)) != 0 {
+            .Some(reg_key)
+        } else {
+            .None
+        }
+        if found is .Some(t) {
+            args.push(t)
+        } else {
+            stop = true
+        }
+    }
+    args
+}
+
+priv fn dppcx_join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(args[i])
+    }
+    out
+}
+
+// ── instruction emission ──────────────────────────────────────────────────────────────────
+
+priv fn dppcx_emit_call(mut st: DCState, name: str, env: DPPCXEnv, ctx: DPPCXCtx, indent: u64) {
+    let args = dppcx_call_args(env, ctx)
+    dppcx_line(mut st, indent, "r3 = ${name}(${dppcx_join_args(args)});")
+}
+
+priv fn dppcx_emit_mem(
+    mut st: DCState,
+    insn: Instruction,
+    m: str,
+    base: str,
+    ops: [str],
+    indent: u64,
+    is_load: bool,
+    env: DPPCXEnv,
+    ctx: DPPCXCtx,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let reg = dppc_op_text(ops[0])
+    if reg.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(mem) = dppc_parse_mem(ops[1]) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let (mem_text, local_bits) = dppcx_mem_ref(mem.0, mem.1, env, ctx)
+    let bits = dppcx_mem_bits(base)
+    let update = base == "lwzu" || base == "lbzu" || base == "lhzu" || base == "lhau"
+        || base == "ldu" || base == "stwu" || base == "stbu" || base == "sthu"
+        || base == "stdu"
+    if is_load {
+        let cast_ty = if local_bits >= bits {
+            ""
+        } else {
+            dppcx_load_cast_ty(base, ctx.xlen)
+        }
+        dc_emit_assign(mut st, reg, dppcx_apply_cast(cast_ty, mem_text), indent)
+    } else {
+        let src = dppcx_src_text(ops[0], env, ctx)
+        let safe_src = if src.is_empty() || src == mem_text {
+            reg.clone()
+        } else {
+            src
+        }
+        let cast_ty = if local_bits >= bits {
+            ""
+        } else {
+            dppcx_store_cast_ty(base, ctx.xlen)
+        }
+        dc_emit_assign(mut st, mem_text, dppcx_apply_cast(cast_ty, safe_src), indent)
+    }
+    if update && !dppc_is_zero_base(mem.0) && mem.1 != 0 {
+        if mem.1 < 0 {
+            dppcx_line(
+                mut st,
+                indent,
+                "${mem.0} -= 0x${hex_u64(dppcx_abs_i64(mem.1))};",
+            )
+        } else {
+            dppcx_line(mut st, indent, "${mem.0} += 0x${hex_u64(mem.1.to_u64())};")
+        }
+    }
+}
+
+priv fn dppcx_emit_alu(
+    mut st: DCState,
+    insn: Instruction,
+    m: str,
+    base: str,
+    ops: [str],
+    indent: u64,
+    env: DPPCXEnv,
+    ctx: DPPCXCtx,
+) {
+    if ops.len() < 1 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let dst = dppc_op_text(ops[0])
+    if dst.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let val_opt = dppcx_alu_val(base, ops, env, ctx)
+    let .Some(val) = val_opt else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if base == "addi" || base == "addis" || base == "addic" {
+        if ops.len() != 3 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(v0) = dppc_parse_signed(ops[2]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let v: i64 = if base == "addis" { v0 * 0x10000 } else { v0 }
+        let same = ops[0].trim() == ops[1].trim()
+        if v == 0 {
+            if !same {
+                let src = dppcx_src_text(ops[1], env, ctx)
+                if src.is_empty() {
+                    dc_comment_insn(mut st, insn, m, indent)
+                } else {
+                    dc_emit_assign(mut st, dst, src, indent)
+                }
+            }
+            return
+        }
+        if same {
+            if v < 0 {
+                dppcx_line(mut st, indent, "${dst} -= 0x${hex_u64(dppcx_abs_i64(v))};")
+            } else {
+                dppcx_line(mut st, indent, "${dst} += 0x${hex_u64(v.to_u64())};")
+            }
+            return
+        }
+    }
+    if base == "ori" || base == "oris" || base == "xori" || base == "xoris" || base == "andi"
+        || base == "andis" {
+        if ops.len() != 3 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(last) = dc_parse_imm(ops[2]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let val_half = if base == "oris" || base == "xoris" || base == "andis" {
+            last << 16
+        } else {
+            last
+        }
+        let imm_text = "0x${hex_u64(val_half)}"
+        let same = ops[0].trim() == ops[1].trim()
+        let src = dppcx_src_text(ops[1], env, ctx)
+        if base == "andi" || base == "andis" {
+            if val_half == 0 {
+                dc_emit_assign(mut st, dst, "0", indent)
+                return
+            }
+            if same {
+                dppcx_line(mut st, indent, "${dst} &= ${imm_text};")
+                return
+            }
+        } else if base == "ori" || base == "oris" {
+            if val_half == 0 {
+                if !same && !src.is_empty() {
+                    dc_emit_assign(mut st, dst, src, indent)
+                }
+                return
+            }
+            if same {
+                dppcx_line(mut st, indent, "${dst} |= ${imm_text};")
+                return
+            }
+        } else {
+            if val_half == 0 {
+                if !same && !src.is_empty() {
+                    dc_emit_assign(mut st, dst, src, indent)
+                }
+                return
+            }
+            if same {
+                dppcx_line(mut st, indent, "${dst} ^= ${imm_text};")
+                return
+            }
+        }
+    }
+    if base == "and" || base == "or" || base == "xor" {
+        if ops.len() == 3 && ops[1].trim() != ops[2].trim()
+            && ops[0].trim() == ops[1].trim() && !dppcx_is_zero_op(ops[2]) {
+            let rhs = dppcx_src_text(ops[2], env, ctx)
+            if !rhs.is_empty() {
+                let opc = if base == "and" {
+                    "&="
+                } else if base == "or" {
+                    "|="
+                } else {
+                    "^="
+                }
+                dppcx_line(mut st, indent, "${dst} ${opc} ${dppcx_paren(rhs)};")
+                return
+            }
+        }
+    }
+    if base == "add" || base == "addc" || base == "adde" {
+        if ops.len() == 3 && ops[0].trim() == ops[1].trim() && !dppcx_is_zero_op(ops[2]) {
+            let rhs = dppcx_src_text(ops[2], env, ctx)
+            if !rhs.is_empty() {
+                dppcx_line(mut st, indent, "${dst} += ${dppcx_paren(rhs)};")
+                return
+            }
+        }
+    }
+    if base == "subf" || base == "subfc" || base == "subfe" || base == "subfme"
+        || base == "subfze" {
+        if ops.len() == 3 && ops[0].trim() == ops[2].trim() && !dppcx_is_zero_op(ops[1]) {
+            let src1 = dppcx_src_text(ops[1], env, ctx)
+            if !src1.is_empty() {
+                dppcx_line(mut st, indent, "${dst} -= ${dppcx_paren(src1)};")
+                return
+            }
+        }
+    }
+    if val.text == dst {
+        return
+    }
+    dc_emit_assign(mut st, dst, val.text, indent)
+}
+
+priv fn dppcx_is_alu(base: str) -> bool {
+    base == "li" || base == "lis" || base == "ori" || base == "oris" || base == "xori"
+        || base == "xoris" || base == "andi" || base == "andis" || base == "addi"
+        || base == "addis" || base == "addic" || base == "mulli" || base == "subfic"
+        || base == "mr" || base == "add" || base == "addc" || base == "adde"
+        || base == "addme" || base == "addze" || base == "subf" || base == "subfc"
+        || base == "subfe" || base == "subfme" || base == "subfze" || base == "and"
+        || base == "andc" || base == "or" || base == "orc" || base == "xor" || base == "nand"
+        || base == "nor" || base == "eqv" || base == "slw" || base == "srw" || base == "sraw"
+        || base == "srawi" || base == "mullw" || base == "divw" || base == "divwu"
+        || base == "neg" || base == "extsb" || base == "extsh" || base == "extsw"
+        || base == "rlwinm"
+}
+
+priv fn dppcx_is_branch_m(base: str) -> bool {
+    base == "bt" || base == "bf" || base == "bc" || base == "btl" || base == "bfl"
+        || base == "bcl" || base == "beq" || base == "bne" || base == "blt" || base == "bge"
+        || base == "bgt" || base == "ble"
+}
+
+priv fn dppcx_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    env: DPPCXEnv,
+    ctx: DPPCXCtx,
+) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let base = dppc_strip_dot(m)
+    if base == "nop" || dppc_is_cmp(m) {
+        return
+    }
+    let ops = dppc_ops(insn.operands)
+    if base == "blr" || base == "ret" {
+        dppcx_line(mut st, indent, "return;")
+        return
+    }
+    if base == "b" || base == "ba" {
+        if dppc_target(insn) is .Some(t) {
+            dppcx_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if base == "bl" || base == "bla" {
+        if dppc_target(insn) is .Some(t) {
+            let name = dppcx_call_name(t, ctx) ?? "sub_${hex_u64(t)}"
+            dppcx_emit_call(mut st, name, env, ctx, indent)
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if base == "bctrl" {
+        dppcx_emit_call(mut st, "ctr", env, ctx, indent)
+        return
+    }
+    if base == "blrl" {
+        dppcx_emit_call(mut st, "lr", env, ctx, indent)
+        return
+    }
+    if base == "bctr" {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if dppcx_is_branch_m(base) {
+        if dppc_target(insn) is .Some(t) {
+            let ctext = if dppcx_branch_cond(m, ops.view_of(), env, ctx) is .Some(pair) {
+                pair.0
+            } else {
+                m.clone()
+            }
+            dppcx_line(mut st, indent, "if (${ctext}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if base == "mtlr" || base == "mflr" || base == "mfctr" || base == "mtctr" {
+        if ops.len() == 1 {
+            let r = dppc_op_text(ops[0])
+            if base == "mflr" {
+                dc_emit_assign(mut st, r, "lr", indent)
+            } else if base == "mfctr" {
+                dc_emit_assign(mut st, r, "ctr", indent)
+            } else if base == "mtlr" {
+                dc_emit_assign(mut st, "lr", r, indent)
+            } else {
+                dc_emit_assign(mut st, "ctr", r, indent)
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let is_load = base == "lwz" || base == "lwzu" || base == "lbz" || base == "lbzu"
+        || base == "lhz" || base == "lhzu" || base == "lha" || base == "lhau"
+        || base == "ld" || base == "ldu"
+    let is_store = base == "stw" || base == "stwu" || base == "stb" || base == "stbu"
+        || base == "sth" || base == "sthu" || base == "std" || base == "stdu"
+    if is_load || is_store {
+        dppcx_emit_mem(
+            mut st,
+            insn,
+            m,
+            base,
+            ops.view_of(),
+            indent,
+            is_load,
+            env,
+            ctx,
+        )
+        return
+    }
+    if dppcx_is_alu(base) {
+        dppcx_emit_alu(mut st, insn, m, base, ops.view_of(), indent, env, ctx)
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+// ── environment preparation per instruction ───────────────────────────────────────────────
+
+priv fn dppcx_prepare_base_update(
+    mut env: DPPCXEnv,
+    base_op: str,
+    disp: i64,
+    ctx: DPPCXCtx,
+) {
+    let .Some(bi) = dppcx_reg_idx(base_op) else { return }
+    if bi == 1 || disp == 0 {
+        return
+    }
+    let key = "r${bi}"
+    let old = dppcx_lookup_text(env, key) ?? base_op.trim().clone()
+    let txt = dppcx_add_const_text(old, disp)
+    dppcx_set_expr(mut env, key, txt, ctx.xlen, .None)
+    if bi >= 3 && bi <= 10 {
+        env.defined_args = env.defined_args | dppcx_bit(bi)
+    }
+}
+
+priv fn dppcx_prepare(insn: Instruction, mut env: DPPCXEnv, ctx: DPPCXCtx) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() {
+        return
+    }
+    let base = dppc_strip_dot(m)
+    let ops = dppc_ops(insn.operands)
+    if base == "nop" {
+        return
+    }
+    if dppc_is_cmp(m) {
+        dppcx_capture_cmp(insn, mut env, ctx)
+        return
+    }
+    dppcx_clear_cmp(mut env)
+    if base == "blr" || base == "ret" || base == "b" || base == "ba" {
+        return
+    }
+    if base == "bl" || base == "bla" || base == "bctrl" || base == "blrl" {
+        dppcx_clear_caller_saved(mut env)
+        env.defined_args = dppcx_bit(3)
+        return
+    }
+    if base == "bctr" || dppcx_is_branch_m(base) {
+        return
+    }
+    let is_load = base == "lwz" || base == "lwzu" || base == "lbz" || base == "lbzu"
+        || base == "lhz" || base == "lhzu" || base == "lha" || base == "lhau"
+        || base == "ld" || base == "ldu"
+    let is_store = base == "stw" || base == "stwu" || base == "stb" || base == "stbu"
+        || base == "sth" || base == "sthu" || base == "std" || base == "stdu"
+    if is_load || is_store {
+        if ops.len() != 2 {
+            return
+        }
+        let .Some(mem) = dppc_parse_mem(ops[1]) else { return }
+        if is_load {
+            let (mem_text, local_bits) = dppcx_mem_ref(mem.0, mem.1, env, ctx)
+            let bits = dppcx_mem_bits(base)
+            let cast_ty = if local_bits >= bits {
+                ""
+            } else {
+                dppcx_load_cast_ty(base, ctx.xlen)
+            }
+            let rhs = dppcx_apply_cast(cast_ty, mem_text)
+            dppcx_assign_env(mut env, ops[0], rhs, ctx.xlen, .None)
+        }
+        let update = base == "lwzu" || base == "lbzu" || base == "lhzu" || base == "lhau"
+            || base == "ldu" || base == "stwu" || base == "stbu" || base == "sthu"
+            || base == "stdu"
+        if update {
+            dppcx_prepare_base_update(mut env, mem.0, mem.1, ctx)
+        }
+        return
+    }
+    if base == "mflr" || base == "mfctr" {
+        if ops.len() == 1 {
+            let val = if base == "mflr" { "lr" } else { "ctr" }
+            dppcx_assign_env(mut env, ops[0], val, ctx.xlen, .None)
+        }
+        return
+    }
+    if base == "mtlr" || base == "mtctr" {
+        return
+    }
+    if dppcx_is_alu(base) {
+        if dppcx_alu_val(base, ops.view_of(), env, ctx) is .Some(v) {
+            if ops.len() >= 1 {
+                dppcx_assign_env(mut env, ops[0], v.text, ctx.xlen, v.origin)
+            }
+        } else if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                dppcx_clear_key(mut env, "r${idx}")
+            }
+        }
+        return
+    }
+    dppcx_clear_operand_regs(mut env, insn.operands)
+}
+
+// ── prologue/epilogue skip plan ───────────────────────────────────────────────────────────
+
+/// Marks canonical `mflr r0; stw r0, ...(r1)` prologue and
+/// `lwz r0, ...(r1); mtlr r0` epilogue boilerplate to omit from the pseudo-C body.
+priv fn dppcx_skip_flags(code: DCBlockCode) -> Vec<bool> {
+    let n = code.insns.len()
+    let skip: Vec<bool> = Vec.new()
+    for i in 0..n {
+        skip.push(false)
+    }
+    for i in 0..n {
+        if code.insns[i].mnemonic.trim() != "mflr" {
+            continue
+        }
+        let ops = dppc_ops(code.insns[i].operands)
+        if ops.len() != 1 || ops[0].trim() != "r0" {
+            continue
+        }
+        if i + 1 < n {
+            let nm = pc_sanitize(code.insns[i + 1].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+            let nbase = dppc_strip_dot(nm)
+            if nbase == "stw" || nbase == "stwu" {
+                let nops = dppc_ops(code.insns[i + 1].operands)
+                if nops.len() == 2 && nops[0].trim() == "r0" {
+                    if dppc_parse_mem(nops[1]) is .Some(mem) {
+                        if dppcx_reg_idx(mem.0) is .Some(1) {
+                            skip[i] = true
+                            skip[i + 1] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if code.term == DC_TERM_RET && code.term_idx >= 1 {
+        let mt_i = code.term_idx - 1
+        let mt_m = pc_sanitize(
+            code.insns[mt_i].mnemonic.trim().clone(),
+            DC_MAX_MNEMONIC,
+        )
+        if dppc_strip_dot(mt_m) == "mtlr" {
+            let mtops = dppc_ops(code.insns[mt_i].operands)
+            if mtops.len() == 1 && mtops[0].trim() == "r0" {
+                skip[mt_i] = true
+                if mt_i >= 1 {
+                    let lw_i = mt_i - 1
+                    let lw_m = pc_sanitize(
+                        code.insns[lw_i].mnemonic.trim().clone(),
+                        DC_MAX_MNEMONIC,
+                    )
+                    if dppcx_strip_dot(lw_m) == "lwz" {
+                        let lwops = dppc_ops(code.insns[lw_i].operands)
+                        if lwops.len() == 2 && lwops[0].trim() == "r0" {
+                            skip[lw_i] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    skip
+}
+
+priv fn dppcx_strip_dot(m: str) -> str {
+    dppc_strip_dot(m)
+}
+
+// ── bounded type/parameter/stack recovery ─────────────────────────────────────────────────
+
+priv fn dppcx_decode_insns(img: Image, f: Function) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let ranges: Vec<BasicBlock> = Vec.new()
+    if f.blocks.len() > 0 {
+        for i in 0..f.blocks.len() {
+            ranges.push(f.blocks[i])
+        }
+    } else if f.size > 0 {
+        ranges.push(BasicBlock { addr: f.addr, size: f.size })
+    }
+    ranges.sort_by_key { b => b.addr }
+    for r in 0..ranges.len() {
+        if out.len() >= DPPCX_MAX_INSNS {
+            break
+        }
+        let blk = ranges[r]
+        let end = if blk.size > std.u64.MAX - blk.addr {
+            std.u64.MAX
+        } else {
+            blk.addr + blk.size
+        }
+        let cur = blk.addr
+        while cur < end && out.len() < DPPCX_MAX_INSNS {
+            let .Some(insn) = dppcx_decode_one(img, cur) else { break }
+            if insn.size == 0 || insn.size > end - cur {
+                break
+            }
+            let step = insn.size
+            out.push(insn)
+            cur += step
+        }
+    }
+    out
+}
+
+priv fn dppcx_local_update(
+    mut st: DPPCXScan,
+    offset: i64,
+    width: u16,
+    signed_seen: bool,
+    unsigned_seen: bool,
+) {
+    for i in 0..st.locals.len() {
+        if st.locals[i].offset == offset {
+            let s = st.locals[i]
+            if width > s.width {
+                s.width = width
+            }
+            if signed_seen {
+                s.has_signed = true
+            }
+            if unsigned_seen {
+                s.has_unsigned = true
+            }
+            st.locals[i] = s
+            return
+        }
+    }
+    if st.locals.len() < DPPCX_MAX_LOCALS {
+        st.locals.push(DPPCXLocalState {
+            offset,
+            width,
+            has_signed: signed_seen,
+            has_unsigned: unsigned_seen,
+            pointer: false,
+        })
+    }
+}
+
+priv fn dppcx_mark_local_pointer(mut st: DPPCXScan, offset: i64) {
+    for i in 0..st.locals.len() {
+        if st.locals[i].offset == offset {
+            let s = st.locals[i]
+            s.pointer = true
+            st.locals[i] = s
+            return
+        }
+    }
+    if st.locals.len() < DPPCX_MAX_LOCALS {
+        st.locals.push(DPPCXLocalState {
+            offset,
+            width: 0,
+            has_signed: false,
+            has_unsigned: false,
+            pointer: true,
+        })
+    }
+}
+
+priv fn dppcx_dest_ty(base: str, xlen: u16) -> InferredType {
+    if dppcx_mem_bits(base) < 64 && (base == "lbz" || base == "lbzu" || base == "lhz"
+        || base == "lhzu" || base == "lwz" || base == "lwzu" || base == "lha"
+        || base == "lhau" || base == "ld" || base == "ldu") {
+        return dppcx_load_type(base, xlen)
+    }
+    .Int(xlen)
+}
+
+priv fn dppcx_scan_insn(
+    insns: [Instruction],
+    i: u64,
+    xlen: u16,
+    mut st: DPPCXScan,
+) {
+    if i >= insns.len() {
+        return
+    }
+    let insn = insns[i]
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() || m == "nop" {
+        return
+    }
+    let base = dppc_strip_dot(m)
+    let ops = dppc_ops(insn.operands)
+    let is_load = base == "lwz" || base == "lwzu" || base == "lbz" || base == "lbzu"
+        || base == "lhz" || base == "lhzu" || base == "lha" || base == "lhau"
+        || base == "ld" || base == "ldu"
+    let is_store = base == "stw" || base == "stwu" || base == "stb" || base == "stbu"
+        || base == "sth" || base == "sthu" || base == "std" || base == "stdu"
+    let is_call = base == "bl" || base == "bla" || base == "bctrl" || base == "blrl"
+    let is_branch = dppcx_is_branch_m(base) || base == "b" || base == "ba" || base == "blr"
+        || base == "ret"
+    let reads_mask: u64 = 0
+    let writes_mask: u64 = 0
+    if base == "addi" && ops.len() == 3 {
+        if ops[1].trim() == "r1" {
+            if dppcx_reg_idx(ops[0]) is .Some(didx) {
+                if didx != 0 && didx != 1 {
+                    if dppc_parse_signed(ops[2]) is .Some(off) {
+                        dppcx_mark_local_pointer(mut st, off)
+                    }
+                }
+            }
+        }
+    }
+    if (is_load || is_store) && ops.len() >= 2 {
+        if dppc_parse_mem(ops[1]) is .Some(mem) {
+            let reg_raw = ops[0].trim().clone()
+            if dppcx_reg_idx(mem.0) is .Some(base_idx) {
+                if base_idx == 1 {
+                    let skip_saved = false
+                    if is_store {
+                        if base == "stwu" && reg_raw == "r1" {
+                            skip_saved = true
+                        }
+                        if reg_raw == "r0" && i > 0 {
+                            let pm = pc_sanitize(
+                                insns[i - 1].mnemonic.trim().clone(),
+                                DC_MAX_MNEMONIC,
+                            )
+                            if dppc_strip_dot(pm) == "mflr" {
+                                skip_saved = true
+                            }
+                        }
+                    } else if reg_raw == "r0" && i + 1 < insns.len() {
+                        let nm = pc_sanitize(
+                            insns[i + 1].mnemonic.trim().clone(),
+                            DC_MAX_MNEMONIC,
+                        )
+                        if dppc_strip_dot(nm) == "mtlr" {
+                            skip_saved = true
+                        }
+                    }
+                    if !skip_saved {
+                        let bits = dppcx_mem_bits(base)
+                        let w: u16 = if bits > xlen { xlen } else { bits }
+                        let sg = is_load && dppcx_load_signed(base)
+                        let ug = is_load && dppcx_load_unsigned(base)
+                        dppcx_local_update(mut st, mem.1, w, sg, ug)
+                    }
+                } else if base_idx >= 3 && base_idx <= 10 {
+                    let bit = dppcx_bit(base_idx)
+                    if (st.written_mask & bit) == 0 {
+                        st.param_seen = st.param_seen | bit
+                        st.param_ptr = st.param_ptr | bit
+                    }
+                }
+            }
+        }
+    }
+    if is_call {
+        let cs = dppcx_bit(0) | dppcx_bit(3) | dppcx_bit(4) | dppcx_bit(5) | dppcx_bit(6)
+            | dppcx_bit(7) | dppcx_bit(8) | dppcx_bit(9) | dppcx_bit(10) | dppcx_bit(11)
+            | dppcx_bit(12)
+        st.written_mask = st.written_mask | cs
+        st.ret_ty = .Int(xlen)
+        st.has_ret = true
+        return
+    }
+    if is_load {
+        if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                writes_mask = writes_mask | dppcx_bit(idx)
+            }
+        }
+        if ops.len() >= 2 {
+            if dppc_parse_mem(ops[1]) is .Some(mem) {
+                if dppcx_reg_idx(mem.0) is .Some(idx) {
+                    reads_mask = reads_mask | dppcx_bit(idx)
+                }
+            }
+        }
+        if base == "lwzu" || base == "lbzu" || base == "lhzu" || base == "lhau"
+            || base == "ldu" {
+            if dppc_parse_mem(ops[1]) is .Some(mem) {
+                if dppcx_reg_idx(mem.0) is .Some(idx) {
+                    writes_mask = writes_mask | dppcx_bit(idx)
+                }
+            }
+        }
+    } else if is_store {
+        if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+        if ops.len() >= 2 {
+            if dppc_parse_mem(ops[1]) is .Some(mem) {
+                if dppcx_reg_idx(mem.0) is .Some(idx) {
+                    reads_mask = reads_mask | dppcx_bit(idx)
+                }
+            }
+        }
+        if base == "stwu" || base == "stbu" || base == "sthu" || base == "stdu" {
+            if dppc_parse_mem(ops[1]) is .Some(mem) {
+                if dppcx_reg_idx(mem.0) is .Some(idx) {
+                    writes_mask = writes_mask | dppcx_bit(idx)
+                }
+            }
+        }
+    } else if is_branch {
+        return
+    } else if dppc_is_cmp(base) {
+        let start: u64 = if ops.len() >= 3 { 1 } else { 0 }
+        if ops.len() > start {
+            if dppcx_reg_idx(ops[start]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+        if ops.len() > start + 1 && !dppc_cmp_imm(base) {
+            if dppcx_reg_idx(ops[start + 1]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+    } else if base == "li" || base == "lis" || base == "mflr" || base == "mfctr" {
+        if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                writes_mask = writes_mask | dppcx_bit(idx)
+            }
+        }
+    } else if base == "mtlr" || base == "mtctr" {
+        if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+    } else if base == "mr" || base == "neg" || base == "extsb" || base == "extsh"
+        || base == "extsw" || base == "rlwinm" || base == "rlwimi" {
+        if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                writes_mask = writes_mask | dppcx_bit(idx)
+            }
+        }
+        if ops.len() >= 2 {
+            if dppcx_reg_idx(ops[1]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+    } else if dppcx_is_alu(base) || base == "addi" || base == "addis" || base == "addic"
+        || base == "ori" || base == "oris" || base == "xori" || base == "xoris"
+        || base == "andi" || base == "andis" || base == "mulli" || base == "subfic"
+        || base == "srawi" {
+        if ops.len() >= 1 {
+            if dppcx_reg_idx(ops[0]) is .Some(idx) {
+                writes_mask = writes_mask | dppcx_bit(idx)
+            }
+        }
+        if ops.len() >= 2 {
+            if dppcx_reg_idx(ops[1]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+        if ops.len() >= 3 && ops[1].trim() != ops[2].trim() {
+            if dppcx_reg_idx(ops[2]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+    } else {
+        for k in 0..ops.len() {
+            if dppcx_reg_idx(ops[k]) is .Some(idx) {
+                reads_mask = reads_mask | dppcx_bit(idx)
+            }
+        }
+    }
+    for a in 0..8 {
+        let bit = dppcx_bit(3 + a)
+        if (reads_mask & bit) != 0 && (st.written_mask & bit) == 0 {
+            st.param_seen = st.param_seen | bit
+        }
+    }
+    if (writes_mask & dppcx_bit(3)) != 0 {
+        st.ret_ty = dppcx_dest_ty(base, xlen)
+        st.has_ret = true
+    }
+    st.written_mask = st.written_mask | writes_mask
+}
+
+priv fn dppcx_recover(img: Image, f: Function) -> DPPCXRecovered {
+    let xlen: u16 = if img.info.bits > 32 { 64 } else { 32 }
+    let insns = dppcx_decode_insns(img, f)
+    let st = DPPCXScan {
+        locals: Vec.new(),
+        written_mask: 0,
+        param_seen: 0,
+        param_ptr: 0,
+        ret_ty: .Unknown,
+        has_ret: false,
+        budget: DPPCX_MAX_INSNS,
+    }
+    for i in 0..insns.len() {
+        if st.budget == 0 {
+            break
+        }
+        st.budget -= 1
+        dppcx_scan_insn(insns.view_of(), i, xlen, mut st)
+    }
+    let states = st.locals
+    states.sort_by_key { l => l.offset }
+    let locals: Vec<DPPCXLocal> = Vec.new()
+    for i in 0..states.len() {
+        if locals.len() >= DPPCX_MAX_LOCALS {
+            break
+        }
+        let l = states[i]
+        if l.width == 0 && !l.pointer {
+            continue
+        }
+        let ty: InferredType = if l.pointer {
+            .Pointer(xlen)
+        } else if l.has_unsigned && !l.has_signed {
+            .UInt(l.width)
+        } else {
+            .Int(l.width)
+        }
+        locals.push(DPPCXLocal {
+            offset: l.offset,
+            name: dppcx_local_name(l.offset),
+            ty,
+        })
+    }
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for a in 0..8 {
+        let bit = dppcx_bit(3 + a)
+        if (st.param_seen & bit) != 0 {
+            let ty: InferredType = if (st.param_ptr & bit) != 0 {
+                .Pointer(xlen)
+            } else {
+                .Int(xlen)
+            }
+            params.push((a, ty))
+        }
+    }
+    DPPCXRecovered {
+        locals,
+        params,
+        return_type: st.ret_ty,
+        has_return: st.has_ret,
+    }
+}
+
+priv fn dppcx_type_section(rec: DPPCXRecovered) -> str {
+    let out = ""
+    if rec.has_return {
+        out.push("    // return: ")
+        out.push(dc_type_name(rec.return_type))
+        out.push("\n")
+    }
+    for i in 0..rec.params.len() {
+        let p = rec.params[i]
+        out.push("    // param r")
+        out.push("${3 + p.0}")
+        out.push(": ")
+        out.push(dc_type_name(p.1))
+        out.push("\n")
+    }
+    let count: u64 = 0
+    for i in 0..rec.locals.len() {
+        if count >= DC_MAX_TYPEDECLS {
+            break
+        }
+        let l = rec.locals[i]
+        let tname = dc_type_name(l.ty)
+        out.push("    ")
+        out.push(tname)
+        if !tname.ends_with("*") {
+            out.push(" ")
+        }
+        out.push(l.name)
+        out.push(";\n")
+        count += 1
+    }
+    out
+}
+
+priv fn dppcx_build_ctx(img: Image, analysis: Analysis, rec: DPPCXRecovered) -> DPPCXCtx {
+    let is64 = img.info.bits > 32
+    let xlen: u16 = if is64 { 64 } else { 32 }
+    let locals: Vec<DPPCXLocal> = Vec.new()
+    for i in 0..rec.locals.len() {
+        let l = rec.locals[i]
+        locals.push(DPPCXLocal {
+            offset: l.offset,
+            name: l.name.clone(),
+            ty: l.ty,
+        })
+    }
+    let params: Vec<(u64, InferredType)> = Vec.new()
+    for i in 0..rec.params.len() {
+        let p = rec.params[i]
+        params.push((p.0, p.1))
+    }
+    let names: Vec<(u64, str)> = Vec.new()
+    for i in 0..img.symbols.len() {
+        let s = img.symbols[i]
+        if s.addr != 0 && !s.import && !s.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == s.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(s.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((s.addr, clean))
+            }
+        }
+    }
+    for i in 0..analysis.functions.len() {
+        let func = analysis.functions[i]
+        if func.addr != 0 && !func.name.trim().is_empty() {
+            let seen = false
+            for j in 0..names.len() {
+                if names[j].0 == func.addr {
+                    seen = true
+                }
+            }
+            let clean = pc_sanitize(func.name.trim().clone(), DC_MAX_NAME)
+            if !seen && !clean.is_empty() {
+                names.push((func.addr, clean))
+            }
+        }
+    }
+    DPPCXCtx {
+        is64,
+        xlen,
+        call_names: names,
+        locals,
+        params,
+    }
+}
