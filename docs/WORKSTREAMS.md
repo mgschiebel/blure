@@ -349,6 +349,27 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-37.15 | `WS-37.15-x86-sse-groups.md` | x86 SSE/SSSE3/SSE4 group decoder module (`engine/x86_sse_groups.blood`) | DONE |
 | WS-37.16 | `WS-37.16-aarch64-sve-sme.md` | AArch64 SVE/SME decoder subset module (`engine/aarch64_sve.blood`) | DONE |
 
+### Wave 38 — Integration III, Phase 2 breadth batch C (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-38.1 | `WS-38.1-engine-integration-iii.md` | x86 SSE-group and AArch64 SVE decode fallbacks (`engine/arch.blood`) | DONE |
+| WS-38.2 | `WS-38.2-mcp-integration-iii.md` | MCP calling-convention, struct, hash, archive-extract, multi-ROP, ARM/Thumb/PPC/SPARC asm, SPARC decompile, open_raw extensions (188 tools) | DONE |
+| WS-38.3 | `WS-38.3-tui-integration-iii.md` | TUI SPARC Pseudo, Structs/Callconv panes, `:hash` | DONE |
+| WS-38.4 | `WS-38.4-i8080-decoder.md` | Intel 8080 disassembler (`engine/i8080.blood`) | DONE |
+| WS-38.5 | `WS-38.5-h8300-decoder.md` | H8/300H disassembler (`engine/h8300.blood`) | DONE |
+| WS-38.6 | `WS-38.6-m6809-decoder.md` | Motorola 6809 disassembler (`engine/m6809.blood`) | DONE |
+| WS-38.7 | `WS-38.7-v810-decoder.md` | NEC V810 disassembler (`engine/v810.blood`) | DONE |
+| WS-38.8 | `WS-38.8-spc700-decoder.md` | SNES SPC700 disassembler (`engine/spc700.blood`) | DONE |
+| WS-38.9 | `WS-38.9-6502-assembler.md` | MOS 6502 mini assembler (`engine/m6502_asm.blood`) | DONE |
+| WS-38.10 | `WS-38.10-z80-assembler.md` | Z80 mini assembler (`engine/z80_asm.blood`) | DONE |
+| WS-38.11 | `WS-38.11-pdb-c13-lines.md` | PDB C13 line/source info parser (`engine/pdb_lines.blood`) | DONE |
+| WS-38.12 | `WS-38.12-ctype-parser-depth.md` | C type parser declarators/function pointers/enums/multi-declarators (`ctypes.blood`) | DONE |
+| WS-38.13 | `WS-38.13-decompile-arm-quality.md` | ARM/Thumb decompiler expression/width/call quality (`decompile_arm_expr.blood`) | DONE |
+| WS-38.14 | `WS-38.14-decompile-mips-quality.md` | MIPS decompiler expression/width/call/delay-slot quality (`decompile_mips_expr.blood`) | DONE |
+| WS-38.15 | `WS-38.15-decompile-ppc-quality.md` | PowerPC decompiler expression/type/call quality (`decompile_ppc_expr.blood`) | DONE |
+| WS-38.16 | `WS-38.16-decompile-m68k.md` | Motorola 68000 structured pseudo-C decompiler (`engine/decompile_m68k.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
