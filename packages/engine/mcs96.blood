@@ -1,0 +1,621 @@
+/// Pure-Blood Intel MCS-96 / 8096 (16-bit little-endian) disassembler.
+///
+/// Covers the 8096 base instruction set: the 8/16-bit ALU, loads/stores, shifts, push/pop,
+/// branches, calls, system flags and the `0xFE`-prefixed signed multiply/divide forms.
+/// Instructions are 1, 2, 3, 4, 5 or 6 bytes; the `0xFE` prefix adds one byte (max 7).
+/// 80196/80296-only opcodes (`xch`, `bmov`, `cmpl`, `tijmp`, `ejmp`, `ecall`, `eld`, etc.)
+/// and unused opcodes decode as a bounded single-byte `??? $XX` instruction, so linear
+/// disassembly always advances without trapping. Truncated instructions return `.None`.
+///
+/// Addressing modes follow the low two opcode bits where applicable: register-direct,
+/// immediate (8-bit for byte/LDBZE ops, 16-bit for word ops), indirect (`[$XX]`/`[$XX]+`),
+/// and indexed (`$off[$base]`, with 8-bit or 16-bit offsets and a 24-bit offset in the
+/// 6-byte `est`/`estb` extended-indexed form).
+///
+/// Formatting: lowercase mnemonics, `$`-prefixed lowercase hex (`$12`, `$1234`, `$040302`)
+/// for register-file addresses and targets, `#` for immediates, operands separated by `, `.
+/// Directed operands are ordered destination first, then sources (matching the byte order
+/// convention of the MCS-96 encoding). Relative branches/calls (`sjmp`, `scall`, `jbc`, `jbs`,
+/// `br`, conditional jumps, `djnz`) and absolute `ljmp`/`lcall` set `.target`; branch targets
+/// are absolute 16-bit wrapped addresses (`(addr + size + sign_extended_disp) & 0xFFFF`).
+/// `djnz` encodes `[E0][rel8][breg]`; its target uses the byte after the opcode as the
+/// displacement. The 8096 reset opcode `0xFF` is named `rst`, and `0x0F` is `norml`.
+namespace engine
+
+priv const MCS96_COND: [str; 16] = [
+    "jnst", "jnh", "jgt", "jnc", "jnvt", "jnv", "jge", "jne",
+    "jst", "jh", "jle", "jc", "jvt", "jv", "jlt", "je",
+]
+
+priv fn mcs96_at(bytes: [u8], off: u64) -> Option<u8> {
+    if off < bytes.len() {
+        .Some(bytes[off])
+    } else {
+        .None
+    }
+}
+
+priv fn mcs96_u16(bytes: [u8], off: u64) -> Option<u64> {
+    let .Some(lo) = mcs96_at(bytes, off) else { return .None }
+    let .Some(hi) = mcs96_at(bytes, off + 1) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 8))
+}
+
+priv fn mcs96_u24(bytes: [u8], off: u64) -> Option<u64> {
+    let .Some(lo) = mcs96_at(bytes, off) else { return .None }
+    let .Some(mid) = mcs96_at(bytes, off + 1) else { return .None }
+    let .Some(hi) = mcs96_at(bytes, off + 2) else { return .None }
+    .Some(lo.to_u64() | (mid.to_u64() << 8) | (hi.to_u64() << 16))
+}
+
+priv fn mcs96_hex8(v: u8) -> str {
+    let s = hex_u64(v.to_u64())
+    if v < 0x10 {
+        "0${s}"
+    } else {
+        s
+    }
+}
+
+priv fn mcs96_hex16(v: u64) -> str {
+    let x = v & 0xFFFF
+    let s = hex_u64(x)
+    if x < 0x10 {
+        "000${s}"
+    } else if x < 0x100 {
+        "00${s}"
+    } else if x < 0x1000 {
+        "0${s}"
+    } else {
+        s
+    }
+}
+
+priv fn mcs96_hex24(v: u64) -> str {
+    let x = v & 0xFFFFFF
+    let s = hex_u64(x)
+    if x < 0x10 {
+        "00000${s}"
+    } else if x < 0x100 {
+        "0000${s}"
+    } else if x < 0x1000 {
+        "000${s}"
+    } else if x < 0x10000 {
+        "00${s}"
+    } else if x < 0x100000 {
+        "0${s}"
+    } else {
+        s
+    }
+}
+
+priv fn mcs96_d8(v: u8) -> str {
+    let s = "$"
+    s.push(mcs96_hex8(v))
+    s
+}
+
+priv fn mcs96_d16(v: u64) -> str {
+    let s = "$"
+    s.push(mcs96_hex16(v))
+    s
+}
+
+priv fn mcs96_d24(v: u64) -> str {
+    let s = "$"
+    s.push(mcs96_hex24(v))
+    s
+}
+
+priv fn mcs96_imm8(v: u8) -> str {
+    let s = "#$"
+    s.push(mcs96_hex8(v))
+    s
+}
+
+priv fn mcs96_imm16(v: u64) -> str {
+    let s = "#$"
+    s.push(mcs96_hex16(v))
+    s
+}
+
+priv fn mcs96_indirect(raw: u8) -> str {
+    let base = raw & 0xFE
+    if (raw & 0x01) != 0 {
+        "[${mcs96_d8(base)}]+"
+    } else {
+        "[${mcs96_d8(base)}]"
+    }
+}
+
+priv fn mcs96_shift_count(c: u8) -> str {
+    if c <= 0x0F {
+        mcs96_imm8(c)
+    } else {
+        mcs96_d8(c)
+    }
+}
+
+priv fn mcs96_rel8_target(addr: u64, size: u64, d: u8) -> u64 {
+    let next = addr.wrapping_add(size)
+    if d >= 0x80 {
+        let back = 0x100 - d.to_u64()
+        next.wrapping_add(0x10000).wrapping_sub(back) & 0xFFFF
+    } else {
+        next.wrapping_add(d.to_u64()) & 0xFFFF
+    }
+}
+
+priv fn mcs96_rel11_target(addr: u64, size: u64, opcode: u8, low: u8) -> u64 {
+    let raw = ((opcode.to_u64() & 0x07) << 8) | low.to_u64()
+    let next = addr.wrapping_add(size)
+    if raw >= 0x400 {
+        let back = 0x800 - raw
+        next.wrapping_add(0x10000).wrapping_sub(back) & 0xFFFF
+    } else {
+        next.wrapping_add(raw) & 0xFFFF
+    }
+}
+
+priv fn mcs96_finish(bytes: [u8], addr: u64, size: u64, mnemonic: str, operands: str, target: Option<u64>) -> Option<Instruction> {
+    if size == 0 || size > bytes.len() {
+        return .None
+    }
+    let bs = std.slice.to_vec(bytes[0..size])
+    .Some(Instruction {
+        addr,
+        size,
+        bytes: bs,
+        mnemonic: mnemonic.clone(),
+        operands: operands.clone(),
+        target,
+    })
+}
+
+priv fn mcs96_unknown(bytes: [u8], addr: u64, op: u8) -> Option<Instruction> {
+    mcs96_finish(bytes, addr, 1, "???", mcs96_d8(op), .None)
+}
+
+priv fn mcs96_is_unary(op: u8) -> bool {
+    op == 0x01 || op == 0x02 || op == 0x03 || op == 0x05 || op == 0x06 || op == 0x07 ||
+    op == 0x11 || op == 0x12 || op == 0x13 || op == 0x15 || op == 0x16 || op == 0x17
+}
+
+priv fn mcs96_unary_mnemonic(op: u8) -> str {
+    if op == 0x01 {
+        "clr"
+    } else if op == 0x02 {
+        "not"
+    } else if op == 0x03 {
+        "neg"
+    } else if op == 0x05 {
+        "dec"
+    } else if op == 0x06 {
+        "ext"
+    } else if op == 0x07 {
+        "inc"
+    } else if op == 0x11 {
+        "clrb"
+    } else if op == 0x12 {
+        "notb"
+    } else if op == 0x13 {
+        "negb"
+    } else if op == 0x15 {
+        "decb"
+    } else if op == 0x16 {
+        "extb"
+    } else {
+        "incb"
+    }
+}
+
+priv fn mcs96_is_shift(op: u8) -> bool {
+    op == 0x08 || op == 0x09 || op == 0x0A || op == 0x0C || op == 0x0D || op == 0x0E ||
+    op == 0x0F || op == 0x18 || op == 0x19 || op == 0x1A || op == 0x1C || op == 0x1E
+}
+
+priv fn mcs96_shift_mnemonic(op: u8) -> str {
+    if op == 0x08 {
+        "shr"
+    } else if op == 0x09 {
+        "shl"
+    } else if op == 0x0A {
+        "shra"
+    } else if op == 0x0C {
+        "shrl"
+    } else if op == 0x0D {
+        "shll"
+    } else if op == 0x0E {
+        "shral"
+    } else if op == 0x0F {
+        "norml"
+    } else if op == 0x18 {
+        "shrb"
+    } else if op == 0x19 {
+        "shlb"
+    } else if op == 0x1A {
+        "shrab"
+    } else if op == 0x1C {
+        "est"
+    } else {
+        "estb"
+    }
+}
+
+priv fn mcs96_alu3_name(op: u8, signed: bool) -> str {
+    let g = (op >> 2) & 0x03
+    if op < 0x50 {
+        if g == 0 {
+            "and"
+        } else if g == 1 {
+            "add"
+        } else if g == 2 {
+            "sub"
+        } else if signed {
+            "mul"
+        } else {
+            "mulu"
+        }
+    } else {
+        if g == 0 {
+            "andb"
+        } else if g == 1 {
+            "addb"
+        } else if g == 2 {
+            "subb"
+        } else if signed {
+            "mulb"
+        } else {
+            "mulub"
+        }
+    }
+}
+
+priv fn mcs96_alu2_name(op: u8, signed: bool) -> str {
+    let g = (op >> 2) & 0x03
+    if op >= 0x60 && op < 0x70 {
+        if g == 0 {
+            "and"
+        } else if g == 1 {
+            "add"
+        } else if g == 2 {
+            "sub"
+        } else if signed {
+            "mul"
+        } else {
+            "mulu"
+        }
+    } else if op >= 0x70 && op < 0x80 {
+        if g == 0 {
+            "andb"
+        } else if g == 1 {
+            "addb"
+        } else if g == 2 {
+            "subb"
+        } else if signed {
+            "mulb"
+        } else {
+            "mulub"
+        }
+    } else if op >= 0x80 && op < 0x90 {
+        if g == 0 {
+            "or"
+        } else if g == 1 {
+            "xor"
+        } else if g == 2 {
+            "cmp"
+        } else if signed {
+            "div"
+        } else {
+            "divu"
+        }
+    } else if op >= 0x90 && op < 0xA0 {
+        if g == 0 {
+            "orb"
+        } else if g == 1 {
+            "xorb"
+        } else if g == 2 {
+            "cmpb"
+        } else if signed {
+            "divb"
+        } else {
+            "divub"
+        }
+    } else if op >= 0xA0 && op < 0xB0 {
+        if g == 0 {
+            "ld"
+        } else if g == 1 {
+            "addc"
+        } else if g == 2 {
+            "subc"
+        } else {
+            "ldbze"
+        }
+    } else if op >= 0xB0 && op < 0xC0 {
+        if g == 0 {
+            "ldb"
+        } else if g == 1 {
+            "addcb"
+        } else if g == 2 {
+            "subcb"
+        } else {
+            "ldbse"
+        }
+    } else if op < 0xC4 {
+        "st"
+    } else {
+        "stb"
+    }
+}
+
+priv fn mcs96_alu2_imm8(op: u8) -> bool {
+    (op >= 0x70 && op < 0x80) || (op >= 0x90 && op < 0xA0) ||
+    (op >= 0xB0 && op < 0xC0) || (op >= 0xAC && op < 0xB0)
+}
+
+priv fn mcs96_fe_capable(op: u8) -> bool {
+    op >= 0x4C && op <= 0x9F && (op & 0x0C) == 0x0C
+}
+
+priv fn mcs96_decode_alu3(bytes: [u8], addr: u64, base: u64, op: u8, signed: bool) -> Option<Instruction> {
+    let name = mcs96_alu3_name(op, signed)
+    let mode = op & 0x03
+    if mode == 0 {
+        let .Some(b1) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(b2) = mcs96_at(bytes, base + 2) else { return .None }
+        let .Some(b3) = mcs96_at(bytes, base + 3) else { return .None }
+        let ops = "${mcs96_d8(b3)}, ${mcs96_d8(b2)}, ${mcs96_d8(b1)}"
+        return mcs96_finish(bytes, addr, base + 4, name, ops, .None)
+    }
+    if mode == 1 {
+        if op < 0x50 {
+            let .Some(imm) = mcs96_u16(bytes, base + 1) else { return .None }
+            let .Some(src0) = mcs96_at(bytes, base + 3) else { return .None }
+            let .Some(dst) = mcs96_at(bytes, base + 4) else { return .None }
+            let ops = "${mcs96_d8(dst)}, ${mcs96_d8(src0)}, ${mcs96_imm16(imm)}"
+            return mcs96_finish(bytes, addr, base + 5, name, ops, .None)
+        }
+        let .Some(imm) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(src0) = mcs96_at(bytes, base + 2) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 3) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_d8(src0)}, ${mcs96_imm8(imm)}"
+        return mcs96_finish(bytes, addr, base + 4, name, ops, .None)
+    }
+    if mode == 2 {
+        let .Some(raw) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(src0) = mcs96_at(bytes, base + 2) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 3) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_d8(src0)}, ${mcs96_indirect(raw)}"
+        return mcs96_finish(bytes, addr, base + 4, name, ops, .None)
+    }
+    let .Some(raw) = mcs96_at(bytes, base + 1) else { return .None }
+    let base_reg = raw & 0xFE
+    if (raw & 0x01) != 0 {
+        let .Some(off) = mcs96_u16(bytes, base + 2) else { return .None }
+        let .Some(src1) = mcs96_at(bytes, base + 4) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 5) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_d8(src1)}, ${mcs96_d16(off)}[${mcs96_d8(base_reg)}]"
+        return mcs96_finish(bytes, addr, base + 6, name, ops, .None)
+    }
+    let .Some(off) = mcs96_at(bytes, base + 2) else { return .None }
+    let .Some(src1) = mcs96_at(bytes, base + 3) else { return .None }
+    let .Some(dst) = mcs96_at(bytes, base + 4) else { return .None }
+    let ops = "${mcs96_d8(dst)}, ${mcs96_d8(src1)}, ${mcs96_d8(off)}[${mcs96_d8(base_reg)}]"
+    mcs96_finish(bytes, addr, base + 5, name, ops, .None)
+}
+
+priv fn mcs96_decode_alu2(bytes: [u8], addr: u64, base: u64, op: u8, signed: bool) -> Option<Instruction> {
+    let name = mcs96_alu2_name(op, signed)
+    let mode = op & 0x03
+    if mode == 0 {
+        let .Some(src) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 2) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_d8(src)}"
+        return mcs96_finish(bytes, addr, base + 3, name, ops, .None)
+    }
+    if mode == 1 {
+        if mcs96_alu2_imm8(op) {
+            let .Some(imm) = mcs96_at(bytes, base + 1) else { return .None }
+            let .Some(dst) = mcs96_at(bytes, base + 2) else { return .None }
+            let ops = "${mcs96_d8(dst)}, ${mcs96_imm8(imm)}"
+            return mcs96_finish(bytes, addr, base + 3, name, ops, .None)
+        }
+        let .Some(imm) = mcs96_u16(bytes, base + 1) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 3) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_imm16(imm)}"
+        return mcs96_finish(bytes, addr, base + 4, name, ops, .None)
+    }
+    if mode == 2 {
+        let .Some(raw) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 2) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_indirect(raw)}"
+        return mcs96_finish(bytes, addr, base + 3, name, ops, .None)
+    }
+    let .Some(raw) = mcs96_at(bytes, base + 1) else { return .None }
+    let base_reg = raw & 0xFE
+    if (raw & 0x01) != 0 {
+        let .Some(off) = mcs96_u16(bytes, base + 2) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 4) else { return .None }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_d16(off)}[${mcs96_d8(base_reg)}]"
+        return mcs96_finish(bytes, addr, base + 5, name, ops, .None)
+    }
+    let .Some(off) = mcs96_at(bytes, base + 2) else { return .None }
+    let .Some(dst) = mcs96_at(bytes, base + 3) else { return .None }
+    let ops = "${mcs96_d8(dst)}, ${mcs96_d8(off)}[${mcs96_d8(base_reg)}]"
+    mcs96_finish(bytes, addr, base + 4, name, ops, .None)
+}
+
+priv fn mcs96_decode_op(bytes: [u8], addr: u64, base: u64, op: u8, signed: bool) -> Option<Instruction> {
+    if op == 0x00 {
+        return mcs96_finish(bytes, addr, base + 2, "skip", "", .None)
+    }
+    if mcs96_is_unary(op) {
+        let .Some(b1) = mcs96_at(bytes, base + 1) else { return .None }
+        return mcs96_finish(bytes, addr, base + 2, mcs96_unary_mnemonic(op), mcs96_d8(b1), .None)
+    }
+    if mcs96_is_shift(op) {
+        let .Some(count) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(reg) = mcs96_at(bytes, base + 2) else { return .None }
+        let ops = "${mcs96_d8(reg)}, ${mcs96_shift_count(count)}"
+        return mcs96_finish(bytes, addr, base + 3, mcs96_shift_mnemonic(op), ops, .None)
+    }
+    if op == 0x1D || op == 0x1F {
+        let .Some(base_reg) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(off) = mcs96_u24(bytes, base + 2) else { return .None }
+        let .Some(dst) = mcs96_at(bytes, base + 5) else { return .None }
+        let name = if op == 0x1D { "est" } else { "estb" }
+        let ops = "${mcs96_d8(dst)}, ${mcs96_d24(off)}[${mcs96_d8(base_reg)}]"
+        return mcs96_finish(bytes, addr, base + 6, name, ops, .None)
+    }
+    if op >= 0x20 && op <= 0x27 {
+        let .Some(low) = mcs96_at(bytes, base + 1) else { return .None }
+        let t = mcs96_rel11_target(addr, base + 2, op, low)
+        return mcs96_finish(bytes, addr, base + 2, "sjmp", mcs96_d16(t), .Some(t))
+    }
+    if op >= 0x28 && op <= 0x2F {
+        let .Some(low) = mcs96_at(bytes, base + 1) else { return .None }
+        let t = mcs96_rel11_target(addr, base + 2, op, low)
+        return mcs96_finish(bytes, addr, base + 2, "scall", mcs96_d16(t), .Some(t))
+    }
+    if op >= 0x30 && op <= 0x3F {
+        let .Some(b1) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(low) = mcs96_at(bytes, base + 2) else { return .None }
+        let t = mcs96_rel11_target(addr, base + 3, op, low)
+        let name = if op <= 0x37 { "jbc" } else { "jbs" }
+        let ops = "${mcs96_d8(b1)}, ${mcs96_d16(t)}"
+        return mcs96_finish(bytes, addr, base + 3, name, ops, .Some(t))
+    }
+    if op >= 0x40 && op <= 0x5F {
+        return mcs96_decode_alu3(bytes, addr, base, op, signed)
+    }
+    if op >= 0x60 && op <= 0xBF {
+        return mcs96_decode_alu2(bytes, addr, base, op, signed)
+    }
+    if op >= 0xC0 && op <= 0xC7 {
+        if op == 0xC1 || op == 0xC5 {
+            return mcs96_unknown(bytes, addr, op)
+        }
+        return mcs96_decode_alu2(bytes, addr, base, op, signed)
+    }
+    if op == 0xC8 || op == 0xCA || op == 0xCC || op == 0xCE {
+        let .Some(b1) = mcs96_at(bytes, base + 1) else { return .None }
+        let name = if op == 0xC8 || op == 0xCA { "push" } else { "pop" }
+        return mcs96_finish(bytes, addr, base + 2, name, mcs96_d8(b1), .None)
+    }
+    if op == 0xC9 {
+        let .Some(imm) = mcs96_u16(bytes, base + 1) else { return .None }
+        return mcs96_finish(bytes, addr, base + 3, "push", mcs96_imm16(imm), .None)
+    }
+    if op == 0xCB || op == 0xCF {
+        let .Some(raw) = mcs96_at(bytes, base + 1) else { return .None }
+        let base_reg = raw & 0xFE
+        let name = if op == 0xCB { "push" } else { "pop" }
+        if (raw & 0x01) != 0 {
+            let .Some(off) = mcs96_u16(bytes, base + 2) else { return .None }
+            let ops = "${mcs96_d16(off)}[${mcs96_d8(base_reg)}]"
+            return mcs96_finish(bytes, addr, base + 4, name, ops, .None)
+        }
+        let .Some(off) = mcs96_at(bytes, base + 2) else { return .None }
+        let ops = "${mcs96_d8(off)}[${mcs96_d8(base_reg)}]"
+        return mcs96_finish(bytes, addr, base + 3, name, ops, .None)
+    }
+    if op >= 0xD0 && op <= 0xDF {
+        let .Some(rel) = mcs96_at(bytes, base + 1) else { return .None }
+        let t = mcs96_rel8_target(addr, base + 2, rel)
+        let name = MCS96_COND[(op - 0xD0).to_u64()].clone()
+        return mcs96_finish(bytes, addr, base + 2, name, mcs96_d16(t), .Some(t))
+    }
+    if op == 0xE0 {
+        let .Some(rel) = mcs96_at(bytes, base + 1) else { return .None }
+        let .Some(reg) = mcs96_at(bytes, base + 2) else { return .None }
+        let t = mcs96_rel8_target(addr, base + 3, rel)
+        let ops = "${mcs96_d8(reg)}, ${mcs96_d16(t)}"
+        return mcs96_finish(bytes, addr, base + 3, "djnz", ops, .Some(t))
+    }
+    if op == 0xE3 {
+        let .Some(rel) = mcs96_at(bytes, base + 1) else { return .None }
+        let t = mcs96_rel8_target(addr, base + 2, rel)
+        return mcs96_finish(bytes, addr, base + 2, "br", mcs96_d16(t), .Some(t))
+    }
+    if op == 0xE7 || op == 0xEF {
+        let .Some(imm) = mcs96_u16(bytes, base + 1) else { return .None }
+        let name = if op == 0xE7 { "ljmp" } else { "lcall" }
+        let t = imm & 0xFFFF
+        return mcs96_finish(bytes, addr, base + 3, name, mcs96_d16(t), .Some(t))
+    }
+    if op == 0xF0 {
+        return mcs96_finish(bytes, addr, base + 1, "ret", "", .None)
+    }
+    if op == 0xF2 {
+        return mcs96_finish(bytes, addr, base + 1, "pushf", "", .None)
+    }
+    if op == 0xF3 {
+        return mcs96_finish(bytes, addr, base + 1, "popf", "", .None)
+    }
+    if op == 0xF7 {
+        return mcs96_finish(bytes, addr, base + 1, "trap", "", .None)
+    }
+    if op == 0xF8 {
+        return mcs96_finish(bytes, addr, base + 1, "clrc", "", .None)
+    }
+    if op == 0xF9 {
+        return mcs96_finish(bytes, addr, base + 1, "setc", "", .None)
+    }
+    if op == 0xFA {
+        return mcs96_finish(bytes, addr, base + 1, "di", "", .None)
+    }
+    if op == 0xFB {
+        return mcs96_finish(bytes, addr, base + 1, "ei", "", .None)
+    }
+    if op == 0xFC {
+        return mcs96_finish(bytes, addr, base + 1, "clrvt", "", .None)
+    }
+    if op == 0xFD {
+        return mcs96_finish(bytes, addr, base + 1, "nop", "", .None)
+    }
+    if op == 0xFF {
+        return mcs96_finish(bytes, addr, base + 1, "rst", "", .None)
+    }
+    mcs96_unknown(bytes, addr, op)
+}
+
+/// Decodes one Intel MCS-96/8096 instruction from the start of `bytes` at virtual address `addr`.
+///
+/// Returns `.None` for empty input and truncated instructions. Unsupported/unknown opcodes
+/// (including 80196/80296-only forms on the base 8096) decode as one-byte `??? $XX`.
+pub fn decode_mcs96(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let op = bytes[0]
+    if op == 0xFE {
+        if bytes.len() < 2 {
+            return .None
+        }
+        let next = bytes[1]
+        if !mcs96_fe_capable(next) {
+            return mcs96_unknown(bytes, addr, op)
+        }
+        return mcs96_decode_op(bytes, addr, 1, next, true)
+    }
+    mcs96_decode_op(bytes, addr, 0, op, false)
+}
+
+/// Disassembles up to `count` Intel MCS-96/8096 instructions starting at `addr` from the image.
+pub fn disassemble_mcs96(img: Image, addr: u64, count: u64) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let cur = addr
+    let done: u64 = 0
+    while done < count {
+        let .Some(buf) = img.read_upto(cur, 7) else { break }
+        let .Some(insn) = decode_mcs96(buf.view_of(), cur) else { break }
+        if insn.size == 0 {
+            break
+        }
+        let step = insn.size
+        out.push(insn)
+        cur += step
+        done += 1
+    }
+    out
+}
