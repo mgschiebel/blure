@@ -1,0 +1,555 @@
+/// ELF core dump note parsing (Linux `CORE` notes over loaded ELF images or raw note bytes).
+///
+/// Supported notes: `NT_PRSTATUS` (x86-64 and AArch64 register sets), `NT_PRPSINFO` (64-bit
+/// process info), `NT_AUXV` (auxiliary vector entries, terminated by `AT_NULL`), `NT_FILE`
+/// (mapped-file table) and `NT_SIGINFO` (`(si_signo, si_errno, si_code)` triples). Notes from
+/// other names or types are ignored. Every offset and length is bounds-checked; malformed or
+/// truncated input stops safely at that note/entry and never traps.
+///
+/// Layout assumptions (Linux 64-bit, explicit offsets):
+/// - Common `elf_prstatus` prefix: `pr_cursig` u16 at 12; `pr_pid`/`pr_ppid`/`pr_pgrp`/`pr_sid`
+///   u32s at 32/36/40/44; `pr_reg` starts at 112.
+/// - x86-64 `pr_reg`: 27 u64 in kernel order
+///   r15,r14,r13,r12,rbp,rbx,r11,r10,r9,r8,rax,rcx,rdx,rsi,rdi,orig_rax,rip,cs,eflags,rsp,ss,
+///   fs_base,gs_base,ds,es,fs,gs (at least 328 descriptor bytes, typical 336).
+/// - AArch64 `pr_reg`: 34 u64: x0..x30, sp, pc, pstate (at least 384 bytes, typical 392).
+/// - `elf_prpsinfo` (64-bit): uid/gid/pid/ppid/pgrp/sid u32s at 16..40, `pr_fname[16]` at 40,
+///   `pr_psargs[80]` at 56 (136 bytes total).
+/// - `NT_FILE` (64-bit): count u64, page_size u64, then count `(start, end, file_ofs)` u64
+///   triples followed by NUL-terminated filenames. Counts and strings are capped.
+///
+/// `ElfCore.valid` is true when at least one recognised core note had a well-formed descriptor.
+namespace engine
+
+priv const NT_PRSTATUS: u32 = 1
+priv const NT_PRPSINFO: u32 = 3
+priv const NT_AUXV: u32 = 6
+priv const NT_FILE: u32 = 0x46494c45
+priv const NT_SIGINFO: u32 = 0x53494749
+
+priv const MAX_CORE_PROCESSES: u64 = 1024
+priv const MAX_CORE_AUXV: u64 = 256
+priv const MAX_CORE_MAPS: u64 = 1024
+priv const MAX_CORE_SIGNALS: u64 = 256
+priv const MAX_CORE_PATH: u64 = 4096
+
+priv const PRSTATUS_COMMON_SIZE: u64 = 48
+priv const PRSTATUS_REG_OFFSET: u64 = 112
+priv const PRSTATUS_X86_SIZE: u64 = 112 + 27 * 8
+priv const PRSTATUS_A64_SIZE: u64 = 112 + 34 * 8
+priv const PRPSINFO_SIZE: u64 = 136
+
+priv const X86_CORE_REG_NAMES: [str; 27] = [
+    "r15",
+    "r14",
+    "r13",
+    "r12",
+    "rbp",
+    "rbx",
+    "r11",
+    "r10",
+    "r9",
+    "r8",
+    "rax",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "orig_rax",
+    "rip",
+    "cs",
+    "eflags",
+    "rsp",
+    "ss",
+    "fs_base",
+    "gs_base",
+    "ds",
+    "es",
+    "fs",
+    "gs",
+]
+
+/// Register snapshot for one core process (`arch` is `Arch.name`, e.g. "x86-64"/"aarch64").
+@derive(Eq, Show)
+pub struct CoreRegs {
+    pub arch: str
+    pub regs: Vec<(str, u64)>
+}
+
+/// One process/thread from `NT_PRSTATUS`/`NT_PRPSINFO`, merged by `pid`.
+@derive(Eq, Show)
+pub struct CoreProcess {
+    pub pid: u32
+    pub ppid: u32
+    pub pgrp: u32
+    pub sid: u32
+    pub cursig: u16
+    pub fname: str
+    pub psargs: str
+    pub regs: Option<CoreRegs>
+}
+
+/// One `NT_AUXV` entry (`kind == 0`/`AT_NULL` is not stored).
+@derive(Copy, Eq, Show)
+pub struct CoreAuxv {
+    pub kind: u64
+    pub value: u64
+}
+
+/// One `NT_FILE` mapped-file entry.
+@derive(Eq, Show)
+pub struct CoreMap {
+    pub start: u64
+    pub end: u64
+    pub file_ofs: u64
+    pub path: str
+}
+
+/// Parsed contents of an ELF core dump's `CORE` notes.
+@derive(Eq, Show)
+pub struct ElfCore {
+    pub valid: bool
+    pub processes: Vec<CoreProcess>
+    pub auxv: Vec<CoreAuxv>
+    pub maps: Vec<CoreMap>
+    /// `(si_signo, si_errno, si_code)` from `NT_SIGINFO`.
+    pub signals: Vec<(i32, i32, u64)>
+}
+
+/// Parses concatenated ELF note bytes (headers, names and descriptors) for a core dump.
+pub fn parse_core_notes_bytes(data: [u8], le: bool, arch: Arch, bits: u16) -> ElfCore {
+    let out = core_empty()
+    parse_core_notes_into(data, le, arch, bits, mut out)
+    out
+}
+
+/// Parses core notes from an image's `PT_NOTE` segments, falling back to NOTE/`.note*` sections
+/// when the image has no `PT_NOTE` segment. Non-ELF images yield an invalid empty result.
+pub fn parse_elf_core(img: Image) -> ElfCore {
+    let out = core_empty()
+    if !(img.info.format is .Elf64) && !(img.info.format is .Elf32) {
+        return out
+    }
+    let le = img.info.little_endian
+    let arch = img.info.arch
+    let bits = img.info.bits
+    let bytes = img.data.view_of()
+    let total = bytes.len()
+    let saw_note_segment = false
+    for i in 0..img.segments.len() {
+        let seg = img.segments[i]
+        if seg.kind != "NOTE" && seg.name != "NOTE" {
+            continue
+        }
+        saw_note_segment = true
+        if seg.size == 0 {
+            continue
+        }
+        let mapped = img.read_at(seg.addr, seg.size)
+        if mapped.is_some() {
+            let buf = mapped ?? Vec.new()
+            parse_core_notes_into(buf.view_of(), le, arch, bits, mut out)
+        } else if seg.offset <= total && seg.size <= total - seg.offset {
+            parse_core_notes_into(
+                bytes[seg.offset..seg.offset + seg.size],
+                le,
+                arch,
+                bits,
+                mut out,
+            )
+        }
+    }
+    if !saw_note_segment {
+        for i in 0..img.sections.len() {
+            let sec = img.sections[i]
+            if sec.kind != "NOTE" && !sec.name.starts_with(".note") {
+                continue
+            }
+            if sec.size == 0 || sec.offset > total || sec.size > total - sec.offset {
+                continue
+            }
+            parse_core_notes_into(
+                bytes[sec.offset..sec.offset + sec.size],
+                le,
+                arch,
+                bits,
+                mut out,
+            )
+        }
+    }
+    out
+}
+
+priv fn core_empty() -> ElfCore {
+    ElfCore {
+        valid: false,
+        processes: Vec.new(),
+        auxv: Vec.new(),
+        maps: Vec.new(),
+        signals: Vec.new(),
+    }
+}
+
+priv fn parse_core_notes_into(
+    data: [u8],
+    le: bool,
+    arch: Arch,
+    bits: u16,
+    mut out: ElfCore,
+) {
+    let pos: u64 = 0
+    let len = data.len()
+    while pos + 12 <= len {
+        let namesz = (core_read_u32(data, pos, le) ?? 0).to_u64()
+        let descsz = (core_read_u32(data, pos + 4, le) ?? 0).to_u64()
+        let kind = core_read_u32(data, pos + 8, le) ?? 0
+        let name_at = pos + 12
+        if namesz > len - name_at {
+            break
+        }
+        let raw_name = data[name_at..name_at + namesz]
+        let nend = namesz
+        while nend > 0 && raw_name[nend - 1] == 0 {
+            nend -= 1
+        }
+        let name = std.text.from_utf8_slice(raw_name[0..nend]) ?? ""
+        let desc_at = core_align4(name_at + namesz)
+        if desc_at > len || descsz > len - desc_at {
+            break
+        }
+        let desc = data[desc_at..desc_at + descsz]
+        if name == "CORE" {
+            parse_core_note(kind, desc, le, arch, bits, mut out)
+        }
+        pos = core_align4(desc_at + descsz)
+    }
+}
+
+priv fn parse_core_note(
+    kind: u32,
+    desc: [u8],
+    le: bool,
+    arch: Arch,
+    bits: u16,
+    mut out: ElfCore,
+) {
+    let ok = if kind == NT_PRSTATUS {
+        core_parse_prstatus(desc, le, arch, bits, mut out)
+    } else if kind == NT_PRPSINFO {
+        core_parse_prpsinfo(desc, le, bits, mut out)
+    } else if kind == NT_AUXV {
+        core_parse_auxv(desc, le, bits, mut out)
+    } else if kind == NT_FILE {
+        core_parse_file(desc, le, bits, mut out)
+    } else if kind == NT_SIGINFO {
+        core_parse_siginfo(desc, le, mut out)
+    } else {
+        false
+    }
+    if ok {
+        out.valid = true
+    }
+}
+
+priv fn core_parse_prstatus(
+    desc: [u8],
+    le: bool,
+    arch: Arch,
+    bits: u16,
+    mut out: ElfCore,
+) -> bool {
+    if bits != 64 || desc.len() < PRSTATUS_COMMON_SIZE {
+        return false
+    }
+    let has_regs = if arch is .X86_64 {
+        desc.len() >= PRSTATUS_X86_SIZE
+    } else if arch is .AArch64 {
+        desc.len() >= PRSTATUS_A64_SIZE
+    } else {
+        true
+    }
+    if !has_regs {
+        return false
+    }
+    let cursig = core_read_u16(desc, 12, le) ?? 0
+    let pid = core_read_u32(desc, 32, le) ?? 0
+    let ppid = core_read_u32(desc, 36, le) ?? 0
+    let pgrp = core_read_u32(desc, 40, le) ?? 0
+    let sid = core_read_u32(desc, 44, le) ?? 0
+    let regs: Option<CoreRegs> = if arch is .X86_64 {
+        .Some(core_parse_x86_regs(desc, le))
+    } else if arch is .AArch64 {
+        .Some(core_parse_a64_regs(desc, le))
+    } else {
+        .None
+    }
+    let found = core_find_process(out, pid)
+    if found.is_some() {
+        let idx = found ?? 0
+        out.processes[idx].cursig = cursig
+        out.processes[idx].regs = regs
+    } else if out.processes.len() < MAX_CORE_PROCESSES {
+        out.processes.push(CoreProcess {
+            pid,
+            ppid,
+            pgrp,
+            sid,
+            cursig,
+            fname: "",
+            psargs: "",
+            regs,
+        })
+    }
+    true
+}
+
+priv fn core_parse_x86_regs(desc: [u8], le: bool) -> CoreRegs {
+    let regs: Vec<(str, u64)> = Vec.new()
+    for i in 0..27 {
+        regs.push((
+            X86_CORE_REG_NAMES[i].clone(),
+            core_read_u64(desc, PRSTATUS_REG_OFFSET + i * 8, le) ?? 0,
+        ))
+    }
+    CoreRegs { arch: "x86-64", regs }
+}
+
+priv fn core_parse_a64_regs(desc: [u8], le: bool) -> CoreRegs {
+    let regs: Vec<(str, u64)> = Vec.new()
+    for i in 0..31 {
+        let name = "x${i}"
+        regs.push((
+            name,
+            core_read_u64(desc, PRSTATUS_REG_OFFSET + i * 8, le) ?? 0,
+        ))
+    }
+    regs.push((
+        "sp",
+        core_read_u64(desc, PRSTATUS_REG_OFFSET + 31 * 8, le) ?? 0,
+    ))
+    regs.push((
+        "pc",
+        core_read_u64(desc, PRSTATUS_REG_OFFSET + 32 * 8, le) ?? 0,
+    ))
+    regs.push((
+        "pstate",
+        core_read_u64(desc, PRSTATUS_REG_OFFSET + 33 * 8, le) ?? 0,
+    ))
+    CoreRegs { arch: "aarch64", regs }
+}
+
+priv fn core_parse_prpsinfo(
+    desc: [u8],
+    le: bool,
+    bits: u16,
+    mut out: ElfCore,
+) -> bool {
+    if bits != 64 || desc.len() < PRPSINFO_SIZE {
+        return false
+    }
+    let pid = core_read_u32(desc, 24, le) ?? 0
+    let ppid = core_read_u32(desc, 28, le) ?? 0
+    let pgrp = core_read_u32(desc, 32, le) ?? 0
+    let sid = core_read_u32(desc, 36, le) ?? 0
+    let fname = core_fixed_str(desc, 40, 16)
+    let psargs = core_fixed_str(desc, 56, 80)
+    let found = core_find_process(out, pid)
+    if found.is_some() {
+        let idx = found ?? 0
+        out.processes[idx].ppid = ppid
+        out.processes[idx].pgrp = pgrp
+        out.processes[idx].sid = sid
+        out.processes[idx].fname = fname
+        out.processes[idx].psargs = psargs
+    } else if out.processes.len() < MAX_CORE_PROCESSES {
+        out.processes.push(CoreProcess {
+            pid,
+            ppid,
+            pgrp,
+            sid,
+            cursig: 0,
+            fname,
+            psargs,
+            regs: .None,
+        })
+    }
+    true
+}
+
+priv fn core_parse_auxv(desc: [u8], le: bool, bits: u16, mut out: ElfCore) -> bool {
+    let ws: u64 = if bits == 32 { 4 } else { 8 }
+    let len = desc.len()
+    if len < ws * 2 {
+        return false
+    }
+    let pos: u64 = 0
+    while pos + ws * 2 <= len
+        && out.auxv.len() < MAX_CORE_AUXV
+    {
+        let kind = core_read_word(desc, pos, le, ws) ?? 0
+        let value = core_read_word(desc, pos + ws, le, ws) ?? 0
+        if kind == 0 {
+            break
+        }
+        out.auxv.push(CoreAuxv { kind, value })
+        pos += ws * 2
+    }
+    true
+}
+
+priv fn core_parse_file(desc: [u8], le: bool, bits: u16, mut out: ElfCore) -> bool {
+    let ws: u64 = if bits == 32 { 4 } else { 8 }
+    let len = desc.len()
+    if len < ws * 2 {
+        return false
+    }
+    let count = core_read_word(desc, 0, le, ws) ?? 0
+    if count > MAX_CORE_MAPS {
+        return false
+    }
+    let entries_at = ws * 2
+    let need = count * ws * 3
+    if count != 0 && need > len - entries_at {
+        return false
+    }
+    let paths: Vec<str> = Vec.new()
+    let pos: u64 = entries_at + need
+    for _ in 0..count {
+        let parsed = core_read_cstr(desc, pos, MAX_CORE_PATH)
+        if parsed.is_none() {
+            break
+        }
+        let (path, next) = parsed ?? ("", 0)
+        paths.push(path)
+        pos = next
+    }
+    for i in 0..paths.len() {
+        if out.maps.len() >= MAX_CORE_MAPS {
+            break
+        }
+        let at = entries_at + i * ws * 3
+        let start = core_read_word(desc, at, le, ws) ?? 0
+        let end = core_read_word(desc, at + ws, le, ws) ?? 0
+        let file_ofs = core_read_word(desc, at + ws * 2, le, ws) ?? 0
+        out.maps.push(CoreMap {
+            start,
+            end,
+            file_ofs,
+            path: paths[i].clone(),
+        })
+    }
+    true
+}
+
+priv fn core_parse_siginfo(desc: [u8], le: bool, mut out: ElfCore) -> bool {
+    if desc.len() < 12 {
+        return false
+    }
+    let signo = (core_read_u32(desc, 0, le) ?? 0).to_i32()
+    let errno = (core_read_u32(desc, 4, le) ?? 0).to_i32()
+    let code = (core_read_u32(desc, 8, le) ?? 0).to_i32()
+    if out.signals.len() < MAX_CORE_SIGNALS {
+        out.signals.push((signo, errno, code.to_i64().to_u64()))
+    }
+    true
+}
+
+priv fn core_find_process(out: ElfCore, pid: u32) -> Option<u64> {
+    for i in 0..out.processes.len() {
+        if out.processes[i].pid == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn core_fixed_str(b: [u8], at: u64, width: u64) -> str {
+    if at >= b.len() {
+        return ""
+    }
+    let avail = b.len() - at
+    let n = if width < avail { width } else { avail }
+    let end = at
+    while end < at + n && b[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_slice(b[at..end]) ?? ""
+}
+
+priv fn core_read_cstr(b: [u8], at: u64, limit: u64) -> Option<(str, u64)> {
+    let len = b.len()
+    if at >= len {
+        return .None
+    }
+    let max_end = if len - at < limit { len } else { at + limit }
+    let end = at
+    while end < max_end && b[end] != 0 {
+        end += 1
+    }
+    if end >= max_end || b[end] != 0 {
+        return .None
+    }
+    let s = std.text.from_utf8_slice(b[at..end]) ?? ""
+    .Some((s, end + 1))
+}
+
+priv fn core_align4(v: u64) -> u64 {
+    (v + 3) & 0xFFFFFFFFFFFFFFFC
+}
+
+priv fn core_read_word(b: [u8], at: u64, le: bool, ws: u64) -> Option<u64> {
+    if ws == 4 {
+        if core_read_u32(b, at, le) is .Some(v) {
+            return .Some(v.to_u64())
+        }
+        return .None
+    }
+    core_read_u64(b, at, le)
+}
+
+priv fn core_read_u16(b: [u8], at: u64, le: bool) -> Option<u16> {
+    if at + 2 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+    } else {
+        .Some((b[at].to_u16() << 8) | b[at + 1].to_u16())
+    }
+}
+
+priv fn core_read_u32(b: [u8], at: u64, le: bool) -> Option<u32> {
+    if at + 4 > b.len() {
+        return .None
+    }
+    if le {
+        .Some(
+            b[at].to_u32()
+                | (b[at + 1].to_u32() << 8)
+                | (b[at + 2].to_u32() << 16)
+                | (b[at + 3].to_u32() << 24),
+        )
+    } else {
+        .Some(
+            (b[at].to_u32() << 24)
+                | (b[at + 1].to_u32() << 16)
+                | (b[at + 2].to_u32() << 8)
+                | b[at + 3].to_u32(),
+        )
+    }
+}
+
+priv fn core_read_u64(b: [u8], at: u64, le: bool) -> Option<u64> {
+    if at + 8 > b.len() {
+        return .None
+    }
+    if le {
+        let lo = core_read_u32(b, at, true) ?? 0
+        let hi = core_read_u32(b, at + 4, true) ?? 0
+        .Some(lo.to_u64() | (hi.to_u64() << 32))
+    } else {
+        let hi = core_read_u32(b, at, false) ?? 0
+        let lo = core_read_u32(b, at + 4, false) ?? 0
+        .Some((hi.to_u64() << 32) | lo.to_u64())
+    }
+}
