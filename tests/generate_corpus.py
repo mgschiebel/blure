@@ -2,9 +2,10 @@
 """Deterministically generate minimal synthetic binary fixtures for blure tests.
 
 No upstream cutter/rizin checkouts are read. Fixtures are hand-built bytes for:
-ELF64 (two variants), ELF32 LE, PE32+ (plain and import/export-rich), Mach-O 64
-thin/fat/exports, COFF object, DEX, WASM, ar64 archive, and stored ZIP, plus
-malformed, corrupt-header, and truncated variants.
+ELF64 (two variants), ELF32 LE, big-endian ELF64/ELF32, PE32+ (plain and
+import/export-rich), Mach-O 64 thin/fat/fat64/exports, COFF object, DEX, WASM
+(plain and section-rich), Java class, Intel HEX, Motorola S-record, ar64
+archive, and stored ZIP, plus malformed, corrupt-header, and truncated variants.
 
 Usage: python3 tests/generate_corpus.py [TARGET_DIR]
        python3 tests/generate_corpus.py --out TARGET_DIR
@@ -21,6 +22,10 @@ def p16(v):
     return struct.pack("<H", v)
 
 
+def p16be(v):
+    return struct.pack(">H", v)
+
+
 def p32(v):
     return struct.pack("<I", v)
 
@@ -31,6 +36,10 @@ def p32be(v):
 
 def p64(v):
     return struct.pack("<Q", v)
+
+
+def p64be(v):
+    return struct.pack(">Q", v)
 
 
 def pad_to(b, target):
@@ -56,6 +65,20 @@ def shdr64(name, stype, flags, addr, offset, size, link, info, align, entsize):
 def shdr32(name, stype, flags, addr, offset, size, link, info, align, entsize):
     return struct.pack(
         "<IIIIIIIIII",
+        name, stype, flags, addr, offset, size, link, info, align, entsize,
+    )
+
+
+def shdr64be(name, stype, flags, addr, offset, size, link, info, align, entsize):
+    return struct.pack(
+        ">IIQQQQIIQQ",
+        name, stype, flags, addr, offset, size, link, info, align, entsize,
+    )
+
+
+def shdr32be(name, stype, flags, addr, offset, size, link, info, align, entsize):
+    return struct.pack(
+        ">IIIIIIIIII",
         name, stype, flags, addr, offset, size, link, info, align, entsize,
     )
 
@@ -216,6 +239,82 @@ def build_elf32():
     b += p32(0x08049020) + p32(0x101) + p32(4)
     b += p32(0x08049024) + p32(0x206) + p32(0)
     pad_to(b, 696)
+    return bytes(b)
+
+
+def build_elf64_be():
+    b = bytearray()
+    # ELF64 big-endian header (64 bytes), PPC64.
+    b += b"\x7fELF\x02\x02\x01" + b"\x00" * 9
+    b += p16be(2) + p16be(21) + p32be(1)  # ET_EXEC, EM_PPC64, EV_CURRENT
+    b += p64be(0x10000200) + p64be(64) + p64be(0x200)
+    b += p32be(0) + p16be(64) + p16be(56) + p16be(1) + p16be(64) + p16be(6) + p16be(5)
+    # One PT_LOAD program header (56 bytes).
+    b += (
+        p32be(1) + p32be(5) + p64be(0) + p64be(0x10000000) + p64be(0x10000000)
+        + p64be(0x380) + p64be(0x380) + p64be(0x1000)
+    )
+    pad_to(b, 0x100)
+    b += b"\x60\x00\x00\x00\x4e\x80\x00\x20"  # PPC64 nop; blr
+    pad_to(b, 0x120)
+    b += b"hello be elf64\x00"
+    pad_to(b, 0x140)
+    strtab = b"\x00main\x00puts\x00"
+    symtab = b"\x00" * 24
+    symtab += p32be(1) + bytes([0x12, 0]) + p16be(1) + p64be(0x10000200) + p64be(8)
+    symtab += p32be(6) + bytes([0x12, 0]) + p16be(0) + p64be(0) + p64be(0)
+    b += symtab
+    pad_to(b, 0x1A0)
+    b += strtab
+    pad_to(b, 0x1C0)
+    shstr = b"\x00.text\x00.rodata\x00.symtab\x00.strtab\x00.shstrtab\x00"
+    b += shstr
+    pad_to(b, 0x200)
+    b += b"\x00" * 64
+    b += shdr64be(1, 1, 6, 0x10000200, 0x100, 8, 0, 0, 16, 0)
+    b += shdr64be(7, 1, 2, 0x10000220, 0x120, 15, 0, 0, 4, 0)
+    b += shdr64be(15, 2, 0, 0, 0x140, len(symtab), 4, 1, 8, 24)
+    b += shdr64be(23, 3, 0, 0, 0x1A0, len(strtab), 0, 0, 1, 0)
+    b += shdr64be(31, 3, 0, 0, 0x1C0, len(shstr), 0, 0, 1, 0)
+    pad_to(b, 0x380)
+    return bytes(b)
+
+
+def build_elf32_be():
+    b = bytearray()
+    # ELF32 big-endian header (52 bytes), MIPS.
+    b += b"\x7fELF\x01\x02\x01" + b"\x00" * 9
+    b += p16be(2) + p16be(8) + p32be(1)  # ET_EXEC, EM_MIPS, EV_CURRENT
+    b += p32be(0x00400200) + p32be(52) + p32be(0x1C0)
+    b += p32be(0) + p16be(52) + p16be(32) + p16be(1) + p16be(40) + p16be(6) + p16be(5)
+    # One PT_LOAD program header (32 bytes).
+    b += (
+        p32be(1) + p32be(0) + p32be(0x00400000) + p32be(0x00400000)
+        + p32be(0x2B0) + p32be(0x2B0) + p32be(5) + p32be(0x1000)
+    )
+    pad_to(b, 0x100)
+    b += b"\x00\x00\x00\x00\x03\xe0\x00\x08"  # MIPS nop; jr ra
+    pad_to(b, 0x120)
+    b += b"hello be elf32\x00"
+    pad_to(b, 0x140)
+    strtab = b"\x00main\x00puts\x00"
+    symtab = b"\x00" * 16
+    symtab += p32be(1) + p32be(0x00400200) + p32be(8) + bytes([0x12, 0]) + p16be(1)
+    symtab += p32be(6) + p32be(0) + p32be(0) + bytes([0x12, 0]) + p16be(0)
+    b += symtab
+    pad_to(b, 0x170)
+    b += strtab
+    pad_to(b, 0x180)
+    shstr = b"\x00.text\x00.rodata\x00.symtab\x00.strtab\x00.shstrtab\x00"
+    b += shstr
+    pad_to(b, 0x1C0)
+    b += b"\x00" * 40
+    b += shdr32be(1, 1, 6, 0x00400200, 0x100, 8, 0, 0, 16, 0)
+    b += shdr32be(7, 1, 2, 0x00400220, 0x120, 15, 0, 0, 4, 0)
+    b += shdr32be(15, 2, 0, 0, 0x140, len(symtab), 4, 1, 4, 16)
+    b += shdr32be(23, 3, 0, 0, 0x170, len(strtab), 0, 0, 1, 0)
+    b += shdr32be(31, 3, 0, 0, 0x180, len(shstr), 0, 0, 1, 0)
+    pad_to(b, 0x2B0)
     return bytes(b)
 
 
@@ -552,6 +651,126 @@ def build_wasm():
     return bytes(b)
 
 
+def build_java_class():
+    b = bytearray()
+    b += p32be(0xCAFEBABE) + p16be(0) + p16be(52) + p16be(16)
+
+    def utf8(text):
+        raw = text.encode("utf-8")
+        b.extend(b"\x01" + p16be(len(raw)) + raw)
+
+    def cls(idx):
+        b.extend(b"\x07" + p16be(idx))
+
+    utf8("com/example/Test")   # 1
+    cls(1)                     # 2
+    utf8("java/lang/Object")   # 3
+    cls(3)                     # 4
+    utf8("com/example/IFace")  # 5
+    cls(5)                     # 6
+    utf8("value")              # 7
+    utf8("I")                  # 8
+    utf8("run")                # 9
+    utf8("()V")                # 10
+    utf8("Code")               # 11
+    utf8("SourceFile")         # 12
+    utf8("Test.java")          # 13
+    utf8("Extra")              # 14
+    b += b"\x0c" + p16be(9) + p16be(10)  # 15 NameAndType
+    b += p16be(0x0021) + p16be(2) + p16be(4)
+    b += p16be(1) + p16be(6)  # one interface
+    # One field with a skipped attribute.
+    b += p16be(1)
+    b += p16be(0x0002) + p16be(7) + p16be(8) + p16be(1)
+    b += p16be(14) + p32be(0)
+    # One method with a 3-byte Code attribute.
+    b += p16be(1)
+    b += p16be(0x0009) + p16be(9) + p16be(10) + p16be(1)
+    b += p16be(11) + p32be(29)
+    b += p16be(2) + p16be(3) + p32be(3)
+    b += b"\x10\x2a\xb1"
+    b += p16be(1) + p16be(0) * 4
+    b += p16be(1) + p16be(14) + p32be(0)
+    # One class attribute: SourceFile.
+    b += p16be(1)
+    b += p16be(12) + p32be(2) + p16be(13)
+    return bytes(b)
+
+
+def ihex_line(rectype, addr, data):
+    count = len(data)
+    body = bytes([count, (addr >> 8) & 0xFF, addr & 0xFF, rectype]) + bytes(data)
+    checksum = (-sum(body)) & 0xFF
+    return ":" + (body + bytes([checksum])).hex().upper() + "\n"
+
+
+def build_ihex():
+    text = ""
+    text += ihex_line(4, 0, b"\x00\x01")
+    text += ihex_line(0, 0x0010, b"\x55\x48\x89\xE5")
+    text += ihex_line(0, 0x0014, b"\x90\xC3")
+    text += ihex_line(5, 0, b"\x08\x00\x00\x10")
+    text += ihex_line(1, 0, b"")
+    return text.encode("ascii")
+
+
+def srec_line(ty, addr, data):
+    addr_len = 2 if ty in "0159" else 3 if ty in "268" else 4
+    addr_bytes = addr.to_bytes(addr_len, "big")
+    count = addr_len + len(data) + 1
+    body = bytes([count]) + addr_bytes + bytes(data)
+    checksum = (~sum(body)) & 0xFF
+    return f"S{ty}" + (body + bytes([checksum])).hex().upper() + "\n"
+
+
+def build_srec():
+    text = ""
+    text += srec_line("0", 0, b"HDR")
+    text += srec_line("1", 0x1000, b"\x01\x02\x03\x04")
+    text += srec_line("2", 0x123456, b"\xAA\xBB")
+    text += srec_line("3", 0x08000000, b"\xCC")
+    text += srec_line("7", 0x08000000, b"")
+    return text.encode("ascii")
+
+
+def build_macho_fat64():
+    thin_x86 = build_macho64()
+    thin_arm = _patch(build_macho64(), 4, p32(0x0100000C))
+    b = bytearray()
+    b += p32be(0xCAFEBABF) + p32be(2)
+    b += p32be(0x01000007) + p32be(3) + p64be(0x1000) + p64be(len(thin_x86)) + p32be(12) + p32be(0)
+    b += p32be(0x0100000C) + p32be(0) + p64be(0x2000) + p64be(len(thin_arm)) + p32be(12) + p32be(0)
+    pad_to(b, 0x1000)
+    b += thin_x86
+    pad_to(b, 0x2000)
+    b += thin_arm
+    return bytes(b)
+
+
+def build_wasm_rich():
+    b = bytearray()
+    b += b"\x00asm\x01\x00\x00\x00"
+    wasm_section(b, 1, b"\x01\x60\x00\x00")
+    wasm_section(b, 2, b"\x01\x03env\x05print\x00\x00")
+    wasm_section(b, 3, b"\x01\x00")
+    wasm_section(b, 4, b"\x01\x70\x00\x01")
+    wasm_section(b, 5, b"\x01\x00\x01")
+    wasm_section(b, 6, b"\x01\x7f\x00\x41\x2a\x0b")
+    wasm_section(b, 7, b"\x02\x04main\x00\x01\x03mem\x02\x00")
+    wasm_section(b, 8, b"\x01")
+    wasm_section(b, 9, b"\x01\x00\x41\x00\x0b\x01\x01")
+    wasm_section(b, 12, b"\x01")
+    wasm_section(b, 10, b"\x01\x04\x00\x41\x2a\x0b")
+    wasm_section(b, 11, b"\x01\x00\x41\x00\x0b\x0bhello wasm\x00")
+    name_payload = (
+        b"\x04name"
+        + b"\x00\x08\x07fixture"
+        + b"\x01\x07\x01\x01\x04main"
+    )
+    wasm_section(b, 0, name_payload)
+    return bytes(b)
+
+
 def build_ar64_valid():
     payload = b"hello ar"
     hdr = bytearray()
@@ -623,6 +842,30 @@ def build_malformed_ar():
 
 def build_malformed_zip():
     return b"PK\x03\x04\x00\x00\x00\x00"
+
+
+def build_malformed_elf64_be():
+    return b"\x7fELF\x02\x02\x01"
+
+
+def build_malformed_elf32_be():
+    return b"\x7fELF\x01\x02\x01"
+
+
+def build_malformed_java():
+    return b"\xca\xfe\xba\xbe"
+
+
+def build_malformed_ihex():
+    return b"not ihex\n"
+
+
+def build_malformed_srec():
+    return b"not srec\n"
+
+
+def build_malformed_macho_fat():
+    return b"\xca\xfe\xba\xbf"
 
 
 def _patch(base, offset, data):
@@ -700,6 +943,41 @@ def build_zip_bad():
     return bytes(b)
 
 
+def build_elf64_be_bad():
+    # Unsupported ELF class marker.
+    return _patch(build_elf64_be(), 4, b"\x09")
+
+
+def build_elf32_be_bad():
+    return _patch(build_elf32_be(), 4, b"\x09")
+
+
+def build_java_bad():
+    # Absurd constant-pool count.
+    return _patch(build_java_class(), 8, p16be(0xFFFF))
+
+
+def build_ihex_bad():
+    # Bad checksum on the first record.
+    return b":020000040001F8\n:00000001FF\n"
+
+
+def build_srec_bad():
+    good = srec_line("1", 0x1000, b"\x01\x02\x03\x04")
+    bad = good[:-3] + "00\n"
+    return (srec_line("0", 0, b"HDR") + bad + srec_line("7", 0x08000000, b"")).encode("ascii")
+
+
+def build_macho_fat_bad():
+    # Absurd nfat_arch (big-endian field at offset 4).
+    return _patch(build_macho_fat64(), 4, p32be(0xFFFFFFFF))
+
+
+def build_wasm_rich_bad():
+    # First section declares a payload longer than the file.
+    return _patch(build_wasm_rich(), 9, b"\x7f")
+
+
 VALID_SPECS = [
     {"name": "elf64_valid.bin", "format": "ELF64", "kind": "elf64", "malformed": False,
      "build": build_elf64, "bad_build": build_elf64_bad},
@@ -707,6 +985,12 @@ VALID_SPECS = [
      "build": build_elf64_rich, "bad_build": build_elf64_rich_bad},
     {"name": "elf32_valid.bin", "format": "ELF32", "kind": "elf32", "malformed": False,
      "build": build_elf32, "bad_build": build_elf32_bad},
+    {"name": "elf64_be_valid.bin", "format": "ELF64", "kind": "elf64", "malformed": False,
+     "arch": "ppc", "bits": 64, "little_endian": False,
+     "build": build_elf64_be, "bad_build": build_elf64_be_bad},
+    {"name": "elf32_be_valid.bin", "format": "ELF32", "kind": "elf32", "malformed": False,
+     "arch": "mips", "bits": 32, "little_endian": False,
+     "build": build_elf32_be, "bad_build": build_elf32_be_bad},
     {"name": "pe32plus_valid.bin", "format": "PE", "kind": "pe", "malformed": False,
      "build": build_pe32plus, "bad_build": build_pe32plus_bad},
     {"name": "pe32plus_rich_valid.bin", "format": "PE", "kind": "pe", "malformed": False,
@@ -714,15 +998,31 @@ VALID_SPECS = [
     {"name": "macho64_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
      "build": build_macho64, "bad_build": build_macho64_bad},
     {"name": "macho64_fat_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
+     "fat_tool": "fat32",
      "build": build_macho64_fat, "bad_build": build_macho64_fat_bad},
     {"name": "macho64_exports_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
      "build": build_macho64_exports, "bad_build": build_macho64_exports_bad},
+    {"name": "macho_fat_valid.bin", "format": "Mach-O 64", "kind": "macho64", "malformed": False,
+     "arch": "x86-64", "bits": 64, "little_endian": True, "fat_tool": "fat64",
+     "build": build_macho_fat64, "bad_build": build_macho_fat_bad},
     {"name": "coff_valid.bin", "format": "COFF", "kind": "coff", "malformed": False,
      "build": build_coff, "bad_build": build_coff_bad},
     {"name": "dex_valid.bin", "format": "DEX", "kind": "dex", "malformed": False,
      "build": build_dex, "bad_build": build_dex_bad},
     {"name": "wasm_valid.bin", "format": "WASM", "kind": "wasm", "malformed": False,
      "build": build_wasm, "bad_build": build_wasm_bad},
+    {"name": "wasm_rich_valid.bin", "format": "WASM", "kind": "wasm", "malformed": False,
+     "arch": "wasm", "bits": 32, "little_endian": True,
+     "build": build_wasm_rich, "bad_build": build_wasm_rich_bad},
+    {"name": "java_valid.class", "format": "Java class", "kind": "java", "malformed": False,
+     "arch": "unknown", "bits": 32, "little_endian": False,
+     "build": build_java_class, "bad_build": build_java_bad},
+    {"name": "firmware.ihex", "format": "Intel HEX", "kind": "ihex", "malformed": False,
+     "arch": "unknown", "bits": 0, "little_endian": True,
+     "build": build_ihex, "bad_build": build_ihex_bad},
+    {"name": "firmware.srec", "format": "Motorola S-record", "kind": "srec", "malformed": False,
+     "arch": "unknown", "bits": 0, "little_endian": True,
+     "build": build_srec, "bad_build": build_srec_bad},
     {"name": "ar64_valid.a", "format": None, "kind": "ar", "malformed": False,
      "build": build_ar64_valid},
     {"name": "zip_valid.zip", "format": None, "kind": "zip", "malformed": False,
@@ -734,6 +1034,10 @@ MALFORMED_SPECS = [
      "build": build_malformed_elf64},
     {"name": "elf32_malformed.bin", "format": None, "kind": "elf32", "malformed": True,
      "build": build_malformed_elf32},
+    {"name": "elf64_be_malformed.bin", "format": None, "kind": "elf64", "malformed": True,
+     "build": build_malformed_elf64_be},
+    {"name": "elf32_be_malformed.bin", "format": None, "kind": "elf32", "malformed": True,
+     "build": build_malformed_elf32_be},
     {"name": "pe32plus_malformed.bin", "format": None, "kind": "pe", "malformed": True,
      "build": build_malformed_pe},
     {"name": "macho64_malformed.bin", "format": None, "kind": "macho64", "malformed": True,
@@ -744,6 +1048,16 @@ MALFORMED_SPECS = [
      "build": build_malformed_dex},
     {"name": "wasm_malformed.bin", "format": None, "kind": "wasm", "malformed": True,
      "build": build_malformed_wasm},
+    {"name": "wasm_rich_malformed.bin", "format": None, "kind": "wasm", "malformed": True,
+     "build": build_malformed_wasm},
+    {"name": "java_malformed.class", "format": None, "kind": "java", "malformed": True,
+     "build": build_malformed_java},
+    {"name": "firmware_malformed.ihex", "format": None, "kind": "ihex", "malformed": True,
+     "build": build_malformed_ihex},
+    {"name": "firmware_malformed.srec", "format": None, "kind": "srec", "malformed": True,
+     "build": build_malformed_srec},
+    {"name": "macho_fat_malformed.bin", "format": None, "kind": "macho64", "malformed": True,
+     "build": build_malformed_macho_fat},
     {"name": "ar64_malformed.a", "format": None, "kind": "ar", "malformed": True,
      "build": build_malformed_ar},
     {"name": "zip_malformed.zip", "format": None, "kind": "zip", "malformed": True,

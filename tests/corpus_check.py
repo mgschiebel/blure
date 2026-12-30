@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run generated binary fixtures through blure-mcp over stdio.
 
-Valid fixtures open and exercise format-appropriate MCP tools; malformed,
-corrupt-header, and truncated fixtures must fail gracefully (or parse partially
-for truncations) without taking the server down. After every negative input the
-runner checks tools/list, then reopens a valid fixture at the end.
+Valid fixtures open and exercise format-appropriate MCP tools (including
+big-endian ELF, Java class, Intel HEX, S-record, Mach-O fat64, rich WASM and
+the wave 25-29 tools); malformed, corrupt-header, and truncated fixtures must
+fail gracefully (or parse partially for truncations) without taking the server
+down. After every negative input the runner checks tools/list, then reopens a
+valid fixture at the end.
 
 Usage: python3 tests/corpus_check.py [--mcp PATH] [--fixtures DIR]
        python3 tests/corpus_check.py [--mcp PATH] [FIXTURE_DIR]
@@ -256,24 +258,36 @@ EXPECT_SECTIONS = {
     "elf64_valid.bin": [".text", ".rodata", ".shstrtab"],
     "elf64_rich_valid.bin": [".text", ".rodata", ".note.gnu.build-id", ".tdata", ".symtab", ".strtab"],
     "elf32_valid.bin": [".text", ".rodata", ".symtab", ".dynamic", ".rel.dyn"],
+    "elf64_be_valid.bin": [".text", ".rodata", ".symtab", ".strtab", ".shstrtab"],
+    "elf32_be_valid.bin": [".text", ".rodata", ".symtab", ".strtab", ".shstrtab"],
     "pe32plus_valid.bin": [".text", ".rdata"],
     "pe32plus_rich_valid.bin": [".text", ".rdata"],
     "macho64_valid.bin": ["__text"],
     "macho64_fat_valid.bin": ["__text"],
     "macho64_exports_valid.bin": ["__text"],
+    "macho_fat_valid.bin": ["__text"],
     "coff_valid.bin": [".text", ".rdata"],
     "dex_valid.bin": ["header", "string_ids", "method_ids", "class_defs", "data"],
     "wasm_valid.bin": ["type", "import", "export", "code", "data", "custom:name"],
+    "wasm_rich_valid.bin": [
+        "type", "import", "function", "table", "memory", "global", "export",
+        "start", "element", "datacount", "code", "data", "custom:name",
+    ],
+    "firmware.ihex": ["segment_0"],
+    "firmware.srec": ["segment_0", "segment_1", "segment_2"],
 }
 
 EXPECT_SYMBOLS = {
     "elf64_rich_valid.bin": ["main", "helper", "puts"],
     "elf32_valid.bin": ["main", "puts"],
+    "elf64_be_valid.bin": ["main", "puts"],
+    "elf32_be_valid.bin": ["main", "puts"],
     "pe32plus_rich_valid.bin": ["alpha", "beta", "FwdFn", "CreateFileW", "ordinal_9"],
     "macho64_valid.bin": ["_main", "_printf"],
     "coff_valid.bin": ["main", "puts", "very_long_symbol"],
     "dex_valid.bin": ["Lcom/Example;", "Lcom/Example;->main"],
     "wasm_valid.bin": ["env.print", "main"],
+    "wasm_rich_valid.bin": ["env.print", "main", "mem"],
 }
 
 
@@ -290,8 +304,18 @@ def check_valid_binary(client, spec, path):
     require(info.get("path") == path, f"open path mismatch: {info.get('path')!r}")
     require(info.get("format") == expected_format,
             f"expected format {expected_format!r}, got {info.get('format')!r}")
-    require(isinstance(info.get("sections"), int) and info["sections"] > 0,
-            "open info reported no sections")
+    if "arch" in spec:
+        require(info.get("arch") == spec["arch"],
+                f"expected arch {spec['arch']!r}, got {info.get('arch')!r}")
+    if "bits" in spec:
+        require(info.get("bits") == spec["bits"],
+                f"expected bits {spec['bits']!r}, got {info.get('bits')!r}")
+    if "little_endian" in spec:
+        require(info.get("little_endian") is spec["little_endian"],
+                f"expected little_endian {spec['little_endian']!r}, got {info.get('little_endian')!r}")
+    if spec["kind"] != "java":
+        require(isinstance(info.get("sections"), int) and info["sections"] > 0,
+                "open info reported no sections")
 
     info2 = call_tool_json(client, "info", {})
     require(info2.get("format") == expected_format,
@@ -322,9 +346,9 @@ def check_valid_binary(client, spec, path):
         require(needed in symbol_names, f"missing expected symbol {needed!r}")
 
     hex_section = next((sec for sec in sections if sec["size"] >= 4), None)
-    require(hex_section is not None, "no readable section for hexdump")
-    hexdump = call_tool_text(client, "hexdump", {"addr": hex_section["addr"], "len": 4})
-    require(len(hexdump.strip()) >= 4, "hexdump text unexpectedly short")
+    if hex_section is not None:
+        hexdump = call_tool_text(client, "hexdump", {"addr": hex_section["addr"], "len": 4})
+        require(len(hexdump.strip()) >= 4, "hexdump text unexpectedly short")
 
     def contains_addr(addr):
         for sec in sections:
@@ -332,19 +356,20 @@ def check_valid_binary(client, spec, path):
                 return True
         return False
 
-    exec_section = next(
-        (sec for sec in sections if sec.get("exec") and sec["size"] > 0), None
-    )
-    dis_addr = info["entry"]
-    if not contains_addr(dis_addr):
-        dis_addr = exec_section["addr"] if exec_section else dis_addr
-    disasm = call_tool_json(client, "disassemble", {"addr": dis_addr, "count": 2})
-    instructions = disasm.get("instructions")
-    require(isinstance(instructions, list) and len(instructions) >= 1,
-            f"disassemble expected instructions at 0x{dis_addr:x}")
-    for insn in instructions:
-        for key in ("addr", "size", "bytes_hex", "mnemonic", "operands"):
-            require(key in insn, f"disassemble entry missing {key!r}")
+    if spec.get("little_endian", True) and info.get("arch") != "unknown":
+        exec_section = next(
+            (sec for sec in sections if sec.get("exec") and sec["size"] > 0), None
+        )
+        dis_addr = info["entry"]
+        if not contains_addr(dis_addr):
+            dis_addr = exec_section["addr"] if exec_section else dis_addr
+        disasm = call_tool_json(client, "disassemble", {"addr": dis_addr, "count": 2})
+        instructions = disasm.get("instructions")
+        require(isinstance(instructions, list) and len(instructions) >= 1,
+                f"disassemble expected instructions at 0x{dis_addr:x}")
+        for insn in instructions:
+            for key in ("addr", "size", "bytes_hex", "mnemonic", "operands"):
+                require(key in insn, f"disassemble entry missing {key!r}")
 
     kind = spec["kind"]
     if kind in ("elf64", "elf32"):
@@ -406,6 +431,29 @@ def check_valid_binary(client, spec, path):
                     f"macho_exports missing foo: {exports!r}")
         else:
             require(exports == [], f"unexpected Mach-O exports: {exports!r}")
+        objc = call_tool_json(client, "list_objc_classes", {})
+        require(isinstance(objc.get("classes"), list),
+                "list_objc_classes missing classes array")
+        expected_fat = spec.get("fat_tool")
+        if expected_fat:
+            fat = call_tool_json(client, "macho_fat", {"path": path})
+            require(fat.get("valid") is True, f"macho_fat not valid: {fat!r}")
+            require(fat.get("kind") == expected_fat,
+                    f"macho_fat kind {fat.get('kind')!r} != {expected_fat!r}")
+            slices = fat.get("slices")
+            require(isinstance(slices, list), "macho_fat missing slices array")
+            if expected_fat == "fat64":
+                require(len(slices) == 2, f"macho_fat expected 2 slices: {slices!r}")
+                require([s.get("cpu_name") for s in slices] == ["x86_64", "aarch64"],
+                        f"macho_fat cpu names wrong: {slices!r}")
+                require(slices[0].get("offset") == 0x1000 and slices[1].get("offset") == 0x2000,
+                        f"macho_fat slice offsets wrong: {slices!r}")
+                require(slices[0].get("size") == slices[1].get("size")
+                        and slices[0].get("size") > 0,
+                        f"macho_fat slice sizes wrong: {slices!r}")
+            else:
+                require(len(slices) == 1 and slices[0].get("cpu_name") == "x86_64",
+                        f"macho_fat fat32 slices wrong: {slices!r}")
     elif kind == "dex":
         verified = call_tool_json(client, "verify_dex", {})
         for key in ("header_ok", "size_ok", "checksum_ok", "signature_ok"):
@@ -419,6 +467,25 @@ def check_valid_binary(client, spec, path):
         for item in items:
             for key in ("kind", "kind_name", "size", "offset"):
                 require(key in item, f"dex_map_list entry missing {key!r}")
+        defs = call_tool_json(client, "dex_class_defs", {})
+        classes = defs.get("classes")
+        require(isinstance(classes, list) and len(classes) == 1,
+                f"dex_class_defs expected 1 class: {defs!r}")
+        cls = classes[0]
+        require(cls.get("name") == "Lcom/Example;", f"dex class name wrong: {cls!r}")
+        require(cls.get("superclass_name") == "Ljava/lang/Object;",
+                f"dex superclass wrong: {cls!r}")
+        require(cls.get("method_count") == 1 and cls.get("field_count") == 0,
+                f"dex class member counts wrong: {cls!r}")
+        code_out = call_tool_json(client, "dex_code_info", {"addr": 0x180})
+        require(code_out.get("header_ok") is True and code_out.get("insns_size") == 2
+                and code_out.get("registers_size") == 1,
+                f"dex_code_info wrong: {code_out!r}")
+        try_out = call_tool_json(client, "dex_try", {"addr": 0x180})
+        require(try_out.get("tries") == [], f"dex_try expected no tries: {try_out!r}")
+        dbg_out = call_tool_json(client, "dex_debug_info", {"addr": 0x180})
+        for key in ("line_start", "parameters", "positions", "last_addr", "last_line"):
+            require(key in dbg_out, f"dex_debug_info missing {key!r}")
     elif kind == "wasm":
         types_out = call_tool_json(client, "wasm_types", {})
         for key in ("types", "func_type_indices", "import_funcs", "export_funcs"):
@@ -434,6 +501,68 @@ def check_valid_binary(client, spec, path):
         require(any(f.get("index") == 1 and f.get("name") == "main"
                     for f in names_out.get("functions", [])),
                 "wasm_names missing function 1 main")
+        sections_out = call_tool_json(client, "wasm_sections", {})
+        for key in ("valid", "globals", "tables", "memories", "elements", "data", "data_count"):
+            require(key in sections_out, f"wasm_sections missing {key!r}")
+        if name == "wasm_rich_valid.bin":
+            require(sections_out.get("valid") is True,
+                    f"wasm_sections not valid: {sections_out!r}")
+            require(len(sections_out["tables"]) == 1, "wasm_sections missing table")
+            require(len(sections_out["memories"]) == 1, "wasm_sections missing memory")
+            require(len(sections_out["globals"]) == 1, "wasm_sections missing global")
+            require(len(sections_out["elements"]) == 1, "wasm_sections missing element")
+            require(len(sections_out["data"]) == 1, "wasm_sections missing data segment")
+            require(sections_out.get("data_count") == 1,
+                    f"wasm_sections data_count wrong: {sections_out.get('data_count')!r}")
+    elif kind == "java":
+        jc = call_tool_json(client, "java_class_info", {"path": path})
+        require(jc.get("valid") is True, f"java_class_info not valid: {jc!r}")
+        require(jc.get("major") == 52 and jc.get("minor") == 0,
+                f"java version wrong: {jc!r}")
+        require(jc.get("name") == "com/example/Test", f"java class name wrong: {jc!r}")
+        require(jc.get("super_name") == "java/lang/Object",
+                f"java superclass wrong: {jc!r}")
+        require(jc.get("interfaces") == ["com/example/IFace"],
+                f"java interfaces wrong: {jc!r}")
+        fields = jc.get("fields")
+        require(isinstance(fields, list) and len(fields) == 1
+                and fields[0].get("name") == "value" and fields[0].get("descriptor") == "I",
+                f"java fields wrong: {fields!r}")
+        methods = jc.get("methods")
+        require(isinstance(methods, list) and len(methods) == 1
+                and methods[0].get("name") == "run"
+                and methods[0].get("descriptor") == "()V"
+                and methods[0].get("code_size") == 3
+                and methods[0].get("max_stack") == 2
+                and methods[0].get("max_locals") == 3,
+                f"java methods wrong: {methods!r}")
+        require(jc.get("source_file") == "Test.java",
+                f"java source_file wrong: {jc.get('source_file')!r}")
+    elif kind == "ihex":
+        require(info.get("entry") == 0x08000010,
+                f"ihex entry wrong: {info.get('entry')!r}")
+        ih = call_tool_json(client, "parse_ihex", {"path": path})
+        require(ih.get("valid") is True, f"parse_ihex not valid: {ih!r}")
+        require(ih.get("records") == 5, f"parse_ihex records wrong: {ih!r}")
+        require(ih.get("start_addr") == 0x08000010,
+                f"parse_ihex start_addr wrong: {ih!r}")
+        require(ih.get("has_eof") is True, f"parse_ihex has_eof wrong: {ih!r}")
+        require(ih.get("segments") == [{"addr": 0x10010, "size": 6}],
+                f"parse_ihex segments wrong: {ih.get('segments')!r}")
+    elif kind == "srec":
+        require(info.get("entry") == 0x08000000,
+                f"srec entry wrong: {info.get('entry')!r}")
+        sr = call_tool_json(client, "parse_srec", {"path": path})
+        require(sr.get("valid") is True, f"parse_srec not valid: {sr!r}")
+        require(sr.get("records") == 5, f"parse_srec records wrong: {sr!r}")
+        require(sr.get("start_addr") == 0x08000000,
+                f"parse_srec start_addr wrong: {sr!r}")
+        require(sr.get("header") == "HDR", f"parse_srec header wrong: {sr!r}")
+        require(sr.get("segments") == [
+            {"addr": 0x1000, "size": 4},
+            {"addr": 0x123456, "size": 2},
+            {"addr": 0x08000000, "size": 1},
+        ], f"parse_srec segments wrong: {sr.get('segments')!r}")
 
 
 def check_valid_archive(client, spec, path):
@@ -458,6 +587,89 @@ def check_valid_archive(client, spec, path):
                 f"zip member size wrong: {entry}")
         require(entry["method"] == 0, f"zip method wrong: {entry['method']}")
         require(entry["crc32"] == 1209125192, f"zip crc wrong: {entry['crc32']}")
+
+
+def check_extra_tools(client, fixture_dir, record):
+    def run(name, fn):
+        try:
+            detail = fn()
+            require(client.alive(), "server exited")
+            record(True, name, detail)
+        except Exception as exc:
+            record(False, name, str(exc))
+
+    def demangle():
+        out = call_tool_json(client, "demangle_rust", {
+            "name": "_ZN4core3fmt9Formatter3pad17h0123456789abcdefE",
+        })
+        require(out.get("rust") is True, f"demangle_rust flag wrong: {out!r}")
+        require(isinstance(out.get("demangled"), str)
+                and "core::fmt::Formatter::pad" in out["demangled"],
+                f"demangle_rust result wrong: {out!r}")
+        resp = client.call_tool("demangle_rust", {"name": "plain_symbol"})
+        require(is_tool_error(resp), "demangle_rust accepted a plain symbol")
+        return "demangles legacy Rust symbol; rejects plain symbol"
+
+    def assemble():
+        out = call_tool_json(client, "assemble", {"text": "mov eax, 1"})
+        require(out.get("bytes_hex") == "b801000000" and out.get("size") == 5,
+                f"assemble result wrong: {out!r}")
+        resp = client.call_tool("assemble", {"text": "not an instruction"})
+        require(is_tool_error(resp), "assemble accepted invalid text")
+        return "assembles mov eax, 1; rejects invalid text"
+
+    def dwarf_expr():
+        out = call_tool_json(client, "dwarf_expr_eval", {"hex": "33 34 22"})
+        require(out.get("ok") is True and out.get("stack") == [7]
+                and out.get("steps") == 3,
+                f"dwarf_expr_eval result wrong: {out!r}")
+        return "evaluates DWARF expression to [7]"
+
+    def decompile_rop():
+        elf = os.path.join(fixture_dir, "elf64_valid.bin")
+        info = call_tool_json(client, "open", {"path": elf})
+        require(info.get("format") == "ELF64", f"open elf64 failed: {info!r}")
+        dec = call_tool_json(client, "decompile", {})
+        for key in ("addr", "name", "text", "structured", "blocks_rendered"):
+            require(key in dec, f"decompile missing {key!r}")
+        require(isinstance(dec.get("text"), str) and dec["text"].strip() != "",
+                "decompile returned empty text")
+        rop = call_tool_json(client, "search_rop", {"max_depth": 8, "limit": 5})
+        gadgets = rop.get("gadgets")
+        require(isinstance(gadgets, list) and len(gadgets) >= 1,
+                f"search_rop returned no gadgets: {rop!r}")
+        for gadget in gadgets:
+            for key in ("addr", "size", "text"):
+                require(key in gadget, f"search_rop gadget missing {key!r}")
+        return "decompiles entry0 and finds ROP gadgets"
+
+    def malformed_path_tools():
+        checks = [
+            ("parse_ihex", "firmware_bad.ihex"),
+            ("parse_srec", "firmware_bad.srec"),
+            ("java_class_info", "java_bad.class"),
+            ("pdb_info", "firmware_malformed.ihex"),
+            ("macho_fat", "macho_fat_bad.bin"),
+        ]
+        details = []
+        for tool, fname in checks:
+            path = os.path.join(fixture_dir, fname)
+            resp = client.call_tool(tool, {"path": path})
+            if is_tool_error(resp):
+                details.append(f"{tool}:error")
+                continue
+            data = structured_content(resp)
+            require(isinstance(data, dict), f"{tool}: missing structured content")
+            require(data.get("valid") is False,
+                    f"{tool}: expected valid=false, got {data!r}")
+            details.append(f"{tool}:valid=false")
+        return "; ".join(details)
+
+    run("tool_demangle_rust", demangle)
+    run("tool_assemble", assemble)
+    run("tool_dwarf_expr_eval", dwarf_expr)
+    run("tool_decompile_search_rop", decompile_rop)
+    run("tool_malformed_path_tools", malformed_path_tools)
 
 
 def main():
@@ -509,6 +721,7 @@ def main():
         client.notify("notifications/initialized")
         handshake_ok = True
         list_tool_names(client)
+        check_extra_tools(client, fixture_dir, record)
 
         crashed = None
         for spec in generate_corpus.FIXTURES:
