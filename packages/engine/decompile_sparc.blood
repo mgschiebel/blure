@@ -1,0 +1,1589 @@
+/// Structured pseudo-C control-flow renderer for analyzed SPARC V8/V9 functions.
+///
+/// SPARC counterpart to `decompile.blood`/`decompile_mips.blood`/`decompile_ppc.blood`:
+/// decodes big-endian 32-bit words with `decode_sparc`, translates common integer, memory,
+/// compare/branch and call instructions into C-like statements, structures simple if/if-else
+/// diamonds and natural loops from the CFG, and falls back to `goto loc_<hex>;` labels for
+/// irreducible flow and missing targets. Reuses `DecompiledFunction` and the shared CFG/state
+/// helpers from `decompile.blood`.
+///
+/// Operand forms follow `sparc.blood`: registers `%g0`-`%g7`, `%o0`-`%o7`, `%l0`-`%l7`,
+/// `%i0`-`%i7`, `%sp` (o6) and `%fp` (i6); `%g0` reads as `0` and destination writes to it are
+/// dropped. ALU/shift three-operand instructions are `rs1, op2, rd` (`op2` is a register or
+/// `0x<imm>`/negative decimal immediate); `sethi` is `%hi(0x<value>), %rd`; loads are
+/// `[<addr>], %rd` and stores are `%rs, [<addr>]` with addresses `[%base]`, `[%base+0x<off>]`,
+/// `[%base-0x<off>]` or `[%base+%index]`; branches/calls carry `0x<hex>` or `-0x<hex>` target
+/// text and `Instruction.target`. Branch conditions after `subcc`/`cmp` render as C comparisons
+/// (signedness is not distinguished for the unsigned condition codes); other condition codes
+/// degrade to the branch mnemonic with a comment. `save`/`restore` render their arithmetic
+/// (`%sp -= 0x60;`) and canonical all-`%g0` window ops render as `save;`/`restore;`.
+/// Unsupported instructions become comment lines; malformed bytes become `<undecodable>`
+/// comments. Caps and truncation markers are the shared decompiler limits.
+namespace engine
+
+priv const DSPARC_MAX_MEM_OPERAND: u64 = 192
+
+priv fn dsparc_ops(text: str) -> Vec<str> {
+    dc_split_ops(text)
+}
+
+priv fn dsparc_op_text(op: str) -> str {
+    pc_sanitize(op.trim().clone(), DC_MAX_OPERAND)
+}
+
+priv fn dsparc_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Parses a signed decimal/`0x` immediate (optional leading `-`).
+priv fn dsparc_parse_signed(op: str) -> Option<i64> {
+    let t = dsparc_op_text(op)
+    if t.is_empty() {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    let body = if neg { t[1..].trim().clone() } else { t.clone() }
+    let .Some(mag) = dc_parse_imm(body) else { return .None }
+    if mag > 0x7fffffff {
+        return .None
+    }
+    let m = mag.to_i64()
+    if neg {
+        return .Some(0 - m)
+    }
+    .Some(m)
+}
+
+priv fn dsparc_imm_text(op: str) -> str {
+    if dsparc_parse_signed(op) is .Some(v) {
+        if v < 0 {
+            return "-0x${hex_u64(dsparc_abs_i64(v))}"
+        }
+        return "0x${hex_u64(v.to_u64())}"
+    }
+    dsparc_op_text(op)
+}
+
+priv fn dsparc_is_zero_reg(op: str) -> bool {
+    op == "%g0" || op == "0"
+}
+
+/// Rewrites a source register so `%g0` becomes the literal `0`.
+priv fn dsparc_src_text(op: str) -> str {
+    let t = dsparc_op_text(op)
+    if dsparc_is_zero_reg(t) {
+        return "0"
+    }
+    t
+}
+
+/// Normalizes one source operand (register, `%g0`, or immediate) for an expression.
+priv fn dsparc_val_text(op: str) -> str {
+    let t = dsparc_op_text(op)
+    if t.is_empty() {
+        return t
+    }
+    if t.byte(0) == '%' {
+        return dsparc_src_text(t)
+    }
+    dsparc_imm_text(t)
+}
+
+priv fn dsparc_is_reg(s: str) -> bool {
+    if s == "%sp" || s == "%fp" {
+        return true
+    }
+    if s.len() != 3 || s.byte(0) != '%' {
+        return false
+    }
+    let d = s.byte(2)
+    if d < '0' || d > '7' {
+        return false
+    }
+    let bank = s.byte(1)
+    bank == 'g' || bank == 'o' || bank == 'l' || bank == 'i'
+}
+
+/// Parses a SPARC memory operand (`[...]`) into a `mem[...]` expression.
+priv fn dsparc_mem_expr(op: str) -> Option<str> {
+    let t = pc_sanitize(op.trim().clone(), DSPARC_MAX_MEM_OPERAND)
+    if t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' {
+        return .None
+    }
+    let inner = pc_sanitize(t[1..t.len() - 1].trim().clone(), DC_MAX_OPERAND)
+    if inner.is_empty() || inner.contains("[") || inner.contains("]") {
+        return .None
+    }
+    if inner.byte(0) != '%' {
+        return .None
+    }
+    let split: Option<u64> = .None
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == '+' || b == '-' {
+            split = .Some(i)
+            break
+        }
+    }
+    let base_end: u64 = if split is .Some(s) { s } else { inner.len() }
+    let base = inner[0..base_end].trim().clone()
+    if !dsparc_is_reg(base) {
+        return .None
+    }
+    let out = "mem["
+    let base_zero = base == "%g0"
+    if split is .None {
+        if base_zero {
+            out.push("0x0")
+        } else {
+            out.push(base)
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    let at = split ?? 0
+    let sign = inner.byte(at)
+    let rest = inner[at + 1..].trim().clone()
+    if rest.is_empty() {
+        return .None
+    }
+    if rest.byte(0) == '%' {
+        if !dsparc_is_reg(rest) {
+            return .None
+        }
+        if sign == '-' {
+            return .None
+        }
+        if base_zero {
+            if rest == "%g0" {
+                out.push("0x0")
+            } else {
+                out.push(rest)
+            }
+        } else if rest == "%g0" {
+            out.push(base)
+        } else {
+            out.push(base)
+            out.push(" + ")
+            out.push(rest)
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    let .Some(disp) = dc_parse_imm(rest) else { return .None }
+    if disp == 0 {
+        if base_zero {
+            out.push("0x0")
+        } else {
+            out.push(base)
+        }
+        out.push("]")
+        return .Some(out)
+    }
+    if base_zero {
+        if sign == '-' {
+            out.push("-0x")
+            out.push(hex_u64(disp))
+        } else {
+            out.push("0x")
+            out.push(hex_u64(disp))
+        }
+    } else {
+        out.push(base)
+        if sign == '-' {
+            out.push(" - 0x")
+        } else {
+            out.push(" + 0x")
+        }
+        out.push(hex_u64(disp))
+    }
+    out.push("]")
+    .Some(out)
+}
+
+/// Direct control-flow target from `Instruction.target`, else the last `0x...` operand.
+priv fn dsparc_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = dsparc_ops(insn.operands)
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.len() > 2 && last.byte(0) == '0' && (last.byte(1) == 'x' || last.byte(1) == 'X') {
+        return pc_parse_hex(last[2..])
+    }
+    .None
+}
+
+priv fn dsparc_strip_annul(m: str) -> str {
+    if m.len() > 2 && m.ends_with(",a") {
+        return m[0..m.len() - 2].clone()
+    }
+    m.clone()
+}
+
+/// Extracts `(lhs, rhs)` from a `subcc`/`cmp` compare instruction.
+priv fn dsparc_parse_compare(insn: Instruction) -> Option<(str, str)> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = dsparc_ops(insn.operands)
+    if m == "cmp" {
+        if ops.len() < 2 {
+            return .None
+        }
+        let lhs = dsparc_src_text(dsparc_op_text(ops[0]))
+        let rhs = dsparc_val_text(ops[1])
+        if lhs.is_empty() || rhs.is_empty() {
+            return .None
+        }
+        return .Some((lhs, rhs))
+    }
+    if m != "subcc" || ops.len() != 3 {
+        return .None
+    }
+    let lhs = dsparc_src_text(dsparc_op_text(ops[0]))
+    let rhs = dsparc_val_text(ops[1])
+    if lhs.is_empty() || rhs.is_empty() {
+        return .None
+    }
+    .Some((lhs, rhs))
+}
+
+/// Finds the most recent compare-setting instruction before `term_i` (bounded scan).
+priv fn dsparc_find_compare(before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    if term_i == 0 {
+        return .None
+    }
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dsparc_parse_compare(insn) is .Some(pair) {
+            return .Some(pair)
+        }
+        if m.ends_with("cc") {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn dsparc_is_cond_branch(base: str) -> bool {
+    base == "bn" || base == "beq" || base == "be" || base == "ble" || base == "bl"
+        || base == "bleu" || base == "bcs" || base == "bneg" || base == "bvs"
+        || base == "bne" || base == "bg" || base == "bge" || base == "bgu"
+        || base == "bcc" || base == "bpos" || base == "bvc"
+}
+
+/// Builds `(condition, inverse)` for a SPARC conditional branch using the preceding compare.
+priv fn dsparc_branch_cond(m: str, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let base = dsparc_strip_annul(m)
+    if base == "bn" {
+        return .Some(("0", "1"))
+    }
+    let .Some(cmp) = dsparc_find_compare(before, term_i) else { return .None }
+    let lhs = cmp.0
+    let rhs = cmp.1
+    if base == "beq" || base == "be" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if base == "bne" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if base == "bg" {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if base == "ble" {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    if base == "bge" || base == "bpos" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    if base == "bl" || base == "bneg" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if base == "bgu" {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if base == "bleu" {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    if base == "bcs" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if base == "bcc" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    .None
+}
+
+priv fn dsparc_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dsparc_strip_cc(op: str) -> str {
+    if op.len() > 2 && op.ends_with("cc") {
+        return op[0..op.len() - 2].clone()
+    }
+    op.clone()
+}
+
+/// Translates a three-operand SPARC ALU/shift instruction (`rs1, op2, rd`).
+priv fn dsparc_emit_alu3(mut st: DCState, insn: Instruction, m: str, ops: [str], indent: u64) {
+    if ops.len() != 3 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let dst = dsparc_op_text(ops[2])
+    let src1 = dsparc_op_text(ops[0])
+    let src2 = dsparc_op_text(ops[1])
+    if dst.is_empty() || src1.is_empty() || src2.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if dsparc_is_zero_reg(dst) {
+        return
+    }
+    let a = dsparc_src_text(src1)
+    let b = dsparc_val_text(ops[1])
+    let b_signed = dsparc_parse_signed(ops[1])
+    let op = dsparc_strip_cc(m)
+    if op == "save" || op == "restore" {
+        // handled as add below
+    }
+    if op == "add" || op == "addx" || op == "save" || op == "restore" {
+        if b == "0" {
+            if dst != src1 {
+                dc_emit_assign(mut st, dst, a, indent)
+            }
+            return
+        }
+        if dst == src1 && b_signed is .Some(v) {
+            if v < 0 {
+                dsparc_line(mut st, indent, "${dst} -= 0x${hex_u64(dsparc_abs_i64(v))};")
+            } else {
+                dsparc_line(mut st, indent, "${dst} += 0x${hex_u64(v.to_u64())};")
+            }
+            return
+        }
+        if a == "0" {
+            dc_emit_assign(mut st, dst, b, indent)
+        } else {
+            dc_emit_assign(mut st, dst, "${a} + ${b}", indent)
+        }
+        return
+    }
+    if op == "sub" || op == "subx" {
+        if b == "0" {
+            if dst != src1 {
+                dc_emit_assign(mut st, dst, a, indent)
+            }
+            return
+        }
+        if src1 == src2 {
+            dc_emit_assign(mut st, dst, "0", indent)
+            return
+        }
+        if dst == src1 && b_signed is .Some(v) {
+            if v < 0 {
+                dsparc_line(mut st, indent, "${dst} += 0x${hex_u64(dsparc_abs_i64(v))};")
+            } else {
+                dsparc_line(mut st, indent, "${dst} -= 0x${hex_u64(v.to_u64())};")
+            }
+            return
+        }
+        if a == "0" {
+            dc_emit_assign(mut st, dst, "-${b}", indent)
+        } else {
+            dc_emit_assign(mut st, dst, "${a} - ${b}", indent)
+        }
+        return
+    }
+    if op == "and" || op == "andn" || op == "or" || op == "orn" || op == "xor" || op == "xnor" {
+        if op == "and" {
+            if a == "0" || b == "0" {
+                dc_emit_assign(mut st, dst, "0", indent)
+            } else if src1 == src2 {
+                if dst != src1 {
+                    dc_emit_assign(mut st, dst, a, indent)
+                }
+            } else if dst == src1 {
+                dsparc_line(mut st, indent, "${dst} &= ${b};")
+            } else {
+                dc_emit_assign(mut st, dst, "${a} & ${b}", indent)
+            }
+            return
+        }
+        if op == "andn" {
+            dc_emit_assign(mut st, dst, "${a} & ~${b}", indent)
+            return
+        }
+        if op == "or" {
+            if a == "0" {
+                dc_emit_assign(mut st, dst, b, indent)
+            } else if b == "0" {
+                if dst != src1 {
+                    dc_emit_assign(mut st, dst, a, indent)
+                }
+            } else if dst == src1 {
+                dsparc_line(mut st, indent, "${dst} |= ${b};")
+            } else {
+                dc_emit_assign(mut st, dst, "${a} | ${b}", indent)
+            }
+            return
+        }
+        if op == "orn" {
+            dc_emit_assign(mut st, dst, "${a} | ~${b}", indent)
+            return
+        }
+        if op == "xor" {
+            if a == "0" {
+                dc_emit_assign(mut st, dst, b, indent)
+            } else if b == "0" {
+                if dst != src1 {
+                    dc_emit_assign(mut st, dst, a, indent)
+                }
+            } else if src1 == src2 {
+                dc_emit_assign(mut st, dst, "0", indent)
+            } else if dst == src1 {
+                dsparc_line(mut st, indent, "${dst} ^= ${b};")
+            } else {
+                dc_emit_assign(mut st, dst, "${a} ^ ${b}", indent)
+            }
+            return
+        }
+        dc_emit_assign(mut st, dst, "~(${a} ^ ${b})", indent)
+        return
+    }
+    if op == "sll" || op == "srl" || op == "sra" || op == "sllx" || op == "srlx" || op == "srax" {
+        if b == "0" {
+            if dst != src1 {
+                dc_emit_assign(mut st, dst, a, indent)
+            }
+            return
+        }
+        let left = op == "sll" || op == "sllx"
+        if dst == src1 {
+            if left {
+                dsparc_line(mut st, indent, "${dst} <<= ${b};")
+            } else {
+                dsparc_line(mut st, indent, "${dst} >>= ${b};")
+            }
+        } else if left {
+            dc_emit_assign(mut st, dst, "${a} << ${b}", indent)
+        } else {
+            dc_emit_assign(mut st, dst, "${a} >> ${b}", indent)
+        }
+        return
+    }
+    if op == "umul" || op == "smul" {
+        dc_emit_assign(mut st, dst, "${a} * ${b}", indent)
+        return
+    }
+    if op == "udiv" {
+        dc_emit_assign(mut st, dst, "${a} / ${b}", indent)
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+priv fn dsparc_sethi_val(op: str) -> Option<str> {
+    let t = pc_sanitize(op.trim().clone(), DC_MAX_OPERAND)
+    if t.len() >= 6 && t.starts_with("%hi(") && t.ends_with(")") {
+        let inner = t[4..t.len() - 1].trim().clone()
+        let .Some(v) = dc_parse_imm(inner) else { return .None }
+        return .Some("0x${hex_u64(v)}")
+    }
+    let .Some(v) = dc_parse_imm(t) else { return .None }
+    .Some("0x${hex_u64(v)}")
+}
+
+priv fn dsparc_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let base = dsparc_strip_annul(m)
+    if base == "nop" {
+        return
+    }
+    let ops = dsparc_ops(insn.operands)
+    if base == "retl" || base == "ret" || base == "return" {
+        dsparc_line(mut st, indent, "return;")
+        return
+    }
+    if base == "ba" {
+        if dsparc_target(insn) is .Some(t) {
+            dsparc_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if base == "call" {
+        if dsparc_target(insn) is .Some(t) {
+            dsparc_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if dsparc_is_cond_branch(base) {
+        if dsparc_target(insn) is .Some(t) {
+            let ctext = if base == "bn" { "0" } else { base.clone() }
+            dsparc_line(mut st, indent, "if (${ctext}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if base == "jmpl" {
+        if ops.len() >= 1 {
+            let expr = dsparc_op_text(ops[0])
+            if !expr.is_empty() {
+                if expr == "%o7+0x8" || expr == "%i7+0x8" || expr == "%o7" || expr == "%i7" {
+                    dsparc_line(mut st, indent, "return;")
+                } else {
+                    if expr.contains("%o7") || expr.contains("%i7") {
+                        dsparc_line(mut st, indent, "return;")
+                    } else {
+                        dsparc_line(mut st, indent, "goto ${expr};")
+                        st.structured = false
+                    }
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if base == "sethi" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let dst = dsparc_op_text(ops[1])
+        if dst.is_empty() {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(val) = dsparc_sethi_val(ops[0]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if !dsparc_is_zero_reg(dst) {
+            dc_emit_assign(mut st, dst, val, indent)
+        }
+        return
+    }
+    if base == "save" || base == "restore" {
+        if ops.len() == 3 {
+            let r0 = dsparc_op_text(ops[0])
+            let r1 = dsparc_op_text(ops[1])
+            let r2 = dsparc_op_text(ops[2])
+            if r0 == "%g0" && r1 == "%g0" && r2 == "%g0" {
+                dsparc_line(mut st, indent, "${base};")
+                return
+            }
+        }
+        dsparc_emit_alu3(mut st, insn, base, ops.view_of(), indent)
+        return
+    }
+    if base == "mov" {
+        if ops.len() == 2 {
+            let dst = dsparc_op_text(ops[1])
+            if dst.is_empty() {
+                dc_comment_insn(mut st, insn, m, indent)
+                return
+            }
+            if !dsparc_is_zero_reg(dst) {
+                dc_emit_assign(mut st, dst, dsparc_val_text(ops[0]), indent)
+            }
+            return
+        }
+        if ops.len() == 3 {
+            dsparc_emit_alu3(mut st, insn, "or", ops.view_of(), indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if base == "clr" {
+        if ops.len() >= 1 {
+            let dst = dsparc_op_text(ops[0])
+            if !dst.is_empty() {
+                if !dsparc_is_zero_reg(dst) {
+                    dc_emit_assign(mut st, dst, "0", indent)
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if base == "inc" || base == "dec" {
+        if ops.len() >= 1 && ops.len() <= 2 {
+            let dst = dsparc_op_text(ops[0])
+            if !dst.is_empty() {
+                if !dsparc_is_zero_reg(dst) {
+                    let amt = if ops.len() == 2 { dsparc_val_text(ops[1]) } else { "0x1" }
+                    if base == "inc" {
+                        dsparc_line(mut st, indent, "${dst} += ${amt};")
+                    } else {
+                        dsparc_line(mut st, indent, "${dst} -= ${amt};")
+                    }
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if base == "rd" {
+        if ops.len() == 2 {
+            let dst = dsparc_op_text(ops[1])
+            let src = dsparc_op_text(ops[0])
+            if !dst.is_empty() && !src.is_empty() {
+                if !dsparc_is_zero_reg(dst) {
+                    dc_emit_assign(mut st, dst, src, indent)
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if base == "wr" {
+        if ops.len() == 2 || ops.len() == 3 {
+            let src = dsparc_val_text(ops[0])
+            let dst = dsparc_op_text(ops[ops.len() - 1])
+            if !src.is_empty() && !dst.is_empty() {
+                dc_emit_assign(mut st, dst, src, indent)
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let is_load = base == "ld" || base == "ldub" || base == "lduh" || base == "ldd"
+        || base == "ldsb" || base == "ldsh" || base == "ldstub" || base == "ldstuba"
+        || base == "swap"
+    let is_store = base == "st" || base == "stb" || base == "sth" || base == "std"
+        || base == "swapa"
+    if is_load || is_store {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if is_load {
+            let reg = dsparc_op_text(ops[1])
+            let .Some(expr) = dsparc_mem_expr(ops[0]) else {
+                dc_comment_insn(mut st, insn, m, indent)
+                return
+            }
+            if !reg.is_empty() && !dsparc_is_zero_reg(reg) {
+                dc_emit_assign(mut st, reg, expr, indent)
+            }
+            return
+        }
+        let reg = dsparc_op_text(ops[0])
+        let .Some(expr) = dsparc_mem_expr(ops[1]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if !reg.is_empty() {
+            dc_emit_assign(mut st, expr, dsparc_src_text(reg), indent)
+        }
+        return
+    }
+    let is_alu = base == "add" || base == "addx" || base == "addcc" || base == "addxcc"
+        || base == "sub" || base == "subcc" || base == "subx" || base == "subxcc"
+        || base == "and" || base == "andcc" || base == "andn" || base == "andncc"
+        || base == "or" || base == "orcc" || base == "orn" || base == "orncc"
+        || base == "xor" || base == "xorcc" || base == "xnor" || base == "xnorcc"
+        || base == "sll" || base == "srl" || base == "sra" || base == "sllx"
+        || base == "srlx" || base == "srax" || base == "umul" || base == "umulcc"
+        || base == "smul" || base == "smulcc" || base == "udiv" || base == "udivcc"
+    if is_alu {
+        dsparc_emit_alu3(mut st, insn, base, ops.view_of(), indent)
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+priv fn dsparc_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(buf) = img.read_upto(cur, 4) else {
+            undecodable = .Some(cur)
+            break
+        }
+        let .Some(insn) = decode_sparc(buf.view_of(), cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let term_i = last_i
+        let last_m = pc_sanitize(insns[last_i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if last_m == "nop" && last_i > 0 {
+            let prev_b = dsparc_strip_annul(pc_sanitize(
+                insns[last_i - 1].mnemonic.trim().clone(),
+                DC_MAX_MNEMONIC,
+            ))
+            if dsparc_is_cond_branch(prev_b) || prev_b == "ba" || prev_b == "retl"
+                || prev_b == "ret" || prev_b == "return" {
+                term_i = last_i - 1
+            }
+        }
+        let last = insns[term_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let base = dsparc_strip_annul(m)
+        if base == "retl" || base == "ret" || base == "return" {
+            term = DC_TERM_RET
+            term_idx = term_i
+        } else if base == "jmpl" {
+            let ops = dsparc_ops(last.operands)
+            if ops.len() >= 1 {
+                let expr = dsparc_op_text(ops[0])
+                if expr.contains("%o7") || expr.contains("%i7") {
+                    term = DC_TERM_RET
+                    term_idx = term_i
+                }
+            }
+        } else if base == "ba" {
+            if dsparc_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = term_i
+                target = .Some(t)
+            }
+        } else if dsparc_is_cond_branch(base) {
+            if dsparc_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = term_i
+                target = .Some(t)
+                if dsparc_branch_cond(m, insns.view_of(), term_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = m.clone()
+                    inv_cond = dc_not(cond)
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dsparc_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dsparc_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dsparc_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dsparc_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dsparc_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dsparc_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dsparc_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dsparc_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dsparc_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dsparc_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dsparc_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dsparc_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dsparc_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dsparc_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dsparc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dsparc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dsparc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dsparc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dsparc_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dsparc_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dsparc_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dsparc_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dsparc_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dsparc_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dsparc_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dsparc_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dsparc_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dsparc_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dsparc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dsparc_decode_block(img, b.addr, b.size)
+        dsparc_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dsparc_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dsparc_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dsparc_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dsparc_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dsparc_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    decode_sparc(buf.view_of(), addr)
+}
+
+priv fn dsparc_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dsparc_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dsparc_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dsparc_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        let m = dsparc_strip_annul(pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC))
+        term = m == "ba" || m == "jmpl" || m == "retl" || m == "ret" || m == "return"
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dsparc_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// SPARC-aware counterpart to `build_flow_graphs` so unconditional/return terminators stop
+/// fallthrough edges.
+priv fn dsparc_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dsparc_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dsparc_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dsparc_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dsparc_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dsparc_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dsparc_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dsparc_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed SPARC function into bounded, structured pseudo-C.
+///
+/// Non-SPARC images, out-of-range indexes and empty functions return `.None`; malformed or
+/// truncated bytes become `<undecodable>` comments and never trap.
+pub fn decompile_sparc_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Sparc) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dsparc_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dsparc_render_once(img, ctx, f, seed0)
+    let res = dsparc_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the SPARC function containing `addr` (convenience wrapper).
+pub fn decompile_sparc_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_sparc_function(img, analysis, i)
+}
