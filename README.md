@@ -12,11 +12,11 @@ This is an independent port of [Cutter](https://github.com/rizinorg/cutter) (C++
 a structured Model Context Protocol interface added. See [`docs/PORT_PLAN.md`](docs/PORT_PLAN.md)
 for the full scope, phases, and workstreams.
 
-> **Status: pre-alpha foundation (v0.3.0).** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
+> **Status: pre-alpha foundation (v0.4.0).** Blood itself is pre-alpha and pinned to `0.0.25`. The repo
 > currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/Intel-HEX/
 > S-record loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/m68k decoders with ESIL
 > lifters and emulation, a static analysis/decompiler foundation, an MCP stdio/remote server
-> with 152 structured tools, resources and prompts, and a multi-pane TUI with themes, keymaps,
+> with 155 structured tools, resources and prompts, and a multi-pane TUI with themes, keymaps,
 > decompiler and live-debug panes. The rest is planned in `docs/`.
 
 ## What works today
@@ -64,7 +64,7 @@ for the full scope, phases, and workstreams.
   `decompile`, `search_rop`, `assemble`, `pdb_info`, `parse_ihex`, `parse_srec`,
   `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`,
   `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes`, `dwarf_cfi`,
-  `macho_unwind`.
+  `macho_unwind`, `pe_rich`, `pdb_symbols`, `function_signature`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional

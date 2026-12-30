@@ -1,5 +1,14 @@
 # Release checklist
 
+## v0.4.0 highlights (2026-12-30)
+
+Waves 29-32: daemon `/rpc/debug/*` endpoints + TUI remote debug; 6502/Z80/AVR/m68k ESIL
+lifters and emulation; AArch64 structured decompiler + crypto/atomics dispatch; DWARF CFI
+parser/evaluator + single/multi-frame backtrace walker; Mach-O compact unwind; RISC-V atomics;
+PE Rich header; PDB DBI/CodeView symbols + TPI types; function signature inference; AArch64
+ROP search; data/string xref scanner; TUI Plugins pane + `:plugin` commands; x86 assembler
+SSE/AVX depth; corpus 122 checks/480 mutations + MCP malformed-arg fuzz smoke; 155 MCP tools.
+
 ## v0.3.0 highlights (2026-12-30)
 
 Waves 25-28: 6502/Z80/m68k decoders; big-endian ELF and Java/Intel-HEX/S-record loaders;

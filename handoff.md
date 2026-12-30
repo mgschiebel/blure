@@ -9,21 +9,23 @@ not release documentation; remove/trim before publishing a release site.
 - Project: **blure** — native Blood port of Cutter (C++/Qt) and rizin (C), with a TUI
   (`blure-tui`), MCP server/daemon (`blure-mcp`), and shared protocol package.
 - Public origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Latest feature commit before this handoff update: `7f57268`
-  `[WS 30.3] Add Motorola 68000 ESIL lifter and tests` (waves 25-30 integrated;
-  main has post-v0.3.0 commits).
-- Version: **0.3.0** in `packages/*/package.blood` manifests and MCP server identity.
+- Latest feature commit before this handoff update: `b4afed7`
+  `[WS 32.4] Add x86-64 data/string cross-reference detection` (waves 25-32 integrated;
+  v0.4.0 tagged).
+- Version: **0.4.0** in `packages/*/package.blood` manifests and MCP server identity.
 - Semver policy (recorded in `docs/DECISIONS.md`):
   - Stay on `0.x.y` while pre-1.0.
   - **1.0.0 is blocked** until Blood language reaches GA and TLS is GA/audited.
   - Existing tags: `v0.1.0` (initial pre-alpha), `v0.2.0` (multi-arch/format/MCP/TUI waves),
-    `v0.3.0` (waves 25-28: debugger/MCP/TUI/format/decompiler breadth).
+    `v0.3.0` (waves 25-28: debugger/MCP/TUI/format/decompiler breadth), `v0.4.0`
+    (waves 29-32: daemon debug RPC, lifters, AArch64 decompiler, unwind/backtrace, plugin UI).
 - Working directory is still `/home/mike/projects/blood-cutter`; repo/package/binary names are
   `blure`.
 - `handoff.md` is now tracked on `main` as the reconnect mechanism.
 - Gate currently passing: `blood check`, `blood lint` (0 findings), `blood test`
-  (1676 tests passing), both binaries built, both headless PTY scripts passing, corpus
-  (20 fixtures, 122 checks) + deterministic fuzz smoke (480 mutations) passing, secret scan ok.
+  (1772 tests passing), both binaries built, both headless PTY scripts passing, corpus
+  (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP arg fuzz (155 tools, 952 calls)
+  passing, secret scan ok; 155 MCP tools.
 - Wave 30 integrated: `Arch.Avr` dispatch/ABI; 6502/Z80 lift+emulate wiring; MCP
   `dwarf_cfi`/`macho_unwind` (152 tools); TUI remote Debug pane/`:dbg` over `/rpc/debug/*`;
   m68k/AVR ESIL lifters; AArch64 structured decompiler; AArch64 crypto
@@ -602,3 +604,28 @@ The user asked to pick back up with **build workflows** next session. Suggested 
   corpus expanded to 20 fixtures/122 checks/480 fuzz mutations.
 - Next: wire AArch64 decompiler + crypto dispatcher, m68k/AVR lifters into `emulate_any`/MCP;
   TUI AArch64 decompile pane; plugin Lua runtime; more parity coverage; 0.4.0 target.
+
+## Session milestone (2026-12-30, wave 31 complete)
+
+- Gate: 1732 tests, 0 lint findings, 153 MCP tools, corpus 122/122, fuzz_mcp_args (153 tools/
+  939 calls/23 accepted/916 errors handled/alive), PTYs + secret scan green.
+- Wave 31 landed: AArch64 crypto dispatch; m68k/AVR lifters in `emulate_any` + MCP
+  `lift_instruction`; arch-aware MCP `decompile` (x86-64/AArch64); MCP `pe_rich`; TUI AArch64
+  structured Pseudo pane + help/status polish; DWARF CFI evaluator/single-frame unwinder;
+  RISC-V atomics decoder; function signature inference/renderer; PDB DBI module + CodeView
+  symbol parser; x86-64 assembler SSE/AVX + misc forms; deterministic MCP malformed-arg fuzz
+  smoke.
+- Next wave candidates: wire `dwarf_unwind` into a backtrace helper/MCP; RISC-V atomics
+  dispatch; plugin Lua/runtime + MCP/TUI plugin UI; more TUI parity (menus/overlays/stack/
+  backtrace); decompiler expression/type depth; 0.4.0 target.
+
+## Session milestone (2026-12-30, wave 32 complete, v0.4.0 tagged)
+
+- Gate: 1772 tests, 0 lint findings, 155 MCP tools, corpus 122/122, parser fuzz 480, MCP arg
+  fuzz 155 tools/952 calls/alive/state unchanged, both PTYs + secret scan green.
+- Wave 32 landed: RISC-V atomics dispatch; MCP `pdb_symbols` + `function_signature`; TUI
+  Plugins pane + `:plugin` commands; multi-frame DWARF CFI backtrace walker; x86-64
+  data/string xref scanner; PDB TPI type stream parser; AArch64 ROP gadget search.
+- Next priorities: wire backtrace/data_xrefs/pdb_types/rop_aarch64 into MCP/TUI; plugin Lua
+  runtime; TUI menus/overlays/backtrace pane; deeper decompiler and format coverage; 0.5.0
+  target.

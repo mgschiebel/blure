@@ -245,6 +245,30 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-30.7 | `WS-30.7-pe-rich-header.md` | PE Rich header parser (`engine/pe_rich.blood`) | DONE |
 | WS-30.8 | `WS-30.8-corpus-new-formats.md` | corpus 122 checks/20 fixtures, 480 fuzz mutations incl. new formats | DONE |
 
+### Wave 31 — Integration III, TUI AArch64 decompile, DWARF unwind, RISC-V atomics, function signatures, PDB symbols, x86 asm depth, MCP arg fuzz (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-31.1 | `WS-31.1-integration-iii.md` | AArch64 crypto dispatch, m68k/AVR emulation+lift, arch-aware MCP `decompile`, `pe_rich` (153 tools) | DONE |
+| WS-31.2 | `WS-31.2-tui-aarch64-decompile.md` | TUI Pseudo pane AArch64 structured decompile + help/status polish | DONE |
+| WS-31.3 | `WS-31.3-dwarf-unwind.md` | DWARF CFI evaluator + single-frame unwinder (`engine/dwarf_unwind.blood`) | DONE |
+| WS-31.4 | `WS-31.4-riscv-atomics.md` | RISC-V A-extension atomics decoder (`engine/riscv_atomics.blood`) | DONE |
+| WS-31.5 | `WS-31.5-function-signatures.md` | function signature inference/renderer (`engine/func_signature.blood`) | DONE |
+| WS-31.6 | `WS-31.6-pdb-symbols.md` | PDB DBI module + CodeView symbol parser (`engine/pdb_symbols.blood`) | DONE |
+| WS-31.7 | `WS-31.7-x86-assembler-depth.md` | x86-64 assembler SSE/AVX + misc forms | DONE |
+| WS-31.8 | `WS-31.8-mcp-fuzz-args.md` | deterministic MCP malformed-arg fuzz smoke (`tests/fuzz_mcp_args.py`, 153 tools/939 calls) | DONE |
+
+### Wave 32 — Integration IV, TUI plugin pane, multi-frame unwind, data xrefs, PDB TPI types, AArch64 ROP (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-32.1 | `WS-32.1-integration-iv.md` | RISC-V atomics dispatch; MCP `pdb_symbols`, `function_signature` (155 tools) | DONE |
+| WS-32.2 | `WS-32.2-tui-plugin-pane.md` | TUI Plugins pane + `:plugin` commands (`plugins_pane.blood`) | DONE |
+| WS-32.3 | `WS-32.3-multiframe-unwind.md` | multi-frame DWARF CFI backtrace walker (`engine/backtrace.blood`) | DONE |
+| WS-32.4 | `WS-32.4-data-xrefs.md` | x86-64 data/string xref scanner (`engine/data_xrefs.blood`) | DONE |
+| WS-32.5 | `WS-32.5-pdb-types.md` | PDB TPI type stream parser (`engine/pdb_types.blood`) | DONE |
+| WS-32.6 | `WS-32.6-rop-aarch64.md` | AArch64 ROP gadget search (`engine/rop_aarch64.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
