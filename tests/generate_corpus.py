@@ -641,8 +641,8 @@ def build_elf64_rich_bad():
 
 
 def build_elf32_bad():
-    # Unsupported big-endian class marker (the ELF32 loader rejects it).
-    return _patch(build_elf32(), 5, b"\x02")
+    # Unsupported ELF class marker (the ELF32/ELF-be loaders reject it).
+    return _patch(build_elf32(), 4, b"\x09")
 
 
 def _pe_bad(base):
