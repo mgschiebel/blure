@@ -121,12 +121,12 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (188 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (191 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`, `tools_extra.blood`,
 `tools_more.blood`, `tools_wave27.blood`, `tools_wave29.blood`, `tools_wave30.blood`,
 `tools_wave31.blood`, `tools_wave32.blood`, `tools_wave33.blood`, `tools_wave34.blood`,
 `tools_wave35.blood`, `tools_wave36.blood`, `tools_wave37.blood`, `tools_wave38.blood`,
-`tools_live_debug.blood` and `types_tools.blood`.
+`tools_wave39.blood`, `tools_live_debug.blood` and `types_tools.blood`.
 Group new tools by domain in separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...)
 to keep parallel workstreams conflict-free.
 
@@ -142,7 +142,7 @@ to keep parallel workstreams conflict-free.
 | Types | `parse_type`, `list_types`, `apply_type`, `format_type` (done; engine C parser subset, session type store/address associations, C declaration formatter) |
 | Config | `get_config`, `set_config`, `save_config`, `load_config` (done; session default sizes/counts plus JSON config file persistence via `engine.Config`) |
 | Debug | `debug_open`, `debug_close`, `debug_status`, `debug_add_breakpoint`, `debug_remove_breakpoint`, `debug_list_breakpoints`, `debug_add_thread`, `debug_select_thread`, `debug_set_register`, `debug_get_register`, `debug_read_memory`, `debug_write_memory` (done; pure debug-session model); `live_debug_launch`, `live_debug_attach`, `live_debug_detach`, `live_debug_kill`, `live_debug_status`, `live_debug_continue`, `live_debug_step`, `live_debug_registers`, `live_debug_set_register`, `live_debug_read_memory`, `live_debug_write_memory`, `live_debug_set_breakpoint`, `live_debug_clear_breakpoint` (done; Linux x86-64 ptrace via `blure.debug`); `memory_map`, `backtrace` (planned) |
-| Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done); `decompile` (x86-64/AArch64/ARM/Thumb/MIPS/RISC-V/PPC/SPARC/WASM), `search_rop`, `assemble` (x86-64), `assemble_aarch64`, `assemble_riscv`, `assemble_mips`, `assemble_arm`, `assemble_thumb`, `assemble_ppc`, `assemble_sparc`, `pdb_info`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind` (done); `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` (done); `dwarf_cfi`, `macho_unwind`, `pe_rich`, `pdb_symbols`, `function_signature` (done); `list_data_xrefs`, `pdb_types`, `search_rop_aarch64`, `search_rop_multi`, `backtrace`, `firmware_hints`, `dex_class_data`, `dwarf_types`, `java_disassemble`, `aarch64_dataflow`, `riscv_dataflow`, `pe_cert`, `open_raw`, `plugin_load`/`plugin_list`/`plugin_show`/`plugin_enable`/`plugin_disable`/`plugin_remove`, `open_rom`, `cil_disassemble`, `ssa`, `calling_convention`, `struct_recover`, `hash_data`, `extract_archive` (done); `list_data_xrefs` covers x86-64 plus multi-arch fallback (done) |
+| Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done); `decompile` (x86-64/AArch64/ARM/Thumb/MIPS/RISC-V/PPC/SPARC/M68K/WASM), `search_rop`, `assemble` (x86-64), `assemble_aarch64`, `assemble_riscv`, `assemble_mips`, `assemble_arm`, `assemble_thumb`, `assemble_ppc`, `assemble_sparc`, `assemble_6502`, `assemble_z80`, `pdb_info`, `pdb_lines`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind` (done); `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` (done); `dwarf_cfi`, `macho_unwind`, `pe_rich`, `pdb_symbols`, `function_signature` (done); `list_data_xrefs`, `pdb_types`, `search_rop_aarch64`, `search_rop_multi`, `backtrace`, `firmware_hints`, `dex_class_data`, `dwarf_types`, `java_disassemble`, `aarch64_dataflow`, `riscv_dataflow`, `pe_cert`, `open_raw`, `plugin_load`/`plugin_list`/`plugin_show`/`plugin_enable`/`plugin_disable`/`plugin_remove`, `open_rom`, `cil_disassemble`, `ssa`, `calling_convention`, `struct_recover`, `hash_data`, `extract_archive` (done); `list_data_xrefs` covers x86-64 plus multi-arch fallback (done) |
 | Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
 
 Conventions:
@@ -201,7 +201,7 @@ Backend:
   `search [text]` (`find`; filters strings, empty clears), `search bytes <hex>` (byte pattern
   search), `open <path>` (reload local binary), `config set <key> <value>`,
   `method <index|name>` for JVM class disassembly, `pecert` (PE certificate summary), `hash`
-  (CRC32/Adler-32/entropy summary), `entry`, `help` (`?`),
+  (CRC32/Adler-32/entropy summary), `pdb <path>` (PDB C13 lines summary), `entry`, `help` (`?`),
   `quit` (`q`), `theme <name>`, `keymap <name>`, `dbg launch|attach|detach|kill|cont|step|bp|bpc|regs|setreg|mem ...`.
   The Xrefs pane lists incoming xrefs to `seek`; `Enter` jumps to the source. Runtime themes
   (`engine/theme.blood`: dark/light/solarized/mono) and keymaps (`engine/keymap.blood`:
@@ -210,8 +210,8 @@ Backend:
   (local x86-64 only; remote mode shows a local-mode-only notice). The Dwarf pane (`:pane
   dwarf`/`:dwarf`) renders bounded `.debug_info` types; the Dataflow pane (`:pane
   dataflow`/`:dataflow`) shows per-block register dataflow for x86-64/AArch64/RISC-V. Pseudo
-  covers x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/WASM; Structs and Callconv panes show
-  recovered aggregate layouts and calling conventions. Local CLI accepts `--raw <arch>
+  covers x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM; Structs and Callconv panes
+  show recovered aggregate layouts and calling conventions. Local CLI accepts `--raw <arch>
   [--base ADDR] [--bits N] [--big-endian] FILE` for raw firmware images. `Esc` cancels,
   Backspace edits. Command semantics are intentionally Blood-native, not rizin-compatible (per
   `docs/DECISIONS.md`).

@@ -370,6 +370,27 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-38.15 | `WS-38.15-decompile-ppc-quality.md` | PowerPC decompiler expression/type/call quality (`decompile_ppc_expr.blood`) | DONE |
 | WS-38.16 | `WS-38.16-decompile-m68k.md` | Motorola 68000 structured pseudo-C decompiler (`engine/decompile_m68k.blood`) | DONE |
 
+### Wave 39 — Integration IV, Phase 2 breadth batch D (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-39.1 | `WS-39.1-engine-integration-iv.md` | Dispatch for I8080/H8/300H/6809/V810/SPC700 (`engine/{types,arch,anal,abi}.blood`) | DONE |
+| WS-39.2 | `WS-39.2-mcp-integration-iv.md` | MCP `pdb_lines`, `assemble_6502`/`assemble_z80`, M68K decompile dispatch, `open_raw` new archs (191 tools) | DONE |
+| WS-39.3 | `WS-39.3-tui-integration-iv.md` | TUI M68K Pseudo, `:pdb` summary, `--raw` new arch names | DONE |
+| WS-39.4 | `WS-39.4-rl78-decoder.md` | Renesas RL78 disassembler (`engine/rl78.blood`) | DONE |
+| WS-39.5 | `WS-39.5-h8500-decoder.md` | Renesas H8/500 disassembler (`engine/h8500.blood`) | DONE |
+| WS-39.6 | `WS-39.6-mcs96-decoder.md` | Intel MCS-96/8096 disassembler (`engine/mcs96.blood`) | DONE |
+| WS-39.7 | `WS-39.7-or1k-decoder.md` | OpenRISC 1000 disassembler (`engine/or1k.blood`) | DONE |
+| WS-39.8 | `WS-39.8-loongarch-decoder.md` | LoongArch disassembler subset (`engine/loongarch.blood`) | DONE |
+| WS-39.9 | `WS-39.9-xtensa-decoder.md` | Xtensa disassembler subset (`engine/xtensa.blood`) | DONE |
+| WS-39.10 | `WS-39.10-65816-decoder.md` | WDC 65816 disassembler (`engine/m65816.blood`) | DONE |
+| WS-39.11 | `WS-39.11-m6800-decoder.md` | Motorola 6800 disassembler (`engine/m6800.blood`) | DONE |
+| WS-39.12 | `WS-39.12-mcs51-lift.md` | Intel 8051 → ESIL lifter (`engine/mcs51_lift.blood`) | DONE |
+| WS-39.13 | `WS-39.13-gb-lift.md` | Game Boy LR35902 → ESIL lifter (`engine/gb_lift.blood`) | DONE |
+| WS-39.14 | `WS-39.14-sh-lift.md` | SuperH → ESIL lifter (`engine/sh_lift.blood`) | DONE |
+| WS-39.15 | `WS-39.15-msp430-lift.md` | MSP430 → ESIL lifter (`engine/msp430_lift.blood`) | DONE |
+| WS-39.16 | `WS-39.16-xap-lift.md` | XAP → ESIL lifter (`engine/xap_lift.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

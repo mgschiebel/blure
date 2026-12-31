@@ -15,11 +15,12 @@ for the full scope, phases, and workstreams.
 > **Status: pre-alpha foundation (v0.5.0 + post-release waves).** Blood itself is pre-alpha and pinned to
 > `0.0.25`. The repo currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/
 > Intel-HEX/S-record/ROM-cartridge-header loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/
-> m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy + JVM + .NET CIL decoders with ESIL lifters and
-> emulation, x86-64/AArch64/RISC-V/MIPS mini assemblers, SSA IR and multi-arch data xrefs, a static
-> analysis/decompiler foundation, an MCP stdio/remote server with 188 structured tools, resources and
-> prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/metadata/struct/
-> callconv and live-debug panes. The rest is planned in `docs/`.
+> m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy/i8080/H8/300H/6809/V810/SPC700/RL78/H8/500/MCS-96/
+> OpenRISC/LoongArch/Xtensa/65816/6800 + JVM + .NET CIL decoders with ESIL lifters and emulation,
+> x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 191 structured tools,
+> resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
+> metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
 
 ## What works today
 
@@ -36,10 +37,12 @@ for the full scope, phases, and workstreams.
   ARM/Thumb (16-bit + Thumb-2, mini assembler), RISC-V (32/64 + RVC + atomics, mini
   assembler), MIPS/PPC (LE+BE, mini assemblers), SPARC (mini assembler), 6502, Z80, m68k,
   8051, SuperH, V850, S390, XAP, MSP430, Game Boy LR35902, Intel 8080, H8/300H, 6809, V810,
-  SPC700 decoders and .NET CIL bytecode; SSE-group/AArch64-SVE decoder fallbacks; ESIL
-  lifters and bounded emulation; 6502/Z80 mini assemblers; pseudo-C decompilers
-  (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/WASM + M68K module) with CFG structuring,
-  type recovery and expression simplification; static analysis (function discovery, blocks,
+  SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800
+  decoders and .NET CIL bytecode; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters
+  (incl. 8051/Game Boy/SuperH/MSP430/XAP modules) and bounded emulation; 6502/Z80 mini
+  assemblers; pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
+  with CFG structuring, type recovery and expression simplification; static analysis
+  (function discovery, blocks,
   xrefs, callgraph, CFG, dataflow, SSA IR, stack vars, switch tables, noreturn,
   RTTI/vtables/classes, ABI, DWARF types, PDB C13 lines, multi-arch data xrefs, calling
   convention and struct recovery, richer C type parser); FLIRT/signatures, magic/inquiry,
@@ -80,7 +83,7 @@ for the full scope, phases, and workstreams.
   `assemble_aarch64`, `plugin_load`/`list`/`show`/`enable`/`disable`/`remove`, `open_raw`,
   `open_rom`, `cil_disassemble`, `ssa`, `assemble_riscv`, `assemble_mips`,
   `calling_convention`, `struct_recover`, `hash_data`, `extract_archive`, `search_rop_multi`,
-  `assemble_arm`/`thumb`/`ppc`/`sparc`.
+  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`, `pdb_lines`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
@@ -92,12 +95,13 @@ for the full scope, phases, and workstreams.
   functions, imports, exports, strings), segments/relocs/resources/xrefs/types/graph/
   annotations/structured-decompiler/DWARF-types/dataflow/structs/callconv/vtables/plugins/
   debug panes, hexdump and disassembly panes (including JVM class methods via `:method`) with
-  cursor scrolling, selection, Enter-to-seek, status bar; runtime themes/keymaps (`:theme`,
-  `:keymap`), live local debug commands (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
+  cursor scrolling, selection, Enter-to-seek, status bar; M68K/SPARC/multi-arch Pseudo; runtime
+  themes/keymaps (`:theme`, `:keymap`), live local debug commands
+  (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
   certificate summary (`:pecert`), byte-pattern search (`:search bytes <hex>`), image hash
-  summary (`:hash`), local `:open <path>`, config updates (`:config set <key> <value>`), raw
-  firmware CLI (`--raw <arch> [--base ADDR] [--bits N] [--big-endian] FILE`). Mouse: click
-  tabs to switch panes, click a row to select it, click
+  summary (`:hash`), PDB line-info summary (`:pdb <path>`), local `:open <path>`, config
+  updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
+  N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
   the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel
   to scroll. `:` opens the Blood-native command console (`seek <addr>`, `pane <name>`, `search
   [text]`, `type <C decl>`, `save <path>`, `load <path>`, `pseudo [structured|flat]`, `theme`,
