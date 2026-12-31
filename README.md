@@ -109,7 +109,8 @@ for the full scope, phases, and workstreams.
   themes/keymaps (`:theme`, `:keymap`), live local debug commands
   (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
   certificate summary (`:pecert`), byte-pattern search (`:search bytes <hex>`), image hash
-  summary (`:hash`), PDB C13 lines pane (`:pdb <path>`, `:pane pdb`/`:pdblines`), local `:open <path>`, config
+  summary (`:hash`), PDB C13 lines pane (`:pdb <path>`, `:pane pdb`/`:pdblines`), console mini
+  assembler (`:asm <arch> <instruction>`), local `:open <path>`, config
   updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
   N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
   the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel

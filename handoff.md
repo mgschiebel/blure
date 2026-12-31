@@ -293,7 +293,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (2827 tests / 191 tools expected).
+2. Run the full gate above to confirm baseline (2997 tests / 194 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.
