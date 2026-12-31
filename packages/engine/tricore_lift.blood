@@ -1,0 +1,1842 @@
+/// Infineon TriCore (TC1.6, 32-bit little-endian `decode_tricore` output) → ESIL lifter:
+/// turns one decoded `Instruction` into a comma-separated expression that `engine.eval_esil`
+/// (`il.blood`) can run. Pure and deterministic: the same instruction always gives the same
+/// string. Unsupported/unknown (`???`) mnemonics, truncated instructions, malformed operands
+/// and oversized mnemonic/operand text return `.None`; no input can trap.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `d0`-`d15` are 32-bit data registers and `a0`-`a15` are 32-bit address registers. All
+///   reads/writes are masked with `0xffffffff`. `a10` is the stack pointer (`sp`) and `a11` is
+///   the link/return-address register (`ra`); `sp`/`ra` are accepted as operand aliases and
+///   canonicalized to `a10`/`a11`.
+/// - `pc` is the 32-bit program counter (masked with `0xffffffff`), matching decoder targets
+///   and fallthrough `(addr + size) & 0xffffffff`. Ordinary instructions do not advance `pc`.
+///   Direct branches use the decoded target (`Instruction.target`, or the positive target
+///   operand); negative/underflowing targets return `.None`. Conditional branches write the
+///   fallthrough first and overwrite `pc` with the target when the condition holds. `j`/`ja`
+///   set `pc`; `jl`/`jla`/`call`/`calla`/`calli`/`jli` write the return address
+///   (`addr + size`, 32-bit) into `a11` and set `pc`; `ji` sets `pc = aN & 0xfffffffe`.
+///   `ret`/`rfe`/`rfm` set `pc = a11 & 0xfffffffe`; `fret` saves that return target, pops
+///   `a11` from `[a10]`, advances `a10` by 4, then jumps to the saved target.
+/// - `psw` holds the integer flags: C = `0x80000000`, V = `0x40000000`, SV = `0x20000000`
+///   (sticky V), AV = `0x10000000` (`result[31] ^ result[30]`), SAV = `0x08000000`
+///   (sticky AV). Arithmetic add/sub variants compute a 64-bit intermediate for exact carry
+///   (`add`/`addc`/`addx`) or no-borrow (`sub`/`subc`/`subx`) and standard signed overflow
+///   for V; SV/SAV OR the new V/AV into the sticky bits. `adds`/`adds.u`/`subs`/`subs.u`/
+///   `rsubs`/`rsubs.u` clamp the 32-bit result on overflow/borrow. Logic and compare results
+///   do not change `psw`. `sat.*`/`abs*`/`min`/`max`/`clz`/`clo`/`cls` approximate the
+///   decoder's RR/RC forms without updating the advance flags. Multiply variants (`mul*`,
+///   `madd*`, `msub*`) compute the low 32-bit result (64-bit pair/high-half and saturation
+///   variants are approximated by the low word); `div`/`div.u` write the quotient to the
+///   destination and return 0 for a zero divisor (no trap), without modeling the remainder
+///   pair. Shift counts follow the decoder: `sh` is logical (positive count shifts left,
+///   negative shifts right), `sha` is arithmetic right for negative counts, `shas` matches
+///   `sha` (32-bit saturation is not distinguished); register counts use the signed low 6
+///   bits. Rotates are not separate TriCore instructions in this decoder.
+/// - `mfcr`/`mtcr` map `$0x...` SFR selectors to 32-bit registers `sfr_0x<hex>` (selector
+///   `0xfe04` maps to `psw`). `syscall imm` records the immediate in a `syscall` register;
+///   `debug`/`isync`/`dsync`/`svlcx`/`rslcx`/`bisr` are no-ops (context-save-area/FCX
+///   switching is not modeled). `nop` lifts to the empty expression `""`.
+///
+/// Memory is flat byte-addressed little-endian with 32-bit wrapped effective addresses
+/// (`(base + offset) & 0xffffffff`). `[aN]` is indirect, `[aN]disp` is base+offset,
+/// `[aN+]`/`[aN+]disp` post-increment (by access width when no displacement, otherwise by
+/// the displacement), `[+aN]disp` pre-increment, and `[0x...]` absolute. Loads zero/sign
+/// extend bytes and halfwords (`ld.b`/`ld.h` sign, `ld.bu`/`ld.hu` zero); `ld.w`/`ld.a` are
+/// 32-bit. `ld.d`/`ld.da` load a little-endian 64-bit pair into `xN` (low word) and
+/// `x(N+1)` (high word); `st.d`/`st.da` store the pair. Stores write the low 1/2/4 bytes.
+///
+/// Scratch registers `__ea` (effective address), `__t0`-`__t5` (operands/results/temps) are
+/// written by lifts and stay in the resulting `IlState.regs`. Every expression consumes its
+/// operands and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const TCL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const TCL_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const TCL_MAX_PART: u64 = 64
+/// Longest numeric literal accepted.
+priv const TCL_MAX_NUM: u64 = 24
+/// Most comma-separated operands accepted.
+priv const TCL_MAX_PARTS: u64 = 4
+
+priv const TCL_MASK32: u64 = 0xffffffff
+priv const TCL_PSW_C: u64 = 0x80000000
+priv const TCL_PSW_V: u64 = 0x40000000
+priv const TCL_PSW_SV: u64 = 0x20000000
+priv const TCL_PSW_AV: u64 = 0x10000000
+priv const TCL_PSW_SAV: u64 = 0x08000000
+
+@derive(Copy, Eq)
+priv enum TclRegKind {
+    Data
+    Addr
+}
+
+@derive(Copy)
+priv struct TclReg {
+    kind: TclRegKind
+    idx: u64
+}
+
+@derive(Copy, Eq)
+priv enum TclMemKind {
+    Indirect
+    BaseDisp
+    PostInc
+    PreInc
+    Abs
+}
+
+@derive(Copy)
+priv struct TclMem {
+    kind: TclMemKind
+    base: u64
+    disp: u64
+    has_disp: bool
+}
+
+/// Appends one token (which may itself contain commas) to a comma-separated expression.
+priv fn tcl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn tcl_num(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn tcl_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = tcl_add(out, dst)
+    b = tcl_add(b, tcl_num(v))
+    tcl_add(b, "=")
+}
+
+/// `dst = expr` where `expr` is a token sequence leaving one value on the stack.
+priv fn tcl_set_expr(out: str, dst: str, expr: str) -> str {
+    let b = tcl_add(out, dst)
+    b = tcl_add(b, expr)
+    tcl_add(b, "=")
+}
+
+/// `dst = expr & 0xffffffff`.
+priv fn tcl_set_masked(out: str, dst: str, expr: str) -> str {
+    let b = tcl_add(out, dst)
+    b = tcl_add(b, expr)
+    b = tcl_add(b, tcl_num(TCL_MASK32))
+    b = tcl_add(b, "&")
+    tcl_add(b, "=")
+}
+
+/// Masked 32-bit read of register `name`.
+priv fn tcl_r(name: str) -> str {
+    "${name},0xffffffff,&"
+}
+
+priv fn tcl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn tcl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > TCL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if tcl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; never negative.
+priv fn tcl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > TCL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return tcl_parse_digits(text[2..], 16)
+    }
+    tcl_parse_digits(text, 10)
+}
+
+/// Parses an optionally negated literal into `(negative, magnitude)`, bounded to 32 bits.
+priv fn tcl_parse_lit(text: str) -> Option<(bool, u64)> {
+    if text.is_empty() || text.len() > TCL_MAX_NUM + 1 {
+        return .None
+    }
+    if text.byte(0) == '-' {
+        let rest = text[1..].trim().clone()
+        let .Some(mag) = tcl_parse_num(rest) else { return .None }
+        if mag > TCL_MASK32 {
+            return .None
+        }
+        return .Some((true, mag))
+    }
+    let .Some(mag) = tcl_parse_num(text) else { return .None }
+    if mag > TCL_MASK32 {
+        return .None
+    }
+    .Some((false, mag))
+}
+
+priv fn tcl_two_comp(neg: bool, mag: u64) -> u64 {
+    if neg && mag != 0 {
+        std.u64.MAX - mag + 1
+    } else {
+        mag
+    }
+}
+
+/// Signed immediate as its 64-bit two's-complement value.
+priv fn tcl_signed_val(text: str) -> Option<u64> {
+    let .Some((neg, mag)) = tcl_parse_lit(text) else { return .None }
+    .Some(tcl_two_comp(neg, mag))
+}
+
+/// Signed immediate as a 32-bit two's-complement value.
+priv fn tcl_signed32(text: str) -> Option<u64> {
+    let .Some(v) = tcl_signed_val(text) else { return .None }
+    .Some(v & TCL_MASK32)
+}
+
+/// Parses a non-negative 32-bit address/selector literal.
+priv fn tcl_parse_unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) == '-' || text.len() > TCL_MAX_NUM {
+        return .None
+    }
+    let .Some(v) = tcl_parse_num(text) else { return .None }
+    if v > TCL_MASK32 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses `d0`-`d15`/`a0`-`a15` (and `sp`/`ra` aliases) to a canonical register.
+priv fn tcl_parse_reg(text: str) -> Option<TclReg> {
+    if text == "sp" {
+        return .Some(TclReg { kind: .Addr, idx: 10 })
+    }
+    if text == "ra" {
+        return .Some(TclReg { kind: .Addr, idx: 11 })
+    }
+    if text.len() < 2 || text.len() > 3 {
+        return .None
+    }
+    let first = text.byte(0)
+    let kind: TclRegKind = if first == 'd' {
+        .Data
+    } else if first == 'a' {
+        .Addr
+    } else {
+        return .None
+    }
+    if text.len() == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if !tcl_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(TclReg { kind, idx: val })
+}
+
+priv fn tcl_reg_name(r: TclReg) -> str {
+    if r.kind is .Data {
+        return "d${r.idx}"
+    }
+    "a${r.idx}"
+}
+
+priv fn tcl_reg_expr(r: TclReg) -> str {
+    tcl_r(tcl_reg_name(r))
+}
+
+priv fn tcl_parse_data(text: str) -> Option<TclReg> {
+    let .Some(r) = tcl_parse_reg(text) else { return .None }
+    if !(r.kind is .Data) {
+        return .None
+    }
+    .Some(r)
+}
+
+priv fn tcl_parse_addr(text: str) -> Option<TclReg> {
+    let .Some(r) = tcl_parse_reg(text) else { return .None }
+    if !(r.kind is .Addr) {
+        return .None
+    }
+    .Some(r)
+}
+
+/// Splits operand text on top-level commas (brackets/parentheses group) into at most 4 parts.
+priv fn tcl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > TCL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let bracket: u64 = 0
+    let paren: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            bracket += 1
+        } else if b == ']' {
+            if bracket == 0 {
+                return .None
+            }
+            bracket -= 1
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            if paren == 0 {
+                return .None
+            }
+            paren -= 1
+        } else if b == ',' && bracket == 0 && paren == 0 {
+            if out.len() >= TCL_MAX_PARTS {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > TCL_MAX_PART {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if bracket != 0 || paren != 0 || out.len() >= TCL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > TCL_MAX_PART {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses one decoder memory operand: `[aN]`, `[aN]disp`, `[aN+]`, `[aN+]disp`,
+/// `[+aN]disp`, or `[0x...]`.
+priv fn tcl_parse_mem(text: str) -> Option<TclMem> {
+    if text.len() < 3 || text.len() > TCL_MAX_PART || text.byte(0) != '[' {
+        return .None
+    }
+    let close: u64 = text.len()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ']' {
+            if close != text.len() {
+                return .None
+            }
+            close = i
+        } else if b == '[' && i != 0 {
+            return .None
+        }
+        i += 1
+    }
+    if close == text.len() || close < 2 {
+        return .None
+    }
+    let inside = text[1..close].trim().clone()
+    let tail = text[close + 1..text.len()].trim().clone()
+    if inside.is_empty() {
+        return .None
+    }
+    if inside.len() > 1 && inside.byte(0) == '0'
+        && (inside.byte(1) == 'x' || inside.byte(1) == 'X')
+    {
+        if !tail.is_empty() {
+            return .None
+        }
+        let .Some(addr) = tcl_parse_unsigned(inside) else { return .None }
+        return .Some(TclMem {
+            kind: .Abs,
+            base: 0,
+            disp: addr & TCL_MASK32,
+            has_disp: true,
+        })
+    }
+    let pre = inside.byte(0) == '+'
+    let post = !pre && inside.byte(inside.len() - 1) == '+'
+    if pre || post {
+        let body: str = if pre {
+            inside[1..inside.len()].trim().clone()
+        } else {
+            inside[0..inside.len() - 1].trim().clone()
+        }
+        let .Some(base) = tcl_parse_addr(body) else { return .None }
+        if pre {
+            if tail.is_empty() {
+                return .None
+            }
+            let .Some(disp) = tcl_signed_val(tail) else { return .None }
+            return .Some(TclMem { kind: .PreInc, base: base.idx, disp, has_disp: true })
+        }
+        if tail.is_empty() {
+            return .Some(TclMem { kind: .PostInc, base: base.idx, disp: 0, has_disp: false })
+        }
+        let .Some(disp) = tcl_signed_val(tail) else { return .None }
+        return .Some(TclMem { kind: .PostInc, base: base.idx, disp, has_disp: true })
+    }
+    let .Some(base) = tcl_parse_addr(inside) else { return .None }
+    if tail.is_empty() {
+        return .Some(TclMem { kind: .Indirect, base: base.idx, disp: 0, has_disp: false })
+    }
+    let .Some(disp) = tcl_signed_val(tail) else { return .None }
+    .Some(TclMem { kind: .BaseDisp, base: base.idx, disp, has_disp: true })
+}
+
+priv fn tcl_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some(((insn.addr & TCL_MASK32) + (insn.size & TCL_MASK32)) & TCL_MASK32)
+}
+
+/// Resolves a positive decoded branch target, preferring `Instruction.target` when present.
+priv fn tcl_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(parsed) = tcl_parse_unsigned(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & TCL_MASK32)
+    }
+    .Some(parsed & TCL_MASK32)
+}
+
+/// Parses `$0x...` SFR selector to its numeric selector.
+priv fn tcl_parse_sfr(text: str) -> Option<u64> {
+    if text.len() < 2 || text.byte(0) != '$' {
+        return .None
+    }
+    let .Some(sel) = tcl_parse_unsigned(text[1..].trim().clone()) else { return .None }
+    if sel > 0xffff {
+        return .None
+    }
+    .Some(sel)
+}
+
+/// SFR register name: selector 0xfe04 aliases `psw`, others are `sfr_0x<hex>`.
+priv fn tcl_sfr_name(sel: u64) -> str {
+    if sel == 0xfe04 {
+        return "psw"
+    }
+    "sfr_0x${hex_u64(sel)}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flags and arithmetic helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Sets or clears one PSW bit from a 0/1 temporary.
+priv fn tcl_set_flag(out: str, mask: u64, tmp: str) -> str {
+    let b = tcl_add(out, "psw")
+    b = tcl_add(b, "psw")
+    b = tcl_add(b, tcl_num(TCL_MASK32 ^ mask))
+    b = tcl_add(b, "&")
+    b = tcl_add(b, tmp)
+    b = tcl_add(b, tcl_num(mask))
+    b = tcl_add(b, "*")
+    b = tcl_add(b, "|")
+    tcl_add(b, "=")
+}
+
+/// ORs one PSW bit from a 0/1 temporary (sticky flag).
+priv fn tcl_or_flag(out: str, mask: u64, tmp: str) -> str {
+    let b = tcl_add(out, "psw")
+    b = tcl_add(b, "psw")
+    b = tcl_add(b, tmp)
+    b = tcl_add(b, tcl_num(mask))
+    b = tcl_add(b, "*")
+    b = tcl_add(b, "|")
+    tcl_add(b, "=")
+}
+
+/// Emits add/sub arithmetic with flags. `sat` 0 = plain, 1 = signed saturate, 2 = unsigned
+/// saturate. `use_carry` adds C-in for add and subtracts `1 - C` for sub.
+priv fn tcl_emit_arith(
+    out: str,
+    dst: str,
+    is_sub: bool,
+    a_expr: str,
+    b_expr: str,
+    use_carry: bool,
+    sat: u64,
+) -> str {
+    let b = tcl_set_masked(out, "__t0", a_expr)
+    b = tcl_set_masked(b, "__t1", b_expr)
+    if use_carry {
+        b = tcl_set_expr(b, "__t3", "psw,0x1f,>>,0x1,&")
+    }
+    let sum_expr: str = if is_sub {
+        if use_carry {
+            "__t0,0x100000000,+,__t1,-,0x1,-,__t3,+"
+        } else {
+            "__t0,0x100000000,+,__t1,-"
+        }
+    } else if use_carry {
+        "__t0,__t1,+,__t3,+"
+    } else {
+        "__t0,__t1,+"
+    }
+    b = tcl_set_expr(b, "__t4", sum_expr)
+    b = tcl_set_masked(b, "__t2", "__t4")
+    // Carry / no-borrow in bit 32 of the extended result.
+    b = tcl_set_expr(b, "__t3", "__t4,0x20,>>,0x1,&")
+    b = tcl_set_flag(b, TCL_PSW_C, "__t3")
+    // Signed overflow.
+    let ov_expr: str = if is_sub {
+        "__t0,__t1,^,__t0,__t2,^,&,0x80000000,&,0x0,!="
+    } else {
+        "__t0,__t2,^,__t1,__t2,^,&,0x80000000,&,0x0,!="
+    }
+    b = tcl_set_expr(b, "__t3", ov_expr)
+    b = tcl_set_flag(b, TCL_PSW_V, "__t3")
+    b = tcl_or_flag(b, TCL_PSW_SV, "__t3")
+    // Saturation adjustment (uses V in __t3 before AV overwrites it).
+    if sat == 1 {
+        b = tcl_add(b, "__t3")
+        b = tcl_add(b, "?{")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "0x80000000")
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "__t2", 0x80000000)
+        b = tcl_add(b, "}")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "0x80000000")
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "0x0")
+        b = tcl_add(b, "==")
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "__t2", 0x7fffffff)
+        b = tcl_add(b, "}")
+        b = tcl_add(b, "}")
+    } else if sat == 2 {
+        if is_sub {
+            b = tcl_add(b, "__t4")
+            b = tcl_add(b, "0x20")
+            b = tcl_add(b, ">>")
+            b = tcl_add(b, "0x1")
+            b = tcl_add(b, "&")
+            b = tcl_add(b, "0x0")
+            b = tcl_add(b, "==")
+            b = tcl_add(b, "?{")
+            b = tcl_set_imm(b, "__t2", 0)
+            b = tcl_add(b, "}")
+        } else {
+            b = tcl_add(b, "__t4")
+            b = tcl_add(b, "0x20")
+            b = tcl_add(b, ">>")
+            b = tcl_add(b, "0x1")
+            b = tcl_add(b, "&")
+            b = tcl_add(b, "?{")
+            b = tcl_set_imm(b, "__t2", TCL_MASK32)
+            b = tcl_add(b, "}")
+        }
+    }
+    // Advance overflow = result[31] ^ result[30]; SAV is sticky.
+    b = tcl_set_expr(b, "__t3", "__t2,0x1f,>>,__t2,0x1e,>>,^,0x1,&")
+    b = tcl_set_flag(b, TCL_PSW_AV, "__t3")
+    b = tcl_or_flag(b, TCL_PSW_SAV, "__t3")
+    tcl_set_masked(b, dst, "__t2")
+}
+
+/// Emits a compare result (`1`/`0`) into `dst`. `kind`: 0 eq, 1 ne, 2 lt signed, 3 lt.u,
+/// 4 ge signed, 5 ge.u.
+priv fn tcl_emit_cmp(out: str, dst: str, kind: u64, a_expr: str, b_expr: str) -> str {
+    let b = tcl_set_masked(out, "__t0", a_expr)
+    b = tcl_set_masked(b, "__t1", b_expr)
+    let cexpr: str = if kind == 0 {
+        "__t0,__t1,=="
+    } else if kind == 1 {
+        "__t0,__t1,!="
+    } else if kind == 2 {
+        "__t0,0x80000000,^,__t1,0x80000000,^,<"
+    } else if kind == 3 {
+        "__t0,__t1,<"
+    } else if kind == 4 {
+        "__t0,0x80000000,^,__t1,0x80000000,^,>="
+    } else {
+        "__t0,__t1,>="
+    }
+    b = tcl_set_expr(b, "__t2", cexpr)
+    tcl_set_masked(b, dst, "__t2")
+}
+
+/// Emits a logical op (`op`: 0 and, 1 or, 2 xor, 3 nand, 4 nor, 5 xnor, 6 andn, 7 orn).
+priv fn tcl_emit_logic(out: str, dst: str, op: u64, a_expr: str, b_expr: str) -> str {
+    let b = tcl_set_masked(out, "__t0", a_expr)
+    b = tcl_set_masked(b, "__t1", b_expr)
+    let expr: str = if op == 0 {
+        "__t0,__t1,&"
+    } else if op == 1 {
+        "__t0,__t1,|"
+    } else if op == 2 {
+        "__t0,__t1,^"
+    } else if op == 3 {
+        "__t0,__t1,&,0xffffffff,^"
+    } else if op == 4 {
+        "__t0,__t1,|,0xffffffff,^"
+    } else if op == 5 {
+        "__t0,__t1,^,0xffffffff,^"
+    } else if op == 6 {
+        "__t0,__t1,0xffffffff,^,&"
+    } else {
+        "__t0,__t1,0xffffffff,^,|"
+    }
+    b = tcl_set_expr(b, "__t2", expr)
+    tcl_set_masked(b, dst, "__t2")
+}
+
+/// Emits a 32-bit shift by immediate signed count `(neg, mag)`. `arith` selects arithmetic
+/// right shift (`sha`/`shas`) over logical right shift (`sh`).
+priv fn tcl_emit_shift_imm(
+    out: str,
+    dst: str,
+    a_expr: str,
+    neg: bool,
+    mag: u64,
+    arith: bool,
+) -> str {
+    let b = tcl_set_masked(out, "__t0", a_expr)
+    if mag == 0 {
+        return tcl_set_masked(b, dst, "__t0")
+    }
+    if !neg {
+        if mag >= 32 {
+            return tcl_set_imm(b, dst, 0)
+        }
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, tcl_num(mag))
+        b = tcl_add(b, "<<")
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "=")
+        return tcl_set_masked(b, dst, "__t2")
+    }
+    if mag >= 32 {
+        if arith {
+            b = tcl_add(b, "__t2")
+            b = tcl_add(b, "__t0")
+            b = tcl_add(b, "0x1f")
+            b = tcl_add(b, ">>")
+            b = tcl_add(b, "0x0")
+            b = tcl_add(b, "-")
+            b = tcl_add(b, tcl_num(TCL_MASK32))
+            b = tcl_add(b, "&")
+            b = tcl_add(b, "=")
+            return tcl_set_masked(b, dst, "__t2")
+        }
+        return tcl_set_imm(b, dst, 0)
+    }
+    if arith {
+        // ((x >> n) | ((x >> 31) * 0xffffffff << (32 - n))) & 0xffffffff
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, tcl_num(mag))
+        b = tcl_add(b, ">>")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "0x1f")
+        b = tcl_add(b, ">>")
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "*")
+        b = tcl_add(b, tcl_num(32 - mag))
+        b = tcl_add(b, "<<")
+        b = tcl_add(b, "|")
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "=")
+        return tcl_set_masked(b, dst, "__t2")
+    }
+    b = tcl_set_expr(b, "__t2", "__t0,${tcl_num(mag)},>>,0xffffffff,&")
+    tcl_set_masked(b, dst, "__t2")
+}
+
+/// Emits a dynamic 32-bit shift whose signed count comes from `b_expr` (low 6 bits).
+priv fn tcl_emit_shift_reg(
+    out: str,
+    dst: str,
+    arith: bool,
+    a_expr: str,
+    b_expr: str,
+) -> str {
+    let b = tcl_set_masked(out, "__t0", a_expr)
+    b = tcl_set_masked(b, "__t1", b_expr)
+    // Signed low 6 bits -> magnitude in __t1, sign flag in __t3.
+    b = tcl_set_expr(b, "__t1", "__t1,0x3f,&")
+    b = tcl_set_expr(b, "__t3", "__t1,0x20,&")
+    // __t1 = 0x40 - __t1 when negative, giving magnitude 1..32.
+    b = tcl_add(b, "__t3")
+    b = tcl_add(b, "?{")
+    b = tcl_set_expr(b, "__t1", "0x40,__t1,-")
+    b = tcl_add(b, "}")
+    // Positive/zero path: left shift.
+    b = tcl_add(b, "__t2")
+    b = tcl_add(b, "__t0")
+    b = tcl_add(b, "__t1")
+    b = tcl_add(b, "<<")
+    b = tcl_add(b, tcl_num(TCL_MASK32))
+    b = tcl_add(b, "&")
+    b = tcl_add(b, "=")
+    // Negative path: right shift (arithmetic or logical).
+    b = tcl_add(b, "__t3")
+    b = tcl_add(b, "?{")
+    if arith {
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "__t1")
+        b = tcl_add(b, ">>")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "0x1f")
+        b = tcl_add(b, ">>")
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "*")
+        b = tcl_add(b, "0x20")
+        b = tcl_add(b, "__t1")
+        b = tcl_add(b, "-")
+        b = tcl_add(b, "<<")
+        b = tcl_add(b, "|")
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "=")
+    } else {
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "__t1")
+        b = tcl_add(b, ">>")
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "=")
+    }
+    b = tcl_add(b, "}")
+    tcl_set_masked(b, dst, "__t2")
+}
+
+/// Counts leading zeros of 32-bit `__t0` into `__t2` using unrolled conditionals.
+priv fn tcl_emit_clz(out: str, dst: str) -> str {
+    let b = tcl_set_imm(out, "__t2", 32)
+    let bit: u64 = 32
+    while bit > 0 {
+        bit -= 1
+        let mask = 1 << bit
+        let pos = 31 - bit
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, tcl_num(mask))
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "0x0")
+        b = tcl_add(b, "!=")
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "0x20")
+        b = tcl_add(b, "==")
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "__t2", pos)
+        b = tcl_add(b, "}")
+    }
+    tcl_set_masked(b, dst, "__t2")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Emits effective address into `__ea` and any post/pre-increment base update.
+priv fn tcl_emit_ea(out: str, mem: TclMem, width: u64) -> str {
+    let b = out.clone()
+    let base_name = "a${mem.base}"
+    if mem.kind is .Abs {
+        return tcl_set_expr(b, "__ea", "${tcl_num(mem.disp)},0xffffffff,&")
+    }
+    if mem.kind is .Indirect {
+        return tcl_set_expr(b, "__ea", "${base_name},0xffffffff,&")
+    }
+    if mem.kind is .BaseDisp {
+        let e = "${base_name},0xffffffff,&,${tcl_num(mem.disp)},+,0xffffffff,&"
+        return tcl_set_expr(b, "__ea", e)
+    }
+    if mem.kind is .PostInc {
+        b = tcl_set_expr(b, "__ea", "${base_name},0xffffffff,&")
+        let delta: u64 = if mem.has_disp { mem.disp } else { width }
+        b = tcl_add(b, base_name)
+        b = tcl_add(b, base_name)
+        b = tcl_add(b, "0xffffffff")
+        b = tcl_add(b, "&")
+        b = tcl_add(b, tcl_num(delta))
+        b = tcl_add(b, "+")
+        b = tcl_add(b, "0xffffffff")
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "=")
+        return b
+    }
+    // PreInc
+    let e = "${base_name},0xffffffff,&,${tcl_num(mem.disp)},+,0xffffffff,&"
+    b = tcl_set_expr(b, "__ea", e)
+    b = tcl_set_expr(b, base_name, "__ea")
+    b
+}
+
+/// Loads `width` little-endian bytes at `__ea` into `dst`, advancing `__ea` past them.
+priv fn tcl_emit_load(out: str, dst: str, width: u64, signed: bool) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < width {
+        if i == 0 {
+            b = tcl_set_expr(b, "__t0", "[__ea]")
+        } else {
+            let shift = i * 8
+            let e = "__t0,[__ea],${tcl_num(shift)},<<,|"
+            b = tcl_set_expr(b, "__t0", e)
+        }
+        b = tcl_set_expr(b, "__ea", "__ea,0x1,+,0xffffffff,&")
+        i += 1
+    }
+    if signed && width < 4 {
+        let bits = width * 8
+        let sign = 1 << (bits - 1)
+        let e = "__t0,${tcl_num(sign)},^,${tcl_num(sign)},-,0xffffffff,&"
+        b = tcl_set_expr(b, "__t0", e)
+    }
+    tcl_set_masked(b, dst, "__t0")
+}
+
+/// Stores the low `width` bytes of `src_expr` little-endian at `__ea`, advancing `__ea`.
+priv fn tcl_emit_store(out: str, src_expr: str, width: u64) -> str {
+    let b = tcl_set_masked(out, "__t1", src_expr)
+    let i: u64 = 0
+    while i < width {
+        b = tcl_add(b, "__t1")
+        b = tcl_add(b, "=[__ea]")
+        b = tcl_set_expr(b, "__ea", "__ea,0x1,+,0xffffffff,&")
+        b = tcl_set_expr(b, "__t1", "__t1,0x8,>>")
+        i += 1
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction lifting.
+// ---------------------------------------------------------------------------------------------
+
+/// Lifts loads/stores from the decoder subset. Returns `.None` for unknown memory forms.
+priv fn tcl_lift_mem_insn(m: str, parts: Vec<str>) -> Option<str> {
+    let is_load = m == "ld.b" || m == "ld.bu" || m == "ld.h" || m == "ld.hu" || m == "ld.w"
+        || m == "ld.a" || m == "ld.d" || m == "ld.da"
+    let is_store = m == "st.b" || m == "st.h" || m == "st.w" || m == "st.a" || m == "st.d"
+        || m == "st.da"
+    if !is_load && !is_store {
+        return .None
+    }
+    if parts.len() != 2 {
+        return .None
+    }
+    let width: u64 = if m == "ld.b" || m == "ld.bu" || m == "st.b" {
+        1
+    } else if m == "ld.h" || m == "ld.hu" || m == "st.h" {
+        2
+    } else if m == "ld.d" || m == "ld.da" || m == "st.d" || m == "st.da" {
+        8
+    } else {
+        4
+    }
+    let signed = m == "ld.b" || m == "ld.h"
+    let pair = m == "ld.d" || m == "ld.da" || m == "st.d" || m == "st.da"
+    let addr_reg = m == "ld.a" || m == "st.a" || m == "ld.da" || m == "st.da"
+    if is_load {
+        let r = if addr_reg {
+            tcl_parse_addr(parts[0])?
+        } else {
+            tcl_parse_data(parts[0])?
+        }
+        let mem = tcl_parse_mem(parts[1])?
+        let b = tcl_emit_ea("", mem, width)
+        if pair {
+            let r2 = TclReg { kind: r.kind, idx: (r.idx + 1) & 15 }
+            let b2 = tcl_emit_load(b, tcl_reg_name(r), 4, false)
+            let b3 = tcl_emit_load(b2, tcl_reg_name(r2), 4, false)
+            return .Some(b3)
+        }
+        return .Some(tcl_emit_load(b, tcl_reg_name(r), width, signed))
+    }
+    let mem = tcl_parse_mem(parts[0])?
+    let r = if addr_reg {
+        tcl_parse_addr(parts[1])?
+    } else {
+        tcl_parse_data(parts[1])?
+    }
+    let b = tcl_emit_ea("", mem, width)
+    if pair {
+        let r2 = TclReg { kind: r.kind, idx: (r.idx + 1) & 15 }
+        let b2 = tcl_emit_store(b, tcl_reg_expr(r), 4)
+        let b3 = tcl_emit_store(b2, tcl_reg_expr(r2), 4)
+        return .Some(b3)
+    }
+    .Some(tcl_emit_store(b, tcl_reg_expr(r), width))
+}
+
+/// Lifts one compare-and-branch condition into a 0/nonzero condition expression.
+/// Returns `.None` for malformed operands.
+priv fn tcl_lift_branch(insn: Instruction, m: str, parts: Vec<str>) -> Option<str> {
+    let next = tcl_next_addr(insn)?
+    if m == "jz" || m == "jnz" || m == "jz.a" || m == "jnz.a" || m == "jgez" || m == "jgtz"
+        || m == "jlez" || m == "jltz"
+    {
+        if parts.len() != 2 {
+            return .None
+        }
+        let target = tcl_target(insn, parts[1])?
+        let reg_text = parts[0].clone()
+        let is_addr = m == "jz.a" || m == "jnz.a"
+        let r = if is_addr {
+            tcl_parse_addr(reg_text)?
+        } else {
+            tcl_parse_data(reg_text)?
+        }
+        let rv = tcl_reg_expr(r)
+        let cond: str = if m == "jz" || m == "jz.a" {
+            "${rv},0x0,=="
+        } else if m == "jnz" || m == "jnz.a" {
+            "${rv},0x0,!="
+        } else if m == "jgez" {
+            "${rv},0x80000000,&,0x0,=="
+        } else if m == "jltz" {
+            "${rv},0x80000000,&"
+        } else if m == "jgtz" {
+            "${rv},0x80000000,&,0x0,==,${rv},0x0,!=,&"
+        } else {
+            "${rv},0x80000000,&,${rv},0x0,==,|"
+        }
+        let b = tcl_set_imm("", "pc", next)
+        b = tcl_add(b, cond)
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "pc", target)
+        return .Some(tcl_add(b, "}"))
+    }
+    if m == "jz.t" || m == "jnz.t" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let r = tcl_parse_data(parts[0])?
+        let .Some(bit) = tcl_parse_unsigned(parts[1]) else { return .None }
+        if bit > 31 {
+            return .None
+        }
+        let target = tcl_target(insn, parts[2])?
+        let rv = tcl_reg_expr(r)
+        let mask = 1 << bit
+        let cond: str = if m == "jz.t" {
+            "${rv},${tcl_num(mask)},&,0x0,=="
+        } else {
+            "${rv},${tcl_num(mask)},&"
+        }
+        let b = tcl_set_imm("", "pc", next)
+        b = tcl_add(b, cond)
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "pc", target)
+        return .Some(tcl_add(b, "}"))
+    }
+    if m == "jnei" || m == "jned" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let r = tcl_parse_data(parts[0])?
+        let target = tcl_target(insn, parts[2])?
+        let rhs: str = if parts[1].starts_with("d") {
+            tcl_reg_expr(tcl_parse_data(parts[1])?)
+        } else {
+            "${tcl_num(tcl_signed32(parts[1])?)},0xffffffff,&"
+        }
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(r))
+        b = tcl_set_masked(b, "__t1", rhs)
+        b = tcl_set_expr(b, "__t2", "__t0,__t1,!=")
+        let op = if m == "jnei" { "+" } else { "-" }
+        b = tcl_add(b, tcl_reg_name(r))
+        b = tcl_add(b, "__t0")
+        b = tcl_add(b, "0x1")
+        b = tcl_add(b, op)
+        b = tcl_add(b, tcl_num(TCL_MASK32))
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "=")
+        b = tcl_set_imm(b, "pc", next)
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "pc", target)
+        return .Some(tcl_add(b, "}"))
+    }
+    if m == "jeq" || m == "jne" || m == "jge" || m == "jge.u" || m == "jlt" || m == "jlt.u"
+        || m == "jeq.a" || m == "jne.a"
+    {
+        if parts.len() != 3 {
+            return .None
+        }
+        let is_addr = m == "jeq.a" || m == "jne.a"
+        let r = if is_addr {
+            tcl_parse_addr(parts[0])?
+        } else {
+            tcl_parse_data(parts[0])?
+        }
+        let target = tcl_target(insn, parts[2])?
+        let lhs = tcl_reg_expr(r)
+        let rhs: str = if is_addr {
+            tcl_reg_expr(tcl_parse_addr(parts[1])?)
+        } else if parts[1].starts_with("d") {
+            tcl_reg_expr(tcl_parse_data(parts[1])?)
+        } else {
+            "${tcl_num(tcl_signed32(parts[1])?)},0xffffffff,&"
+        }
+        let cond: str = if m == "jeq" || m == "jeq.a" {
+            "${lhs},${rhs},=="
+        } else if m == "jne" || m == "jne.a" {
+            "${lhs},${rhs},!="
+        } else if m == "jge" {
+            "${lhs},0x80000000,^,${rhs},0x80000000,^,>="
+        } else if m == "jge.u" {
+            "${lhs},${rhs},>="
+        } else if m == "jlt" {
+            "${lhs},0x80000000,^,${rhs},0x80000000,^,<"
+        } else {
+            "${lhs},${rhs},<"
+        }
+        let b = tcl_set_imm("", "pc", next)
+        b = tcl_add(b, cond)
+        b = tcl_add(b, "?{")
+        b = tcl_set_imm(b, "pc", target)
+        return .Some(tcl_add(b, "}"))
+    }
+    .None
+}
+
+/// Lifts one decoded TriCore instruction body.
+priv fn tcl_lift(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m.len() == 0 || m.len() > TCL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > TCL_MAX_TEXT {
+        return .None
+    }
+    let parts = tcl_split_ops(insn.operands)?
+    // Zero-operand / no-state-change instructions.
+    if m == "nop" || m == "debug" || m == "isync" || m == "dsync" || m == "svlcx"
+        || m == "rslcx"
+    {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "syscall" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let imm = tcl_signed32(parts[0])?
+        return .Some(tcl_set_imm("", "syscall", imm))
+    }
+    if m == "bisr" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let _ = tcl_signed32(parts[0])?
+        return .Some("")
+    }
+    if m == "ret" || m == "rfe" || m == "rfm" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some(tcl_set_expr("", "pc", "a11,0xffffffff,&,0xfffffffe,&"))
+    }
+    if m == "fret" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let b = tcl_set_expr("", "__t2", "a11,0xffffffff,&,0xfffffffe,&")
+        let b = tcl_set_expr(b, "__ea", "a10,0xffffffff,&")
+        let b = tcl_emit_load(b, "a11", 4, false)
+        let b = tcl_set_expr(b, "a10", "a10,0xffffffff,&,0x4,+,0xffffffff,&")
+        return .Some(tcl_set_expr(b, "pc", "__t2"))
+    }
+    if m == "j" || m == "ja" || m == "jl" || m == "jla" || m == "call" || m == "calla" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let target = tcl_target(insn, parts[0])?
+        let b = ""
+        if m == "jl" || m == "jla" || m == "call" || m == "calla" {
+            let next = tcl_next_addr(insn)?
+            b = tcl_set_imm(b, "a11", next)
+        }
+        return .Some(tcl_set_imm(b, "pc", target))
+    }
+    if m == "ji" || m == "calli" || m == "jli" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let r = tcl_parse_addr(parts[0])?
+        let target_expr = "${tcl_reg_expr(r)},0xfffffffe,&"
+        let b = ""
+        if m == "calli" || m == "jli" {
+            let next = tcl_next_addr(insn)?
+            b = tcl_set_imm(b, "a11", next)
+        }
+        return .Some(tcl_set_expr(b, "pc", target_expr))
+    }
+    if m == "jz" || m == "jnz" || m == "jz.a" || m == "jnz.a" || m == "jgez" || m == "jgtz"
+        || m == "jlez" || m == "jltz" || m == "jz.t" || m == "jnz.t" || m == "jnei"
+        || m == "jned" || m == "jeq" || m == "jne" || m == "jge" || m == "jge.u"
+        || m == "jlt" || m == "jlt.u" || m == "jeq.a" || m == "jne.a"
+    {
+        return tcl_lift_branch(insn, m, parts)
+    }
+    if m == "ld.b" || m == "ld.bu" || m == "ld.h" || m == "ld.hu" || m == "ld.w" || m == "ld.a"
+        || m == "ld.d" || m == "ld.da" || m == "st.b" || m == "st.h" || m == "st.w"
+        || m == "st.a" || m == "st.d" || m == "st.da"
+    {
+        return tcl_lift_mem_insn(m, parts)
+    }
+    if m == "lea" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let r = tcl_parse_addr(parts[0])?
+        let mem = tcl_parse_mem(parts[1])?
+        let b = tcl_emit_ea("", mem, 4)
+        return .Some(tcl_set_expr(b, tcl_reg_name(r), "__ea"))
+    }
+    if m == "mov" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let val: str = if parts[1].starts_with("d") || parts[1].starts_with("a")
+            || parts[1] == "sp" || parts[1] == "ra"
+        {
+            tcl_reg_expr(tcl_parse_data(parts[1])?)
+        } else {
+            "${tcl_num(tcl_signed32(parts[1])?)},0xffffffff,&"
+        }
+        return .Some(tcl_set_masked("", tcl_reg_name(d), val))
+    }
+    if m == "mov.u" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let .Some(imm) = tcl_parse_lit(parts[1]) else { return .None }
+        if imm.0 {
+            return .None
+        }
+        if imm.1 > 0xffff {
+            return .None
+        }
+        return .Some(tcl_set_imm("", tcl_reg_name(d), imm.1))
+    }
+    if m == "movh" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let .Some(imm) = tcl_parse_lit(parts[1]) else { return .None }
+        if imm.0 || imm.1 > 0xffff {
+            return .None
+        }
+        let b = tcl_set_expr("", "__t0", "${tcl_num(imm.1)},0x10,<<,0xffffffff,&")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t0"))
+    }
+    if m == "movh.a" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_addr(parts[0])?
+        let .Some(imm) = tcl_parse_lit(parts[1]) else { return .None }
+        if imm.0 || imm.1 > 0xffff {
+            return .None
+        }
+        let b = tcl_set_expr("", "__t0", "${tcl_num(imm.1)},0x10,<<,0xffffffff,&")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t0"))
+    }
+    if m == "mov.a" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_addr(parts[0])?
+        if parts[1].starts_with("d") || parts[1].starts_with("a") || parts[1] == "sp"
+            || parts[1] == "ra"
+        {
+            let s = tcl_parse_data(parts[1])?
+            return .Some(tcl_set_masked("", tcl_reg_name(d), tcl_reg_expr(s)))
+        }
+        let imm = tcl_signed32(parts[1])?
+        return .Some(tcl_set_imm("", tcl_reg_name(d), imm))
+    }
+    if m == "mov.aa" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_addr(parts[0])?
+        let s = tcl_parse_addr(parts[1])?
+        return .Some(tcl_set_masked("", tcl_reg_name(d), tcl_reg_expr(s)))
+    }
+    if m == "mov.d" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let s = tcl_parse_addr(parts[1])?
+        return .Some(tcl_set_masked("", tcl_reg_name(d), tcl_reg_expr(s)))
+    }
+    if m == "addi" || m == "addih" || m == "addih.a" {
+        if parts.len() != 3 {
+            return .None
+        }
+        if m == "addih.a" {
+            let d = tcl_parse_addr(parts[0])?
+            let s = tcl_parse_addr(parts[1])?
+            let .Some(imm) = tcl_parse_lit(parts[2]) else { return .None }
+            if imm.0 || imm.1 > 0xffff {
+                return .None
+            }
+            let b = tcl_set_expr("", "__t0", "${tcl_num(imm.1)},0x10,<<,0xffffffff,&")
+            let b = tcl_set_expr(b, "__t1", tcl_reg_expr(s))
+            let b = tcl_set_expr(b, "__t2", "__t1,__t0,+,0xffffffff,&")
+            return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+        }
+        let d = tcl_parse_data(parts[0])?
+        let s = tcl_parse_data(parts[1])?
+        if m == "addi" {
+            let imm = tcl_signed32(parts[2])?
+            let rhs = "${tcl_num(imm)},0xffffffff,&"
+            return .Some(tcl_emit_arith(
+                "",
+                tcl_reg_name(d),
+                false,
+                tcl_reg_expr(s),
+                rhs,
+                false,
+                0,
+            ))
+        }
+        let .Some(imm) = tcl_parse_lit(parts[2]) else { return .None }
+        if imm.0 || imm.1 > 0xffff {
+            return .None
+        }
+        let rhs = "${tcl_num(imm.1)},0x10,<<,0xffffffff,&"
+        return .Some(tcl_emit_arith(
+            "",
+            tcl_reg_name(d),
+            false,
+            tcl_reg_expr(s),
+            rhs,
+            false,
+            0,
+        ))
+    }
+    if m == "mfcr" || m == "mtcr" {
+        if parts.len() != 2 {
+            return .None
+        }
+        if m == "mfcr" {
+            let d = tcl_parse_data(parts[0])?
+            let sel = tcl_parse_sfr(parts[1])?
+            return .Some(tcl_set_masked("", tcl_reg_name(d), tcl_r(tcl_sfr_name(sel))))
+        }
+        let sel = tcl_parse_sfr(parts[0])?
+        let d = tcl_parse_data(parts[1])?
+        return .Some(tcl_set_masked("", tcl_sfr_name(sel), tcl_reg_expr(d)))
+    }
+    if m == "not" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        return .Some(tcl_emit_logic(
+            "",
+            tcl_reg_name(d),
+            5,
+            tcl_reg_expr(d),
+            "0x0,0xffffffff,&",
+        ))
+    }
+    if m == "and" || m == "or" || m == "xor" || m == "nand" || m == "nor" || m == "xnor"
+        || m == "andn" || m == "orn"
+    {
+        let op: u64 = if m == "and" {
+            0
+        } else if m == "or" {
+            1
+        } else if m == "xor" {
+            2
+        } else if m == "nand" {
+            3
+        } else if m == "nor" {
+            4
+        } else if m == "xnor" {
+            5
+        } else if m == "andn" {
+            6
+        } else {
+            7
+        }
+        if parts.len() == 1 {
+            return .None
+        }
+        if parts.len() == 2 {
+            let d = tcl_parse_data(parts[0])?
+            let rhs: str = if parts[1].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[1])?)
+            } else {
+                let imm = tcl_signed32(parts[1])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            return .Some(tcl_emit_logic("", tcl_reg_name(d), op, tcl_reg_expr(d), rhs))
+        }
+        if parts.len() == 3 {
+            let d = tcl_parse_data(parts[0])?
+            let a = tcl_parse_data(parts[1])?
+            let rhs: str = if parts[2].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[2])?)
+            } else {
+                let imm = tcl_signed32(parts[2])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            return .Some(tcl_emit_logic("", tcl_reg_name(d), op, tcl_reg_expr(a), rhs))
+        }
+        return .None
+    }
+    if m == "add" || m == "adds" || m == "adds.u" || m == "addx" || m == "addc" || m == "sub"
+        || m == "subs" || m == "subs.u" || m == "subx" || m == "subc"
+    {
+        let is_sub = m == "sub" || m == "subs" || m == "subs.u" || m == "subx" || m == "subc"
+        let use_carry = m == "addc" || m == "subc"
+        let sat: u64 = if m == "adds" || m == "subs" {
+            1
+        } else if m == "adds.u" || m == "subs.u" {
+            2
+        } else {
+            0
+        }
+        if parts.len() == 2 {
+            let d = tcl_parse_data(parts[0])?
+            let rhs: str = if parts[1].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[1])?)
+            } else {
+                let imm = tcl_signed32(parts[1])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            return .Some(tcl_emit_arith(
+                "",
+                tcl_reg_name(d),
+                is_sub,
+                tcl_reg_expr(d),
+                rhs,
+                use_carry,
+                sat,
+            ))
+        }
+        if parts.len() == 3 {
+            let d = tcl_parse_data(parts[0])?
+            let a = tcl_parse_data(parts[1])?
+            let rhs: str = if parts[2].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[2])?)
+            } else {
+                let imm = tcl_signed32(parts[2])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            return .Some(tcl_emit_arith(
+                "",
+                tcl_reg_name(d),
+                is_sub,
+                tcl_reg_expr(a),
+                rhs,
+                use_carry,
+                sat,
+            ))
+        }
+        return .None
+    }
+    if m == "rsub" || m == "rsubs" || m == "rsubs.u" {
+        if parts.len() == 1 {
+            let d = tcl_parse_data(parts[0])?
+            let sat: u64 = if m == "rsubs" {
+                1
+            } else if m == "rsubs.u" {
+                2
+            } else {
+                0
+            }
+            return .Some(tcl_emit_arith(
+                "",
+                tcl_reg_name(d),
+                true,
+                "0x0,0xffffffff,&",
+                tcl_reg_expr(d),
+                false,
+                sat,
+            ))
+        }
+        if parts.len() == 3 {
+            let d = tcl_parse_data(parts[0])?
+            let s = tcl_parse_data(parts[1])?
+            let imm = tcl_signed32(parts[2])?
+            let sat: u64 = if m == "rsubs" {
+                1
+            } else if m == "rsubs.u" {
+                2
+            } else {
+                0
+            }
+            let a_expr = "${tcl_num(imm)},0xffffffff,&"
+            return .Some(tcl_emit_arith(
+                "",
+                tcl_reg_name(d),
+                true,
+                a_expr,
+                tcl_reg_expr(s),
+                false,
+                sat,
+            ))
+        }
+        return .None
+    }
+    if m == "abs" || m == "abss" || m == "absdif" || m == "absdifs" {
+        let two = m == "absdif" || m == "absdifs"
+        let sat = m == "abss" || m == "absdifs"
+        if two {
+            if parts.len() != 3 {
+                return .None
+            }
+        } else if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let a = tcl_parse_data(parts[1])?
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+        if two {
+            let rhs: str = if parts[2].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[2])?)
+            } else {
+                let imm = tcl_signed32(parts[2])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            b = tcl_set_masked(b, "__t1", rhs)
+            b = tcl_set_expr(b, "__t2", "__t0,__t1,-,0xffffffff,&")
+        } else {
+            b = tcl_set_expr(b, "__t2", "__t0")
+        }
+        // Absolute value of 32-bit signed __t2.
+        b = tcl_add(b, "__t2")
+        b = tcl_add(b, "0x80000000")
+        b = tcl_add(b, "&")
+        b = tcl_add(b, "?{")
+        b = tcl_set_expr(b, "__t2", "0x0,__t2,-,0xffffffff,&")
+        b = tcl_add(b, "}")
+        if sat {
+            b = tcl_add(b, "__t2")
+            b = tcl_add(b, "0x80000000")
+            b = tcl_add(b, "==")
+            b = tcl_add(b, "?{")
+            b = tcl_set_imm(b, "__t2", 0x7fffffff)
+            b = tcl_add(b, "}")
+        }
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+    }
+    if m == "min" || m == "min.u" || m == "max" || m == "max.u" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let a = tcl_parse_data(parts[1])?
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+        let rhs: str = if parts[2].starts_with("d") {
+            tcl_reg_expr(tcl_parse_data(parts[2])?)
+        } else {
+            let imm = tcl_signed32(parts[2])?
+            "${tcl_num(imm)},0xffffffff,&"
+        }
+        b = tcl_set_masked(b, "__t1", rhs)
+        b = tcl_set_expr(b, "__t2", "__t1")
+        let cond: str = if m == "min" {
+            "__t0,0x80000000,^,__t1,0x80000000,^,<"
+        } else if m == "min.u" {
+            "__t0,__t1,<"
+        } else if m == "max" {
+            "__t0,0x80000000,^,__t1,0x80000000,^,>"
+        } else {
+            "__t0,__t1,>"
+        }
+        b = tcl_add(b, cond)
+        b = tcl_add(b, "?{")
+        b = tcl_set_expr(b, "__t2", "__t0")
+        b = tcl_add(b, "}")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+    }
+    if m == "eq" || m == "ne" || m == "lt" || m == "lt.u" || m == "ge" || m == "ge.u" {
+        let kind: u64 = if m == "eq" {
+            0
+        } else if m == "ne" {
+            1
+        } else if m == "lt" {
+            2
+        } else if m == "lt.u" {
+            3
+        } else if m == "ge" {
+            4
+        } else {
+            5
+        }
+        if parts.len() != 3 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let a = tcl_parse_data(parts[1])?
+        let rhs: str = if parts[2].starts_with("d") {
+            tcl_reg_expr(tcl_parse_data(parts[2])?)
+        } else {
+            let imm = tcl_signed32(parts[2])?
+            "${tcl_num(imm)},0xffffffff,&"
+        }
+        return .Some(tcl_emit_cmp("", tcl_reg_name(d), kind, tcl_reg_expr(a), rhs))
+    }
+    if m == "eq.a" || m == "ne.a" || m == "lt.a" || m == "ge.a" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let a = tcl_parse_addr(parts[1])?
+        let s = tcl_parse_addr(parts[2])?
+        let kind: u64 = if m == "eq.a" {
+            0
+        } else if m == "ne.a" {
+            1
+        } else if m == "lt.a" {
+            3
+        } else {
+            5
+        }
+        return .Some(tcl_emit_cmp("", tcl_reg_name(d), kind, tcl_reg_expr(a), tcl_reg_expr(s)))
+    }
+    if m == "eqz.a" || m == "nez.a" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let a = tcl_parse_addr(parts[1])?
+        let kind: u64 = if m == "eqz.a" { 0 } else { 1 }
+        return .Some(tcl_emit_cmp("", tcl_reg_name(d), kind, tcl_reg_expr(a), "0x0,0xffffffff,&"))
+    }
+    if m == "sh" || m == "sha" || m == "shas" {
+        let arith = m == "sha" || m == "shas"
+        if parts.len() == 2 {
+            let d = tcl_parse_data(parts[0])?
+            if parts[1].starts_with("d") {
+                let s = tcl_parse_data(parts[1])?
+                return .Some(tcl_emit_shift_reg(
+                    "",
+                    tcl_reg_name(d),
+                    arith,
+                    tcl_reg_expr(d),
+                    tcl_reg_expr(s),
+                ))
+            }
+            let .Some((neg, mag)) = tcl_parse_lit(parts[1]) else { return .None }
+            return .Some(tcl_emit_shift_imm(
+                "",
+                tcl_reg_name(d),
+                tcl_reg_expr(d),
+                neg,
+                mag,
+                arith,
+            ))
+        }
+        if parts.len() == 3 {
+            let d = tcl_parse_data(parts[0])?
+            let a = tcl_parse_data(parts[1])?
+            if parts[2].starts_with("d") {
+                let s = tcl_parse_data(parts[2])?
+                return .Some(tcl_emit_shift_reg(
+                    "",
+                    tcl_reg_name(d),
+                    arith,
+                    tcl_reg_expr(a),
+                    tcl_reg_expr(s),
+                ))
+            }
+            let .Some((neg, mag)) = tcl_parse_lit(parts[2]) else { return .None }
+            return .Some(tcl_emit_shift_imm(
+                "",
+                tcl_reg_name(d),
+                tcl_reg_expr(a),
+                neg,
+                mag,
+                arith,
+            ))
+        }
+        return .None
+    }
+    if m == "clz" || m == "clo" || m == "cls" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let s = tcl_parse_data(parts[1])?
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(s))
+        let b: str = if m == "clz" {
+            b
+        } else if m == "clo" {
+            tcl_set_expr(b, "__t0", "__t0,0xffffffff,^,0xffffffff,&")
+        } else {
+            let b = tcl_set_expr(b, "__t1", "__t0,0x1,<<,0xffffffff,&")
+            tcl_set_expr(b, "__t0", "__t0,__t1,^,0x1,|,0xffffffff,&")
+        }
+        let b = tcl_emit_clz(b, tcl_reg_name(d))
+        return .Some(b)
+    }
+    if m == "sat.b" || m == "sat.bu" || m == "sat.h" || m == "sat.hu" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let d = tcl_parse_data(parts[0])?
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(d))
+        let b = tcl_set_expr(b, "__t2", "__t0")
+        if m == "sat.b" || m == "sat.h" {
+            let lo: u64 = if m == "sat.b" { 0xffffff80 } else { 0xffff8000 }
+            let hi: u64 = if m == "sat.b" { 0x7f } else { 0x7fff }
+            let lo_bias = lo ^ 0x80000000
+            let hi_bias = hi ^ 0x80000000
+            b = tcl_add(b, "__t0")
+            b = tcl_add(b, "0x80000000")
+            b = tcl_add(b, "^")
+            b = tcl_add(b, tcl_num(lo_bias))
+            b = tcl_add(b, "<")
+            b = tcl_add(b, "?{")
+            b = tcl_set_imm(b, "__t2", lo)
+            b = tcl_add(b, "}")
+            b = tcl_add(b, "__t0")
+            b = tcl_add(b, "0x80000000")
+            b = tcl_add(b, "^")
+            b = tcl_add(b, tcl_num(hi_bias))
+            b = tcl_add(b, ">")
+            b = tcl_add(b, "?{")
+            b = tcl_set_imm(b, "__t2", hi)
+            b = tcl_add(b, "}")
+        } else {
+            let hi: u64 = if m == "sat.bu" { 0xff } else { 0xffff }
+            b = tcl_add(b, "__t0")
+            b = tcl_add(b, tcl_num(hi))
+            b = tcl_add(b, ">")
+            b = tcl_add(b, "?{")
+            b = tcl_set_imm(b, "__t2", hi)
+            b = tcl_add(b, "}")
+        }
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+    }
+    if m == "mul" || m == "mul.u" || m == "mulm" || m == "muls" || m == "muls.u"
+        || m == "mulms" || m == "mulms.u"
+    {
+        if parts.len() == 2 {
+            let d = tcl_parse_data(parts[0])?
+            let rhs: str = if parts[1].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[1])?)
+            } else {
+                let imm = tcl_signed32(parts[1])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            let b = tcl_set_masked("", "__t0", tcl_reg_expr(d))
+            let b = tcl_set_masked(b, "__t1", rhs)
+            let b = tcl_set_expr(b, "__t2", "__t0,__t1,*,0xffffffff,&")
+            return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+        }
+        if parts.len() == 3 {
+            let d = tcl_parse_data(parts[0])?
+            let a = tcl_parse_data(parts[1])?
+            let rhs: str = if parts[2].starts_with("d") {
+                tcl_reg_expr(tcl_parse_data(parts[2])?)
+            } else {
+                let imm = tcl_signed32(parts[2])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+            let b = tcl_set_masked(b, "__t1", rhs)
+            let b = tcl_set_expr(b, "__t2", "__t0,__t1,*,0xffffffff,&")
+            return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+        }
+        return .None
+    }
+    if m == "madd" || m == "madd.u" || m == "maddm" || m == "madds" || m == "madds.u"
+        || m == "maddms" || m == "maddms.u" || m == "msub" || m == "msub.u" || m == "msubm"
+        || m == "msubs" || m == "msubs.u" || m == "msubms" || m == "msubms.u"
+    {
+        if parts.len() != 4 {
+            return .None
+        }
+        let is_sub = m.starts_with("msub")
+        let d = tcl_parse_data(parts[0])?
+        let base = tcl_parse_data(parts[1])?
+        let a = tcl_parse_data(parts[2])?
+        let rhs: str = if parts[3].starts_with("d") {
+            tcl_reg_expr(tcl_parse_data(parts[3])?)
+        } else {
+            let imm = tcl_signed32(parts[3])?
+            "${tcl_num(imm)},0xffffffff,&"
+        }
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+        let b = tcl_set_masked(b, "__t1", rhs)
+        let b = tcl_set_masked(b, "__t2", tcl_reg_expr(base))
+        let op = if is_sub { "-" } else { "+" }
+        let b = tcl_set_expr(b, "__t3", "__t0,__t1,*")
+        let b = tcl_set_expr(b, "__t4", "__t2,__t3,${op},0xffffffff,&")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t4"))
+    }
+    if m == "div" || m == "div.u" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let signed = m == "div"
+        let d = tcl_parse_data(parts[0])?
+        let a = tcl_parse_data(parts[1])?
+        let s = tcl_parse_data(parts[2])?
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+        let b = tcl_set_masked(b, "__t1", tcl_reg_expr(s))
+        let b = tcl_set_imm(b, "__t2", 0)
+        b = tcl_add(b, "__t1")
+        b = tcl_add(b, "0x0")
+        b = tcl_add(b, "!=")
+        b = tcl_add(b, "?{")
+        if signed {
+            b = tcl_set_expr(b, "__t3", "__t0,__t1,^,0x80000000,&")
+            b = tcl_set_expr(b, "__t4", "__t0")
+            b = tcl_add(b, "__t0")
+            b = tcl_add(b, "0x80000000")
+            b = tcl_add(b, "&")
+            b = tcl_add(b, "?{")
+            b = tcl_set_expr(b, "__t4", "0x0,__t0,-,0xffffffff,&")
+            b = tcl_add(b, "}")
+            b = tcl_set_expr(b, "__t5", "__t1")
+            b = tcl_add(b, "__t1")
+            b = tcl_add(b, "0x80000000")
+            b = tcl_add(b, "&")
+            b = tcl_add(b, "?{")
+            b = tcl_set_expr(b, "__t5", "0x0,__t1,-,0xffffffff,&")
+            b = tcl_add(b, "}")
+            b = tcl_set_expr(b, "__t2", "__t4,__t5,/")
+            b = tcl_add(b, "__t3")
+            b = tcl_add(b, "?{")
+            b = tcl_set_expr(b, "__t2", "0x0,__t2,-,0xffffffff,&")
+            b = tcl_add(b, "}")
+        } else {
+            b = tcl_set_expr(b, "__t2", "__t0,__t1,/")
+        }
+        b = tcl_add(b, "}")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+    }
+    if m == "addsc.a" {
+        if parts.len() != 4 {
+            return .None
+        }
+        let d = tcl_parse_addr(parts[0])?
+        let a = tcl_parse_addr(parts[1])?
+        let s = tcl_parse_data(parts[2])?
+        let .Some(scale) = tcl_parse_unsigned(parts[3]) else { return .None }
+        if scale > 3 {
+            return .None
+        }
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+        let b = tcl_set_masked(b, "__t1", tcl_reg_expr(s))
+        let b = tcl_set_expr(b, "__t2", "__t1,${tcl_num(scale)},<<,0xffffffff,&")
+        let b = tcl_set_expr(b, "__t3", "__t0,__t2,+,0xffffffff,&")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t3"))
+    }
+    if m == "addsc.at" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let d = tcl_parse_addr(parts[0])?
+        let a = tcl_parse_addr(parts[1])?
+        let s = tcl_parse_data(parts[2])?
+        let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+        let b = tcl_set_masked(b, "__t1", tcl_reg_expr(s))
+        let b = tcl_set_expr(b, "__t2", "__t1,0x3,>>")
+        let b = tcl_set_expr(b, "__t3", "__t0,__t2,+,0xffffffff,&,0xfffffffc,&")
+        return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t3"))
+    }
+    if m == "add.a" || m == "sub.a" {
+        let is_sub = m == "sub.a"
+        let op = if is_sub { "-" } else { "+" }
+        if parts.len() == 2 {
+            let d = tcl_parse_addr(parts[0])?
+            let rhs: str = if parts[1].starts_with("a") || parts[1] == "sp" || parts[1] == "ra" {
+                tcl_reg_expr(tcl_parse_addr(parts[1])?)
+            } else {
+                let imm = tcl_signed32(parts[1])?
+                "${tcl_num(imm)},0xffffffff,&"
+            }
+            let b = tcl_set_masked("", "__t0", tcl_reg_expr(d))
+            let b = tcl_set_masked(b, "__t1", rhs)
+            let b = tcl_set_expr(b, "__t2", "__t0,__t1,${op},0xffffffff,&")
+            return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+        }
+        if parts.len() == 3 {
+            let d = tcl_parse_addr(parts[0])?
+            let a = tcl_parse_addr(parts[1])?
+            let s = tcl_parse_addr(parts[2])?
+            let b = tcl_set_masked("", "__t0", tcl_reg_expr(a))
+            let b = tcl_set_masked(b, "__t1", tcl_reg_expr(s))
+            let b = tcl_set_expr(b, "__t2", "__t0,__t1,${op},0xffffffff,&")
+            return .Some(tcl_set_masked(b, tcl_reg_name(d), "__t2"))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Lifts one decoded TriCore instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/unknown/malformed instructions (never traps).
+pub fn lift_tricore(insn: Instruction) -> Option<str> {
+    tcl_lift(insn)
+}
+
+/// Decodes and lifts one little-endian TriCore instruction at `addr` from `img`.
+/// Returns `.None` when the read is truncated/outside sections or the lift is unsupported.
+pub fn lift_tricore_at(img: Image, addr: u64) -> Option<str> {
+    if !img.info.little_endian {
+        return .None
+    }
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_tricore(buf.view_of(), addr) else { return .None }
+    lift_tricore(insn)
+}
