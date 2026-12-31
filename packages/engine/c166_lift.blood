@@ -1,0 +1,1743 @@
+/// Infineon C166/XC16x → ESIL lifter: turns one decoded `Instruction` from
+/// `c166.blood` into a comma-separated expression that `engine.eval_esil` (il.blood)
+/// can run. Pure and deterministic: the same instruction always gives the same string.
+/// Unsupported, malformed or oversized instructions return `.None`; no input can trap.
+///
+/// Register model:
+/// - `r0`-`r15` are 16-bit word registers (reads/writes masked with `0xffff`). The
+///   decoder's byte aliases `rl0`-`rl7`/`rh0`-`rh7` view the low/high byte of `r0`-`r7`;
+///   byte writes preserve the other byte.
+/// - `dpp0`-`dpp3` are the 16-bit data page pointers (low 10 bits used). Data memory is a
+///   flat 24-bit byte space. Direct or indirect offsets below `0xf600` are translated as
+///   `(dpp[offset >> 14] & 0x3ff) << 14 | (offset & 0x3fff)`; offsets `0xf600`-`0xffff`
+///   (internal RAM/SFR/bit space emitted by the decoder) address the flat space directly.
+///   Stack accesses through `sp` address flat low memory directly.
+/// - `sp` is the 16-bit system stack pointer, growing downward by 2 bytes per word. `pc`
+///   is the 24-bit byte instruction pointer and `csp` is the 8-bit code segment pointer
+///   (`jmps`/`calls` update `csp`; `rets` restores it). `ip` is the low 16-bit instruction
+///   pointer within the segment; full addresses are stored in `pc`.
+/// - `psw` is the 16-bit processor status word with the architectural low-bit positions:
+///   N=0x0001, C=0x0002, V=0x0004, Z=0x0008, E=0x0010 (other PSW bits preserved).
+/// - `mdl`/`mdh` are the implicit 16-bit multiply/divide result/operand registers.
+/// - Memory is byte-addressed little-endian. Word accesses touch 2 bytes, byte accesses 1,
+///   address arithmetic wraps at 24 bits.
+///
+/// Supported decoder mnemonics: `nop`, `idle`, `pwrdn`, `srvwdt`, `srst`, `diswdt`,
+/// `einit`, `atomic`, `extr`, `exts`/`extp`/`extsr`/`extpr` (no-op context prefixes);
+/// `mov`/`movb`/`movbs`/`movbz`; ALU `add`/`addb`/`addc`/`addcb`, `sub`/`subb`/`subc`/
+/// `subcb`, `cmp`/`cmpb`/`cmpi1`/`cmpi2`/`cmpd1`/`cmpd2`, `and`/`andb`, `or`/`orb`,
+/// `xor`/`xorb`; unary `neg`/`negb`, `cpl`/`cplb`; `mul`/`mulu`/`prior`, `div`/`divu`/
+/// `divl`/`divlu`; shifts/rotates `rol`/`ror`/`shl`/`shr`/`ashr`; stack/context `push`,
+/// `pop`, `scxt`, `retp`, `pcall`; bit operations `bset`/`bclr`/`bfldl`/`bfldh`/`bcmp`/
+/// `bmov`/`bmovn`/`band`/`bor`/`bxor`; control flow `jmpr`/`jmpi`/`jmpa`/`jmps`/`callr`/
+/// `calli`/`calla`/`calls`/`jb`/`jnb`/`jbc`/`jnbs`/`ret`/`rets`/`reti`/`trap`.
+/// Branches/calls write the fallthrough `pc = addr + size` first and conditionally
+/// overwrite it with the decoded target. Calls push the 16-bit return IP; `calls` also
+/// pushes the old `csp`. `ret`/`retp` keep `csp`; `rets` pops IP then CSP. `trap #n`
+/// pushes PSW and the return IP and sets `pc = (n * 4) & 0xffffff` in segment 0.
+///
+/// Approximations: `div`/`divu`/`divl`/`divlu` divide MDL (or MD for the long forms),
+/// write zero to MDL/MDH and set V=1 on a zero divisor; signed results truncate toward zero. `mul`/
+/// `mulu` produce the full 32-bit MD (MDL low, MDH high). `prior` writes the number of
+/// left shifts needed to normalize the source (0 for zero). `bset`/`bclr`/`bfld`/bit
+/// move operations leave PSW unchanged; bit compare/logical operations update flags as
+/// documented in the C166 manual. Scratch registers `__a`, `__b`, `__c`, `__r`, `__t`,
+/// `__u`, `__v`, `__f`, `__ci`, `__ea`, `__q` stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const C166L_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text accepted.
+priv const C166L_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const C166L_MAX_PART: u64 = 64
+/// Longest numeric literal accepted.
+priv const C166L_MAX_NUM: u64 = 24
+
+priv const C166L_MASK16: u64 = 0xffff
+priv const C166L_MASK24: u64 = 0xffffff
+priv const C166L_SIGN16: u64 = 0x8000
+priv const C166L_F_N: u64 = 0x0001
+priv const C166L_F_C: u64 = 0x0002
+priv const C166L_F_V: u64 = 0x0004
+priv const C166L_F_Z: u64 = 0x0008
+priv const C166L_F_E: u64 = 0x0010
+
+@derive(Copy, Eq)
+priv enum C166lKind {
+    Reg
+    Imm
+    Mem
+    Bit
+}
+
+@derive(Copy, Eq)
+priv enum C166lMem {
+    Direct
+    Indirect
+    PostInc
+    PreDec
+    Offset
+}
+
+/// One parsed C166 operand.
+@derive(Copy)
+priv struct C166lOp {
+    kind: C166lKind
+    mem: C166lMem
+    reg: u64
+    byte: bool
+    high: bool
+    imm: u64
+    addr: u64
+    bit: u64
+    bit_reg: bool
+}
+
+priv fn c166l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+/// Appends a comma-separated token sequence to `out`.
+priv fn c166l_emit(out: str, seq: str) -> str {
+    if seq.is_empty() {
+        return out.clone()
+    }
+    if out.is_empty() {
+        return seq.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(seq)
+    next
+}
+
+priv fn c166l_if(out: str, cond: str, body: str) -> str {
+    let b = c166l_emit(out, cond)
+    b = c166l_add(b, "?{")
+    b = c166l_emit(b, body)
+    c166l_add(b, "}")
+}
+
+priv fn c166l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn c166l_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = c166l_add(out, dst)
+    b = c166l_add(b, c166l_imm(v))
+    c166l_add(b, "=")
+}
+
+priv fn c166l_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn c166l_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > C166L_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if c166l_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses unsigned `0xhex` or decimal.
+priv fn c166l_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > C166L_MAX_NUM {
+        return .None
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return c166l_parse_digits(t[2..], 16)
+    }
+    c166l_parse_digits(t, 10)
+}
+
+priv fn c166l_parse_imm(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() < 2 || t.len() > C166L_MAX_NUM + 1 || t.byte(0) != '#' {
+        return .None
+    }
+    c166l_num(t[1..])
+}
+
+/// Parses `rN`, `rlN` or `rhN` into `(index, is_byte, is_high)`.
+priv fn c166l_parse_reg(text: str) -> Option<(u64, bool, bool)> {
+    let t = text.trim().clone()
+    if t.len() < 2 || t.len() > 4 || t.byte(0) != 'r' {
+        return .None
+    }
+    if t.byte(1) == 'l' || t.byte(1) == 'h' {
+        if t.len() < 3 {
+            return .None
+        }
+        let .Some(n) = c166l_parse_digits(t[2..], 10) else { return .None }
+        if n > 7 {
+            return .None
+        }
+        return .Some((n, true, t.byte(1) == 'h'))
+    }
+    let .Some(n) = c166l_parse_digits(t[1..], 10) else { return .None }
+    if n > 15 {
+        return .None
+    }
+    .Some((n, false, false))
+}
+
+/// Splits operand text on top-level commas (brackets group their contents).
+priv fn c166l_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > C166L_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 4 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > C166L_MAX_PART {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 4 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > C166L_MAX_PART {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn c166l_find(text: str, ch: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ch {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn c166l_parse_op(text: str) -> Option<C166lOp> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > C166L_MAX_PART {
+        return .None
+    }
+    let base = C166lOp {
+        kind: .Imm,
+        mem: .Direct,
+        reg: 0,
+        byte: false,
+        high: false,
+        imm: 0,
+        addr: 0,
+        bit: 0,
+        bit_reg: false,
+    };
+    if t.byte(0) == '#' {
+        let .Some(v) = c166l_parse_imm(t) else { return .None }
+        let op = base
+        op.kind = .Imm
+        op.imm = v
+        return .Some(op)
+    }
+    if t.byte(0) == '[' && t.byte(t.len() - 1) == ']' {
+        let inner = t[1..t.len() - 1].trim().clone()
+        if inner.is_empty() || inner.len() > C166L_MAX_PART {
+            return .None
+        }
+        let op = base
+        op.kind = .Mem
+        if inner.byte(0) == '-' {
+            let rest = inner[1..].trim().clone()
+            let .Some((reg, byte, high)) = c166l_parse_reg(rest) else { return .None }
+            if byte {
+                return .None
+            }
+            op.mem = .PreDec
+            op.reg = reg
+            return .Some(op)
+        }
+        if inner.byte(inner.len() - 1) == '+' {
+            let rest = inner[0..inner.len() - 1].trim().clone()
+            let .Some((reg, byte, high)) = c166l_parse_reg(rest) else { return .None }
+            if byte {
+                return .None
+            }
+            op.mem = .PostInc
+            op.reg = reg
+            return .Some(op)
+        }
+        if c166l_find(inner, '+') is .Some(pos) {
+            let left = inner[0..pos].trim().clone()
+            let right = inner[pos + 1..].trim().clone()
+            let .Some((reg, byte, high)) = c166l_parse_reg(left) else { return .None }
+            if byte || right.is_empty() {
+                return .None
+            }
+            let off_text = if right.byte(0) == '#' {
+                right[1..].clone()
+            } else {
+                right
+            };
+            let .Some(off) = c166l_num(off_text) else { return .None }
+            op.mem = .Offset
+            op.reg = reg
+            op.imm = off
+            return .Some(op)
+        }
+        let .Some((reg, byte, high)) = c166l_parse_reg(inner) else { return .None }
+        if byte {
+            return .None
+        }
+        op.mem = .Indirect
+        op.reg = reg
+        return .Some(op)
+    }
+    if c166l_find(t, '.') is .Some(dot) {
+        if dot == 0 || dot + 1 >= t.len() {
+            return .None
+        }
+        let left = t[0..dot].trim().clone()
+        let right = t[dot + 1..].trim().clone()
+        let .Some(bit) = c166l_num(right) else { return .None }
+        if bit > 15 {
+            return .None
+        }
+        let op = base
+        op.kind = .Bit
+        op.bit = bit
+        if c166l_parse_reg(left) is .Some(info) {
+            let (reg, byte, high) = info
+            if byte {
+                return .None
+            }
+            op.bit_reg = true
+            op.reg = reg
+            return .Some(op)
+        }
+        let .Some(addr) = c166l_num(left) else { return .None }
+        op.bit_reg = false
+        op.addr = addr
+        return .Some(op)
+    }
+    if c166l_parse_reg(t) is .Some(info) {
+        let (reg, byte, high) = info
+        let op = base
+        op.kind = .Reg
+        op.reg = reg
+        op.byte = byte
+        op.high = high
+        return .Some(op)
+    }
+    let .Some(addr) = c166l_num(t) else { return .None }
+    let op = base
+    op.kind = .Mem
+    op.mem = .Direct
+    op.addr = addr
+    .Some(op)
+}
+
+priv fn c166l_load_reg(out: str, reg: u64, byte: bool, high: bool, dst: str) -> str {
+    let b = c166l_add(out, dst)
+    if !byte {
+        b = c166l_add(b, "r${reg}")
+        b = c166l_add(b, c166l_imm(C166L_MASK16))
+        b = c166l_add(b, "&")
+        return c166l_add(b, "=")
+    }
+    if high {
+        b = c166l_add(b, "r${reg}")
+        b = c166l_add(b, "8")
+        b = c166l_add(b, ">>")
+        b = c166l_add(b, c166l_imm(0xff))
+        b = c166l_add(b, "&")
+        return c166l_add(b, "=")
+    }
+    b = c166l_add(b, "r${reg}")
+    b = c166l_add(b, c166l_imm(0xff))
+    b = c166l_add(b, "&")
+    c166l_add(b, "=")
+}
+
+priv fn c166l_store_reg(out: str, reg: u64, byte: bool, high: bool, src: str) -> str {
+    let rn = "r${reg}"
+    if !byte {
+        let b = c166l_add(out, rn)
+        b = c166l_add(b, src)
+        b = c166l_add(b, c166l_imm(C166L_MASK16))
+        b = c166l_add(b, "&")
+        return c166l_add(b, "=")
+    }
+    if high {
+        let b = c166l_add(out, rn)
+        b = c166l_add(b, rn)
+        b = c166l_add(b, c166l_imm(0x00ff))
+        b = c166l_add(b, "&")
+        b = c166l_add(b, src)
+        b = c166l_add(b, c166l_imm(0xff))
+        b = c166l_add(b, "&")
+        b = c166l_add(b, "8")
+        b = c166l_add(b, "<<")
+        b = c166l_add(b, "|")
+        return c166l_add(b, "=")
+    }
+    let b = c166l_add(out, rn)
+    b = c166l_add(b, rn)
+    b = c166l_add(b, c166l_imm(0xff00))
+    b = c166l_add(b, "&")
+    b = c166l_add(b, src)
+    b = c166l_add(b, c166l_imm(0xff))
+    b = c166l_add(b, "&")
+    b = c166l_add(b, "|")
+    c166l_add(b, "=")
+}
+
+/// Emits effective address into `__ea` (24-bit flat space) for a memory operand.
+priv fn c166l_emit_ea_direct(out: str, addr_in: u64) -> str {
+    let addr = addr_in & C166L_MASK24
+    if addr >= 0xf600 {
+        return c166l_set_imm(out, "__ea", addr)
+    }
+    let page: u64 = (addr >> 14) & 3
+    let low = addr & 0x3fff
+    let b = c166l_add(out, "__ea")
+    b = c166l_add(b, c166l_imm(low))
+    b = c166l_add(b, "dpp${page}")
+    b = c166l_add(b, c166l_imm(0x3ff))
+    b = c166l_add(b, "&")
+    b = c166l_add(b, "14")
+    b = c166l_add(b, "<<")
+    b = c166l_add(b, "|")
+    b = c166l_add(b, c166l_imm(C166L_MASK24))
+    b = c166l_add(b, "&")
+    c166l_add(b, "=")
+}
+
+/// Translates 16-bit offset in `__a` into 24-bit flat `__ea` using DPP rules.
+priv fn c166l_emit_ea_indirect(out: str) -> str {
+    let b = c166l_emit(out, "__ea,__a,=")
+    let b = c166l_if(b, "__a,0xf600,>=", "__ea,__a,=")
+    let b2 = c166l_if(b, "__a,0xf600,<", "__t,__a,14,>>,3,&,=")
+    let page: u64 = 0
+    while page < 4 {
+        b2 = c166l_add(b2, "__t")
+        b2 = c166l_add(b2, c166l_imm(page))
+        b2 = c166l_add(b2, "==")
+        b2 = c166l_add(b2, "?{")
+        b2 = c166l_add(b2, "__ea")
+        b2 = c166l_add(b2, "__a")
+        b2 = c166l_add(b2, c166l_imm(0x3fff))
+        b2 = c166l_add(b2, "&")
+        b2 = c166l_add(b2, "dpp${page}")
+        b2 = c166l_add(b2, c166l_imm(0x3ff))
+        b2 = c166l_add(b2, "&")
+        b2 = c166l_add(b2, "14")
+        b2 = c166l_add(b2, "<<")
+        b2 = c166l_add(b2, "|")
+        b2 = c166l_add(b2, "=")
+        b2 = c166l_add(b2, "}")
+        page += 1
+    }
+    b2
+}
+
+priv fn c166l_emit_ea(out: str, op: C166lOp, width: u64) -> Option<str> {
+    if op.kind is .Mem && op.mem is .Direct {
+        return .Some(c166l_emit_ea_direct(out, op.addr))
+    }
+    let b = out.clone()
+    if op.mem is .PreDec {
+        let delta: u64 = if width == 1 { 1 } else { 2 }
+        let b2 = c166l_add(b, "__a")
+        b2 = c166l_add(b2, "r${op.reg}")
+        b2 = c166l_add(b2, c166l_imm(delta))
+        b2 = c166l_add(b2, "-")
+        b2 = c166l_add(b2, c166l_imm(0xffff))
+        b2 = c166l_add(b2, "&")
+        let b3 = c166l_add(b2, "=")
+        let b4 = c166l_store_reg(b3, op.reg, false, false, "__a")
+        return .Some(c166l_emit_ea_indirect(b4))
+    }
+    let b2 = c166l_load_reg(b, op.reg, false, false, "__a")
+    let b3 = if op.mem is .Offset {
+        let c = c166l_add(b2, "__a")
+        c = c166l_add(c, "__a")
+        c = c166l_add(c, c166l_imm(op.imm & C166L_MASK16))
+        c = c166l_add(c, "+")
+        c = c166l_add(c, c166l_imm(0xffff))
+        c = c166l_add(c, "&")
+        c166l_add(c, "=")
+    } else {
+        b2
+    };
+    .Some(c166l_emit_ea_indirect(b3))
+}
+
+/// Loads 1/2 little-endian bytes at `__ea` into `dst` zero-extended.
+priv fn c166l_load_mem(out: str, width: u64, dst: str) -> str {
+    if width == 1 {
+        let b = c166l_add(out, dst)
+        b = c166l_add(b, "[__ea]")
+        b = c166l_add(b, "=")
+        let b2 = c166l_add(b, dst)
+        b2 = c166l_add(b2, dst)
+        b2 = c166l_add(b2, c166l_imm(0xff))
+        b2 = c166l_add(b2, "&")
+        return c166l_add(b2, "=")
+    }
+    let b = c166l_add(out, dst)
+    b = c166l_add(b, "[__ea]")
+    b = c166l_add(b, "=")
+    let b = c166l_emit(b, "__q,__ea,1,+,0xffffff,&,=")
+    let b = c166l_add(b, "__t")
+    b = c166l_add(b, "[__q]")
+    b = c166l_add(b, "=")
+    b = c166l_add(b, dst)
+    b = c166l_add(b, "__t")
+    b = c166l_add(b, "8")
+    b = c166l_add(b, "<<")
+    b = c166l_add(b, dst)
+    b = c166l_add(b, "|")
+    b = c166l_add(b, c166l_imm(0xffff))
+    b = c166l_add(b, "&")
+    c166l_add(b, "=")
+}
+
+/// Stores low 1/2 bytes of `src` at `__ea` little-endian.
+priv fn c166l_store_mem(out: str, width: u64, src: str) -> str {
+    let b = c166l_add(out, src)
+    let b = c166l_add(b, "=[__ea]")
+    if width == 1 {
+        return b.clone()
+    }
+    let b = c166l_emit(b, "__q,__ea,1,+,0xffffff,&,=")
+    let b = c166l_add(b, src)
+    b = c166l_add(b, "8")
+    b = c166l_add(b, ">>")
+    c166l_add(b, "=[__q]")
+}
+
+priv fn c166l_postinc(out: str, op: C166lOp, width: u64) -> str {
+    if op.kind is .Mem && op.mem is .PostInc {
+        let delta: u64 = if width == 1 { 1 } else { 2 }
+        return c166l_emit(out, "r${op.reg},r${op.reg},${delta},+,0xffff,&,=")
+    }
+    out.clone()
+}
+
+priv fn c166l_load_op(out: str, op: C166lOp, width: u64, dst: str) -> Option<str> {
+    if op.kind is .Reg {
+        if width == 1 {
+            if !op.byte {
+                return .None
+            }
+        } else if width == 2 {
+            if op.byte {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        return .Some(c166l_load_reg(out, op.reg, op.byte, op.high, dst))
+    }
+    if op.kind is .Imm {
+        if width != 1 && width != 2 {
+            return .None
+        }
+        let mask: u64 = if width == 1 { 0xff } else { 0xffff }
+        return .Some(c166l_set_imm(out, dst, op.imm & mask))
+    }
+    if op.kind is .Mem {
+        if width != 1 && width != 2 {
+            return .None
+        }
+        let .Some(b) = c166l_emit_ea(out, op, width) else { return .None }
+        let b = c166l_load_mem(b, width, dst)
+        return .Some(c166l_postinc(b, op, width))
+    }
+    .None
+}
+
+priv fn c166l_store_op(out: str, op: C166lOp, width: u64, src: str) -> Option<str> {
+    if op.kind is .Reg {
+        if width == 1 {
+            if !op.byte {
+                return .None
+            }
+        } else if width == 2 {
+            if op.byte {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        return .Some(c166l_store_reg(out, op.reg, op.byte, op.high, src))
+    }
+    if op.kind is .Mem {
+        if width != 1 && width != 2 {
+            return .None
+        }
+        let .Some(b) = c166l_emit_ea(out, op, width) else { return .None }
+        let b = c166l_store_mem(b, width, src)
+        return .Some(c166l_postinc(b, op, width))
+    }
+    .None
+}
+
+/// Sets PSW flag `mask` from 0/1 scratch `bitreg`.
+priv fn c166l_set_flag(out: str, mask: u64, bitreg: str) -> str {
+    let inv = 0xffff ^ mask
+    let b = c166l_add(out, "psw")
+    b = c166l_add(b, "psw")
+    b = c166l_add(b, c166l_imm(inv))
+    b = c166l_add(b, "&")
+    b = c166l_add(b, bitreg)
+    b = c166l_add(b, "1")
+    b = c166l_add(b, "&")
+    b = c166l_add(b, c166l_imm(mask))
+    b = c166l_add(b, "*")
+    b = c166l_add(b, "|")
+    c166l_add(b, "=")
+}
+
+priv fn c166l_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = c166l_add(out, "psw")
+    b = c166l_add(b, "psw")
+    if set {
+        b = c166l_add(b, c166l_imm(mask))
+        b = c166l_add(b, "|")
+    } else {
+        b = c166l_add(b, c166l_imm(0xffff ^ mask))
+        b = c166l_add(b, "&")
+    }
+    c166l_add(b, "=")
+}
+
+/// Sets `mask` from boolean expression `expr` (nonzero -> 1).
+priv fn c166l_flag_expr(out: str, mask: u64, expr: str) -> str {
+    let b = c166l_emit(out, "__f,${expr},0,!=,=")
+    c166l_set_flag(b, mask, "__f")
+}
+
+priv fn c166l_nz_flags(out: str, shift: u64) -> str {
+    let b = c166l_emit(out, "__f,__r,${shift},>>,1,&,=")
+    let b = c166l_set_flag(b, C166L_F_N, "__f")
+    c166l_flag_expr(b, C166L_F_Z, "__r,0,==")
+}
+
+priv fn c166l_alu_add(out: str, width: u64, with_carry: bool, dst: C166lOp) -> Option<str> {
+    let mask: u64 = if width == 1 { 0xff } else { 0xffff }
+    let sign: u64 = if width == 1 { 0x80 } else { 0x8000 }
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let b = out.clone()
+    if with_carry {
+        b = c166l_emit(b, "__ci,psw,2,&,0,!=,=")
+    } else {
+        b = c166l_set_imm(b, "__ci", 0)
+    }
+    b = c166l_emit(b, "__t,__a,__b,+,__ci,+,=")
+    b = c166l_emit(b, "__r,__t,${c166l_imm(mask)},&,=")
+    b = c166l_flag_expr(b, C166L_F_C, "__t,${c166l_imm(mask)},>")
+    b = c166l_flag_expr(b, C166L_F_V,
+        "__a,__r,^,__b,__r,^,&,${c166l_imm(sign)},&")
+    b = c166l_flag_expr(b, C166L_F_E, "__b,${c166l_imm(mask)},&,${c166l_imm(sign)},==")
+    b = c166l_nz_flags(b, shift)
+    if dst.kind is .Reg || dst.kind is .Mem {
+        c166l_store_op(b, dst, width, "__r")
+    } else {
+        .None
+    }
+}
+
+priv fn c166l_alu_sub(out: str, width: u64, with_borrow: bool, dst: C166lOp, write: bool) -> Option<str> {
+    let mask: u64 = if width == 1 { 0xff } else { 0xffff }
+    let sign: u64 = if width == 1 { 0x80 } else { 0x8000 }
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let b = out.clone()
+    if with_borrow {
+        b = c166l_emit(b, "__ci,psw,2,&,0,!=,=")
+    } else {
+        b = c166l_set_imm(b, "__ci", 0)
+    }
+    b = c166l_emit(b, "__t,__b,__ci,+,=")
+    b = c166l_emit(b, "__u,__t,${c166l_imm(mask)},&,=")
+    b = c166l_emit(b, "__r,__a,__u,-,${c166l_imm(mask)},&,=")
+    b = c166l_flag_expr(b, C166L_F_C, "__a,__t,<")
+    b = c166l_flag_expr(b, C166L_F_V,
+        "__a,__u,^,__a,__r,^,&,${c166l_imm(sign)},&")
+    b = c166l_flag_expr(b, C166L_F_E, "__b,${c166l_imm(mask)},&,${c166l_imm(sign)},==")
+    b = c166l_nz_flags(b, shift)
+    if !write {
+        return .Some(b)
+    }
+    if dst.kind is .Reg || dst.kind is .Mem {
+        c166l_store_op(b, dst, width, "__r")
+    } else {
+        .None
+    }
+}
+
+priv fn c166l_alu_logic(out: str, width: u64, op_tok: str, dst: C166lOp, write: bool) -> Option<str> {
+    let mask: u64 = if width == 1 { 0xff } else { 0xffff }
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let b = out.clone()
+    b = c166l_emit(b, "__r,__a,__b,${op_tok},${c166l_imm(mask)},&,=")
+    b = c166l_flag_const(b, C166L_F_C, false)
+    b = c166l_flag_const(b, C166L_F_V, false)
+    b = c166l_flag_const(b, C166L_F_E, false)
+    b = c166l_nz_flags(b, shift)
+    if !write {
+        return .Some(b)
+    }
+    if dst.kind is .Reg || dst.kind is .Mem {
+        c166l_store_op(b, dst, width, "__r")
+    } else {
+        .None
+    }
+}
+
+priv fn c166l_lift_alu(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let is_byte = m == "addb" || m == "addcb" || m == "subb" || m == "subcb" || m == "cmpb"
+        || m == "xorb" || m == "andb" || m == "orb"
+    let width: u64 = if is_byte { 1 } else { 2 }
+    let root: str = if is_byte {
+        m[0..m.len() - 1].clone()
+    } else {
+        m.clone()
+    };
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind is .Imm || dst.kind is .Bit || src.kind is .Bit {
+        return .None
+    }
+    let b = c166l_load_op("", dst, width, "__a")?
+    let b = c166l_load_op(b, src, width, "__b")?
+    if root == "add" {
+        return c166l_alu_add(b, width, false, dst)
+    }
+    if root == "addc" {
+        return c166l_alu_add(b, width, true, dst)
+    }
+    if root == "sub" {
+        return c166l_alu_sub(b, width, false, dst, true)
+    }
+    if root == "subc" {
+        return c166l_alu_sub(b, width, true, dst, true)
+    }
+    if root == "cmp" {
+        return c166l_alu_sub(b, width, false, dst, false)
+    }
+    if root == "xor" {
+        return c166l_alu_logic(b, width, "^", dst, true)
+    }
+    if root == "and" {
+        return c166l_alu_logic(b, width, "&", dst, true)
+    }
+    if root == "or" {
+        return c166l_alu_logic(b, width, "|", dst, true)
+    }
+    .None
+}
+
+priv fn c166l_lift_mov(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let width: u64 = if m == "movb" { 1 } else { 2 }
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind is .Imm || dst.kind is .Bit || src.kind is .Bit {
+        return .None
+    }
+    let b = c166l_load_op("", src, width, "__r")?
+    let b = c166l_store_op(b, dst, width, "__r")?
+    let b = c166l_flag_const(b, C166L_F_C, false)
+    let b = c166l_flag_const(b, C166L_F_V, false)
+    let sign: u64 = if width == 1 { 0x80 } else { 0x8000 }
+    let mask: u64 = if width == 1 { 0xff } else { 0xffff }
+    let b = c166l_flag_expr(b, C166L_F_E, "__r,${c166l_imm(mask)},&,${c166l_imm(sign)},==")
+    .Some(c166l_nz_flags(b, shift))
+}
+
+priv fn c166l_lift_movb_ext(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind is .Imm || dst.kind is .Bit || src.kind is .Imm || src.kind is .Bit {
+        return .None
+    }
+    if dst.kind is .Reg && !dst.byte {
+        let b = c166l_load_op("", src, 1, "__a")?
+        let b = if m == "movbz" {
+            c166l_emit(b, "__r,__a,0xff,&,=")
+        } else {
+            c166l_emit(b, "__r,__a,0xff,&,0x80,^,0x80,-,0xffff,&,=")
+        };
+        let b = c166l_store_op(b, dst, 2, "__r")?
+        let b = c166l_flag_const(b, C166L_F_C, false)
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_expr(b, C166L_F_E, "__a,0xff,&,0x80,==")
+        return .Some(c166l_nz_flags(b, 15))
+    }
+    if dst.kind is .Mem && src.kind is .Reg && src.byte {
+        let b = c166l_load_op("", src, 1, "__r")?
+        let b = c166l_store_op(b, dst, 1, "__r")?
+        let b = c166l_flag_const(b, C166L_F_C, false)
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_expr(b, C166L_F_E, "__r,0xff,&,0x80,==")
+        return .Some(c166l_nz_flags(b, 7))
+    }
+    .None
+}
+
+priv fn c166l_lift_unary(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let is_byte = m == "negb" || m == "cplb"
+    let width: u64 = if is_byte { 1 } else { 2 }
+    let mask: u64 = if is_byte { 0xff } else { 0xffff }
+    let sign: u64 = if is_byte { 0x80 } else { 0x8000 }
+    let shift: u64 = if is_byte { 7 } else { 15 }
+    let .Some(op) = c166l_parse_op(parts[0]) else { return .None }
+    if op.kind != .Reg {
+        return .None
+    }
+    let b = c166l_load_op("", op, width, "__a")?
+    if m == "cpl" || m == "cplb" {
+        let b = c166l_emit(b, "__r,__a,${c166l_imm(mask)},^,${c166l_imm(mask)},&,=")
+        let b = c166l_flag_const(b, C166L_F_C, false)
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_nz_flags(b, shift)
+        return .Some(c166l_store_op(b, op, width, "__r")?)
+    }
+    let b = c166l_emit(b, "__r,0,__a,-,${c166l_imm(mask)},&,=")
+    let b = c166l_flag_expr(b, C166L_F_C, "__a,0,!=")
+    let b = c166l_flag_expr(b, C166L_F_V, "__a,${c166l_imm(sign)},==")
+    let b = c166l_flag_expr(b, C166L_F_E, "__a,${c166l_imm(mask)},&,${c166l_imm(sign)},==")
+    let b = c166l_nz_flags(b, shift)
+    .Some(c166l_store_op(b, op, width, "__r")?)
+}
+
+priv fn c166l_lift_cmpi(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind != .Reg || dst.byte || src.kind is .Bit {
+        return .None
+    }
+    let b = c166l_load_op("", dst, 2, "__a")?
+    let b = c166l_load_op(b, src, 2, "__b")?
+    let b = c166l_alu_sub(b, 2, false, dst, false)?
+    let delta: u64 = if m == "cmpi1" || m == "cmpd1" { 1 } else { 2 };
+    let up = m == "cmpi1" || m == "cmpi2"
+    let b = if up {
+        c166l_emit(b, "__r,__a,${c166l_imm(delta)},+,0xffff,&,=")
+    } else {
+        c166l_emit(b, "__r,__a,${c166l_imm(delta)},-,0xffff,&,=")
+    };
+    .Some(c166l_store_reg(b, dst.reg, false, false, "__r"))
+}
+
+priv fn c166l_lift_bitfield(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(base) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(mask_v) = c166l_parse_imm(parts[1]) else { return .None }
+    let .Some(data_v) = c166l_parse_imm(parts[2]) else { return .None }
+    if !(base.kind is .Reg || base.kind is .Mem) {
+        return .None
+    }
+    let shift: u64 = if m == "bfldh" { 8 } else { 0 }
+    let mask: u64 = (mask_v & 0xff) << shift
+    let data: u64 = (data_v & mask_v & 0xff) << shift
+    let b = if base.kind is .Reg {
+        if base.byte {
+            return .None
+        }
+        c166l_load_reg("", base.reg, false, false, "__r")
+    } else {
+        if base.mem != .Direct {
+            return .None
+        }
+        let b = c166l_emit_ea_direct("", base.addr)
+        c166l_load_mem(b, 2, "__r")
+    };
+    let b = c166l_emit(b, "__r,__r,${c166l_imm(0xffff ^ mask)},&,${c166l_imm(data)},|,0xffff,&,=")
+    if base.kind is .Reg {
+        .Some(c166l_store_reg(b, base.reg, false, false, "__r"))
+    } else {
+        let b = c166l_emit_ea_direct(b, base.addr)
+        .Some(c166l_store_mem(b, 2, "__r"))
+    }
+}
+
+/// Loads a bit operand (0/1) into `dst`, preserving `__a`/`__b`/`__c`.
+priv fn c166l_load_bit(out: str, op: C166lOp, dst: str) -> Option<str> {
+    if op.kind != .Bit {
+        return .None
+    }
+    let b = out.clone()
+    if op.bit_reg {
+        let b = c166l_add(b, dst)
+        b = c166l_add(b, "r${op.reg}")
+        b = c166l_add(b, c166l_imm(op.bit))
+        b = c166l_add(b, ">>")
+        b = c166l_add(b, "1")
+        b = c166l_add(b, "&")
+        return .Some(c166l_add(b, "=").clone())
+    }
+    let b = c166l_emit_ea_direct(b, op.addr)
+    let b = c166l_load_mem(b, 2, "__r")
+    let b = c166l_add(b, dst)
+    b = c166l_add(b, "__r")
+    b = c166l_add(b, c166l_imm(op.bit))
+    b = c166l_add(b, ">>")
+    b = c166l_add(b, "1")
+    b = c166l_add(b, "&")
+    .Some(c166l_add(b, "="))
+}
+
+/// Stores 0/1 in `src` into a bit operand, preserving `src`.
+priv fn c166l_store_bit(out: str, op: C166lOp, src: str) -> Option<str> {
+    if op.kind != .Bit {
+        return .None
+    }
+    let clear_mask = 0xffff ^ (1 << op.bit)
+    let b = out.clone()
+    if op.bit_reg {
+        let b = c166l_add(b, "r${op.reg}")
+        b = c166l_add(b, "r${op.reg}")
+        b = c166l_add(b, c166l_imm(clear_mask))
+        b = c166l_add(b, "&")
+        b = c166l_add(b, src)
+        b = c166l_add(b, "1")
+        b = c166l_add(b, "&")
+        if op.bit > 0 {
+            b = c166l_add(b, c166l_imm(op.bit))
+            b = c166l_add(b, "<<")
+        }
+        b = c166l_add(b, "|")
+        b = c166l_add(b, c166l_imm(0xffff))
+        b = c166l_add(b, "&")
+        return .Some(c166l_add(b, "="))
+    }
+    let b = c166l_emit_ea_direct(b, op.addr)
+    let b = c166l_load_mem(b, 2, "__v")
+    let b = c166l_add(b, "__v")
+    b = c166l_add(b, "__v")
+    b = c166l_add(b, c166l_imm(clear_mask))
+    b = c166l_add(b, "&")
+    b = c166l_add(b, src)
+    b = c166l_add(b, "1")
+    b = c166l_add(b, "&")
+    if op.bit > 0 {
+        b = c166l_add(b, c166l_imm(op.bit))
+        b = c166l_add(b, "<<")
+    }
+    b = c166l_add(b, "|")
+    b = c166l_add(b, c166l_imm(0xffff))
+    let b = c166l_add(b, "&")
+    let b = c166l_add(b, "=")
+    let b = c166l_emit_ea_direct(b, op.addr)
+    .Some(c166l_store_mem(b, 2, "__v"))
+}
+
+priv fn c166l_lift_bit_binary(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind != .Bit || src.kind != .Bit {
+        return .None
+    }
+    let b = c166l_load_bit("", src, "__b")?
+    let b = c166l_load_bit(b, dst, "__a")?
+    if m == "bcmp" {
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_flag_expr(b, C166L_F_Z, "__a,__b,|,0,==")
+        let b = c166l_flag_expr(b, C166L_F_V, "__a,__b,|")
+        let b = c166l_flag_expr(b, C166L_F_C, "__a,__b,&")
+        return .Some(c166l_flag_expr(b, C166L_F_N, "__a,__b,^"))
+    }
+    if m == "bmov" || m == "bmovn" {
+        let b = if m == "bmov" {
+            c166l_emit(b, "__r,__b,=")
+        } else {
+            c166l_emit(b, "__r,__b,1,&,1,^,=")
+        };
+        let b = c166l_store_bit(b, dst, "__r")?
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_C, false)
+        let b = c166l_emit(b, "__f,__b,1,&,=")
+        let b = c166l_set_flag(b, C166L_F_N, "__f")
+        let b = c166l_emit(b, "__f,__b,1,&,1,^,=")
+        return .Some(c166l_set_flag(b, C166L_F_Z, "__f"))
+    }
+    let op_tok: str = if m == "band" {
+        "&"
+    } else if m == "bor" {
+        "|"
+    } else {
+        "^"
+    };
+    let b = c166l_emit(b, "__r,__a,__b,${op_tok},1,&,=")
+    let b = c166l_store_bit(b, dst, "__r")?
+    let b = c166l_flag_const(b, C166L_F_E, false)
+    let b = c166l_flag_expr(b, C166L_F_Z, "__a,__b,|,0,==")
+    let b = c166l_flag_expr(b, C166L_F_V, "__a,__b,|")
+    let b = c166l_flag_expr(b, C166L_F_C, "__a,__b,&")
+    .Some(c166l_flag_expr(b, C166L_F_N, "__a,__b,^"))
+}
+
+priv fn c166l_lift_bit_single(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = c166l_parse_op(parts[0]) else { return .None }
+    if op.kind != .Bit {
+        return .None
+    }
+    let val: u64 = if m == "bset" { 1 } else { 0 }
+    let b = c166l_set_imm("", "__r", val)
+    c166l_store_bit(b, op, "__r")
+}
+
+priv fn c166l_push(out: str, src: str) -> str {
+    let b = c166l_emit(out, "sp,sp,2,-,0xffff,&,=")
+    let b = c166l_emit(b, "__ea,sp,0xffffff,&,=")
+    c166l_store_mem(b, 2, src)
+}
+
+priv fn c166l_pop(out: str, dst: str) -> str {
+    let b = c166l_emit(out, "__ea,sp,0xffffff,&,=")
+    let b = c166l_load_mem(b, 2, dst)
+    c166l_emit(b, "sp,sp,2,+,0xffff,&,=")
+}
+
+priv fn c166l_load_psw(out: str, dst: str) -> str {
+    c166l_emit(out, "${dst},psw,0xffff,&,=")
+}
+
+priv fn c166l_update_nze(out: str, width: u64) -> str {
+    let mask: u64 = if width == 1 { 0xff } else { 0xffff }
+    let sign: u64 = if width == 1 { 0x80 } else { 0x8000 }
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let b = c166l_flag_expr(out, C166L_F_E, "__r,${c166l_imm(mask)},&,${c166l_imm(sign)},==")
+    let b = c166l_emit(b, "__f,__r,${shift},>>,1,&,=")
+    let b = c166l_set_flag(b, C166L_F_N, "__f")
+    c166l_flag_expr(b, C166L_F_Z, "__r,0,==")
+}
+
+priv fn c166l_lift_pushpop(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = c166l_parse_op(parts[0]) else { return .None }
+    if op.kind is .Imm || op.kind is .Bit {
+        return .None
+    }
+    if m == "push" {
+        let b = c166l_load_op("", op, 2, "__r")?
+        let b = c166l_push(b, "__r")
+        return .Some(c166l_update_nze(b, 2))
+    }
+    let b = c166l_pop("", "__r")
+    let b = c166l_store_op(b, op, 2, "__r")?
+    .Some(c166l_update_nze(b, 2))
+}
+
+priv fn c166l_lift_scxt(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if !(dst.kind is .Reg || dst.kind is .Mem) || src.kind is .Bit {
+        return .None
+    }
+    let b = c166l_load_op("", dst, 2, "__r")?
+    let b = c166l_push(b, "__r")
+    let b = c166l_load_op(b, src, 2, "__r")?
+    c166l_store_op(b, dst, 2, "__r")
+}
+
+priv fn c166l_lift_retp(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = c166l_parse_op(parts[0]) else { return .None }
+    if op.kind is .Imm || op.kind is .Bit {
+        return .None
+    }
+    let b = c166l_pop("", "__r")
+    let b = c166l_emit(b, "pc,__r,0xffff,&,csp,16,<<,|,0xffffff,&,=")
+    let b = c166l_pop(b, "__r")
+    let b = c166l_store_op(b, op, 2, "__r")?
+    .Some(c166l_update_nze(b, 2))
+}
+
+priv fn c166l_cond_tokens(cc: str) -> Option<str> {
+    if cc == "cc_uc" {
+        return .Some("1")
+    }
+    if cc == "cc_net" {
+        return .Some("psw,0x18,&,0,==")
+    }
+    if cc == "cc_z" {
+        return .Some("psw,8,&")
+    }
+    if cc == "cc_nz" {
+        return .Some("psw,8,&,0,==")
+    }
+    if cc == "cc_v" {
+        return .Some("psw,4,&")
+    }
+    if cc == "cc_nv" {
+        return .Some("psw,4,&,0,==")
+    }
+    if cc == "cc_n" {
+        return .Some("psw,1,&")
+    }
+    if cc == "cc_nn" {
+        return .Some("psw,1,&,0,==")
+    }
+    if cc == "cc_c" {
+        return .Some("psw,2,&")
+    }
+    if cc == "cc_nc" {
+        return .Some("psw,2,&,0,==")
+    }
+    let nv = "psw,1,&,psw,4,&,^";
+    if cc == "cc_sgt" {
+        return .Some("${nv},psw,8,&,|,0,==")
+    }
+    if cc == "cc_sle" {
+        return .Some("${nv},psw,8,&,|")
+    }
+    if cc == "cc_slt" {
+        return .Some("${nv}")
+    }
+    if cc == "cc_sge" {
+        return .Some("${nv},0,==")
+    }
+    if cc == "cc_ugt" {
+        return .Some("psw,8,&,psw,2,&,|,0,==")
+    }
+    if cc == "cc_ule" {
+        return .Some("psw,8,&,psw,2,&,|")
+    }
+    .None
+}
+
+priv fn c166l_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.size == 0 {
+        return .None
+    }
+    .Some(insn.addr.wrapping_add(insn.size) & C166L_MASK24)
+}
+
+priv fn c166l_target(insn: Instruction, fallback: str) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & C166L_MASK24)
+    }
+    if fallback.is_empty() {
+        return .None
+    }
+    c166l_num(fallback)
+}
+
+priv fn c166l_set_pc(out: str, target: u64, set_csp: bool) -> str {
+    let b = c166l_set_imm(out, "pc", target & C166L_MASK24)
+    if set_csp {
+        c166l_set_imm(b, "csp", (target >> 16) & 0xff)
+    } else {
+        b
+    }
+}
+
+priv fn c166l_lift_jmpr(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let cond = c166l_cond_tokens(parts[0])?
+    let target = c166l_target(insn, parts[1])?
+    let next = c166l_next_addr(insn)?
+    if parts[0] == "cc_uc" {
+        return .Some(c166l_set_pc("", target, true))
+    }
+    let b = c166l_set_imm("", "pc", next)
+    let body = c166l_set_pc("", target, true)
+    .Some(c166l_if(b, cond, body))
+}
+
+priv fn c166l_lift_callr(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let target = c166l_target(insn, parts[0])?
+    let next = c166l_next_addr(insn)?
+    let b = c166l_set_imm("", "__r", next & 0xffff)
+    let b = c166l_push(b, "__r")
+    .Some(c166l_set_pc(b, target, true))
+}
+
+priv fn c166l_lift_abs_branch(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let cond = c166l_cond_tokens(parts[0])?
+    let target = c166l_target(insn, parts[1])?
+    let next = c166l_next_addr(insn)?
+    let is_call = m == "calla"
+    if parts[0] == "cc_uc" {
+        let b = ""
+        if is_call {
+            b = c166l_set_imm(b, "__r", next & 0xffff)
+            b = c166l_push(b, "__r")
+        }
+        return .Some(c166l_set_pc(b, target, true))
+    }
+    let b = c166l_set_imm("", "pc", next)
+    let body = ""
+    if is_call {
+        body = c166l_set_imm(body, "__r", next & 0xffff)
+        body = c166l_push(body, "__r")
+    }
+    body = c166l_set_pc(body, target, true)
+    .Some(c166l_if(b, cond, body))
+}
+
+priv fn c166l_lift_seg_branch(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(seg) = c166l_num(parts[0]) else { return .None }
+    let .Some(caddr) = c166l_num(parts[1]) else { return .None }
+    let target: u64 = if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        t & C166L_MASK24
+    } else {
+        ((seg & 0xff) << 16) | (caddr & 0xffff)
+    };
+    let segv = (target >> 16) & 0xff
+    if m == "jmps" {
+        let b = c166l_set_imm("", "csp", segv)
+        return .Some(c166l_set_pc(b, target, false))
+    }
+    let next = c166l_next_addr(insn)?
+    let b = c166l_emit("", "__r,csp,0xff,&,=")
+    let b = c166l_push(b, "__r")
+    let b = c166l_set_imm(b, "__r", next & 0xffff)
+    let b = c166l_push(b, "__r")
+    let b = c166l_set_imm(b, "csp", segv)
+    .Some(c166l_set_pc(b, target, false))
+}
+
+priv fn c166l_lift_indirect_branch(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let cond = c166l_cond_tokens(parts[0])?
+    let .Some(op) = c166l_parse_op(parts[1]) else { return .None }
+    if op.kind != .Mem || op.mem != .Indirect {
+        return .None
+    }
+    let next = c166l_next_addr(insn)?
+    let is_call = m == "calli"
+    let body = ""
+    if is_call {
+        body = c166l_set_imm(body, "__r", next & 0xffff)
+        body = c166l_push(body, "__r")
+    }
+    body = c166l_emit(body, "__t,pc,0xff0000,&,r${op.reg},0xffff,&,|,=")
+    body = c166l_emit(body, "pc,__t,0xffffff,&,=")
+    if parts[0] == "cc_uc" {
+        return .Some(body)
+    }
+    let b = c166l_set_imm("", "pc", next)
+    .Some(c166l_if(b, cond, body))
+}
+
+priv fn c166l_lift_pcall(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(op1) = c166l_parse_op(parts[0]) else { return .None }
+    if !(op1.kind is .Reg || op1.kind is .Mem) {
+        return .None
+    }
+    let target = c166l_target(insn, parts[1])?
+    let next = c166l_next_addr(insn)?
+    let b = c166l_load_op("", op1, 2, "__r")?
+    let b = c166l_push(b, "__r")
+    let b = c166l_update_nze(b, 2)
+    let b = c166l_set_imm(b, "__r", next & 0xffff)
+    let b = c166l_push(b, "__r")
+    .Some(c166l_set_pc(b, target, true))
+}
+
+priv fn c166l_lift_bit_branch(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(op) = c166l_parse_op(parts[0]) else { return .None }
+    if op.kind != .Bit {
+        return .None
+    }
+    let target = c166l_target(insn, parts[1])?
+    let next = c166l_next_addr(insn)?
+    let b = c166l_load_bit("", op, "__b")?
+    let cond = if m == "jb" || m == "jbc" {
+        "__b,0,!="
+    } else {
+        "__b,0,=="
+    };
+    let b = c166l_set_imm(b, "pc", next)
+    let body = ""
+    if m == "jbc" {
+        body = c166l_set_imm(body, "__r", 0)
+        body = c166l_store_bit(body, op, "__r")?
+    } else if m == "jnbs" {
+        body = c166l_set_imm(body, "__r", 1)
+        body = c166l_store_bit(body, op, "__r")?
+    }
+    body = c166l_set_pc(body, target, true)
+    .Some(c166l_if(b, cond, body))
+}
+
+priv fn c166l_lift_ret(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 0 {
+        return .None
+    }
+    if m == "ret" {
+        let b = c166l_pop("", "__r")
+        return .Some(c166l_emit(b, "pc,__r,0xffff,&,csp,16,<<,|,0xffffff,&,="))
+    }
+    if m == "rets" {
+        let b = c166l_pop("", "__r")
+        let b = c166l_pop(b, "__u")
+        let b = c166l_emit(b, "csp,__u,0xff,&,=")
+        return .Some(c166l_emit(b, "pc,__r,0xffff,&,csp,16,<<,|,0xffffff,&,="))
+    }
+    let b = c166l_pop("", "__r")
+    let b = c166l_emit(b, "pc,__r,0xffff,&,csp,16,<<,|,0xffffff,&,=")
+    let b = c166l_pop(b, "__u")
+    .Some(c166l_emit(b, "psw,__u,0xffff,&,="))
+}
+
+priv fn c166l_lift_trap(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(n) = c166l_parse_imm(parts[0]) else { return .None }
+    let next = c166l_next_addr(insn)?
+    let b = c166l_load_psw("", "__r")
+    let b = c166l_push(b, "__r")
+    let b = c166l_set_imm(b, "__r", next & 0xffff)
+    let b = c166l_push(b, "__r")
+    let b = c166l_set_imm(b, "csp", 0)
+    .Some(c166l_set_pc(b, (n * 4) & C166L_MASK24, false))
+}
+
+priv fn c166l_lift_shift(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(cnt) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind != .Reg || dst.byte || cnt.kind is .Bit || cnt.kind is .Mem {
+        return .None
+    }
+    let b = c166l_load_reg("", dst.reg, false, false, "__a")
+    let b = if cnt.kind is .Reg {
+        if cnt.byte {
+            return .None
+        }
+        let x = c166l_load_reg(b, cnt.reg, false, false, "__c")
+        c166l_emit(x, "__c,__c,15,&,=")
+    } else if cnt.kind is .Imm {
+        c166l_set_imm(b, "__c", cnt.imm & 15)
+    } else {
+        return .None
+    };
+    let b = c166l_emit(b, "__t,16,__c,-,=")
+    if m == "shl" {
+        let b = c166l_emit(b, "__r,__a,__c,<<,0xffff,&,=")
+        let b = c166l_set_imm(b, "__f", 0)
+        let b = c166l_if(b, "__c,0,!=", "__f,__a,__t,>>,1,&,=")
+        let b = c166l_set_flag(b, C166L_F_C, "__f")
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_nz_flags(b, 15)
+        return .Some(c166l_store_reg(b, dst.reg, false, false, "__r"))
+    }
+    if m == "shr" {
+        let b = c166l_emit(b, "__r,__a,__c,>>,0xffff,&,=")
+        let b = c166l_set_imm(b, "__f", 0)
+        let b = c166l_if(b, "__c,0,!=", "__u,__c,1,-,=,__f,__a,__u,>>,1,&,=")
+        let b = c166l_set_flag(b, C166L_F_C, "__f")
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_nz_flags(b, 15)
+        return .Some(c166l_store_reg(b, dst.reg, false, false, "__r"))
+    }
+    if m == "ashr" {
+        let b = c166l_emit(b, "__u,__a,15,>>,1,&,=")
+        let b = c166l_emit(b, "__v,0xffff,__t,<<,0xffff,&,__u,*,0xffff,&,=")
+        let b = c166l_emit(b, "__r,__a,__c,>>,__v,|,0xffff,&,=")
+        let b = c166l_set_imm(b, "__f", 0)
+        let b = c166l_if(b, "__c,0,!=", "__f,__a,__c,1,-,>>,1,&,=")
+        let b = c166l_set_flag(b, C166L_F_C, "__f")
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_nz_flags(b, 15)
+        return .Some(c166l_store_reg(b, dst.reg, false, false, "__r"))
+    }
+    if m == "rol" {
+        let b = c166l_emit(b, "__r,__a,__c,<<,__a,__t,>>,|,0xffff,&,=")
+        let b = c166l_set_imm(b, "__f", 0)
+        let b = c166l_if(b, "__c,0,!=", "__f,__r,1,&,=")
+        let b = c166l_set_flag(b, C166L_F_C, "__f")
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_nz_flags(b, 15)
+        return .Some(c166l_store_reg(b, dst.reg, false, false, "__r"))
+    }
+    if m == "ror" {
+        let b = c166l_emit(b, "__r,__a,__c,>>,__a,__t,<<,|,0xffff,&,=")
+        let b = c166l_set_imm(b, "__f", 0)
+        let b = c166l_if(b, "__c,0,!=", "__f,__r,15,>>,1,&,=")
+        let b = c166l_set_flag(b, C166L_F_C, "__f")
+        let b = c166l_flag_const(b, C166L_F_V, false)
+        let b = c166l_flag_const(b, C166L_F_E, false)
+        let b = c166l_nz_flags(b, 15)
+        return .Some(c166l_store_reg(b, dst.reg, false, false, "__r"))
+    }
+    .None
+}
+
+priv fn c166l_lift_prior(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind != .Reg || dst.byte || src.kind != .Reg || src.byte {
+        return .None
+    }
+    let b = c166l_load_reg("", src.reg, false, false, "__a")
+    let b = c166l_set_imm(b, "__r", 0)
+    let b2 = c166l_set_imm(b, "__f", 0)
+    let bit: u64 = 0
+    while bit < 16 {
+        let actual = 15 - bit
+        let mask: u64 = 1 << actual
+        let cond = "__f,0,==,__a,${c166l_imm(mask)},&,0,!=,&"
+        let body_txt = "__r,${c166l_imm(15 - actual)},=,__f,1,="
+        b2 = c166l_if(b2, cond, body_txt)
+        bit += 1
+    }
+    let b = c166l_store_reg(b2, dst.reg, false, false, "__r")
+    let b = c166l_flag_const(b, C166L_F_E, false)
+    let b = c166l_flag_const(b, C166L_F_V, false)
+    let b = c166l_flag_const(b, C166L_F_C, false)
+    let b = c166l_flag_const(b, C166L_F_N, false)
+    .Some(c166l_flag_expr(b, C166L_F_Z, "__a,0,=="))
+}
+
+priv fn c166l_finish_mul(out: str, signed: bool) -> str {
+    let b = c166l_emit(out, "mdl,__p,0xffff,&,=")
+    let b = c166l_emit(b, "__t,__p,16,>>,0xffff,&,=")
+    let b = c166l_emit(b, "mdh,__t,=")
+    let b = c166l_flag_const(b, C166L_F_C, false)
+    let b = c166l_flag_const(b, C166L_F_E, false)
+    let b = c166l_emit(b, "__f,__t,15,>>,1,&,=")
+    let b = c166l_set_flag(b, C166L_F_N, "__f")
+    let b = c166l_flag_expr(b, C166L_F_Z, "__p,0,==")
+    if signed {
+        c166l_flag_expr(b, C166L_F_V, "__t,0,!=,__t,0xffff,!=,&")
+    } else {
+        c166l_flag_expr(b, C166L_F_V, "__t,0,!=")
+    }
+}
+
+priv fn c166l_lift_mul(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = c166l_parse_op(parts[0]) else { return .None }
+    let .Some(src) = c166l_parse_op(parts[1]) else { return .None }
+    if dst.kind != .Reg || dst.byte || src.kind != .Reg || src.byte {
+        return .None
+    }
+    let b = c166l_load_reg("", dst.reg, false, false, "__a")
+    let b = c166l_load_reg(b, src.reg, false, false, "__b")
+    if m == "mul" {
+        let b = c166l_emit(b, "__ci,__a,__b,^,0x8000,&,0,!=,=")
+        let b = c166l_if(b, "__a,0x8000,&", "__a,0,__a,-,0xffff,&,=")
+        let b = c166l_if(b, "__b,0x8000,&", "__b,0,__b,-,0xffff,&,=")
+        let b = c166l_emit(b, "__p,__a,__b,*,0xffffffff,&,=")
+        let b = c166l_if(b, "__ci", "__p,0,__p,-,0xffffffff,&,=")
+        .Some(c166l_finish_mul(b, true))
+    } else {
+        let b = c166l_emit(b, "__p,__a,__b,0xffff,&,*,0xffffffff,&,=")
+        .Some(c166l_finish_mul(b, false))
+    }
+}
+
+priv fn c166l_lift_div(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(divop) = c166l_parse_op(parts[0]) else { return .None }
+    if divop.kind != .Reg || divop.byte {
+        return .None
+    }
+    let signed = m == "div" || m == "divl"
+    let long = m == "divl" || m == "divlu"
+    let b = c166l_load_reg("", divop.reg, false, false, "__b")
+    if long {
+        b = c166l_emit(b, "__a,mdh,16,<<,mdl,|,0xffffffff,&,=")
+    } else {
+        b = c166l_emit(b, "__a,mdl,0xffff,&,=")
+    }
+    let b = c166l_set_imm(b, "__r", 0)
+    let b = c166l_set_imm(b, "__x", 0)
+    let b = c166l_set_imm(b, "__p", 0)
+    let b = c166l_if(b, "__b,0,==", "__p,1,=")
+    if !signed {
+        let body = "__r,__a,__b,/,0xffff,&,="
+        body = c166l_emit(body, "__x,__a,__b,%,0xffff,&,=")
+        body = c166l_emit(body, "__u,__a,__b,/,=")
+        body = c166l_if(body, "__u,0xffff,>", "__p,1,=")
+        let b = c166l_if(b, "__b,0,!=", body)
+        return .Some(c166l_finish_div(b))
+    }
+    if long {
+        b = c166l_emit(b, "__v,__a,31,>>,1,&,=")
+    } else {
+        b = c166l_emit(b, "__v,__a,15,>>,1,&,=")
+    }
+    let b = c166l_emit(b, "__ci,__b,15,>>,1,&,=")
+    let b = c166l_emit(b, "__c,__v,__ci,^,=")
+    let b = c166l_emit(b, "__u,__a,=")
+    if long {
+        let b = c166l_if(b, "__v", "__u,0,__u,-,0xffffffff,&,=")
+        let b = c166l_emit(b, "__t,__b,=")
+        let b = c166l_if(b, "__ci", "__t,0,__t,-,0xffff,&,=")
+        return .Some(c166l_finish_signed_div(b))
+    }
+    let b = c166l_if(b, "__v", "__u,0,__u,-,0xffff,&,=")
+    let b = c166l_emit(b, "__t,__b,=")
+    let b = c166l_if(b, "__ci", "__t,0,__t,-,0xffff,&,=")
+    .Some(c166l_finish_signed_div(b))
+}
+
+priv fn c166l_finish_signed_div(out: str) -> str {
+    let body = "__r,__u,__t,/,="
+    body = c166l_emit(body, "__x,__u,__t,%,=")
+    body = c166l_if(body, "__r,0x8000,>", "__p,1,=")
+    body = c166l_if(body, "__r,0x8000,==,__c,0,==,&", "__p,1,=")
+    body = c166l_emit(body, "__r,__r,0xffff,&,=")
+    body = c166l_if(body, "__c", "__r,0,__r,-,0xffff,&,=")
+    body = c166l_emit(body, "__x,__x,0xffff,&,=")
+    body = c166l_if(body, "__v", "__x,0,__x,-,0xffff,&,=")
+    let b = c166l_if(out, "__t,0,!=", body)
+    c166l_finish_div(b)
+}
+
+priv fn c166l_finish_div(out: str) -> str {
+    let b = c166l_emit(out, "mdl,__r,0xffff,&,=")
+    let b = c166l_emit(b, "mdh,__x,0xffff,&,=")
+    let b = c166l_flag_const(b, C166L_F_C, false)
+    let b = c166l_flag_const(b, C166L_F_E, false)
+    let b = c166l_set_flag(b, C166L_F_V, "__p")
+    let b = c166l_flag_expr(b, C166L_F_Z, "__r,0xffff,&,0,==")
+    c166l_flag_expr(b, C166L_F_N, "__r,15,>>,1,&")
+}
+
+/// Lifts one decoded C166 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_c166(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m.is_empty() || m.len() > C166L_MAX_MNEMONIC || insn.operands.len() > C166L_MAX_TEXT {
+        return .None
+    }
+    let ops = c166l_split_ops(insn.operands)?
+    if m == "nop" || m == "idle" || m == "pwrdn" || m == "srvwdt" || m == "srst"
+        || m == "diswdt" || m == "einit" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "atomic" || m == "extr" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(v) = c166l_parse_imm(ops[0]) else { return .None }
+        if v > 0xff {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "exts" || m == "extp" || m == "extsr" || m == "extpr" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(r) = c166l_parse_imm(ops[1]) else { return .None }
+        if r > 0xff {
+            return .None
+        }
+        if c166l_parse_reg(ops[0]) is .None && c166l_num(ops[0]) is .None {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "trap" {
+        return c166l_lift_trap(ops, insn)
+    }
+    if m == "ret" || m == "rets" || m == "reti" {
+        return c166l_lift_ret(m, ops)
+    }
+    if m == "retp" {
+        return c166l_lift_retp(ops)
+    }
+    if m == "push" || m == "pop" {
+        return c166l_lift_pushpop(m, ops)
+    }
+    if m == "scxt" {
+        return c166l_lift_scxt(ops)
+    }
+    if m == "pcall" {
+        return c166l_lift_pcall(ops, insn)
+    }
+    if m == "mov" || m == "movb" {
+        return c166l_lift_mov(m, ops)
+    }
+    if m == "movbs" || m == "movbz" {
+        return c166l_lift_movb_ext(m, ops)
+    }
+    if m == "neg" || m == "negb" || m == "cpl" || m == "cplb" {
+        return c166l_lift_unary(m, ops)
+    }
+    if m == "cmpi1" || m == "cmpi2" || m == "cmpd1" || m == "cmpd2" {
+        return c166l_lift_cmpi(m, ops)
+    }
+    if m == "bfldl" || m == "bfldh" {
+        return c166l_lift_bitfield(m, ops)
+    }
+    if m == "bset" || m == "bclr" {
+        return c166l_lift_bit_single(m, ops)
+    }
+    if m == "bcmp" || m == "bmov" || m == "bmovn" || m == "band" || m == "bor" || m == "bxor" {
+        return c166l_lift_bit_binary(m, ops)
+    }
+    if m == "add" || m == "addb" || m == "addc" || m == "addcb" || m == "sub" || m == "subb"
+        || m == "subc" || m == "subcb" || m == "cmp" || m == "cmpb" || m == "and"
+        || m == "andb" || m == "or" || m == "orb" || m == "xor" || m == "xorb" {
+        return c166l_lift_alu(m, ops)
+    }
+    if m == "mul" || m == "mulu" {
+        return c166l_lift_mul(m, ops)
+    }
+    if m == "prior" {
+        return c166l_lift_prior(ops)
+    }
+    if m == "div" || m == "divu" || m == "divl" || m == "divlu" {
+        return c166l_lift_div(m, ops)
+    }
+    if m == "rol" || m == "ror" || m == "shl" || m == "shr" || m == "ashr" {
+        return c166l_lift_shift(m, ops)
+    }
+    if m == "jmpr" {
+        return c166l_lift_jmpr(ops, insn)
+    }
+    if m == "callr" {
+        return c166l_lift_callr(ops, insn)
+    }
+    if m == "jmpa" || m == "calla" {
+        return c166l_lift_abs_branch(m, ops, insn)
+    }
+    if m == "jmps" || m == "calls" {
+        return c166l_lift_seg_branch(m, ops, insn)
+    }
+    if m == "jmpi" || m == "calli" {
+        return c166l_lift_indirect_branch(m, ops, insn)
+    }
+    if m == "jb" || m == "jnb" || m == "jbc" || m == "jnbs" {
+        return c166l_lift_bit_branch(m, ops, insn)
+    }
+    .None
+}
+
+/// Decodes and lifts one C166 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated instruction is `.None`, not a trap.
+pub fn lift_c166_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_c166(buf.view_of(), addr) else { return .None }
+    lift_c166(insn)
+}

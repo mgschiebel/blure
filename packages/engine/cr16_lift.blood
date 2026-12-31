@@ -1,0 +1,1380 @@
+/// National Semiconductor CR16/CR16B (CompactRISC, 16-bit little-endian) → ESIL lifter:
+/// turns one decoded `Instruction` from `cr16.blood` into a comma-separated expression
+/// that `engine.eval_esil` (il.blood) can run. Pure and deterministic: the same
+/// instruction always gives the same string. Unsupported, malformed or oversized
+/// instructions return `.None`; no input can trap.
+///
+/// Register model:
+/// - `r0`-`r15` are 32-bit registers (masked with `0xffffffff`). The decoder prints `r14`/`r15`
+///   as `ra`/`sp`; both spellings are kept in sync (`ra`/`r14`, `sp`/`r15`), and reads accept
+///   either spelling. Word operations (`.w`, 16-bit) access/modify the low 16 bits of a register
+///   while preserving the upper 16; byte operations (`.b`, 8-bit) access/modify the low 8 bits
+///   while preserving the rest. `movd` writes a register pair `(rHigh, rLow)` as two 16-bit
+///   halves. `ra` is the return-address register and `sp` the stack pointer.
+/// - `pc` is the 32-bit byte program counter (masked with `0xffffffff`). Branches and calls
+///   write the fallthrough `addr + size` first and conditionally overwrite it with the decoded
+///   target. Register-indirect jumps/calls use the register value (or the 32-bit register-pair
+///   value formed as `(high16 << 16) | low16`).
+/// - `psr` is the 16-bit processor status register using the CR16B layout: C=0x0001, T=0x0002,
+///   L=0x0004, F=0x0020, Z=0x0040, N=0x0080, E=0x0200, P=0x0400, I=0x0800. Other PSR bits are
+///   preserved. `add`/`addc`/`addu` and `sub`/`subc` update C/F/Z/N; `cmp` updates Z/N/L as
+///   documented; logic, move, shift, multiply and bit-set/clear instructions leave PSR alone;
+///   `tbit`/`tbitb`/`tbitw` update F; `di`/`ei` clear/set E.
+/// - Memory is a flat 32-bit byte-addressed little-endian space. Byte accesses touch 1 byte,
+///   word accesses 2 bytes, and the 32-bit stack slots used by `push`/`pop`/calls/exceptions
+///   touch 4 bytes. `disp(rBase)` computes `disp + rBase`; `disp(rHigh, rLow)` computes
+///   `disp + ((rHigh & 0xffff) << 16 | (rLow & 0xffff))`; `0x...` is an absolute address.
+/// - Stack operations use `sp` directly, decrementing by 4 for push/call/exception and
+///   incrementing by 4 for pop/return. `push count, rN` pushes ascending `rN..r(N+count-1)`
+///   (4 bytes each); `pop`/`popret` restore them in reverse. `popret` returns to `ra` (small
+///   model). `loadm`/`storm` transfer 16-bit words between flat memory and registers
+///   `r2..r5`, incrementing `r0`/`r1` by 2 per word. `excp #n` pushes PSR then the return PC,
+///   clears PSR.I/T and sets `pc = (n * 4) & 0xffffffff` (vector base fixed at 0; `intbase` is
+///   not used to relocate vectors). `retx` pops PC then PSR.
+///
+/// Supported decoder mnemonics: `nop`, `retx`, `di`, `ei`, `wait`, `eiwait`, `excp`;
+/// `movb`/`movw`, `movxb`/`movzb`, `movd`, `addb`/`addw`, `addub`/`adduw`, `addcb`/`addcw`,
+/// `subb`/`subw`, `subcb`/`subcw`, `cmpb`/`cmpw`, `andb`/`andw`, `orb`/`orw`, `xorb`/`xorw`,
+/// `mulb`/`mulw`, `mulsb`/`mulsw`/`muluw`, `ashub`/`ashuw`, `lshb`/`lshw`, `lpr`/`spr`;
+/// `tbit`, `cbitb`/`cbitw`, `sbitb`/`sbitw`, `tbitb`/`tbitw`; `push`, `pop`, `popret`,
+/// `loadm`, `storm`; `loadb`/`loadw`, `storb`/`storw`; `b<cond>`/`br`, `beq0`/`beq1`/`bne0`/
+/// `bne1`, `j<cond>`/`jump`, `jal`, `bal`. Shift counts are interpreted signed (positive shifts
+/// left, negative right) with the magnitude masked to the 8/16-bit width.
+///
+/// Scratch registers `__e`, `__a`, `__b`, `__r`, `__t`, `__u`, `__v`, `__f`, `__ci`, `__x`,
+/// `__p`, `__q`, `__s0`, `__s1` stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const CR16L_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text accepted.
+priv const CR16L_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const CR16L_MAX_PART: u64 = 80
+/// Longest numeric literal accepted.
+priv const CR16L_MAX_NUM: u64 = 24
+
+priv const CR16L_MASK8: u64 = 0xff
+priv const CR16L_MASK16: u64 = 0xffff
+priv const CR16L_MASK32: u64 = 0xffffffff
+priv const CR16L_SIGN8: u64 = 0x80
+priv const CR16L_SIGN16: u64 = 0x8000
+priv const CR16L_F_C: u64 = 0x0001
+priv const CR16L_F_T: u64 = 0x0002
+priv const CR16L_F_L: u64 = 0x0004
+priv const CR16L_F_F: u64 = 0x0020
+priv const CR16L_F_Z: u64 = 0x0040
+priv const CR16L_F_N: u64 = 0x0080
+priv const CR16L_F_E: u64 = 0x0200
+priv const CR16L_F_I: u64 = 0x0800
+
+@derive(Copy, Eq)
+priv enum Cr16lKind {
+    Reg
+    Imm
+    Mem
+    Pair
+}
+
+/// One parsed CR16 operand.
+@derive(Copy)
+priv struct Cr16lOp {
+    kind: Cr16lKind
+    reg: u64
+    hi: u64
+    lo: u64
+    disp: u64
+    mem_pair: bool
+    abs: bool
+    imm: u64
+}
+
+priv fn cr16l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn cr16l_emit(out: str, seq: str) -> str {
+    if seq.is_empty() {
+        return out.clone()
+    }
+    if out.is_empty() {
+        return seq.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(seq)
+    next
+}
+
+priv fn cr16l_if(out: str, cond: str, body: str) -> str {
+    let b = cr16l_emit(out, cond)
+    b = cr16l_add(b, "?{")
+    b = cr16l_emit(b, body)
+    cr16l_add(b, "}")
+}
+
+priv fn cr16l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn cr16l_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = cr16l_add(out, dst)
+    b = cr16l_add(b, cr16l_imm(v))
+    cr16l_add(b, "=")
+}
+
+priv fn cr16l_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn cr16l_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > CR16L_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if cr16l_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn cr16l_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > CR16L_MAX_NUM {
+        return .None
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return cr16l_parse_digits(t[2..], 16)
+    }
+    cr16l_parse_digits(t, 10)
+}
+
+/// Parses `r0`-`r15`, `ra`/`r14`, `sp`/`r15`.
+priv fn cr16l_parse_reg(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > 4 {
+        return .None
+    }
+    if t == "ra" || t == "era" {
+        return .Some(14)
+    }
+    if t == "sp" {
+        return .Some(15)
+    }
+    if t.byte(0) != 'r' || t.len() < 2 {
+        return .None
+    }
+    let .Some(n) = cr16l_parse_digits(t[1..], 10) else { return .None }
+    if n > 15 {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn cr16l_find(text: str, ch: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ch {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn cr16l_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > CR16L_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 4 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > CR16L_MAX_PART {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 4 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > CR16L_MAX_PART {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Splits `(a, b)` inner text into exactly two trimmed parts.
+priv fn cr16l_split_pair(inner: str) -> Option<(str, str)> {
+    let .Some(pos) = cr16l_find(inner, ',') else { return .None }
+    let left = inner[0..pos].trim().clone()
+    let right = inner[pos + 1..inner.len()].trim().clone()
+    if left.is_empty() || right.is_empty() {
+        return .None
+    }
+    if cr16l_find(right, ',') is .Some(_) {
+        return .None
+    }
+    .Some((left, right))
+}
+
+priv fn cr16l_parse_pair(text: str) -> Option<(u64, u64)> {
+    let t = text.trim().clone()
+    if t.len() < 5 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' {
+        return .None
+    }
+    let inner = t[1..t.len() - 1].trim().clone()
+    let (a, b) = cr16l_split_pair(inner)?
+    let .Some(hi) = cr16l_parse_reg(a) else { return .None }
+    let .Some(lo) = cr16l_parse_reg(b) else { return .None }
+    .Some((hi, lo))
+}
+
+priv fn cr16l_parse_mem(text: str) -> Option<Cr16lOp> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > CR16L_MAX_PART {
+        return .None
+    }
+    let base = Cr16lOp {
+        kind: .Mem,
+        reg: 0,
+        hi: 0,
+        lo: 0,
+        disp: 0,
+        mem_pair: false,
+        abs: false,
+        imm: 0,
+    };
+    if cr16l_find(t, '(') is .Some(lp) {
+        if t.byte(t.len() - 1) != ')' || lp == 0 {
+            return .None
+        }
+        let disp_text = t[0..lp].trim().clone()
+        let .Some(disp) = cr16l_num(disp_text) else { return .None }
+        let inner = t[lp + 1..t.len() - 1].trim().clone()
+        if inner.is_empty() {
+            return .None
+        }
+        let op = base
+        op.disp = disp
+        if cr16l_find(inner, ',') is .Some(_) {
+            let (a, b) = cr16l_split_pair(inner)?
+            let .Some(hi) = cr16l_parse_reg(a) else { return .None }
+            let .Some(lo) = cr16l_parse_reg(b) else { return .None }
+            op.mem_pair = true
+            op.hi = hi
+            op.lo = lo
+            return .Some(op)
+        }
+        let .Some(reg) = cr16l_parse_reg(inner) else { return .None }
+        op.reg = reg
+        return .Some(op)
+    }
+    let .Some(addr) = cr16l_num(t) else { return .None }
+    let op = base
+    op.abs = true
+    op.disp = addr
+    .Some(op)
+}
+
+/// Parses a register, pair `(hi, lo)`, or numeric immediate operand.
+priv fn cr16l_parse_op(text: str) -> Option<Cr16lOp> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > CR16L_MAX_PART {
+        return .None
+    }
+    let base = Cr16lOp {
+        kind: .Imm,
+        reg: 0,
+        hi: 0,
+        lo: 0,
+        disp: 0,
+        mem_pair: false,
+        abs: false,
+        imm: 0,
+    };
+    if t.byte(0) == '(' {
+        let (hi, lo) = cr16l_parse_pair(t)?
+        let op = base
+        op.kind = .Pair
+        op.hi = hi
+        op.lo = lo
+        return .Some(op)
+    }
+    if cr16l_parse_reg(t) is .Some(r) {
+        let op = base
+        op.kind = .Reg
+        op.reg = r
+        return .Some(op)
+    }
+    let .Some(v) = cr16l_num(t) else { return .None }
+    let op = base
+    op.kind = .Imm
+    op.imm = v
+    .Some(op)
+}
+
+priv fn cr16l_preg_idx(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t == "psr" {
+        return .Some(0)
+    }
+    if t == "cfg" {
+        return .Some(1)
+    }
+    if t == "intbasel" {
+        return .Some(2)
+    }
+    if t == "intbaseh" {
+        return .Some(3)
+    }
+    if t == "dsr" {
+        return .Some(4)
+    }
+    if t == "dcr" {
+        return .Some(5)
+    }
+    if t == "isp" {
+        return .Some(6)
+    }
+    if t == "carl" {
+        return .Some(7)
+    }
+    if t == "carh" {
+        return .Some(8)
+    }
+    .None
+}
+
+priv fn cr16l_preg_name(idx: u64) -> Option<str> {
+    if idx == 0 {
+        return .Some("psr")
+    }
+    if idx == 1 {
+        return .Some("cfg")
+    }
+    if idx == 2 {
+        return .Some("intbasel")
+    }
+    if idx == 3 {
+        return .Some("intbaseh")
+    }
+    if idx == 4 {
+        return .Some("dsr")
+    }
+    if idx == 5 {
+        return .Some("dcr")
+    }
+    if idx == 6 {
+        return .Some("isp")
+    }
+    if idx == 7 {
+        return .Some("carl")
+    }
+    if idx == 8 {
+        return .Some("carh")
+    }
+    .None
+}
+
+/// Reads the full 32-bit register (accepting either `ra`/`r14` or `sp`/`r15` spelling).
+priv fn cr16l_load_reg_full(out: str, reg: u64, dst: str) -> str {
+    let b = cr16l_add(out, dst)
+    if reg == 14 {
+        b = cr16l_add(b, "r14")
+        b = cr16l_add(b, "ra")
+        b = cr16l_add(b, "|")
+    } else if reg == 15 {
+        b = cr16l_add(b, "r15")
+        b = cr16l_add(b, "sp")
+        b = cr16l_add(b, "|")
+    } else {
+        b = cr16l_add(b, "r${reg}")
+    }
+    b = cr16l_add(b, cr16l_imm(CR16L_MASK32))
+    b = cr16l_add(b, "&")
+    cr16l_add(b, "=")
+}
+
+priv fn cr16l_load_reg(out: str, reg: u64, width: u64, dst: str) -> str {
+    let b = cr16l_load_reg_full(out, reg, dst)
+    if width == 4 {
+        return b
+    }
+    let mask = if width == 1 { CR16L_MASK8 } else { CR16L_MASK16 }
+    let b2 = cr16l_add(b, dst)
+    b2 = cr16l_add(b2, dst)
+    b2 = cr16l_add(b2, cr16l_imm(mask))
+    b2 = cr16l_add(b2, "&")
+    cr16l_add(b2, "=")
+}
+
+/// Writes width 1/2/4 bits of `src` into register, preserving upper bits for narrow widths.
+priv fn cr16l_store_reg(out: str, reg: u64, width: u64, src: str) -> str {
+    if width == 4 {
+        let b = cr16l_add(out, "r${reg}")
+        b = cr16l_add(b, src)
+        b = cr16l_add(b, cr16l_imm(CR16L_MASK32))
+        b = cr16l_add(b, "&")
+        let b = cr16l_add(b, "=")
+        let b = if reg == 14 {
+            cr16l_emit(b, "ra,${src},0xffffffff,&,=")
+        } else if reg == 15 {
+            cr16l_emit(b, "sp,${src},0xffffffff,&,=")
+        } else {
+            b
+        };
+        return b
+    }
+    let b = cr16l_load_reg_full(out, reg, "__s0")
+    let b = if width == 1 {
+        cr16l_emit(b, "__s1,__s0,0xffffff00,&,${src},0xff,&,|,=")
+    } else {
+        cr16l_emit(b, "__s1,__s0,0xffff0000,&,${src},0xffff,&,|,=")
+    };
+    let b = cr16l_add(b, "r${reg}")
+    b = cr16l_add(b, "__s1")
+    b = cr16l_add(b, cr16l_imm(CR16L_MASK32))
+    b = cr16l_add(b, "&")
+    let b = cr16l_add(b, "=")
+    if reg == 14 {
+        cr16l_emit(b, "ra,__s1,0xffffffff,&,=")
+    } else if reg == 15 {
+        cr16l_emit(b, "sp,__s1,0xffffffff,&,=")
+    } else {
+        b
+    }
+}
+
+/// Emits effective address of `op` (memory operand) into `__e`.
+priv fn cr16l_emit_ea(out: str, op: Cr16lOp) -> str {
+    let b = out.clone()
+    if op.abs {
+        return cr16l_set_imm(b, "__e", op.disp & CR16L_MASK32)
+    }
+    if op.mem_pair {
+        let b = cr16l_load_reg(b, op.hi, 2, "__t")
+        let b = cr16l_load_reg(b, op.lo, 2, "__u")
+        return cr16l_emit(b, "__e,__t,16,<<,__u,|,${cr16l_imm(op.disp)},+,0xffffffff,&,=")
+    }
+    let b = cr16l_load_reg(b, op.reg, 4, "__t")
+    cr16l_emit(b, "__e,__t,${cr16l_imm(op.disp)},+,0xffffffff,&,=")
+}
+
+priv fn cr16l_load_mem(out: str, width: u64, dst: str) -> str {
+    if width == 1 {
+        let b = cr16l_add(out, dst)
+        b = cr16l_add(b, "[__e]")
+        b = cr16l_add(b, "=")
+        let b2 = cr16l_add(b, dst)
+        b2 = cr16l_add(b2, dst)
+        b2 = cr16l_add(b2, cr16l_imm(CR16L_MASK8))
+        b2 = cr16l_add(b2, "&")
+        return cr16l_add(b2, "=")
+    }
+    let b = cr16l_add(out, dst)
+    b = cr16l_add(b, "[__e]")
+    b = cr16l_add(b, "=")
+    if width == 2 {
+        let b = cr16l_emit(b, "__q,__e,1,+,0xffffffff,&,=")
+        let b = cr16l_add(b, "__t")
+        b = cr16l_add(b, "[__q]")
+        b = cr16l_add(b, "=")
+        let b = cr16l_add(b, dst)
+        b = cr16l_add(b, "__t")
+        b = cr16l_add(b, "8")
+        b = cr16l_add(b, "<<")
+        b = cr16l_add(b, dst)
+        b = cr16l_add(b, "|")
+        b = cr16l_add(b, cr16l_imm(CR16L_MASK16))
+        b = cr16l_add(b, "&")
+        return cr16l_add(b, "=")
+    }
+    // width 4
+    let b2 = b
+    let shifts: [u64; 3] = [8, 16, 24]
+    let offsets: [u64; 3] = [1, 2, 3]
+    let k: u64 = 0
+    while k < 3 {
+        b2 = cr16l_emit(b2, "__q,__e,${offsets[k]},+,0xffffffff,&,=")
+        b2 = cr16l_add(b2, "__t")
+        b2 = cr16l_add(b2, "[__q]")
+        b2 = cr16l_add(b2, "=")
+        b2 = cr16l_add(b2, dst)
+        b2 = cr16l_add(b2, "__t")
+        b2 = cr16l_add(b2, cr16l_imm(shifts[k]))
+        b2 = cr16l_add(b2, "<<")
+        b2 = cr16l_add(b2, dst)
+        b2 = cr16l_add(b2, "|")
+        b2 = cr16l_add(b2, cr16l_imm(CR16L_MASK32))
+        b2 = cr16l_add(b2, "&")
+        b2 = cr16l_add(b2, "=")
+        k += 1
+    }
+    b2
+}
+
+priv fn cr16l_store_mem(out: str, width: u64, src: str) -> str {
+    let b = cr16l_add(out, src)
+    let b = cr16l_add(b, "=[__e]")
+    if width == 1 {
+        return b
+    }
+    if width == 2 {
+        let b = cr16l_emit(b, "__q,__e,1,+,0xffffffff,&,=")
+        let b = cr16l_add(b, src)
+        b = cr16l_add(b, "8")
+        b = cr16l_add(b, ">>")
+        return cr16l_add(b, "=[__q]")
+    }
+    let b2 = b
+    let shifts: [u64; 3] = [8, 16, 24]
+    let offsets: [u64; 3] = [1, 2, 3]
+    let k: u64 = 0
+    while k < 3 {
+        b2 = cr16l_emit(b2, "__q,__e,${offsets[k]},+,0xffffffff,&,=")
+        b2 = cr16l_add(b2, src)
+        b2 = cr16l_add(b2, cr16l_imm(shifts[k]))
+        b2 = cr16l_add(b2, ">>")
+        b2 = cr16l_add(b2, "=[__q]")
+        k += 1
+    }
+    b2
+}
+
+priv fn cr16l_set_flag(out: str, mask: u64, bitreg: str) -> str {
+    let inv = 0xffff ^ mask
+    let b = cr16l_add(out, "psr")
+    b = cr16l_add(b, "psr")
+    b = cr16l_add(b, cr16l_imm(inv))
+    b = cr16l_add(b, "&")
+    b = cr16l_add(b, bitreg)
+    b = cr16l_add(b, "1")
+    b = cr16l_add(b, "&")
+    b = cr16l_add(b, cr16l_imm(mask))
+    b = cr16l_add(b, "*")
+    b = cr16l_add(b, "|")
+    b = cr16l_add(b, "0xffff")
+    b = cr16l_add(b, "&")
+    cr16l_add(b, "=")
+}
+
+priv fn cr16l_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = cr16l_add(out, "psr")
+    b = cr16l_add(b, "psr")
+    if set {
+        b = cr16l_add(b, cr16l_imm(mask))
+        b = cr16l_add(b, "|")
+    } else {
+        b = cr16l_add(b, cr16l_imm(0xffff ^ mask))
+        b = cr16l_add(b, "&")
+    }
+    b = cr16l_add(b, "0xffff")
+    b = cr16l_add(b, "&")
+    cr16l_add(b, "=")
+}
+
+priv fn cr16l_flag_expr(out: str, mask: u64, expr: str) -> str {
+    let b = cr16l_emit(out, "__f,${expr},0,!=,=")
+    cr16l_set_flag(b, mask, "__f")
+}
+
+priv fn cr16l_cond(cc: str) -> Option<str> {
+    if cc == "eq" {
+        return .Some("psr,0x40,&")
+    }
+    if cc == "ne" {
+        return .Some("psr,0x40,&,0,==")
+    }
+    if cc == "cs" {
+        return .Some("psr,0x1,&")
+    }
+    if cc == "cc" {
+        return .Some("psr,0x1,&,0,==")
+    }
+    if cc == "hi" {
+        return .Some("psr,0x4,&")
+    }
+    if cc == "ls" {
+        return .Some("psr,0x4,&,0,==")
+    }
+    if cc == "gt" {
+        return .Some("psr,0x80,&")
+    }
+    if cc == "le" {
+        return .Some("psr,0x80,&,0,==")
+    }
+    if cc == "fs" {
+        return .Some("psr,0x20,&")
+    }
+    if cc == "fc" {
+        return .Some("psr,0x20,&,0,==")
+    }
+    if cc == "lo" {
+        return .Some("psr,0x40,&,0,==,psr,0x4,&,0,==,&")
+    }
+    if cc == "hs" {
+        return .Some("psr,0x40,&,psr,0x4,&,|")
+    }
+    if cc == "lt" {
+        return .Some("psr,0x40,&,0,==,psr,0x80,&,0,==,&")
+    }
+    if cc == "ge" {
+        return .Some("psr,0x40,&,psr,0x80,&,|")
+    }
+    .None
+}
+
+priv fn cr16l_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.size == 0 {
+        return .None
+    }
+    .Some((insn.addr.wrapping_add(insn.size)) & CR16L_MASK32)
+}
+
+priv fn cr16l_target(insn: Instruction, fallback: str) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & CR16L_MASK32)
+    }
+    if fallback.is_empty() {
+        return .None
+    }
+    let .Some(v) = cr16l_num(fallback) else { return .None }
+    .Some(v & CR16L_MASK32)
+}
+
+priv fn cr16l_set_pc(out: str, target: u64) -> str {
+    cr16l_set_imm(out, "pc", target & CR16L_MASK32)
+}
+
+priv fn cr16l_cond_pc(out: str, cond: str, target: u64) -> str {
+    let body = cr16l_set_pc("", target)
+    cr16l_if(out, cond, body)
+}
+
+priv fn cr16l_sp_get(out: str, dst: str) -> str {
+    cr16l_load_reg(out, 15, 4, dst)
+}
+
+priv fn cr16l_sp_set(out: str, src: str) -> str {
+    cr16l_store_reg(out, 15, 4, src)
+}
+
+priv fn cr16l_push32(out: str, src: str) -> str {
+    let b = cr16l_sp_get(out, "__p")
+    let b = cr16l_emit(b, "__p,__p,4,-,0xffffffff,&,=")
+    let b = cr16l_sp_set(b, "__p")
+    let b = cr16l_emit(b, "__e,__p,0xffffffff,&,=")
+    cr16l_store_mem(b, 4, src)
+}
+
+priv fn cr16l_pop32(out: str, dst: str) -> str {
+    let b = cr16l_sp_get(out, "__p")
+    let b = cr16l_emit(b, "__e,__p,0xffffffff,&,=")
+    let b = cr16l_load_mem(b, 4, dst)
+    let b = cr16l_emit(b, "__p,__p,4,+,0xffffffff,&,=")
+    cr16l_sp_set(b, "__p")
+}
+
+fn cr16l_mask(width: u64) -> u64 {
+    if width == 1 {
+        CR16L_MASK8
+    } else if width == 2 {
+        CR16L_MASK16
+    } else {
+        CR16L_MASK32
+    }
+}
+
+fn cr16l_sign(width: u64) -> u64 {
+    if width == 1 {
+        CR16L_SIGN8
+    } else if width == 2 {
+        CR16L_SIGN16
+    } else {
+        0x80000000
+    }
+}
+
+priv fn cr16l_load_src(out: str, op: Cr16lOp, width: u64, dst: str) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(cr16l_load_reg(out, op.reg, width, dst))
+    }
+    if op.kind is .Imm {
+        return .Some(cr16l_set_imm(out, dst, op.imm & cr16l_mask(width)))
+    }
+    .None
+}
+
+priv fn cr16l_alu_cmp_flags(out: str, width: u64) -> str {
+    // __a = dst, __b = src; compare src to dst (dst - src).
+    let sign = cr16l_sign(width)
+    let b = cr16l_flag_expr(out, CR16L_F_Z, "__a,__b,==")
+    let b = cr16l_flag_expr(b, CR16L_F_L, "__a,__b,<")
+    cr16l_flag_expr(b, CR16L_F_N,
+        "__a,${cr16l_imm(sign)},^,__b,${cr16l_imm(sign)},^,<")
+}
+
+priv fn cr16l_alu_add_core(out: str, width: u64, with_carry: bool, dst: u64) -> Option<str> {
+    let mask = cr16l_mask(width)
+    let sign = cr16l_sign(width)
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let b = out.clone()
+    if with_carry {
+        b = cr16l_emit(b, "__ci,psr,1,&,=")
+    } else {
+        b = cr16l_set_imm(b, "__ci", 0)
+    }
+    b = cr16l_emit(b, "__t,__a,__b,+,__ci,+,=")
+    b = cr16l_emit(b, "__r,__t,${cr16l_imm(mask)},&,=")
+    b = cr16l_flag_expr(b, CR16L_F_C, "__t,${cr16l_imm(mask)},>")
+    b = cr16l_flag_expr(b, CR16L_F_F,
+        "__a,__r,^,__b,__r,^,&,${cr16l_imm(sign)},&")
+    b = cr16l_store_reg(b, dst, width, "__r")
+    let b = cr16l_flag_expr(b, CR16L_F_Z, "__r,0,==")
+    let b = cr16l_emit(b, "__f,__r,${shift},>>,1,&,=")
+    .Some(cr16l_set_flag(b, CR16L_F_N, "__f"))
+}
+
+priv fn cr16l_alu_sub_core(out: str, width: u64, with_borrow: bool, dst: u64) -> Option<str> {
+    let mask = cr16l_mask(width)
+    let sign = cr16l_sign(width)
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let b = out.clone()
+    if with_borrow {
+        b = cr16l_emit(b, "__ci,psr,1,&,=")
+    } else {
+        b = cr16l_set_imm(b, "__ci", 0)
+    }
+    b = cr16l_emit(b, "__t,__b,__ci,+,=")
+    b = cr16l_emit(b, "__u,__t,${cr16l_imm(mask)},&,=")
+    b = cr16l_emit(b, "__r,__a,__u,-,${cr16l_imm(mask)},&,=")
+    b = cr16l_flag_expr(b, CR16L_F_C, "__a,__t,<")
+    b = cr16l_flag_expr(b, CR16L_F_F,
+        "__a,__u,^,__a,__r,^,&,${cr16l_imm(sign)},&")
+    b = cr16l_store_reg(b, dst, width, "__r")
+    let b = cr16l_flag_expr(b, CR16L_F_Z, "__r,0,==")
+    let b = cr16l_emit(b, "__f,__r,${shift},>>,1,&,=")
+    .Some(cr16l_set_flag(b, CR16L_F_N, "__f"))
+}
+
+priv fn cr16l_lift_basic(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 || m.len() < 3 {
+        return .None
+    }
+    let sfx = m.byte(m.len() - 1)
+    let is_byte = sfx == 'b'
+    if !is_byte && sfx != 'w' {
+        return .None
+    }
+    let root = m[0..m.len() - 1].clone()
+    if root != "add" && root != "addu" && root != "mul" && root != "ashu" && root != "lsh"
+        && root != "xor" && root != "cmp" && root != "and" && root != "addc" && root != "mov"
+        && root != "subc" && root != "or" && root != "sub" {
+        return .None
+    }
+    let width: u64 = if is_byte { 1 } else { 2 }
+    let mask = cr16l_mask(width)
+    let shift: u64 = if width == 1 { 7 } else { 15 }
+    let .Some(dst_op) = cr16l_parse_op(parts[1]) else { return .None }
+    if dst_op.kind != .Reg {
+        return .None
+    }
+    let .Some(src_op) = cr16l_parse_op(parts[0]) else { return .None }
+    if src_op.kind is .Pair {
+        return .None
+    }
+    let b = cr16l_load_reg("", dst_op.reg, width, "__a")
+    let b = cr16l_load_src(b, src_op, width, "__b")?
+    if root == "mov" {
+        return .Some(cr16l_store_reg(b, dst_op.reg, width, "__b"))
+    }
+    if root == "cmp" {
+        return .Some(cr16l_alu_cmp_flags(b, width))
+    }
+    if root == "add" || root == "addu" || root == "addc" {
+        return cr16l_alu_add_core(b, width, root == "addc", dst_op.reg)
+    }
+    if root == "sub" || root == "subc" {
+        return cr16l_alu_sub_core(b, width, root == "subc", dst_op.reg)
+    }
+    if root == "and" || root == "or" || root == "xor" {
+        let op_tok: str = if root == "and" {
+            "&"
+        } else if root == "or" {
+            "|"
+        } else {
+            "^"
+        };
+        let b = cr16l_emit(b, "__r,__a,__b,${op_tok},${cr16l_imm(mask)},&,=")
+        return .Some(cr16l_store_reg(b, dst_op.reg, width, "__r"))
+    }
+    if root == "mul" {
+        let b = cr16l_emit(b, "__r,__a,__b,*,${cr16l_imm(mask)},&,=")
+        return .Some(cr16l_store_reg(b, dst_op.reg, width, "__r"))
+    }
+    if root == "ashu" || root == "lsh" {
+        // Count signed; positive shifts left, negative right. Magnitude is masked to width-1.
+        let b = if is_byte {
+            cr16l_emit(b, "__f,__b,7,>>,1,&,=")
+        } else {
+            cr16l_emit(b, "__f,__b,15,>>,1,&,=")
+        };
+        let b = cr16l_emit(b, "__c,__b,=")
+        let b = cr16l_if(b, "__f", "__c,0,__c,-,${cr16l_imm(mask)},&,=")
+        let b = if is_byte {
+            cr16l_emit(b, "__c,__c,7,&,=")
+        } else {
+            cr16l_emit(b, "__c,__c,15,&,=")
+        };
+        // Left result default.
+        let b = cr16l_emit(b, "__r,__a,__c,<<,${cr16l_imm(mask)},&,=")
+        let bits: u64 = if is_byte { 8 } else { 16 }
+        let right_body = "__x,${cr16l_imm(bits)},__c,-,="
+        if root == "ashu" {
+            right_body = cr16l_emit(right_body, "__v,__a,${shift},>>,1,&,=")
+            right_body = cr16l_emit(right_body,
+                "__v,${cr16l_imm(mask)},__x,<<,${cr16l_imm(mask)},&,__v,*,${cr16l_imm(mask)},&,=")
+            right_body = cr16l_emit(right_body,
+                "__r,__a,__c,>>,__v,|,${cr16l_imm(mask)},&,=")
+        } else {
+            right_body = cr16l_emit(right_body,
+                "__r,__a,__c,>>,${cr16l_imm(mask)},&,=")
+        }
+        let b = cr16l_if(b, "__f", right_body)
+        return .Some(cr16l_store_reg(b, dst_op.reg, width, "__r"))
+    }
+    .None
+}
+
+priv fn cr16l_lift_mul_special(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(src) = cr16l_parse_op(parts[0]) else { return .None }
+    if src.kind != .Reg {
+        return .None
+    }
+    let .Some(dst) = cr16l_parse_op(parts[1]) else { return .None }
+    if m == "mulsb" {
+        if dst.kind != .Reg {
+            return .None
+        }
+        let b = cr16l_load_reg("", src.reg, 1, "__a")
+        let b = cr16l_load_reg(b, dst.reg, 1, "__b")
+        let b = cr16l_emit(b, "__a,__a,0xff,&,0x80,^,0x80,-,0xffff,&,=")
+        let b = cr16l_emit(b, "__b,__b,0xff,&,0x80,^,0x80,-,0xffff,&,=")
+        let b = cr16l_emit(b, "__r,__a,__b,*,0xffff,&,=")
+        return .Some(cr16l_store_reg(b, dst.reg, 2, "__r"))
+    }
+    if dst.kind != .Pair {
+        return .None
+    }
+    let b = cr16l_load_reg("", src.reg, 2, "__a")
+    let b = cr16l_load_reg(b, dst.lo, 2, "__b")
+    let b = if m == "mulsw" {
+        let x = cr16l_emit(b, "__a,__a,0xffff,&,0x8000,^,0x8000,-,0xffffffff,&,=")
+        let x = cr16l_emit(x, "__b,__b,0xffff,&,0x8000,^,0x8000,-,0xffffffff,&,=")
+        cr16l_emit(x, "__r,__a,__b,*,0xffffffff,&,=")
+    } else {
+        cr16l_emit(b, "__r,__a,__b,*,0xffffffff,&,=")
+    };
+    let b = cr16l_emit(b, "__t,__r,16,>>,0xffff,&,=")
+    let b = cr16l_store_reg(b, dst.hi, 2, "__t")
+    let b = cr16l_emit(b, "__u,__r,0xffff,&,=")
+    .Some(cr16l_store_reg(b, dst.lo, 2, "__u"))
+}
+
+priv fn cr16l_lift_mov_extra(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    if m == "movd" {
+        let .Some(imm) = cr16l_num(parts[0]) else { return .None }
+        let .Some(dst) = cr16l_parse_op(parts[1]) else { return .None }
+        if dst.kind != .Pair {
+            return .None
+        }
+        let b = cr16l_set_imm("", "__t", imm & 0xffff)
+        let b = cr16l_store_reg(b, dst.lo, 2, "__t")
+        let b = cr16l_set_imm(b, "__u", (imm >> 16) & 0xffff)
+        return .Some(cr16l_store_reg(b, dst.hi, 2, "__u"))
+    }
+    let .Some(src) = cr16l_parse_op(parts[0]) else { return .None }
+    let .Some(dst) = cr16l_parse_op(parts[1]) else { return .None }
+    if src.kind != .Reg || dst.kind != .Reg {
+        return .None
+    }
+    let b = cr16l_load_reg("", src.reg, 1, "__a")
+    if m == "movzb" {
+        let b = cr16l_emit(b, "__r,__a,0xff,&,=")
+        return .Some(cr16l_store_reg(b, dst.reg, 2, "__r"))
+    }
+    let b = cr16l_emit(b, "__r,__a,0xff,&,0x80,^,0x80,-,0xffff,&,=")
+    .Some(cr16l_store_reg(b, dst.reg, 2, "__r"))
+}
+
+priv fn cr16l_lift_lpr(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    if m == "lpr" {
+        let .Some(src) = cr16l_parse_op(parts[0]) else { return .None }
+        if src.kind != .Reg {
+            return .None
+        }
+        let .Some(pidx) = cr16l_preg_idx(parts[1]) else { return .None }
+        let .Some(pname) = cr16l_preg_name(pidx) else { return .None }
+        let b = cr16l_load_reg("", src.reg, 2, "__a")
+        return .Some(cr16l_emit(b, "${pname},__a,0xffff,&,="))
+    }
+    let .Some(pidx) = cr16l_preg_idx(parts[0]) else { return .None }
+    let .Some(pname) = cr16l_preg_name(pidx) else { return .None }
+    let .Some(dst) = cr16l_parse_op(parts[1]) else { return .None }
+    if dst.kind != .Reg {
+        return .None
+    }
+    let b = cr16l_emit("", "__a,${pname},0xffff,&,=")
+    .Some(cr16l_store_reg(b, dst.reg, 2, "__a"))
+}
+
+priv fn cr16l_lift_tbit(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(pos) = cr16l_parse_op(parts[0]) else { return .None }
+    let .Some(target) = cr16l_parse_op(parts[1]) else { return .None }
+    if target.kind != .Reg {
+        return .None
+    }
+    let b = if pos.kind is .Reg {
+        cr16l_load_reg("", pos.reg, 4, "__b")
+    } else if pos.kind is .Imm {
+        cr16l_set_imm("", "__b", pos.imm)
+    } else {
+        return .None
+    };
+    let b = cr16l_load_reg(b, target.reg, 4, "__a")
+    let b = cr16l_emit(b, "__f,__a,__b,>>,1,&,=")
+    .Some(cr16l_set_flag(b, CR16L_F_F, "__f"))
+}
+
+priv fn cr16l_lift_bit_mem(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let is_word = m.byte(m.len() - 1) == 'w'
+    let width: u64 = if is_word { 2 } else { 1 }
+    let mask = cr16l_mask(width)
+    let .Some(pos) = cr16l_num(parts[0]) else { return .None }
+    if pos >= 64 {
+        return .None
+    }
+    let .Some(mem) = cr16l_parse_mem(parts[1]) else { return .None }
+    let bit: u64 = 1 << pos
+    let b = cr16l_emit_ea("", mem)
+    let b = cr16l_load_mem(b, width, "__a")
+    let root = m[0..4].clone();
+    if root == "tbit" {
+        let b = cr16l_flag_expr(b, CR16L_F_F, "__a,${cr16l_imm(bit)},&")
+        return .Some(b)
+    }
+    let b = if root == "sbit" {
+        cr16l_emit(b, "__r,__a,${cr16l_imm(bit)},|,${cr16l_imm(mask)},&,=")
+    } else {
+        cr16l_emit(b, "__r,__a,${cr16l_imm(mask ^ bit)},&,=")
+    };
+    let b = cr16l_emit_ea(b, mem)
+    .Some(cr16l_store_mem(b, width, "__r"))
+}
+
+priv fn cr16l_lift_loadstore(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let is_load = m == "loadb" || m == "loadw"
+    let width: u64 = if m == "loadb" || m == "storb" { 1 } else { 2 }
+    if is_load {
+        let .Some(mem) = cr16l_parse_mem(parts[0]) else { return .None }
+        let .Some(dst) = cr16l_parse_op(parts[1]) else { return .None }
+        if dst.kind != .Reg {
+            return .None
+        }
+        let b = cr16l_emit_ea("", mem)
+        let b = cr16l_load_mem(b, width, "__r")
+        return .Some(cr16l_store_reg(b, dst.reg, width, "__r"))
+    }
+    // Store: source register or 4-bit immediate, then memory operand.
+    let .Some(mem) = cr16l_parse_mem(parts[1]) else { return .None }
+    let b = if cr16l_parse_reg(parts[0]) is .Some(reg) {
+        cr16l_load_reg("", reg, width, "__r")
+    } else if cr16l_num(parts[0]) is .Some(v) {
+        cr16l_set_imm("", "__r", v & cr16l_mask(width))
+    } else {
+        return .None
+    };
+    let b = cr16l_emit_ea(b, mem)
+    .Some(cr16l_store_mem(b, width, "__r"))
+}
+
+priv fn cr16l_lift_branch(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let target = cr16l_target(insn, parts[0])?
+    let next = cr16l_next_addr(insn)?
+    if m == "br" {
+        return .Some(cr16l_set_pc("", target))
+    }
+    let cc = m[1..m.len()].clone()
+    let cond = cr16l_cond(cc)?
+    let b = cr16l_set_pc("", next)
+    .Some(cr16l_cond_pc(b, cond, target))
+}
+
+priv fn cr16l_lift_cond0(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(reg) = cr16l_parse_reg(parts[0]) else { return .None }
+    let target = cr16l_target(insn, parts[1])?
+    let next = cr16l_next_addr(insn)?
+    let is_word = m.byte(m.len() - 1) == 'w'
+    let width: u64 = if is_word { 2 } else { 1 }
+    let b = cr16l_load_reg("", reg, width, "__a")
+    let is_eq = m[0..3].clone() == "beq"
+    let want: u64 = if m[3..4].clone() == "1" { 1 } else { 0 };
+    let cond = if is_eq {
+        "__a,${cr16l_imm(want)},=="
+    } else {
+        "__a,${cr16l_imm(want)},!="
+    };
+    let b = cr16l_set_pc(b, next)
+    .Some(cr16l_cond_pc(b, cond, target))
+}
+
+priv fn cr16l_load_indirect_target(out: str, op: Cr16lOp) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(cr16l_load_reg(out, op.reg, 4, "__r"))
+    }
+    if op.kind is .Pair {
+        let b = cr16l_load_reg(out, op.hi, 2, "__t")
+        let b = cr16l_load_reg(b, op.lo, 2, "__u")
+        return .Some(cr16l_emit(b, "__r,__t,16,<<,__u,|,0xffffffff,&,="))
+    }
+    .None
+}
+
+priv fn cr16l_write_link(out: str, op: Cr16lOp, value: u64) -> Option<str> {
+    if op.kind is .Reg {
+        let b = cr16l_set_imm(out, "__r", value & CR16L_MASK32)
+        return .Some(cr16l_store_reg(b, op.reg, 4, "__r"))
+    }
+    if op.kind is .Pair {
+        let b = cr16l_set_imm(out, "__t", (value >> 16) & 0xffff)
+        let b = cr16l_store_reg(b, op.hi, 2, "__t")
+        let b = cr16l_set_imm(b, "__u", value & 0xffff)
+        return .Some(cr16l_store_reg(b, op.lo, 2, "__u"))
+    }
+    .None
+}
+
+priv fn cr16l_lift_jmp_reg(m: str, parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = cr16l_parse_op(parts[0]) else { return .None }
+    let b = cr16l_load_indirect_target("", op)?
+    if m == "jump" {
+        return .Some(cr16l_emit(b, "pc,__r,0xffffffff,&,="))
+    }
+    let cc = m[1..m.len()].clone()
+    let cond = cr16l_cond(cc)?
+    let next = cr16l_next_addr(insn)?
+    let b = cr16l_set_pc(b, next)
+    let body = cr16l_emit("", "pc,__r,0xffffffff,&,=")
+    .Some(cr16l_if(b, cond, body))
+}
+
+priv fn cr16l_lift_jal(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(link) = cr16l_parse_op(parts[0]) else { return .None }
+    let .Some(target) = cr16l_parse_op(parts[1]) else { return .None }
+    let next = cr16l_next_addr(insn)?
+    let b = cr16l_load_indirect_target("", target)?
+    let b = cr16l_emit(b, "__p,__r,=")
+    let b = cr16l_write_link(b, link, next)?
+    .Some(cr16l_emit(b, "pc,__p,0xffffffff,&,="))
+}
+
+priv fn cr16l_lift_bal(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(link) = cr16l_parse_op(parts[0]) else { return .None }
+    let target = cr16l_target(insn, parts[1])?
+    let next = cr16l_next_addr(insn)?
+    let b = cr16l_write_link("", link, next)?
+    .Some(cr16l_set_pc(b, target))
+}
+
+priv fn cr16l_lift_scond(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(dst) = cr16l_parse_op(parts[0]) else { return .None }
+    if dst.kind != .Reg {
+        return .None
+    }
+    let cc = m[1..m.len()].clone()
+    let cond = cr16l_cond(cc)?
+    let b = cr16l_emit("", "__r,${cond},??,=")
+    .Some(cr16l_store_reg(b, dst.reg, 2, "__r"))
+}
+
+priv fn cr16l_lift_pushpop(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(count) = cr16l_num(parts[0]) else { return .None }
+    let .Some(reg) = cr16l_parse_reg(parts[1]) else { return .None }
+    if count < 1 || count > 4 || reg + count - 1 > 15 {
+        return .None
+    }
+    if m == "push" {
+        let b = ""
+        let k: u64 = 0
+        while k < count {
+            b = cr16l_load_reg(b, reg + k, 4, "__r")
+            b = cr16l_push32(b, "__r")
+            k += 1
+        }
+        return .Some(b)
+    }
+    let b = ""
+    let k: u64 = count
+    while k > 0 {
+        k -= 1
+        b = cr16l_pop32(b, "__r")
+        b = cr16l_store_reg(b, reg + k, 4, "__r")
+    }
+    if m == "popret" {
+        let b = cr16l_load_reg(b, 14, 4, "__r")
+        return .Some(cr16l_emit(b, "pc,__r,0xffffffff,&,="))
+    }
+    .Some(b)
+}
+
+priv fn cr16l_lift_loadm(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(count) = cr16l_num(parts[0]) else { return .None }
+    if count < 1 || count > 4 {
+        return .None
+    }
+    let is_load = m == "loadm"
+    let addr_reg: u64 = if is_load { 0 } else { 1 }
+    let b = cr16l_load_reg("", addr_reg, 4, "__a")
+    let b2 = b
+    let k: u64 = 0
+    while k < count {
+        b2 = cr16l_emit(b2, "__e,__a,0xffffffff,&,=")
+        if is_load {
+            b2 = cr16l_load_mem(b2, 2, "__r")
+            b2 = cr16l_store_reg(b2, 2 + k, 2, "__r")
+        } else {
+            b2 = cr16l_load_reg(b2, 2 + k, 2, "__r")
+            b2 = cr16l_store_mem(b2, 2, "__r")
+        }
+        b2 = cr16l_emit(b2, "__a,__a,2,+,0xffffffff,&,=")
+        k += 1
+    }
+    .Some(cr16l_store_reg(b2, addr_reg, 4, "__a"))
+}
+
+priv fn cr16l_lift_excp(parts: Vec<str>, insn: Instruction) -> Option<str> {
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(vec) = cr16l_num(parts[0]) else { return .None }
+    let next = cr16l_next_addr(insn)?
+    let b = cr16l_emit("", "__r,psr,0xffff,&,=")
+    let b = cr16l_push32(b, "__r")
+    let b = cr16l_set_imm(b, "__r", next)
+    let b = cr16l_push32(b, "__r")
+    let clear = 0xffff ^ (CR16L_F_I | CR16L_F_T)
+    let b = cr16l_emit(b, "psr,psr,${cr16l_imm(clear)},&,0xffff,&,=")
+    .Some(cr16l_set_pc(b, (vec * 4) & CR16L_MASK32))
+}
+
+priv fn cr16l_lift_retx(parts: Vec<str>) -> Option<str> {
+    if parts.len() != 0 {
+        return .None
+    }
+    let b = cr16l_pop32("", "__r")
+    let b = cr16l_pop32(b, "__u")
+    let b = cr16l_emit(b, "pc,__r,0xffffffff,&,=")
+    .Some(cr16l_emit(b, "psr,__u,0xffff,&,="))
+}
+
+/// Lifts one decoded CR16 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_cr16(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m.is_empty() || m.len() > CR16L_MAX_MNEMONIC || insn.operands.len() > CR16L_MAX_TEXT {
+        return .None
+    }
+    let ops = cr16l_split_ops(insn.operands)?
+    if m == "nop" || m == "wait" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "di" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some(cr16l_flag_const("", CR16L_F_E, false))
+    }
+    if m == "ei" || m == "eiwait" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some(cr16l_flag_const("", CR16L_F_E, true))
+    }
+    if m == "retx" {
+        return cr16l_lift_retx(ops)
+    }
+    if m == "excp" {
+        return cr16l_lift_excp(ops, insn)
+    }
+    if m == "lpr" || m == "spr" {
+        return cr16l_lift_lpr(m, ops)
+    }
+    if m == "movd" || m == "movxb" || m == "movzb" {
+        return cr16l_lift_mov_extra(m, ops)
+    }
+    if m == "mulsb" || m == "mulsw" || m == "muluw" {
+        return cr16l_lift_mul_special(m, ops)
+    }
+    if m == "loadb" || m == "loadw" || m == "storb" || m == "storw" {
+        return cr16l_lift_loadstore(m, ops)
+    }
+    if m == "tbit" {
+        return cr16l_lift_tbit(ops)
+    }
+    if m == "cbitb" || m == "cbitw" || m == "sbitb" || m == "sbitw" || m == "tbitb"
+        || m == "tbitw" {
+        return cr16l_lift_bit_mem(m, ops)
+    }
+    if m == "push" || m == "pop" || m == "popret" {
+        return cr16l_lift_pushpop(m, ops)
+    }
+    if m == "loadm" || m == "storm" {
+        return cr16l_lift_loadm(m, ops)
+    }
+    if m == "jal" {
+        return cr16l_lift_jal(ops, insn)
+    }
+    if m == "bal" {
+        return cr16l_lift_bal(ops, insn)
+    }
+    if m == "jump" || (m.byte(0) == 'j' && m.len() == 3) {
+        if m != "jump" {
+            let cc = m[1..m.len()].clone()
+            if cr16l_cond(cc) is .None {
+                return .None
+            }
+        }
+        return cr16l_lift_jmp_reg(m, ops, insn)
+    }
+    if m == "br" || (m.byte(0) == 'b' && m.len() == 3 && m != "bal") {
+        if m != "br" {
+            let cc = m[1..m.len()].clone()
+            if cr16l_cond(cc) is .None {
+                return .None
+            }
+        }
+        return cr16l_lift_branch(m, ops, insn)
+    }
+    if m.len() == 5 && (m.starts_with("beq0") || m.starts_with("beq1")
+        || m.starts_with("bne0") || m.starts_with("bne1")) {
+        return cr16l_lift_cond0(m, ops, insn)
+    }
+    if m.len() == 3 && (m.starts_with("seq") || m.starts_with("sne")
+        || m.starts_with("scs") || m.starts_with("scc")
+        || m.starts_with("shi") || m.starts_with("sls")
+        || m.starts_with("sgt") || m.starts_with("sle")
+        || m.starts_with("sfs") || m.starts_with("sfc")
+        || m.starts_with("slo") || m.starts_with("shs")
+        || m.starts_with("slt") || m.starts_with("sge")) {
+        return cr16l_lift_scond(m, ops)
+    }
+    if m.len() >= 3 {
+        let root = m[0..m.len() - 1].clone();
+        if root == "add" || root == "addu" || root == "mul" || root == "ashu" || root == "lsh"
+            || root == "xor" || root == "cmp" || root == "and" || root == "addc"
+            || root == "mov" || root == "subc" || root == "or" || root == "sub" {
+            return cr16l_lift_basic(m, ops)
+        }
+    }
+    .None
+}
+
+/// Decodes and lifts one CR16 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated instruction is `.None`, not a trap.
+pub fn lift_cr16_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_cr16(buf.view_of(), addr) else { return .None }
+    lift_cr16(insn)
+}
