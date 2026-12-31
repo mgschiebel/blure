@@ -1,0 +1,1956 @@
+/// Sony SPC700 → ESIL lifter: turns one decoded `Instruction` from `spc700.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `a`, `x`, `y`, `sp` are 8-bit (writes mask `0xff`); `sp` is the stack offset and the
+///   stack lives at `0x0100 + sp`. Push stores at `0x0100 + sp` then decrements `sp`
+///   (`(sp - 1) & 0xff`); pop increments `sp` then loads. Calls push the return address high
+///   byte then low byte, so `ret` pops low then high.
+/// - `psw` holds the 8-bit status register: N `0x80`, V `0x40`, P `0x20`, B `0x10`,
+///   H `0x08`, I `0x04`, Z `0x02`, C `0x01`. `P` is only changed by `setp`/`clrp`; direct
+///   page addressing is modeled on page 0 (`0x0000`..`0x00ff`) regardless of `P`.
+/// - `pc` is the 16-bit program counter (masked `0xffff`); branches write the fallthrough
+///   address first and conditionally overwrite it with the target.
+/// - `ya` is not stored separately: it is `(y << 8) | a` with `a` as the low byte. `mul`
+///   writes `A = low(product)` and `Y = high(product)`; `div` writes `A = quotient`,
+///   `Y = remainder`.
+///
+/// Memory is flat 16-bit byte-addressed. Direct operands are `0x00NN`; `dp+x` wraps within
+/// page 0 (`(dp + x) & 0xff`); absolute `abs+x/y` wraps 16 bits. `(x)`/`(y)` address the
+/// zero-extended register (`(x)+` increments `x` after the access). `[dp+x]` reads a
+/// little-endian 16-bit pointer from `((dp + x) & 0xff, +1)`, `[dp]+y` reads the pointer at
+/// `dp`/`dp+1` and adds `y` modulo 65536, and `[abs+x]` (`jmp`) reads a pointer at
+/// `(abs + x) & 0xffff`. Bit operands address flat memory at the decoded 13-bit/direct value.
+///
+/// Supported subset (everything else returns `.None`): `nop`, `mov`/`movw`/`mov1`, `set1`/
+/// `clr1`/`bbs`/`bbc`/`tset1`/`tclr1`/`or1`/`and1`/`eor1`/`not1`, `adc`/`sbc`/`addw`/`subw`/
+/// `cmp`/`cmpw`/`and`/`or`/`eor`/`not`/`inc`/`dec`/`incw`/`decw`, `asl`/`lsr`/`rol`/`ror`/
+/// `xcn`, `mul`/`div`, `push`/`pop`, `bra` and the 8 conditional branches, `cbne`/`dbnz`,
+/// `jmp`/`call`/`pcall`/`tcall`/`ret`/`reti`/`brk`, and the flag ops `clrc`/`setc`/`notc`/
+/// `clrv`/`clrp`/`setp`/`ei`/`di`. `daa`/`das`/`sleep`/`stop` are not lifted. `brk` pushes
+/// PC high/low then PSW, sets I, and sets `pc` to the fixed `0xffde` vector; `tcall n` reads
+/// its little-endian vector from `0xffc0 + 2*n`.
+///
+/// Scratch registers `__e` (effective address), `__x`/`__y`/`__r` (operands/result),
+/// `__t`/`__u`/`__w` (wide/address temporaries), `__v` and `__c` (flag/carry temporaries)
+/// stay in the resulting `IlState.regs`. Every expression consumes its operands and stays well
+/// inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+priv const SPC_MAX_MNEMONIC: u64 = 12
+priv const SPC_MAX_TEXT: u64 = 128
+priv const SPC_MAX_OPERAND: u64 = 64
+
+priv const SPC_N: u64 = 0x80
+priv const SPC_V: u64 = 0x40
+priv const SPC_P: u64 = 0x20
+priv const SPC_H: u64 = 0x08
+priv const SPC_I: u64 = 0x04
+priv const SPC_Z: u64 = 0x02
+priv const SPC_C: u64 = 0x01
+
+@derive(Copy, Eq)
+priv enum SpKind {
+    Reg
+    Imm
+    Direct
+    Abs
+    IndX
+    IndY
+    ParenX
+    ParenY
+    Bit
+    JmpIndX
+}
+
+priv struct SpOp {
+    kind: SpKind
+    reg: str
+    value: u64
+    index: u64
+    post_inc: bool
+    bit: u64
+    neg_bit: bool
+}
+
+priv fn spc_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn spc_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn spc_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn spc_parse_dec(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 3 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !spc_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex and reports (value, digit_count).
+priv fn spc_parse_hex_kind(text: str) -> Option<(u64, u64)> {
+    if text.len() < 3 || text.byte(0) != '0' || text.byte(1) != 'x' {
+        return .None
+    }
+    let digits = text[2..].clone()
+    let n = digits.len()
+    if n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some((val, n))
+}
+
+priv fn spc_parse_hex(text: str) -> Option<u64> {
+    let .Some(pair) = spc_parse_hex_kind(text) else { return .None }
+    .Some(pair.0)
+}
+
+priv fn spc_op_reg(name: str) -> SpOp {
+    SpOp {
+        kind: .Reg,
+        reg: name.clone(),
+        value: 0,
+        index: 0,
+        post_inc: false,
+        bit: 0,
+        neg_bit: false,
+    }
+}
+
+priv fn spc_op_kind(k: SpKind) -> SpOp {
+    SpOp {
+        kind: k,
+        reg: "",
+        value: 0,
+        index: 0,
+        post_inc: false,
+        bit: 0,
+        neg_bit: false,
+    }
+}
+
+priv fn spc_parse_bit(text: str) -> Option<SpOp> {
+    if text.len() == 0 || text.len() > SPC_MAX_OPERAND {
+        return .None
+    }
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '.' {
+            dot = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if dot < 0 {
+        return .None
+    }
+    let pos = dot.to_u64()
+    let left = text[0..pos].clone()
+    let right = text[pos + 1..].clone()
+    let .Some(addr) = spc_parse_hex(left) else { return .None }
+    let .Some(b) = spc_parse_dec(right) else { return .None }
+    if b > 7 {
+        return .None
+    }
+    .Some(SpOp {
+        kind: .Bit,
+        reg: "",
+        value: addr & 0x1fff,
+        index: 0,
+        post_inc: false,
+        bit: b,
+        neg_bit: false,
+    })
+}
+
+priv fn spc_parse_op(text: str) -> Option<SpOp> {
+    if text.len() == 0 || text.len() > SPC_MAX_OPERAND {
+        return .None
+    }
+    if text == "a" || text == "x" || text == "y" || text == "sp" || text == "psw"
+        || text == "c" || text == "ya" {
+        return .Some(spc_op_reg(text))
+    }
+    let first = text.byte(0)
+    if first == '#' {
+        let .Some(v) = spc_parse_hex(text[1..].clone()) else { return .None }
+        if v > 0xff {
+            return .None
+        }
+        let tmp_op = spc_op_kind(.Imm)
+        // assign after construction to avoid a second constructor helper
+        let op = spc_with_value(tmp_op, v)
+        return .Some(op)
+    }
+    if first == '~' {
+        let .Some(op) = spc_parse_bit(text[1..].clone()) else { return .None }
+        let marked = spc_mark_neg(op)
+        return .Some(marked)
+    }
+    if first == '(' {
+        if text == "(x)" {
+            return .Some(spc_op_kind(.ParenX))
+        }
+        if text == "(y)" {
+            return .Some(spc_op_kind(.ParenY))
+        }
+        if text == "(x)+" {
+            let op = spc_op_kind(.ParenX)
+            return .Some(spc_set_post(op))
+        }
+        return .None
+    }
+    if first == '[' {
+        let close: i64 = -1
+        let i: u64 = 0
+        while i < text.len() {
+            if text.byte(i) == ']' {
+                close = i.to_i64()
+                break
+            }
+            i += 1
+        }
+        if close < 0 {
+            return .None
+        }
+        let cpos = close.to_u64()
+        let inner = text[1..cpos].clone()
+        let suffix = text[cpos + 1..].clone()
+        if suffix == "+y" {
+            let .Some(pair) = spc_parse_hex_kind(inner) else { return .None }
+            if pair.1 != 2 {
+                return .None
+            }
+            return .Some(spc_with_value(spc_op_kind(.IndY), pair.0))
+        }
+        if suffix.len() != 0 {
+            return .None
+        }
+        if inner.ends_with("+x") {
+            let base = inner[0..inner.len() - 2].clone()
+            let .Some(pair) = spc_parse_hex_kind(base) else { return .None }
+            if pair.1 == 2 {
+                let op = spc_with_value(spc_op_kind(.IndX), pair.0)
+                return .Some(spc_set_index(op, 1))
+            }
+            if pair.1 == 4 {
+                let op = spc_with_value(spc_op_kind(.JmpIndX), pair.0)
+                return .Some(spc_set_index(op, 1))
+            }
+        }
+        return .None
+    }
+    // Bit form has a dot and no register prefix.
+    let has_dot = false
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '.' {
+            has_dot = true
+            break
+        }
+        i += 1
+    }
+    if has_dot {
+        return spc_parse_bit(text)
+    }
+    if text.ends_with("+x") || text.ends_with("+y") {
+        let idx: u64 = if text.ends_with("+x") { 1 } else { 2 }
+        let base = text[0..text.len() - 2].clone()
+        let .Some(pair) = spc_parse_hex_kind(base) else { return .None }
+        if pair.1 == 2 {
+            let op = spc_with_value(spc_op_kind(.Direct), pair.0)
+            let op = spc_set_index(op, idx)
+            return .Some(op)
+        }
+        if pair.1 == 4 {
+            let op = spc_with_value(spc_op_kind(.Abs), pair.0)
+            let op = spc_set_index(op, idx)
+            return .Some(op)
+        }
+        return .None
+    }
+    let .Some(pair) = spc_parse_hex_kind(text) else { return .None }
+    if pair.1 == 2 {
+        return .Some(spc_with_value(spc_op_kind(.Direct), pair.0))
+    }
+    if pair.1 == 4 {
+        return .Some(spc_with_value(spc_op_kind(.Abs), pair.0))
+    }
+    .None
+}
+
+priv fn spc_with_value(op: SpOp, v: u64) -> SpOp {
+    SpOp {
+        kind: op.kind,
+        reg: op.reg.clone(),
+        value: v,
+        index: op.index,
+        post_inc: op.post_inc,
+        bit: op.bit,
+        neg_bit: op.neg_bit,
+    }
+}
+
+priv fn spc_set_index(op: SpOp, idx: u64) -> SpOp {
+    SpOp {
+        kind: op.kind,
+        reg: op.reg.clone(),
+        value: op.value,
+        index: idx,
+        post_inc: op.post_inc,
+        bit: op.bit,
+        neg_bit: op.neg_bit,
+    }
+}
+
+priv fn spc_set_post(op: SpOp) -> SpOp {
+    SpOp {
+        kind: op.kind,
+        reg: op.reg.clone(),
+        value: op.value,
+        index: op.index,
+        post_inc: true,
+        bit: op.bit,
+        neg_bit: op.neg_bit,
+    }
+}
+
+priv fn spc_mark_neg(op: SpOp) -> SpOp {
+    SpOp {
+        kind: op.kind,
+        reg: op.reg.clone(),
+        value: op.value,
+        index: op.index,
+        post_inc: op.post_inc,
+        bit: op.bit,
+        neg_bit: true,
+    }
+}
+
+/// Splits comma-separated operands respecting `()` and `[]` nesting.
+priv fn spc_split_ops(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0 {
+        return .Some(out)
+    }
+    if text.len() > SPC_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn spc_mem_kind(k: SpKind) -> bool {
+    if (k is .Direct) || (k is .Abs) || (k is .IndX) || (k is .IndY) || (k is .ParenX)
+        || (k is .ParenY) {
+        return true
+    }
+    false
+}
+
+priv fn spc_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = spc_add(out, dst)
+    b = spc_add(b, spc_imm(v))
+    spc_add(b, "=")
+}
+
+priv fn spc_read_reg8(out: str, dst: str, name: str) -> Option<str> {
+    if name == "a" || name == "x" || name == "y" || name == "sp" || name == "psw" {
+        let b = spc_add(out, dst)
+        let b = spc_add(b, name)
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    .None
+}
+
+priv fn spc_write_reg8(out: str, name: str, src: str) -> Option<str> {
+    if name == "a" || name == "x" || name == "y" || name == "sp" || name == "psw" {
+        let b = spc_add(out, name)
+        let b = spc_add(b, src)
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    .None
+}
+
+/// Emits `__e = effective address` for a memory operand.
+priv fn spc_emit_ea(out: str, op: SpOp) -> Option<str> {
+    if op.kind is .Direct {
+        let b = spc_add(out, "__e")
+        if op.index == 0 {
+            let b = spc_add(b, spc_imm(op.value & 0xff))
+            return .Some(spc_add(b, "="))
+        }
+        let idx = if op.index == 1 { "x" } else { "y" }
+        let b = spc_add(b, spc_imm(op.value & 0xff))
+        let b = spc_add(b, idx)
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    if op.kind is .Abs {
+        let b = spc_add(out, "__e")
+        if op.index == 0 {
+            let b = spc_add(b, spc_imm(op.value & 0xffff))
+            return .Some(spc_add(b, "="))
+        }
+        let idx = if op.index == 1 { "x" } else { "y" }
+        let b = spc_add(b, spc_imm(op.value & 0xffff))
+        let b = spc_add(b, idx)
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    if op.kind is .IndX {
+        // Pointer at ((dp + x) & 0xff) and its page-wrapped next byte.
+        let b = spc_add(out, "__t")
+        let b = spc_add(b, spc_imm(op.value & 0xff))
+        let b = spc_add(b, "x")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__u")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__w")
+        let b = spc_add(b, "[__t]")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "[__u]")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__e")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "0x8")
+        let b = spc_add(b, "<<")
+        let b = spc_add(b, "__w")
+        let b = spc_add(b, "|")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    if op.kind is .IndY {
+        // Pointer at dp/dp+1 in page 0, plus y modulo 65536.
+        let b = spc_add(out, "__t")
+        let b = spc_add(b, spc_imm(op.value & 0xff))
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__u")
+        let b = spc_add(b, spc_imm((op.value + 1) & 0xff))
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__w")
+        let b = spc_add(b, "[__t]")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "[__u]")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "0x8")
+        let b = spc_add(b, "<<")
+        let b = spc_add(b, "__w")
+        let b = spc_add(b, "|")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__e")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "y")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    if op.kind is .ParenX || op.kind is .ParenY {
+        let reg = if op.kind is .ParenX { "x" } else { "y" }
+        let b = spc_add(out, "__e")
+        let b = spc_add(b, reg)
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    if op.kind is .JmpIndX {
+        let b = spc_add(out, "__e")
+        let b = spc_add(b, spc_imm(op.value & 0xffff))
+        let b = spc_add(b, "x")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    if op.kind is .Bit {
+        return .Some(spc_set_imm(out, "__e", op.value & 0x1fff))
+    }
+    .None
+}
+
+priv fn spc_postinc_x(out: str, op: SpOp) -> str {
+    if (op.kind is .ParenX) && op.post_inc {
+        let b = spc_add(out, "x")
+        let b = spc_add(b, "x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        return spc_add(b, "=")
+    }
+    out.clone()
+}
+
+priv fn spc_load_byte_at_e(out: str, dst: str) -> str {
+    let b = spc_add(out, dst)
+    let b = spc_add(b, "[__e]")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, dst)
+    let b = spc_add(b, dst)
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_store_byte_at_e(out: str, src: str) -> str {
+    let b = spc_add(out, src)
+    spc_add(b, "=[__e]")
+}
+
+/// Reads an 8-bit operand (immediate, register or memory) into `dst`.
+priv fn spc_read_op8(out: str, op: SpOp, dst: str) -> Option<str> {
+    if op.kind is .Imm {
+        return .Some(spc_set_imm(out, dst, op.value & 0xff))
+    }
+    if op.kind is .Reg {
+        return spc_read_reg8(out, dst, op.reg)
+    }
+    if !spc_mem_kind(op.kind) {
+        return .None
+    }
+    let b = spc_emit_ea(out, op)?
+    let b = spc_load_byte_at_e(b, dst)
+    .Some(spc_postinc_x(b, op))
+}
+
+/// Stores `src` token to a memory operand, applying `(x)+` after the store.
+priv fn spc_store_to_mem(out: str, op: SpOp, src: str) -> Option<str> {
+    if !spc_mem_kind(op.kind) {
+        return .None
+    }
+    let b = spc_emit_ea(out, op)?
+    let b = spc_store_byte_at_e(b, src)
+    .Some(spc_postinc_x(b, op))
+}
+
+priv fn spc_write_op8(out: str, op: SpOp, src: str) -> Option<str> {
+    if op.kind is .Reg {
+        return spc_write_reg8(out, op.reg, src)
+    }
+    spc_store_to_mem(out, op, src)
+}
+
+priv fn spc_read_ya(out: str, dst: str) -> str {
+    let b = spc_add(out, dst)
+    let b = spc_add(b, "y")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "0x8")
+    let b = spc_add(b, "<<")
+    let b = spc_add(b, "a")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "|")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_write_ya(out: str, src: str) -> str {
+    let b = spc_add(out, "y")
+    let b = spc_add(b, src)
+    let b = spc_add(b, "0x8")
+    let b = spc_add(b, ">>")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "a")
+    let b = spc_add(b, src)
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_load_word_at_e(out: str, dst: str) -> str {
+    let b = spc_add(out, "__t")
+    let b = spc_add(b, "[__e]")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__u")
+    let b = spc_add(b, "__e")
+    let b = spc_add(b, "0x1")
+    let b = spc_add(b, "+")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__w")
+    let b = spc_add(b, "[__u]")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, dst)
+    let b = spc_add(b, "__w")
+    let b = spc_add(b, "0x8")
+    let b = spc_add(b, "<<")
+    let b = spc_add(b, "__t")
+    let b = spc_add(b, "|")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_store_word_at_e(out: str, src: str) -> str {
+    let b = spc_add(out, "__u")
+    let b = spc_add(b, "__e")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__w")
+    let b = spc_add(b, src)
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__w")
+    let b = spc_add(b, "=[__u]")
+    let b = spc_add(b, "__u")
+    let b = spc_add(b, "__u")
+    let b = spc_add(b, "0x1")
+    let b = spc_add(b, "+")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__w")
+    let b = spc_add(b, src)
+    let b = spc_add(b, "0x8")
+    let b = spc_add(b, ">>")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__w")
+    spc_add(b, "=[__u]")
+}
+
+priv fn spc_sp_addr(out: str) -> str {
+    let b = spc_add(out, "__e")
+    let b = spc_add(b, "sp")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "0x100")
+    let b = spc_add(b, "+")
+    spc_add(b, "=")
+}
+
+priv fn spc_sp_dec(out: str) -> str {
+    let b = spc_add(out, "sp")
+    let b = spc_add(b, "sp")
+    let b = spc_add(b, "0x1")
+    let b = spc_add(b, "-")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_sp_inc(out: str) -> str {
+    let b = spc_add(out, "sp")
+    let b = spc_add(b, "sp")
+    let b = spc_add(b, "0x1")
+    let b = spc_add(b, "+")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_push_token(out: str, token: str) -> str {
+    let b = spc_sp_addr(out)
+    let b = spc_add(b, token)
+    let b = spc_add(b, "=[__e]")
+    spc_sp_dec(b)
+}
+
+priv fn spc_push_imm(out: str, v: u64) -> str {
+    let b = spc_sp_addr(out)
+    let b = spc_add(b, spc_imm(v & 0xff))
+    let b = spc_add(b, "=[__e]")
+    spc_sp_dec(b)
+}
+
+priv fn spc_pop8(out: str, dst: str) -> str {
+    let b = spc_sp_inc(out)
+    let b = spc_sp_addr(b)
+    let b = spc_add(b, dst)
+    let b = spc_add(b, "[__e]")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, dst)
+    let b = spc_add(b, dst)
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_push_word_imm(out: str, v: u64) -> str {
+    let b = spc_push_imm(out, (v >> 8) & 0xff)
+    spc_push_imm(b, v & 0xff)
+}
+
+priv fn spc_pop_pc(out: str) -> str {
+    let b = spc_pop8(out, "__x")
+    let b = spc_pop8(b, "__y")
+    let b = spc_add(b, "pc")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "0x8")
+    let b = spc_add(b, "<<")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "|")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    spc_add(b, "=")
+}
+
+priv fn spc_set_flag(out: str, mask: u64, cond: str) -> str {
+    let b = spc_add(out, "psw")
+    let b = spc_add(b, "psw")
+    let b = spc_add(b, spc_imm(0xff ^ mask))
+    let b = spc_add(b, "&")
+    let b = spc_add(b, cond)
+    let b = spc_add(b, spc_imm(mask))
+    let b = spc_add(b, "*")
+    let b = spc_add(b, "|")
+    spc_add(b, "=")
+}
+
+priv fn spc_set_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = spc_add(out, "psw")
+    b = spc_add(b, "psw")
+    if set {
+        b = spc_add(b, spc_imm(mask))
+        b = spc_add(b, "|")
+    } else {
+        b = spc_add(b, spc_imm(0xff ^ mask))
+        b = spc_add(b, "&")
+    }
+    spc_add(b, "=")
+}
+
+priv fn spc_set_nz8(out: str, res: str) -> str {
+    let b = spc_add(out, "__v")
+    let b = spc_add(b, res)
+    let b = spc_add(b, "0x7")
+    let b = spc_add(b, ">>")
+    let b = spc_add(b, "1")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_set_flag(b, SPC_N, "__v")
+    let b = spc_add(b, "__v")
+    let b = spc_add(b, res)
+    let b = spc_add(b, "0")
+    let b = spc_add(b, "==")
+    let b = spc_add(b, "=")
+    spc_set_flag(b, SPC_Z, "__v")
+}
+
+priv fn spc_set_nz16(out: str, res: str) -> str {
+    let b = spc_add(out, "__v")
+    let b = spc_add(b, res)
+    let b = spc_add(b, "0xf")
+    let b = spc_add(b, ">>")
+    let b = spc_add(b, "1")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_set_flag(b, SPC_N, "__v")
+    let b = spc_add(b, "__v")
+    let b = spc_add(b, res)
+    let b = spc_add(b, "0")
+    let b = spc_add(b, "==")
+    let b = spc_add(b, "=")
+    spc_set_flag(b, SPC_Z, "__v")
+}
+
+priv fn spc_cond_flag(out: str, mask: u64, invert: bool) -> str {
+    let b = spc_add(out, "psw")
+    let b = spc_add(b, spc_imm(mask))
+    let b = spc_add(b, "&")
+    if invert {
+        return spc_add(b, "!")
+    }
+    b
+}
+
+/// Computes 8-bit result into `__r` and N/V/H/Z/C flags (ADC/SBC).
+priv fn spc_arith8(out: str, is_sub: bool) -> str {
+    let b = out.clone()
+    if !is_sub {
+        // __c = carry in
+        let b = spc_add(b, "__c")
+        let b = spc_add(b, "psw")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "__c")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, ">")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        // H
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0xf")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "0xf")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "__c")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xf")
+        let b = spc_add(b, ">")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_H, "__v")
+        // V
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0x80")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0")
+        let b = spc_add(b, "!=")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_V, "__v")
+        spc_set_nz8(b, "__r")
+    } else {
+        // __c = borrow in = !C
+        let b = spc_add(b, "__c")
+        let b = spc_add(b, "psw")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "!")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "__c")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "-")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, ">=")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        // H borrow: (x & 0xf) < ((y & 0xf) + borrow)
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0xf")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "0xf")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "__c")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "<")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_H, "__v")
+        // V
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0x80")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0")
+        let b = spc_add(b, "!=")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_V, "__v")
+        spc_set_nz8(b, "__r")
+    }
+}
+
+priv fn spc_cmp8(out: str) -> str {
+    let b = spc_add(out, "__r")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "-")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__v")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, ">=")
+    let b = spc_add(b, "=")
+    let b = spc_set_flag(b, SPC_C, "__v")
+    spc_set_nz8(b, "__r")
+}
+
+priv fn spc_lift_alu8(insn: Instruction, base: str) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = spc_parse_op(parts[0]) else { return .None }
+    let .Some(src) = spc_parse_op(parts[1]) else { return .None }
+    if !((dst.kind is .Reg) || spc_mem_kind(dst.kind)) {
+        return .None
+    }
+    if dst.kind is .Reg {
+        if dst.reg != "a" && dst.reg != "x" && dst.reg != "y" {
+            return .None
+        }
+    }
+    let b = spc_read_op8("", dst, "__x")?
+    let b = spc_read_op8(b, src, "__y")?
+    if base == "cmp" {
+        let b = spc_cmp8(b)
+        return .Some(b)
+    }
+    if base == "and" || base == "or" || base == "eor" {
+        let tok = if base == "and" { "&" } else if base == "or" { "|" } else { "^" }
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, tok)
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_set_nz8(b, "__r")
+        return spc_write_op8(b, dst, "__r")
+    }
+    if base == "adc" || base == "sbc" {
+        let b = spc_arith8(b, base == "sbc")
+        return spc_write_op8(b, dst, "__r")
+    }
+    .None
+}
+
+priv fn spc_lift_unary8(insn: Instruction, base: str) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(dst) = spc_parse_op(parts[0]) else { return .None }
+    if dst.kind is .Reg {
+        if dst.reg != "a" && dst.reg != "x" && dst.reg != "y" {
+            return .None
+        }
+    } else if !spc_mem_kind(dst.kind) {
+        return .None
+    }
+    let b = spc_read_op8("", dst, "__x")?
+    let b = if base == "not" {
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "=")
+        spc_set_nz8(b, "__r")
+    } else if base == "inc" {
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        spc_set_nz8(b, "__r")
+    } else if base == "dec" {
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "-")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        spc_set_nz8(b, "__r")
+    } else if base == "asl" {
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x7")
+        let b = spc_add(b, ">>")
+        let b = spc_add(b, "1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "<<")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        spc_set_nz8(b, "__r")
+    } else if base == "lsr" {
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, ">>")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        spc_set_nz8(b, "__r")
+    } else if base == "rol" {
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "<<")
+        let b = spc_add(b, "psw")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "|")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x7")
+        let b = spc_add(b, ">>")
+        let b = spc_add(b, "1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        spc_set_nz8(b, "__r")
+    } else {
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, ">>")
+        let b = spc_add(b, "psw")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0x7")
+        let b = spc_add(b, "<<")
+        let b = spc_add(b, "|")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        spc_set_nz8(b, "__r")
+    }
+    spc_write_op8(b, dst, "__r")
+}
+
+priv fn spc_lift_incdec_word(insn: Instruction, is_dec: bool) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    if !spc_mem_kind(op.kind) {
+        return .None
+    }
+    let b = spc_emit_ea("", op)?
+    let b = spc_load_word_at_e(b, "__x")
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "0x1")
+    let b = spc_add(b, if is_dec { "-" } else { "+" })
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_store_word_at_e(b, "__r")
+    .Some(spc_set_nz16(b, "__r"))
+}
+
+priv fn spc_lift_word_alu(insn: Instruction, base: str) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = spc_parse_op(parts[0]) else { return .None }
+    if (dst.kind != .Reg) || (dst.reg != "ya") {
+        return .None
+    }
+    let .Some(src) = spc_parse_op(parts[1]) else { return .None }
+    if !spc_mem_kind(src.kind) {
+        return .None
+    }
+    let b = spc_emit_ea("", src)?
+    let b = spc_read_ya(b, "__x")
+    let b = spc_load_word_at_e(b, "__y")
+    let is_sub = base == "subw" || base == "cmpw"
+    if !is_sub {
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "+")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, ">")
+        let b = spc_add(b, "=")
+        let b = spc_set_flag(b, SPC_C, "__v")
+        let b = spc_set_nz16(b, "__r")
+        let b = spc_set_flag_const(b, SPC_V, false)
+        let b = spc_set_flag_const(b, SPC_H, false)
+        return .Some(spc_write_ya(b, "__r"))
+    }
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "-")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__v")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, ">=")
+    let b = spc_add(b, "=")
+    let b = spc_set_flag(b, SPC_C, "__v")
+    let b = spc_set_nz16(b, "__r")
+    let b = spc_set_flag_const(b, SPC_V, false)
+    let b = spc_set_flag_const(b, SPC_H, false)
+    if base == "cmpw" {
+        return .Some(b)
+    }
+    .Some(spc_write_ya(b, "__r"))
+}
+
+priv fn spc_lift_mov(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = spc_parse_op(parts[0]) else { return .None }
+    let .Some(src) = spc_parse_op(parts[1]) else { return .None }
+    if dst.kind is .Reg {
+        if dst.reg != "a" && dst.reg != "x" && dst.reg != "y" && dst.reg != "sp" {
+            return .None
+        }
+        if src.kind is .Imm {
+            if src.value > 0xff {
+                return .None
+            }
+            return spc_write_reg8("", dst.reg, spc_imm(src.value))
+        }
+        if src.kind is .Reg {
+            if src.reg != "a" && src.reg != "x" && src.reg != "y" && src.reg != "sp" {
+                return .None
+            }
+            let b = spc_read_reg8("", "__r", src.reg)?
+            return spc_write_reg8(b, dst.reg, "__r")
+        }
+        let b = spc_read_op8("", src, "__r")?
+        return spc_write_reg8(b, dst.reg, "__r")
+    }
+    if !spc_mem_kind(dst.kind) {
+        return .None
+    }
+    if src.kind is .Imm {
+        if src.value > 0xff {
+            return .None
+        }
+        return spc_store_to_mem("", dst, spc_imm(src.value))
+    }
+    if src.kind is .Reg {
+        if src.reg != "a" && src.reg != "x" && src.reg != "y" && src.reg != "sp" {
+            return .None
+        }
+        let b = spc_read_reg8("", "__r", src.reg)?
+        return spc_store_to_mem(b, dst, "__r")
+    }
+    let b = spc_read_op8("", src, "__x")?
+    spc_store_to_mem(b, dst, "__x")
+}
+
+priv fn spc_lift_movw(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = spc_parse_op(parts[0]) else { return .None }
+    let .Some(src) = spc_parse_op(parts[1]) else { return .None }
+    if (src.kind is .Reg) && (src.reg == "ya") && spc_mem_kind(dst.kind) {
+        let b = spc_read_ya("", "__r")
+        let b = spc_emit_ea(b, dst)?
+        return .Some(spc_store_word_at_e(b, "__r"))
+    }
+    if (dst.kind is .Reg) && (dst.reg == "ya") && spc_mem_kind(src.kind) {
+        let b = spc_emit_ea("", src)?
+        let b = spc_load_word_at_e(b, "__r")
+        return .Some(spc_write_ya(b, "__r"))
+    }
+    .None
+}
+
+priv fn spc_lift_bitop(insn: Instruction, base: str) -> Option<str> {
+    if base == "set1" || base == "clr1" {
+        let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(bit_op) = spc_parse_op(parts[0]) else { return .None }
+        if bit_op.kind != .Bit || bit_op.neg_bit {
+            return .None
+        }
+        let mask: u64 = 1 << bit_op.bit
+        let b = spc_emit_ea("", bit_op)?
+        let b = spc_load_byte_at_e(b, "__x")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        if base == "set1" {
+            b = spc_add(b, spc_imm(mask))
+            b = spc_add(b, "|")
+        } else {
+            b = spc_add(b, spc_imm(0xff ^ mask))
+            b = spc_add(b, "&")
+        }
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        return .Some(spc_store_byte_at_e(b, "__r"))
+    }
+    if base == "bbs" || base == "bbc" {
+        let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(bit_op) = spc_parse_op(parts[0]) else { return .None }
+        if bit_op.kind != .Bit || bit_op.neg_bit {
+            return .None
+        }
+        let .Some(target) = spc_parse_hex(parts[1]) else { return .None }
+        if target > 0xffff {
+            return .None
+        }
+        let b = spc_emit_ea("", bit_op)?
+        let b = spc_load_byte_at_e(b, "__x")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, spc_imm(bit_op.bit))
+        let b = spc_add(b, ">>")
+        let b = spc_add(b, "1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+        let b = spc_set_imm(b, "pc", next)
+        let b = spc_add(b, "__v")
+        if base == "bbc" {
+            b = spc_add(b, "!")
+        }
+        let b = spc_add(b, "?{")
+        let b = spc_add(b, "pc")
+        let b = spc_add(b, spc_imm(target))
+        let b = spc_add(b, "=")
+        return .Some(spc_add(b, "}"))
+    }
+    if base == "tset1" || base == "tclr1" {
+        let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+        if !spc_mem_kind(op.kind) {
+            return .None
+        }
+        let b = spc_emit_ea("", op)?
+        let b = spc_load_byte_at_e(b, "__x")
+        let b = spc_add(b, "__y")
+        let b = spc_add(b, "a")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        let b = spc_set_nz8(b, "__y")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        if base == "tset1" {
+            b = spc_add(b, "a")
+            b = spc_add(b, "0xff")
+            b = spc_add(b, "&")
+            b = spc_add(b, "|")
+        } else {
+            b = spc_add(b, "a")
+            b = spc_add(b, "0xff")
+            b = spc_add(b, "&")
+            b = spc_add(b, "0xff")
+            b = spc_add(b, "^")
+            b = spc_add(b, "&")
+        }
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        return .Some(spc_store_byte_at_e(b, "__r"))
+    }
+    if base == "not1" {
+        let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(bit_op) = spc_parse_op(parts[0]) else { return .None }
+        if bit_op.kind != .Bit || bit_op.neg_bit {
+            return .None
+        }
+        let mask: u64 = 1 << bit_op.bit
+        let b = spc_emit_ea("", bit_op)?
+        let b = spc_load_byte_at_e(b, "__x")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, spc_imm(mask))
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        return .Some(spc_store_byte_at_e(b, "__r"))
+    }
+    if base == "mov1" {
+        let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(left) = spc_parse_op(parts[0]) else { return .None }
+        let .Some(right) = spc_parse_op(parts[1]) else { return .None }
+        if (left.kind is .Reg) && (left.reg == "c") && (right.kind is .Bit) {
+            let b = spc_emit_ea("", right)?
+            let b = spc_load_byte_at_e(b, "__x")
+            let b = spc_add(b, "__v")
+            let b = spc_add(b, "__x")
+            let b = spc_add(b, spc_imm(right.bit))
+            let b = spc_add(b, ">>")
+            let b = spc_add(b, "1")
+            let b = spc_add(b, "&")
+            if right.neg_bit {
+                b = spc_add(b, "0x1")
+                b = spc_add(b, "^")
+            }
+            let b = spc_add(b, "=")
+            return .Some(spc_set_flag(b, SPC_C, "__v"))
+        }
+        if (left.kind is .Bit) && (right.kind is .Reg) && (right.reg == "c") {
+            let mask: u64 = 1 << left.bit
+            let b = spc_emit_ea("", left)?
+            let b = spc_load_byte_at_e(b, "__x")
+            let b = spc_add(b, "__r")
+            let b = spc_add(b, "__x")
+            let b = spc_add(b, spc_imm(0xff ^ mask))
+            let b = spc_add(b, "&")
+            let b = spc_add(b, "psw")
+            let b = spc_add(b, "0x1")
+            let b = spc_add(b, "&")
+            let b = spc_add(b, spc_imm(mask))
+            let b = spc_add(b, "*")
+            let b = spc_add(b, "|")
+            let b = spc_add(b, "0xff")
+            let b = spc_add(b, "&")
+            let b = spc_add(b, "=")
+            return .Some(spc_store_byte_at_e(b, "__r"))
+        }
+        return .None
+    }
+    if base == "or1" || base == "and1" || base == "eor1" {
+        let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(left) = spc_parse_op(parts[0]) else { return .None }
+        let .Some(right) = spc_parse_op(parts[1]) else { return .None }
+        if (left.kind != .Reg) || (left.reg != "c") || (right.kind != .Bit) {
+            return .None
+        }
+        let b = spc_emit_ea("", right)?
+        let b = spc_load_byte_at_e(b, "__x")
+        let b = spc_add(b, "__v")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, spc_imm(right.bit))
+        let b = spc_add(b, ">>")
+        let b = spc_add(b, "1")
+        let b = spc_add(b, "&")
+        if right.neg_bit {
+            b = spc_add(b, "0x1")
+            b = spc_add(b, "^")
+        }
+        let b = spc_add(b, "=")
+        let b = spc_add(b, "__t")
+        let b = spc_add(b, "psw")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "__v")
+        let tok = if base == "or1" { "|" } else if base == "and1" { "&" } else { "^" }
+        let b = spc_add(b, tok)
+        let b = spc_add(b, "=")
+        return .Some(spc_set_flag(b, SPC_C, "__t"))
+    }
+    .None
+}
+
+priv fn spc_lift_branch(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(target) = spc_parse_hex(parts[0]) else { return .None }
+    if target > 0xffff {
+        return .None
+    }
+    let m = insn.mnemonic
+    if m == "bra" {
+        return .Some(spc_set_imm("", "pc", target))
+    }
+    let mask: u64 = if m == "beq" || m == "bne" {
+        SPC_Z
+    } else if m == "bcc" || m == "bcs" {
+        SPC_C
+    } else if m == "bpl" || m == "bmi" {
+        SPC_N
+    } else if m == "bvc" || m == "bvs" {
+        SPC_V
+    } else {
+        return .None
+    }
+    let invert = m == "bne" || m == "bcc" || m == "bpl" || m == "bvc"
+    let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_set_imm("", "pc", next)
+    let b = spc_cond_flag(b, mask, invert)
+    let b = spc_add(b, "?{")
+    let b = spc_add(b, "pc")
+    let b = spc_add(b, spc_imm(target))
+    let b = spc_add(b, "=")
+    .Some(spc_add(b, "}"))
+}
+
+priv fn spc_lift_cbne(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    if !spc_mem_kind(op.kind) {
+        return .None
+    }
+    let .Some(target) = spc_parse_hex(parts[1]) else { return .None }
+    if target > 0xffff {
+        return .None
+    }
+    let b = spc_read_op8("", op, "__x")?
+    let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_set_imm(b, "pc", next)
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "a")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "!=")
+    let b = spc_add(b, "?{")
+    let b = spc_add(b, "pc")
+    let b = spc_add(b, spc_imm(target))
+    let b = spc_add(b, "=")
+    .Some(spc_add(b, "}"))
+}
+
+priv fn spc_lift_dbnz(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    let .Some(target) = spc_parse_hex(parts[1]) else { return .None }
+    if target > 0xffff {
+        return .None
+    }
+    let b = ""
+    let b = if (op.kind is .Reg) && (op.reg == "y") {
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "y")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "-")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        spc_write_reg8(b, "y", "__r")?
+    } else if spc_mem_kind(op.kind) {
+        let b = spc_emit_ea(b, op)?
+        let b = spc_load_byte_at_e(b, "__x")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "__x")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "-")
+        let b = spc_add(b, "0xff")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "=")
+        spc_store_byte_at_e(b, "__r")
+    } else {
+        return .None
+    }
+    let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_set_imm(b, "pc", next)
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "0")
+    let b = spc_add(b, "!=")
+    let b = spc_add(b, "?{")
+    let b = spc_add(b, "pc")
+    let b = spc_add(b, spc_imm(target))
+    let b = spc_add(b, "=")
+    .Some(spc_add(b, "}"))
+}
+
+priv fn spc_lift_jmp(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    if (op.kind is .Abs) && (op.index == 0) {
+        return .Some(spc_set_imm("", "pc", op.value & 0xffff))
+    }
+    if op.kind is .JmpIndX {
+        let b = spc_emit_ea("", op)?
+        let b = spc_load_word_at_e(b, "__r")
+        let b = spc_add(b, "pc")
+        let b = spc_add(b, "__r")
+        let b = spc_add(b, "0xffff")
+        let b = spc_add(b, "&")
+        return .Some(spc_add(b, "="))
+    }
+    .None
+}
+
+priv fn spc_lift_call(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(target) = spc_parse_hex(parts[0]) else { return .None }
+    if target > 0xffff {
+        return .None
+    }
+    let ret = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_push_word_imm("", ret)
+    .Some(spc_set_imm(b, "pc", target))
+}
+
+priv fn spc_lift_pcall(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(page_byte) = spc_parse_hex(parts[0]) else { return .None }
+    if page_byte > 0xff {
+        return .None
+    }
+    let ret = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_push_word_imm("", ret)
+    .Some(spc_set_imm(b, "pc", (page_byte << 8) & 0xffff))
+}
+
+priv fn spc_lift_tcall(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(n) = spc_parse_dec(parts[0]) else { return .None }
+    if n > 15 {
+        return .None
+    }
+    let ret = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_push_word_imm("", ret)
+    let table = 0xffc0 + n * 2
+    let b = spc_set_imm(b, "__e", table)
+    let b = spc_load_word_at_e(b, "__r")
+    let b = spc_add(b, "pc")
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    .Some(spc_add(b, "="))
+}
+
+priv fn spc_lift_brk(insn: Instruction) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    let ret = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = spc_push_word_imm("", ret)
+    let b = spc_push_token(b, "psw")
+    let b = spc_set_flag_const(b, SPC_I, true)
+    .Some(spc_set_imm(b, "pc", 0xffde))
+}
+
+priv fn spc_lift_push_pop(insn: Instruction, is_push: bool) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    if op.kind != .Reg {
+        return .None
+    }
+    if op.reg != "a" && op.reg != "x" && op.reg != "y" && op.reg != "psw" {
+        return .None
+    }
+    if is_push {
+        return .Some(spc_push_token("", op.reg))
+    }
+    let b = spc_pop8("", "__r")
+    spc_write_reg8(b, op.reg, "__r")
+}
+
+priv fn spc_lift_ret(insn: Instruction, is_reti: bool) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    let b = ""
+    let b = if is_reti {
+        let b = spc_pop8(b, "__r")
+        spc_write_reg8(b, "psw", "__r")?
+    } else {
+        b
+    }
+    .Some(spc_pop_pc(b))
+}
+
+priv fn spc_lift_mul(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    if op.kind != .Reg || op.reg != "ya" {
+        return .None
+    }
+    let b = spc_read_reg8("", "__x", "a")?
+    let b = spc_read_reg8(b, "__y", "y")?
+    let b = spc_add(b, "__t")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "*")
+    let b = spc_add(b, "0xffff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "__t")
+    let b = spc_add(b, "=")
+    let b = spc_write_ya(b, "__r")
+    .Some(spc_set_nz16(b, "__r"))
+}
+
+priv fn spc_lift_div(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(left) = spc_parse_op(parts[0]) else { return .None }
+    let .Some(right) = spc_parse_op(parts[1]) else { return .None }
+    if (left.kind != .Reg) || (left.reg != "ya") || (right.kind != .Reg) || (right.reg != "x") {
+        return .None
+    }
+    let b = spc_read_ya("", "__x")
+    let b = spc_read_reg8(b, "__y", "x")?
+    let b = spc_set_imm(b, "__r", 0)
+    let b = spc_set_imm(b, "__v", 0)
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "0")
+    let b = spc_add(b, "!=")
+    let b = spc_add(b, "?{")
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "/")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "__v")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "__y")
+    let b = spc_add(b, "%")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "}")
+    let b = spc_add(b, "a")
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_add(b, "y")
+    let b = spc_add(b, "__v")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_set_nz8(b, "__r")
+    .Some(spc_set_flag_const(b, SPC_V, false))
+}
+
+priv fn spc_lift_xcn(insn: Instruction) -> Option<str> {
+    let .Some(parts) = spc_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(op) = spc_parse_op(parts[0]) else { return .None }
+    if op.kind != .Reg || op.reg != "a" {
+        return .None
+    }
+    let b = spc_read_reg8("", "__x", "a")?
+    let b = spc_add(b, "__r")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "0xf")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "0x4")
+    let b = spc_add(b, "<<")
+    let b = spc_add(b, "__x")
+    let b = spc_add(b, "0x4")
+    let b = spc_add(b, ">>")
+    let b = spc_add(b, "|")
+    let b = spc_add(b, "0xff")
+    let b = spc_add(b, "&")
+    let b = spc_add(b, "=")
+    let b = spc_set_nz8(b, "__r")
+    spc_write_reg8(b, "a", "__r")
+}
+
+priv fn spc_lift_flagop(insn: Instruction, m: str) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    if m == "clrc" {
+        return .Some(spc_set_flag_const("", SPC_C, false))
+    }
+    if m == "setc" {
+        return .Some(spc_set_flag_const("", SPC_C, true))
+    }
+    if m == "clrv" {
+        return .Some(spc_set_flag_const("", SPC_V, false))
+    }
+    if m == "clrp" {
+        return .Some(spc_set_flag_const("", SPC_P, false))
+    }
+    if m == "setp" {
+        return .Some(spc_set_flag_const("", SPC_P, true))
+    }
+    if m == "ei" {
+        return .Some(spc_set_flag_const("", SPC_I, false))
+    }
+    if m == "di" {
+        return .Some(spc_set_flag_const("", SPC_I, true))
+    }
+    if m == "notc" {
+        let b = spc_add("", "__v")
+        let b = spc_add(b, "psw")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "&")
+        let b = spc_add(b, "0x1")
+        let b = spc_add(b, "^")
+        let b = spc_add(b, "=")
+        return .Some(spc_set_flag(b, SPC_C, "__v"))
+    }
+    .None
+}
+
+pub fn lift_spc700(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > SPC_MAX_MNEMONIC || insn.operands.len() > SPC_MAX_TEXT {
+        return .None
+    }
+    if m == "nop" {
+        if insn.operands.is_empty() {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "mov" {
+        return spc_lift_mov(insn)
+    }
+    if m == "movw" {
+        return spc_lift_movw(insn)
+    }
+    if m == "mov1" || m == "not1" || m == "or1" || m == "and1" || m == "eor1" || m == "set1"
+        || m == "clr1" || m == "bbs" || m == "bbc" || m == "tset1" || m == "tclr1" {
+        return spc_lift_bitop(insn, m)
+    }
+    if m == "adc" || m == "sbc" || m == "cmp" || m == "and" || m == "or" || m == "eor" {
+        return spc_lift_alu8(insn, m)
+    }
+    if m == "not" || m == "inc" || m == "dec" || m == "asl" || m == "lsr" || m == "rol"
+        || m == "ror" {
+        return spc_lift_unary8(insn, m)
+    }
+    if m == "incw" || m == "decw" {
+        return spc_lift_incdec_word(insn, m == "decw")
+    }
+    if m == "addw" || m == "subw" || m == "cmpw" {
+        return spc_lift_word_alu(insn, m)
+    }
+    if m == "mul" {
+        return spc_lift_mul(insn)
+    }
+    if m == "div" {
+        return spc_lift_div(insn)
+    }
+    if m == "xcn" {
+        return spc_lift_xcn(insn)
+    }
+    if m == "push" || m == "pop" {
+        return spc_lift_push_pop(insn, m == "push")
+    }
+    if m == "ret" {
+        return spc_lift_ret(insn, false)
+    }
+    if m == "reti" {
+        return spc_lift_ret(insn, true)
+    }
+    if m == "brk" {
+        return spc_lift_brk(insn)
+    }
+    if m == "jmp" {
+        return spc_lift_jmp(insn)
+    }
+    if m == "call" {
+        return spc_lift_call(insn)
+    }
+    if m == "pcall" {
+        return spc_lift_pcall(insn)
+    }
+    if m == "tcall" {
+        return spc_lift_tcall(insn)
+    }
+    if m == "bra" || m == "beq" || m == "bne" || m == "bcc" || m == "bcs" || m == "bpl"
+        || m == "bmi" || m == "bvc" || m == "bvs" {
+        return spc_lift_branch(insn)
+    }
+    if m == "cbne" {
+        return spc_lift_cbne(insn)
+    }
+    if m == "dbnz" {
+        return spc_lift_dbnz(insn)
+    }
+    if m == "clrc" || m == "setc" || m == "notc" || m == "clrv" || m == "clrp" || m == "setp"
+        || m == "ei" || m == "di" {
+        return spc_lift_flagop(insn, m)
+    }
+    .None
+}
+
+pub fn lift_spc700_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let .Some(insn) = decode_spc700(buf.view_of(), addr) else { return .None }
+    lift_spc700(insn)
+}

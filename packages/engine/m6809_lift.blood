@@ -1,0 +1,1763 @@
+/// Motorola 6809 → ESIL lifter: turns one decoded `Instruction` from `m6809.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `a`, `b` are 8-bit (writes mask `0xff`); `d` is the canonical 16-bit accumulator
+///   `(a << 8) | b`. Every 8-bit write to `a`/`b` updates the matching half of `d`, and every
+///   16-bit write to `d` updates `a` and `b`. Seeding a state should keep all three consistent.
+/// - `x`, `y`, `u`, `s`, `pc` are 16-bit (writes mask `0xffff`).
+/// - `dp` is the 8-bit direct-page register; `direct` operands address `(dp << 8) | byte`.
+/// - `cc` holds the 6809 condition codes: E `0x80`, F `0x40`, H `0x20`, I `0x10`, N `0x08`,
+///   Z `0x04`, V `0x02`, C `0x01`. Branches, compares and ALU update the flags they define;
+///   unwritten registers read 0.
+///
+/// Memory is big-endian byte-addressed: 16-bit accesses store the high byte at the lower
+/// address. Stack convention follows the hardware: `pshs`/`puls` use `s`, `pshu`/`pulu` use
+/// `u`; push predecrements and pulls postincrement; a 16-bit push stores high byte first.
+/// Indexed addressing emits the decoded forms (5/8/16-bit offsets, auto +/-1/2, accumulator
+/// offsets, PCR absolute targets) and dereferences `[...]` indirect forms as big-endian
+/// 16-bit pointers. Direct subtract/compare uses C as the borrow flag (6809 convention).
+///
+/// Supported subset (everything else returns `.None`): the load/store, LEA, TFR/EXG,
+/// PSHS/PULS/PSHU/PULU, 8/16-bit ALU and compare, unary/inc/dec/shift/rotate, MUL, SEX, ABX,
+/// ORCC/ANDCC, BSR/LBSR/JSR/JMP/RTS/RTI and short/long branches. `swi`/`swi2`/`swi3`,
+/// `sync`, `daa` and `cwai` are not lifted.
+///
+/// Scratch registers `__e` (effective address), `__m` (saved address), `__x`/`__y` (operands),
+/// `__r` (result), `__t`/`__u`/`__w` (wide/address temporaries), `__v` (flag scratch) and
+/// `__c` (carry-in) stay in the resulting `IlState.regs`. Every expression consumes its
+/// operands and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+priv const M9_MAX_MNEMONIC: u64 = 16
+priv const M9_MAX_TEXT: u64 = 128
+priv const M9_MAX_OPERAND: u64 = 64
+
+priv const M9_E: u64 = 0x80
+priv const M9_N: u64 = 0x08
+priv const M9_Z: u64 = 0x04
+priv const M9_V: u64 = 0x02
+priv const M9_C: u64 = 0x01
+
+@derive(Copy, Eq)
+priv enum M9Kind {
+    Imm
+    Direct
+    Extended
+    Indexed
+}
+
+@derive(Copy, Eq)
+priv enum M9Idx {
+    None
+    Post1
+    Post2
+    Pre1
+    Pre2
+    Offset
+    Acc
+    Pcr
+}
+
+priv struct M9Op {
+    kind: M9Kind
+    value: u64
+    indirect: bool
+    idx: M9Idx
+    base: str
+    acc: str
+    offset: u64
+}
+
+priv fn m9_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn m9_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn m9_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn m9_hex_digits(digits: str) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex emitted by the decoder.
+priv fn m9_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '0' || text.byte(1) != 'x' {
+        return .None
+    }
+    m9_hex_digits(text[2..])
+}
+
+priv fn m9_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = m9_add(out, dst)
+    b = m9_add(b, m9_imm(v))
+    m9_add(b, "=")
+}
+
+priv fn m9_set_flag(out: str, mask: u64, cond: str) -> str {
+    let b = m9_add(out, "cc")
+    b = m9_add(b, "cc")
+    b = m9_add(b, m9_imm(0xff ^ mask))
+    b = m9_add(b, "&")
+    b = m9_add(b, cond)
+    b = m9_add(b, m9_imm(mask))
+    b = m9_add(b, "*")
+    b = m9_add(b, "|")
+    m9_add(b, "=")
+}
+
+priv fn m9_set_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = m9_add(out, "cc")
+    b = m9_add(b, "cc")
+    if set {
+        b = m9_add(b, m9_imm(mask))
+        b = m9_add(b, "|")
+    } else {
+        b = m9_add(b, m9_imm(0xff ^ mask))
+        b = m9_add(b, "&")
+    }
+    m9_add(b, "=")
+}
+
+/// Updates N and Z (and optionally clears V) from `res`.
+priv fn m9_set_nz(out: str, res: str, bits: u64, clear_v: bool) -> str {
+    let shift: u64 = if bits == 16 { 15 } else { 7 }
+    let b = m9_add(out, "__v")
+    b = m9_add(b, res)
+    b = m9_add(b, m9_imm(shift))
+    b = m9_add(b, ">>")
+    b = m9_add(b, "1")
+    b = m9_add(b, "&")
+    b = m9_add(b, "=")
+    b = m9_set_flag(b, M9_N, "__v")
+    let b = m9_add(b, "__v")
+    b = m9_add(b, res)
+    b = m9_add(b, "0")
+    b = m9_add(b, "==")
+    b = m9_add(b, "=")
+    let b = m9_set_flag(b, M9_Z, "__v")
+    if clear_v {
+        m9_set_flag_const(b, M9_V, false)
+    } else {
+        b
+    }
+}
+
+/// Parses an indexed operand (no brackets) with the decoded postbyte text.
+priv fn m9_parse_indexed(inner: str, indirect: bool) -> Option<M9Op> {
+    if inner.len() == 0 || inner.len() > M9_MAX_OPERAND {
+        return .None
+    }
+    let comma: i64 = -1
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner.byte(i) == ',' {
+            comma = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if comma < 0 {
+        let .Some(v) = m9_parse_hex(inner) else { return .None }
+        if !indirect || inner.len() != 6 {
+            return .None
+        }
+        return .Some(M9Op {
+            kind: .Extended,
+            value: v,
+            indirect: true,
+            idx: .None,
+            base: "",
+            acc: "",
+            offset: 0,
+        })
+    }
+    let cpos = comma.to_u64()
+    if cpos == 0 {
+        let rest = inner[1..].clone()
+        if rest == "x" || rest == "y" || rest == "u" || rest == "s" {
+            return .Some(M9Op {
+                kind: .Indexed,
+                value: 0,
+                indirect,
+                idx: .None,
+                base: rest,
+                acc: "",
+                offset: 0,
+            })
+        }
+        let .Some(base) = m9_index_post_reg(rest) else { return .None }
+        let post_kind = m9_index_post_kind(rest)
+        return .Some(M9Op {
+            kind: .Indexed,
+            value: 0,
+            indirect,
+            idx: post_kind,
+            base,
+            acc: "",
+            offset: 0,
+        })
+    }
+    let left = inner[0..cpos].clone()
+    let right = inner[cpos + 1..].clone()
+    if right == "pcr" {
+        let .Some(target) = m9_parse_hex(left) else { return .None }
+        return .Some(M9Op {
+            kind: .Indexed,
+            value: target,
+            indirect,
+            idx: .Pcr,
+            base: "",
+            acc: "",
+            offset: 0,
+        })
+    }
+    if right.len() != 1 {
+        return .None
+    }
+    let rc = right.byte(0)
+    if rc != 'x' && rc != 'y' && rc != 'u' && rc != 's' {
+        return .None
+    }
+    if left == "a" || left == "b" || left == "d" {
+        return .Some(M9Op {
+            kind: .Indexed,
+            value: 0,
+            indirect,
+            idx: .Acc,
+            base: right,
+            acc: left,
+            offset: 0,
+        })
+    }
+    let neg = left.byte(0) == '-'
+    let mag_text = if neg { left[1..].clone() } else { left.clone() }
+    let .Some(raw) = m9_parse_hex(mag_text) else { return .None }
+    if raw > 0xffff {
+        return .None
+    }
+    let off: u64 = if neg { (0x10000 - raw) & 0xffff } else { raw & 0xffff }
+    .Some(M9Op {
+        kind: .Indexed,
+        value: 0,
+        indirect,
+        idx: .Offset,
+        base: right,
+        acc: "",
+        offset: off,
+    })
+}
+
+priv fn m9_index_post_reg(rest: str) -> Option<str> {
+    if rest.len() == 2 {
+        if rest.byte(0) == '-' {
+            return m9_reg16(rest[1..].clone())
+        }
+        if rest.byte(1) == '+' {
+            return m9_reg16(rest[0..1].clone())
+        }
+    }
+    if rest.len() == 3 {
+        if rest.byte(0) == '-' && rest.byte(1) == '-' {
+            return m9_reg16(rest[2..].clone())
+        }
+        if rest.byte(1) == '+' && rest.byte(2) == '+' {
+            return m9_reg16(rest[0..1].clone())
+        }
+    }
+    .None
+}
+
+priv fn m9_reg16(text: str) -> Option<str> {
+    if text.len() == 1 {
+        let c = text.byte(0)
+        if c == 'x' || c == 'y' || c == 'u' || c == 's' {
+            return .Some(text.clone())
+        }
+    }
+    .None
+}
+
+priv fn m9_index_post_kind(rest: str) -> M9Idx {
+    if rest.len() == 2 {
+        if rest.byte(0) == '-' {
+            return .Pre1
+        }
+        return .Post1
+    }
+    if rest.byte(0) == '-' {
+        return .Pre2
+    }
+    .Post2
+}
+
+/// Parses one decoded 6809 operand (immediate, direct, extended or indexed).
+priv fn m9_parse_op(text: str) -> Option<M9Op> {
+    if text.len() == 0 || text.len() > M9_MAX_OPERAND {
+        return .None
+    }
+    let first = text.byte(0)
+    if first == '#' {
+        let .Some(v) = m9_parse_hex(text[1..]) else { return .None }
+        return .Some(M9Op {
+            kind: .Imm,
+            value: v,
+            indirect: false,
+            idx: .None,
+            base: "",
+            acc: "",
+            offset: 0,
+        })
+    }
+    if first == '[' {
+        if text.len() < 4 || text.byte(text.len() - 1) != ']' {
+            return .None
+        }
+        let inner = text[1..text.len() - 1].clone()
+        return m9_parse_indexed(inner, true)
+    }
+    let has_comma = false
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            has_comma = true
+            break
+        }
+        i += 1
+    }
+    if has_comma {
+        return m9_parse_indexed(text, false)
+    }
+    let .Some(v) = m9_parse_hex(text) else { return .None }
+    if text.len() == 4 {
+        return .Some(M9Op {
+            kind: .Direct,
+            value: v,
+            indirect: false,
+            idx: .None,
+            base: "",
+            acc: "",
+            offset: 0,
+        })
+    }
+    if text.len() == 6 {
+        return .Some(M9Op {
+            kind: .Extended,
+            value: v,
+            indirect: false,
+            idx: .None,
+            base: "",
+            acc: "",
+            offset: 0,
+        })
+    }
+    .None
+}
+
+priv fn m9_ea_plus(out: str, reg: str, delta: u64) -> str {
+    let b = m9_add(out, reg)
+    b = m9_add(b, reg)
+    b = m9_add(b, m9_imm(delta))
+    b = m9_add(b, "+")
+    b = m9_add(b, "0xffff")
+    b = m9_add(b, "&")
+    m9_add(b, "=")
+}
+
+priv fn m9_ea_minus(out: str, reg: str, delta: u64) -> str {
+    let b = m9_add(out, reg)
+    b = m9_add(b, reg)
+    b = m9_add(b, m9_imm(delta))
+    b = m9_add(b, "-")
+    b = m9_add(b, "0xffff")
+    b = m9_add(b, "&")
+    m9_add(b, "=")
+}
+
+/// Emits `__e = effective address` for a memory operand (not immediate).
+priv fn m9_emit_ea(out: str, op: M9Op) -> Option<str> {
+    if op.kind is .Imm {
+        return .None
+    }
+    let b = out.clone()
+    if op.kind is .Direct {
+        let c = m9_add(b, "__e")
+        let c = m9_add(c, "dp")
+        let c = m9_add(c, "0xff")
+        let c = m9_add(c, "&")
+        let c = m9_add(c, "0x8")
+        let c = m9_add(c, "<<")
+        let c = m9_add(c, m9_imm(op.value & 0xff))
+        let c = m9_add(c, "|")
+        let c = m9_add(c, "=")
+        return .Some(m9_deref_if(c, op.indirect))
+    }
+    if op.kind is .Extended {
+        let c = m9_set_imm(b, "__e", op.value & 0xffff)
+        return .Some(m9_deref_if(c, op.indirect))
+    }
+    if op.kind is .Indexed {
+        let c = b.clone()
+        let c = if op.idx is .Pcr {
+            m9_set_imm(c, "__e", op.value & 0xffff)
+        } else if op.idx is .None {
+            let d = m9_add(c, "__e")
+            let d = m9_add(d, op.base)
+            let d = m9_add(d, "0xffff")
+            let d = m9_add(d, "&")
+            m9_add(d, "=")
+        } else if op.idx is .Offset {
+            let d = m9_add(c, "__e")
+            let d = m9_add(d, op.base)
+            let d = m9_add(d, m9_imm(op.offset))
+            let d = m9_add(d, "+")
+            let d = m9_add(d, "0xffff")
+            let d = m9_add(d, "&")
+            m9_add(d, "=")
+        } else if op.idx is .Acc {
+            let d = m9_add(c, "__e")
+            let d = m9_add(d, op.base)
+            let d = m9_add(d, op.acc)
+            let acc_mask = if op.acc == "d" { "0xffff" } else { "0xff" }
+            let d = m9_add(d, acc_mask)
+            let d = m9_add(d, "&")
+            let d = m9_add(d, "+")
+            let d = m9_add(d, "0xffff")
+            let d = m9_add(d, "&")
+            m9_add(d, "=")
+        } else if op.idx is .Post1 || op.idx is .Post2 {
+            let d = m9_add(c, "__e")
+            let d = m9_add(d, op.base)
+            let d = m9_add(d, "0xffff")
+            let d = m9_add(d, "&")
+            let d = m9_add(d, "=")
+            let delta: u64 = if op.idx is .Post2 { 2 } else { 1 }
+            m9_ea_plus(d, op.base, delta)
+        } else if op.idx is .Pre1 || op.idx is .Pre2 {
+            let delta: u64 = if op.idx is .Pre2 { 2 } else { 1 }
+            let d = m9_ea_minus(c, op.base, delta)
+            let e = m9_add(d, "__e")
+            let e = m9_add(e, op.base)
+            let e = m9_add(e, "0xffff")
+            let e = m9_add(e, "&")
+            m9_add(e, "=")
+        } else {
+            return .None
+        }
+        return .Some(m9_deref_if(c, op.indirect))
+    }
+    .None
+}
+
+/// Reads the big-endian 16-bit pointer at `__e` back into `__e` for `[...]` indirect forms.
+priv fn m9_deref_if(out: str, indirect: bool) -> str {
+    if !indirect {
+        return out.clone()
+    }
+    let b = m9_add(out, "__t")
+    let b = m9_add(b, "[__e]")
+    let b = m9_add(b, "=")
+    let b = m9_ea_plus(b, "__e", 1)
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, "[__e]")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "__e")
+    let b = m9_add(b, "__t")
+    let b = m9_add(b, "0x8")
+    let b = m9_add(b, "<<")
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, "|")
+    let b = m9_add(b, "0xffff")
+    let b = m9_add(b, "&")
+    m9_add(b, "=")
+}
+
+/// Loads the big-endian 16-bit word at `__e` into `dst` (clobbers `__t`, `__u`).
+priv fn m9_load16_at_e(out: str, dst: str) -> str {
+    let b = m9_add(out, "__t")
+    let b = m9_add(b, "[__e]")
+    let b = m9_add(b, "=")
+    let b = m9_ea_plus(b, "__e", 1)
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, "[__e]")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, dst)
+    let b = m9_add(b, "__t")
+    let b = m9_add(b, "0x8")
+    let b = m9_add(b, "<<")
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, "|")
+    let b = m9_add(b, "0xffff")
+    m9_add(b, "&=")
+}
+
+/// Stores `src` big-endian at `__e` (clobbers `__t`, `__u`, `__w`).
+priv fn m9_store16_at_e(out: str, src: str) -> str {
+    let b = m9_add(out, "__t")
+    let b = m9_add(b, src)
+    let b = m9_add(b, "0x8")
+    let b = m9_add(b, ">>")
+    let b = m9_add(b, "0xff")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "__t")
+    let b = m9_add(b, "=[__e]")
+    let b = m9_ea_plus(b, "__e", 1)
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, src)
+    let b = m9_add(b, "0xff")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "__u")
+    m9_add(b, "=[__e]")
+}
+
+/// Reads an operand into `dst` masked to 8 or 16 bits.
+priv fn m9_read_op(out: str, op: M9Op, dst: str, bits: u64) -> Option<str> {
+    let mask: u64 = if bits == 16 { 0xffff } else { 0xff }
+    if op.kind is .Imm {
+        return .Some(m9_set_imm(out, dst, op.value & mask))
+    }
+    let b = m9_emit_ea(out, op)?
+    if bits == 16 {
+        return .Some(m9_load16_at_e(b, dst))
+    }
+    let b = m9_add(b, dst)
+    let b = m9_add(b, "[__e]")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, dst)
+    let b = m9_add(b, dst)
+    let b = m9_add(b, "0xff")
+    let b = m9_add(b, "&")
+    .Some(m9_add(b, "="))
+}
+
+/// Writes `src` to a memory operand (bit width selects byte vs big-endian word).
+priv fn m9_write_mem(out: str, op: M9Op, src: str, bits: u64) -> Option<str> {
+    let b = m9_emit_ea(out, op)?
+    if bits == 16 {
+        return .Some(m9_store16_at_e(b, src))
+    }
+    let b = m9_add(b, src)
+    .Some(m9_add(b, "=[__e]"))
+}
+
+/// Loads a register (or `d`) into `dst`, masked to its width.
+priv fn m9_read_reg(out: str, dst: str, name: str) -> Option<str> {
+    if name == "a" || name == "b" || name == "cc" || name == "dp" {
+        let b = m9_add(out, dst)
+        let b = m9_add(b, name)
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "="))
+    }
+    if name == "d" || name == "x" || name == "y" || name == "u" || name == "s" || name == "pc" {
+        let b = m9_add(out, dst)
+        let b = m9_add(b, name)
+        let b = m9_add(b, "0xffff")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "="))
+    }
+    .None
+}
+
+/// Writes `src` to a register (or `d`, updating `a`/`b`).
+priv fn m9_write_reg(out: str, name: str, src: str) -> Option<str> {
+    if name == "a" || name == "b" || name == "cc" || name == "dp" {
+        let b = m9_add(out, name)
+        let b = m9_add(b, src)
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        if name == "a" {
+            let b = m9_add(b, "d")
+            let b = m9_add(b, src)
+            let b = m9_add(b, "0xff")
+            let b = m9_add(b, "&")
+            let b = m9_add(b, "0x8")
+            let b = m9_add(b, "<<")
+            let b = m9_add(b, "b")
+            let b = m9_add(b, "0xff")
+            let b = m9_add(b, "&")
+            let b = m9_add(b, "|")
+            let b = m9_add(b, "0xffff")
+            let b = m9_add(b, "&")
+            return .Some(m9_add(b, "="))
+        }
+        if name == "b" {
+            let b = m9_add(b, "d")
+            let b = m9_add(b, "a")
+            let b = m9_add(b, "0xff")
+            let b = m9_add(b, "&")
+            let b = m9_add(b, "0x8")
+            let b = m9_add(b, "<<")
+            let b = m9_add(b, src)
+            let b = m9_add(b, "0xff")
+            let b = m9_add(b, "&")
+            let b = m9_add(b, "|")
+            let b = m9_add(b, "0xffff")
+            let b = m9_add(b, "&")
+            return .Some(m9_add(b, "="))
+        }
+        return .Some(b)
+    }
+    if name == "d" {
+        let b = m9_add(out, "d")
+        let b = m9_add(b, src)
+        let b = m9_add(b, "0xffff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "a")
+        let b = m9_add(b, src)
+        let b = m9_add(b, "0x8")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "b")
+        let b = m9_add(b, src)
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "="))
+    }
+    if name == "x" || name == "y" || name == "u" || name == "s" || name == "pc" {
+        let b = m9_add(out, name)
+        let b = m9_add(b, src)
+        let b = m9_add(b, "0xffff")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "="))
+    }
+    .None
+}
+
+/// Computes `__x op __y` into `__r` and N/Z/V/C in `cc` (8 or 16 bit).
+/// For subtraction, C is the 6809 borrow flag.
+priv fn m9_alu_flags(out: str, bits: u64, is_sub: bool, with_carry: bool) -> str {
+    let mask: u64 = if bits == 16 { 0xffff } else { 0xff }
+    let sign: u64 = if bits == 16 { 0x8000 } else { 0x80 }
+    let b = m9_add(out, "__c")
+    if with_carry {
+        b = m9_add(b, "cc")
+        b = m9_add(b, "0x1")
+        b = m9_add(b, "&")
+    } else {
+        b = m9_add(b, "0")
+    }
+    let b = m9_add(b, "=")
+    if !is_sub {
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "+")
+        if with_carry {
+            b = m9_add(b, "__c")
+            b = m9_add(b, "+")
+        }
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, m9_imm(mask))
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, m9_imm(mask))
+        let b = m9_add(b, ">")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_C, "__v")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "^")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "^")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, m9_imm(sign))
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0")
+        let b = m9_add(b, "!=")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_V, "__v")
+        m9_set_nz(b, "__r", bits, false)
+    } else {
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, "__y")
+        if with_carry {
+            b = m9_add(b, "__c")
+            b = m9_add(b, "+")
+        }
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, "-")
+        let b = m9_add(b, m9_imm(mask))
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, "<")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_C, "__v")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "^")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "^")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, m9_imm(sign))
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0")
+        let b = m9_add(b, "!=")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_V, "__v")
+        m9_set_nz(b, "__r", bits, false)
+    }
+}
+
+/// Sets N/Z and clears V from `__r`, preserving C.
+priv fn m9_logic_flags(out: str, bits: u64) -> str {
+    m9_set_nz(out, "__r", bits, true)
+}
+
+priv fn m9_lift_load(insn: Instruction, reg: str, bits: u64) -> Option<str> {
+    let op = m9_parse_op(insn.operands)?
+    let b = m9_read_op("", op, "__r", bits)?
+    let b = m9_write_reg(b, reg, "__r")?
+    return .Some(m9_set_nz(b, "__r", bits, true))
+}
+
+priv fn m9_lift_store(insn: Instruction, reg: str, bits: u64) -> Option<str> {
+    let op = m9_parse_op(insn.operands)?
+    let b = m9_read_reg("", "__r", reg)?
+    m9_write_mem(b, op, "__r", bits)
+}
+
+priv fn m9_lift_binary(insn: Instruction, reg: str, bits: u64, is_sub: bool, with_carry: bool, write: bool) -> Option<str> {
+    let op = m9_parse_op(insn.operands)?
+    let b = m9_read_reg("", "__x", reg)?
+    let b = m9_read_op(b, op, "__y", bits)?
+    let b = m9_alu_flags(b, bits, is_sub, with_carry)
+    if !write {
+        return .Some(b)
+    }
+    .Some(m9_write_reg(b, reg, "__r")?)
+}
+
+priv fn m9_lift_logic(insn: Instruction, reg: str, bits: u64, op_tok: str, write: bool) -> Option<str> {
+    let op = m9_parse_op(insn.operands)?
+    let b = m9_read_reg("", "__x", reg)?
+    let b = m9_read_op(b, op, "__y", bits)?
+    let mask: u64 = if bits == 16 { 0xffff } else { 0xff }
+    let b = m9_add(b, "__r")
+    let b = m9_add(b, "__x")
+    let b = m9_add(b, "__y")
+    let b = m9_add(b, op_tok)
+    let b = m9_add(b, m9_imm(mask))
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    let b = if write {
+        m9_write_reg(b, reg, "__r")?
+    } else {
+        b
+    }
+    .Some(m9_logic_flags(b, bits))
+}
+
+/// Shift/rotate index: 1 ASL, 2 LSR, 3 ROL, 4 ROR, 5 ASR on `__x` -> `__r`, flags in cc.
+priv fn m9_compute_shift(out: str, kind: u64) -> str {
+    let b = out.clone()
+    // __c = old carry bit in bit 0
+    let b = m9_add(b, "__c")
+    let b = m9_add(b, "cc")
+    let b = m9_add(b, "0x1")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    // __v = shifted-out bit
+    let b = if kind == 1 || kind == 3 {
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x7")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "1")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, "<<")
+        if kind == 3 {
+            b = m9_add(b, "__c")
+            b = m9_add(b, "|")
+        }
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        m9_add(b, "=")
+    } else if kind == 2 || kind == 5 {
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, ">>")
+        if kind == 5 {
+            b = m9_add(b, "__x")
+            b = m9_add(b, "0x80")
+            b = m9_add(b, "&")
+            b = m9_add(b, "|")
+        }
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        m9_add(b, "=")
+    } else {
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "__c")
+        let b = m9_add(b, "0x7")
+        let b = m9_add(b, "<<")
+        let b = m9_add(b, "|")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        m9_add(b, "=")
+    }
+    let b = m9_set_flag(b, M9_C, "__v")
+    let b = m9_set_nz(b, "__r", 8, false)
+    // V = N xor C
+    let b = m9_add(b, "__v")
+    let b = m9_add(b, "cc")
+    let b = m9_add(b, "0x8")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "0")
+    let b = m9_add(b, "!=")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "__v")
+    let b = m9_add(b, "__v")
+    let b = m9_add(b, "cc")
+    let b = m9_add(b, "0x1")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "0")
+    let b = m9_add(b, "!=")
+    let b = m9_add(b, "^")
+    let b = m9_add(b, "=")
+    m9_set_flag(b, M9_V, "__v")
+}
+
+/// Unary op base: neg, com, inc, dec, tst, clr, asl, lsr, rol, ror, asr.
+priv fn m9_lift_unary(insn: Instruction, base: str, acc_reg: str) -> Option<str> {
+    let is_acc = acc_reg.len() > 0
+    let op = if is_acc {
+        if !insn.operands.is_empty() {
+            return .None
+        }
+        M9Op {
+            kind: .Direct,
+            value: 0,
+            indirect: false,
+            idx: .None,
+            base: "",
+            acc: "",
+            offset: 0,
+        }
+    } else {
+        m9_parse_op(insn.operands)?
+    }
+    let b = if is_acc {
+        m9_read_reg("", "__x", acc_reg)?
+    } else {
+        let b = m9_emit_ea("", op)?
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "[__e]")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        m9_add(b, "=")
+    }
+    let b = if base == "neg" {
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "0")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "-")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "0")
+        let b = m9_add(b, "!=")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_C, "__v")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x80")
+        let b = m9_add(b, "==")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_V, "__v")
+        m9_set_nz(b, "__r", 8, false)
+    } else if base == "com" {
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "^")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag_const(b, M9_C, true)
+        m9_set_nz(b, "__r", 8, true)
+    } else if base == "clr" {
+        let b = m9_set_imm(b, "__r", 0)
+        let b = m9_set_flag_const(b, M9_N, false)
+        let b = m9_set_flag_const(b, M9_V, false)
+        let b = m9_set_flag_const(b, M9_C, false)
+        m9_set_flag_const(b, M9_Z, true)
+    } else if base == "inc" {
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, "+")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x7f")
+        let b = m9_add(b, "==")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_V, "__v")
+        m9_set_nz(b, "__r", 8, false)
+    } else if base == "dec" {
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, "-")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "0x80")
+        let b = m9_add(b, "==")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_V, "__v")
+        m9_set_nz(b, "__r", 8, false)
+    } else if base == "tst" {
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "=")
+        m9_set_nz(b, "__r", 8, true)
+    } else if base == "asl" {
+        m9_compute_shift(b, 1)
+    } else if base == "lsr" {
+        m9_compute_shift(b, 2)
+    } else if base == "rol" {
+        m9_compute_shift(b, 3)
+    } else if base == "ror" {
+        m9_compute_shift(b, 4)
+    } else if base == "asr" {
+        m9_compute_shift(b, 5)
+    } else {
+        return .None
+    }
+    if base == "tst" {
+        return .Some(b)
+    }
+    let b = if is_acc {
+        m9_write_reg(b, acc_reg, "__r")?
+    } else {
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "=[__e]")
+        b
+    }
+    .Some(b)
+}
+
+/// Emits code pushing a 16-bit value from scratch token `src` onto stack reg `sp`.
+priv fn m9_tmp_plus1(out: str, sp: str) -> str {
+    let b = m9_add(out, "__u")
+    let b = m9_add(b, sp)
+    let b = m9_add(b, "0x1")
+    let b = m9_add(b, "+")
+    let b = m9_add(b, "0xffff")
+    let b = m9_add(b, "&")
+    m9_add(b, "=")
+}
+
+priv fn m9_push16(out: str, sp: str, src: str) -> str {
+    let b = m9_ea_minus(out, sp, 2)
+    let b = m9_add(b, "__t")
+    let b = m9_add(b, src)
+    let b = m9_add(b, "0x8")
+    let b = m9_add(b, ">>")
+    let b = m9_add(b, "0xff")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "__t")
+    let b = m9_add(b, "=[${sp}]")
+    let b = m9_tmp_plus1(b, sp)
+    let b = m9_add(b, "__w")
+    let b = m9_add(b, src)
+    let b = m9_add(b, "0xff")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "__w")
+    m9_add(b, "=[__u]")
+}
+
+priv fn m9_pop16(out: str, sp: str, dst: str) -> str {
+    let b = m9_add(out, "__t")
+    let b = m9_add(b, "[${sp}]")
+    let b = m9_add(b, "=")
+    let b = m9_tmp_plus1(b, sp)
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, "[__u]")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, dst)
+    let b = m9_add(b, "__t")
+    let b = m9_add(b, "0x8")
+    let b = m9_add(b, "<<")
+    let b = m9_add(b, "__u")
+    let b = m9_add(b, "|")
+    let b = m9_add(b, "0xffff")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    m9_ea_plus(b, sp, 2)
+}
+
+priv fn m9_stop_imm(out: str, sp: str, value: u64) -> str {
+    let b = m9_ea_minus(out, sp, 2)
+    let b = m9_add(b, m9_imm((value >> 8) & 0xff))
+    let b = m9_add(b, "=[${sp}]")
+    let b = m9_tmp_plus1(b, sp)
+    let b = m9_add(b, m9_imm(value & 0xff))
+    m9_add(b, "=[__u]")
+}
+
+priv fn m9_split_ops(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0 {
+        return .Some(out)
+    }
+    if text.len() > M9_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn m9_lift_tfr(insn: Instruction, is_exg: bool) -> Option<str> {
+    let .Some(parts) = m9_split_ops(insn.operands, 2) else { return .None }
+    if parts.len() != 2 {
+        return .None
+    }
+    let src = parts[0]
+    let dst = parts[1]
+    let src8 = src == "a" || src == "b" || src == "cc" || src == "dp"
+    let dst8 = dst == "a" || dst == "b" || dst == "cc" || dst == "dp"
+    let src16 = src == "d" || src == "x" || src == "y" || src == "u" || src == "s" || src == "pc"
+    let dst16 = dst == "d" || dst == "x" || dst == "y" || dst == "u" || dst == "s" || dst == "pc"
+    if !((src8 && dst8) || (src16 && dst16)) {
+        return .None
+    }
+    if !is_exg {
+        let b = m9_read_reg("", "__r", src)?
+        return m9_write_reg(b, dst, "__r")
+    }
+    let b = m9_read_reg("", "__x", src)?
+    let b = m9_read_reg(b, "__y", dst)?
+    let b = m9_write_reg(b, src, "__y")?
+    m9_write_reg(b, dst, "__x")
+}
+
+priv fn m9_is_stack_reg(text: str) -> bool {
+    text == "cc" || text == "a" || text == "b" || text == "dp" || text == "x" || text == "y"
+        || text == "u" || text == "s" || text == "pc"
+}
+
+priv fn m9_reg_width(name: str) -> u64 {
+    if name == "cc" || name == "a" || name == "b" || name == "dp" {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn m9_lift_stack(insn: Instruction, push: bool, sp: str) -> Option<str> {
+    if insn.operands.len() > M9_MAX_TEXT {
+        return .None
+    }
+    let .Some(parts) = m9_split_ops(insn.operands, 8) else { return .None }
+    let i: u64 = 0
+    while i < parts.len() {
+        if !m9_is_stack_reg(parts[i]) {
+            return .None
+        }
+        i += 1
+    }
+    let b = ""
+    if push {
+        let idx = parts.len()
+        while idx > 0 {
+            let k = idx - 1
+            let name = parts[k].clone()
+            if m9_reg_width(name) == 1 {
+                b = m9_ea_minus(b, sp, 1)
+                b = m9_read_reg(b, "__x", name)?
+                b = m9_add(b, "__x")
+                b = m9_add(b, "=[${sp}]")
+            } else {
+                b = m9_read_reg(b, "__r", name)?
+                b = m9_push16(b, sp, "__r")
+            }
+            idx -= 1
+        }
+    } else {
+        let k: u64 = 0
+        while k < parts.len() {
+            let name = parts[k].clone()
+            if m9_reg_width(name) == 1 {
+                b = m9_add(b, "__r")
+                b = m9_add(b, "[${sp}]")
+                b = m9_add(b, "=")
+                b = m9_ea_plus(b, sp, 1)
+                b = m9_write_reg(b, name, "__r")?
+            } else {
+                b = m9_pop16(b, sp, "__r")
+                b = m9_write_reg(b, name, "__r")?
+            }
+            k += 1
+        }
+    }
+    .Some(b)
+}
+
+priv fn m9_parse_target(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() == 0 || t.len() > 8 {
+        return .None
+    }
+    let .Some(v) = m9_parse_hex(t) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Appends a condition expression for branch base (without `lb` prefix), leaving 0/1.
+priv fn m9_cond(out: str, base: str) -> Option<str> {
+    let b = out.clone()
+    if base == "hi" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x5")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "!"))
+    }
+    if base == "ls" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x5")
+        return .Some(m9_add(b, "&"))
+    }
+    if base == "cc" || base == "hs" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "!"))
+    }
+    if base == "cs" || base == "lo" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x1")
+        return .Some(m9_add(b, "&"))
+    }
+    if base == "ne" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x4")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "!"))
+    }
+    if base == "eq" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x4")
+        return .Some(m9_add(b, "&"))
+    }
+    if base == "vc" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x2")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "!"))
+    }
+    if base == "vs" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x2")
+        return .Some(m9_add(b, "&"))
+    }
+    if base == "pl" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x8")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "!"))
+    }
+    if base == "mi" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x8")
+        return .Some(m9_add(b, "&"))
+    }
+    if base == "ge" || base == "lt" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x8")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0x3")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x2")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "^")
+        if base == "ge" {
+            return .Some(m9_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    if base == "gt" || base == "le" {
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x4")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0x2")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x8")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0x3")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, "0x2")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "0x1")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "^")
+        let b = m9_add(b, "|")
+        if base == "gt" {
+            return .Some(m9_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn m9_branch_base(m: str) -> Option<(str, bool)> {
+    if m.starts_with("lb") && m.len() >= 4 {
+        let rest = m[2..].clone()
+        if rest == "ra" {
+            return .Some(("ra", true))
+        }
+        if rest == "rn" {
+            return .Some(("rn", true))
+        }
+        return .Some((rest, true))
+    }
+    if m == "bra" {
+        return .Some(("ra", false))
+    }
+    if m == "brn" {
+        return .Some(("rn", false))
+    }
+    if m == "bhi" || m == "bls" || m == "bcc" || m == "bcs" || m == "bne" || m == "beq"
+        || m == "bvc" || m == "bvs" || m == "bpl" || m == "bmi" || m == "bge" || m == "blt"
+        || m == "bgt" || m == "ble" {
+        return .Some((m[1..].clone(), false))
+    }
+    .None
+}
+
+priv fn m9_lift_branch(insn: Instruction) -> Option<str> {
+    let .Some(pair) = m9_branch_base(insn.mnemonic) else { return .None }
+    let base = pair.0
+    let target = m9_parse_target(insn.operands)?
+    let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    if base == "ra" {
+        return .Some(m9_set_imm("", "pc", target))
+    }
+    let b = m9_set_imm("", "pc", next)
+    if base == "rn" {
+        return .Some(b)
+    }
+    let b = m9_cond(b, base)?
+    let b = m9_add(b, "?{")
+    let b = m9_add(b, "pc")
+    let b = m9_add(b, m9_imm(target))
+    let b = m9_add(b, "=")
+    .Some(m9_add(b, "}"))
+}
+
+priv fn m9_lift_call(insn: Instruction, is_bsr: bool) -> Option<str> {
+    let target = if is_bsr {
+        m9_parse_target(insn.operands)?
+    } else {
+        let op = m9_parse_op(insn.operands)?
+        let b = m9_emit_ea("", op)?
+        let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+        let b = m9_ea_minus(b, "s", 2)
+        let b = m9_set_imm(b, "__t", (next >> 8) & 0xff)
+        let b = m9_add(b, "__t")
+        let b = m9_add(b, "=[s]")
+        let b = m9_tmp_plus1(b, "s")
+        let b = m9_set_imm(b, "__w", next & 0xff)
+        let b = m9_add(b, "__w")
+        let b = m9_add(b, "=[__u]")
+        let b = m9_add(b, "pc")
+        let b = m9_add(b, "__e")
+        let b = m9_add(b, "0xffff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        return .Some(b)
+    }
+    let next = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+    let b = m9_stop_imm("", "s", next)
+    .Some(m9_set_imm(b, "pc", target))
+}
+
+priv fn m9_lift_jmp(insn: Instruction) -> Option<str> {
+    let op = m9_parse_op(insn.operands)?
+    let b = m9_emit_ea("", op)?
+    let b = m9_add(b, "pc")
+    let b = m9_add(b, "__e")
+    let b = m9_add(b, "0xffff")
+    let b = m9_add(b, "&")
+    .Some(m9_add(b, "="))
+}
+
+priv fn m9_lift_rts(insn: Instruction) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    .Some(m9_pop16("", "s", "pc"))
+}
+
+priv fn m9_lift_rti(insn: Instruction) -> Option<str> {
+    if !insn.operands.is_empty() {
+        return .None
+    }
+    // Pull CC first, then if E was set pull A,B,DP,X,Y,U, then PC.
+    let b = m9_add("", "__r")
+    let b = m9_add(b, "[s]")
+    let b = m9_add(b, "=")
+    let b = m9_ea_plus(b, "s", 1)
+    let b = m9_add(b, "cc")
+    let b = m9_add(b, "__r")
+    let b = m9_add(b, "0xff")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "=")
+    let b = m9_add(b, "cc")
+    let b = m9_add(b, "0x80")
+    let b = m9_add(b, "&")
+    let b = m9_add(b, "?{")
+    // pull A, B, DP (bytes)
+    let b = m9_pull_byte_rti(b, "a")
+    let b = m9_pull_byte_rti(b, "b")
+    let b = m9_pull_byte_rti(b, "dp")
+    let b = m9_pop16(b, "s", "__r")
+    let b = m9_write_reg(b, "x", "__r")?
+    let b = m9_pop16(b, "s", "__r")
+    let b = m9_write_reg(b, "y", "__r")?
+    let b = m9_pop16(b, "s", "__r")
+    let b = m9_write_reg(b, "u", "__r")?
+    let b = m9_add(b, "}")
+    .Some(m9_pop16(b, "s", "pc"))
+}
+
+priv fn m9_pull_byte_rti(out: str, reg: str) -> str {
+    let b = m9_add(out, reg)
+    let b = m9_add(b, "[s]")
+    let b = m9_add(b, "=")
+    m9_ea_plus(b, "s", 1)
+}
+
+pub fn lift_m6809(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > M9_MAX_MNEMONIC || insn.operands.len() > M9_MAX_TEXT {
+        return .None
+    }
+    if m == "nop" {
+        if insn.operands.is_empty() {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "lda" {
+        return m9_lift_load(insn, "a", 8)
+    }
+    if m == "ldb" {
+        return m9_lift_load(insn, "b", 8)
+    }
+    if m == "ldd" {
+        return m9_lift_load(insn, "d", 16)
+    }
+    if m == "ldx" {
+        return m9_lift_load(insn, "x", 16)
+    }
+    if m == "ldy" {
+        return m9_lift_load(insn, "y", 16)
+    }
+    if m == "ldu" {
+        return m9_lift_load(insn, "u", 16)
+    }
+    if m == "lds" {
+        return m9_lift_load(insn, "s", 16)
+    }
+    if m == "sta" {
+        return m9_lift_store(insn, "a", 8)
+    }
+    if m == "stb" {
+        return m9_lift_store(insn, "b", 8)
+    }
+    if m == "std" {
+        return m9_lift_store(insn, "d", 16)
+    }
+    if m == "stx" {
+        return m9_lift_store(insn, "x", 16)
+    }
+    if m == "sty" {
+        return m9_lift_store(insn, "y", 16)
+    }
+    if m == "stu" {
+        return m9_lift_store(insn, "u", 16)
+    }
+    if m == "sts" {
+        return m9_lift_store(insn, "s", 16)
+    }
+    if m == "leax" {
+        return m9_lift_leax(insn, "x")
+    }
+    if m == "leay" {
+        return m9_lift_leax(insn, "y")
+    }
+    if m == "leas" {
+        return m9_lift_leax(insn, "s")
+    }
+    if m == "leau" {
+        return m9_lift_leax(insn, "u")
+    }
+    if m == "tfr" {
+        return m9_lift_tfr(insn, false)
+    }
+    if m == "exg" {
+        return m9_lift_tfr(insn, true)
+    }
+    if m == "pshs" {
+        return m9_lift_stack(insn, true, "s")
+    }
+    if m == "puls" {
+        return m9_lift_stack(insn, false, "s")
+    }
+    if m == "pshu" {
+        return m9_lift_stack(insn, true, "u")
+    }
+    if m == "pulu" {
+        return m9_lift_stack(insn, false, "u")
+    }
+    if m == "adda" {
+        return m9_lift_binary(insn, "a", 8, false, false, true)
+    }
+    if m == "addb" {
+        return m9_lift_binary(insn, "b", 8, false, false, true)
+    }
+    if m == "addd" {
+        return m9_lift_binary(insn, "d", 16, false, false, true)
+    }
+    if m == "adca" {
+        return m9_lift_binary(insn, "a", 8, false, true, true)
+    }
+    if m == "adcb" {
+        return m9_lift_binary(insn, "b", 8, false, true, true)
+    }
+    if m == "suba" {
+        return m9_lift_binary(insn, "a", 8, true, false, true)
+    }
+    if m == "subb" {
+        return m9_lift_binary(insn, "b", 8, true, false, true)
+    }
+    if m == "subd" {
+        return m9_lift_binary(insn, "d", 16, true, false, true)
+    }
+    if m == "sbca" {
+        return m9_lift_binary(insn, "a", 8, true, true, true)
+    }
+    if m == "sbcb" {
+        return m9_lift_binary(insn, "b", 8, true, true, true)
+    }
+    if m == "cmpa" {
+        return m9_lift_binary(insn, "a", 8, true, false, false)
+    }
+    if m == "cmpb" {
+        return m9_lift_binary(insn, "b", 8, true, false, false)
+    }
+    if m == "cmpd" {
+        return m9_lift_binary(insn, "d", 16, true, false, false)
+    }
+    if m == "cmpx" {
+        return m9_lift_binary(insn, "x", 16, true, false, false)
+    }
+    if m == "cmpy" {
+        return m9_lift_binary(insn, "y", 16, true, false, false)
+    }
+    if m == "cmpu" {
+        return m9_lift_binary(insn, "u", 16, true, false, false)
+    }
+    if m == "cmps" {
+        return m9_lift_binary(insn, "s", 16, true, false, false)
+    }
+    if m == "anda" {
+        return m9_lift_logic(insn, "a", 8, "&", true)
+    }
+    if m == "andb" {
+        return m9_lift_logic(insn, "b", 8, "&", true)
+    }
+    if m == "ora" {
+        return m9_lift_logic(insn, "a", 8, "|", true)
+    }
+    if m == "orb" {
+        return m9_lift_logic(insn, "b", 8, "|", true)
+    }
+    if m == "eora" {
+        return m9_lift_logic(insn, "a", 8, "^", true)
+    }
+    if m == "eorb" {
+        return m9_lift_logic(insn, "b", 8, "^", true)
+    }
+    if m == "bita" {
+        return m9_lift_logic(insn, "a", 8, "&", false)
+    }
+    if m == "bitb" {
+        return m9_lift_logic(insn, "b", 8, "&", false)
+    }
+    if m == "neg" || m == "nega" || m == "negb" {
+        return m9_lift_unary(insn, "neg", m9_acc_of(m))
+    }
+    if m == "com" || m == "coma" || m == "comb" {
+        return m9_lift_unary(insn, "com", m9_acc_of(m))
+    }
+    if m == "lsr" || m == "lsra" || m == "lsrb" {
+        return m9_lift_unary(insn, "lsr", m9_acc_of(m))
+    }
+    if m == "ror" || m == "rora" || m == "rorb" {
+        return m9_lift_unary(insn, "ror", m9_acc_of(m))
+    }
+    if m == "asr" || m == "asra" || m == "asrb" {
+        return m9_lift_unary(insn, "asr", m9_acc_of(m))
+    }
+    if m == "asl" || m == "asla" || m == "aslb" {
+        return m9_lift_unary(insn, "asl", m9_acc_of(m))
+    }
+    if m == "rol" || m == "rola" || m == "rolb" {
+        return m9_lift_unary(insn, "rol", m9_acc_of(m))
+    }
+    if m == "dec" || m == "deca" || m == "decb" {
+        return m9_lift_unary(insn, "dec", m9_acc_of(m))
+    }
+    if m == "inc" || m == "inca" || m == "incb" {
+        return m9_lift_unary(insn, "inc", m9_acc_of(m))
+    }
+    if m == "tst" || m == "tsta" || m == "tstb" {
+        return m9_lift_unary(insn, "tst", m9_acc_of(m))
+    }
+    if m == "clr" || m == "clra" || m == "clrb" {
+        return m9_lift_unary(insn, "clr", m9_acc_of(m))
+    }
+    if m == "orcc" {
+        let op = m9_parse_op(insn.operands)?
+        if op.kind != .Imm || op.value > 0xff {
+            return .None
+        }
+        let b = m9_add("", "cc")
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, m9_imm(op.value))
+        let b = m9_add(b, "|")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "="))
+    }
+    if m == "andcc" {
+        let op = m9_parse_op(insn.operands)?
+        if op.kind != .Imm || op.value > 0xff {
+            return .None
+        }
+        let b = m9_add("", "cc")
+        let b = m9_add(b, "cc")
+        let b = m9_add(b, m9_imm(op.value))
+        let b = m9_add(b, "&")
+        return .Some(m9_add(b, "="))
+    }
+    if m == "mul" {
+        if !insn.operands.is_empty() {
+            return .None
+        }
+        // d = a * b; Z from result, C = bit7 of B; N/V preserved.
+        let b = m9_read_reg("", "__x", "a")?
+        let b = m9_read_reg(b, "__y", "b")?
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "*")
+        let b = m9_add(b, "0xffff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_write_reg(b, "d", "__r")?
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "0")
+        let b = m9_add(b, "==")
+        let b = m9_add(b, "=")
+        let b = m9_set_flag(b, M9_Z, "__v")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "0x7")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "1")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        return .Some(m9_set_flag(b, M9_C, "__v"))
+    }
+    if m == "sex" {
+        if !insn.operands.is_empty() {
+            return .None
+        }
+        // a = sign(B); N/Z from D (same as B), V cleared, C preserved.
+        let b = m9_read_reg("", "__y", "b")?
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "0x7")
+        let b = m9_add(b, ">>")
+        let b = m9_add(b, "1")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "0")
+        let b = m9_add(b, "__v")
+        let b = m9_add(b, "-")
+        let b = m9_add(b, "0xff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        let b = m9_write_reg(b, "a", "__r")?
+        return .Some(m9_set_nz(b, "__y", 8, true))
+    }
+    if m == "abx" {
+        if !insn.operands.is_empty() {
+            return .None
+        }
+        let b = m9_read_reg("", "__x", "b")?
+        let b = m9_read_reg(b, "__y", "x")?
+        let b = m9_add(b, "__r")
+        let b = m9_add(b, "__y")
+        let b = m9_add(b, "__x")
+        let b = m9_add(b, "+")
+        let b = m9_add(b, "0xffff")
+        let b = m9_add(b, "&")
+        let b = m9_add(b, "=")
+        return m9_write_reg(b, "x", "__r")
+    }
+    if m == "bsr" || m == "lbsr" {
+        return m9_lift_call(insn, true)
+    }
+    if m == "jsr" {
+        return m9_lift_call(insn, false)
+    }
+    if m == "jmp" {
+        return m9_lift_jmp(insn)
+    }
+    if m == "rts" {
+        return m9_lift_rts(insn)
+    }
+    if m == "rti" {
+        return m9_lift_rti(insn)
+    }
+    if m9_branch_base(m) is .Some(_) {
+        return m9_lift_branch(insn)
+    }
+    .None
+}
+
+priv fn m9_acc_of(m: str) -> str {
+    if m.ends_with("a") {
+        return "a"
+    }
+    if m.ends_with("b") {
+        return "b"
+    }
+    ""
+}
+
+priv fn m9_lift_leax(insn: Instruction, reg: str) -> Option<str> {
+    let op = m9_parse_op(insn.operands)?
+    if op.kind != .Indexed {
+        return .None
+    }
+    let b = m9_emit_ea("", op)?
+    let b = m9_write_reg(b, reg, "__e")?
+    let b = m9_add(b, "__v")
+    let b = m9_add(b, "__e")
+    let b = m9_add(b, "0")
+    let b = m9_add(b, "==")
+    let b = m9_add(b, "=")
+    .Some(m9_set_flag(b, M9_Z, "__v"))
+}
+
+pub fn lift_m6809_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 5) else { return .None }
+    let .Some(insn) = decode_m6809(buf.view_of(), addr) else { return .None }
+    lift_m6809(insn)
+}

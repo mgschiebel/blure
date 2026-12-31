@@ -1,0 +1,1259 @@
+/// NEC V810 → ESIL lifter: turns one decoded `Instruction` from `v810.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `r0`..`r31` are 32-bit general registers (writes mask `0xffffffff`). `r31` is the link
+///   register written by `jal`.
+/// - `pc` is the 32-bit program counter (written by branches/calls/returns).
+/// - `psw` holds the V810 processor status word: Z `0x01`, S `0x02`, OV `0x04`, CY `0x08`,
+///   ID `0x10` (interrupt-disable bit used by `ei`/`di`). Other bits are preserved.
+///   `ldsr`/`stsr` map `PSW` to `psw` and the other system registers to lowercase register
+///   names (`eipc`, `eipsw`, `fepc`, `fepsw`, `ecr`, `pir`, `tkcw`, `chcw`, `adtra`).
+///
+/// Memory is little-endian byte-addressed: 16/32-bit accesses assemble/store the low byte at
+/// the lowest address. `ld.b`/`ld.h` sign-extend their loaded value; `st.*`/`in.*`/`out.*`
+/// use the same flat memory cells with the I/O address as the byte address.
+///
+/// Supported subset (everything else returns `.None`): `nop`, `mov` (register and signed-5
+/// immediate), `movhi`, `movea`, `addi`, `ori`/`andi`/`xori`, `add`/`sub`/`cmp`, `and`/`or`/
+/// `xor`/`not`, `shl`/`shr`/`sar` (register and immediate counts masked to 5 bits), `mul`/
+/// `mulu` (low 32 bits), `div`/`divu` (32-bit quotient, divide-by-zero yields 0), `setf`,
+/// `ei`/`di`, `ldsr`/`stsr`, `ld.*`/`st.*`/`in.*`/`out.*`, `jmp`/`jr`/`jal`, `bv`/`bl`/`be`/
+/// `bnh`/`bn`/`br`/`blt`/`ble`/`bnv`/`bnl`/`bne`/`bh`/`bp`/`bge`/`bgt`, `reti` (restores
+/// `pc`/`psw` from `eipc`/`eipsw`), `trap` (no-op), `halt` (no-op), and the VUE extension
+/// sign-extension names `xb`/`xh`/`extb`/`extw`/`sxb`/`sxh`/`zxh`. Floating-point, bit-string
+/// and `caxi`/`rev`/`mpyhw` forms are not lifted.
+///
+/// Scratch registers `__e` (effective address), `__x`/`__y` (operands), `__r` (result),
+/// `__t`/`__u`/`__w` (wide/address temporaries), `__v` (flag/condition temp) and `__c`
+/// (shift count) stay in the resulting `IlState.regs`. Every expression consumes its operands
+/// and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+priv const V8_MAX_MNEMONIC: u64 = 16
+priv const V8_MAX_TEXT: u64 = 128
+priv const V8_MAX_OPERAND: u64 = 64
+
+priv const V8_Z: u64 = 0x01
+priv const V8_S: u64 = 0x02
+priv const V8_OV: u64 = 0x04
+priv const V8_CY: u64 = 0x08
+priv const V8_ID: u64 = 0x10
+priv const V8_MASK: u64 = 0xffffffff
+priv const V8_SIGN: u64 = 0x80000000
+
+priv struct V8Mem {
+    disp: i64
+    base: str
+}
+
+priv fn v8_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn v8_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn v8_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn v8_parse_dec(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 12 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !v8_is_digit(b) {
+            return .None
+        }
+        let dig = (b - '0').to_u64()
+        if val > (std.u64.MAX - dig) / 10 {
+            return .None
+        }
+        val = val * 10 + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn v8_parse_signed(text: str) -> Option<i64> {
+    if text.len() == 0 || text.len() > 16 {
+        return .None
+    }
+    let neg = text.byte(0) == '-'
+    let t = if neg { text[1..].trim().clone() } else { text.trim().clone() }
+    let .Some(mag) = v8_parse_dec(t) else { return .None }
+    if neg {
+        if mag > 0x80000000 {
+            return .None
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    if mag > 0x7fffffff {
+        return .None
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn v8_i64_raw(v: i64) -> u64 {
+    if v < 0 {
+        let mag = (0 - (v + 1)).to_u64() + 1
+        (std.u64.MAX - mag + 1) & V8_MASK
+    } else {
+        v.to_u64() & V8_MASK
+    }
+}
+
+priv fn v8_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '0' || text.byte(1) != 'x' {
+        return .None
+    }
+    let digits = text[2..].clone()
+    if digits.len() == 0 || digits.len() > 8 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn v8_parse_reg(text: str) -> Option<str> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(v) = v8_parse_dec(text[1..].clone()) else { return .None }
+    if v > 31 {
+        return .None
+    }
+    .Some("r${v}")
+}
+
+/// Splits comma-separated operands (trimmed) into at most `max_parts` parts.
+priv fn v8_split_ops(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() == 0 {
+        return .Some(out)
+    }
+    if text.len() > V8_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses `disp[rN]` memory operands.
+priv fn v8_parse_mem(text: str) -> Option<V8Mem> {
+    if text.len() < 4 || text.len() > V8_MAX_OPERAND || text.byte(text.len() - 1) != ']' {
+        return .None
+    }
+    let open: i64 = -1
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' {
+            open = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if open < 0 {
+        return .None
+    }
+    let op = open.to_u64()
+    let pre = text[0..op].trim().clone()
+    let inner = text[op + 1..text.len() - 1].trim().clone()
+    let .Some(disp) = v8_parse_signed(pre) else { return .None }
+    if disp < -32768 || disp > 32767 {
+        return .None
+    }
+    let .Some(base) = v8_parse_reg(inner) else { return .None }
+    .Some(V8Mem { disp, base })
+}
+
+priv fn v8_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = v8_add(out, dst)
+    b = v8_add(b, v8_imm(v))
+    v8_add(b, "=")
+}
+
+priv fn v8_read_reg(out: str, dst: str, name: str) -> str {
+    let b = v8_add(out, dst)
+    let b = v8_add(b, name)
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    v8_add(b, "=")
+}
+
+priv fn v8_write_reg(out: str, name: str, src: str) -> str {
+    let b = v8_add(out, name)
+    let b = v8_add(b, src)
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    v8_add(b, "=")
+}
+
+priv fn v8_set_flag(out: str, mask: u64, cond: str) -> str {
+    let b = v8_add(out, "psw")
+    b = v8_add(b, "psw")
+    b = v8_add(b, v8_imm(0xff ^ mask))
+    b = v8_add(b, "&")
+    b = v8_add(b, cond)
+    b = v8_add(b, v8_imm(mask))
+    b = v8_add(b, "*")
+    b = v8_add(b, "|")
+    v8_add(b, "=")
+}
+
+priv fn v8_set_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = v8_add(out, "psw")
+    b = v8_add(b, "psw")
+    if set {
+        b = v8_add(b, v8_imm(mask))
+        b = v8_add(b, "|")
+    } else {
+        b = v8_add(b, v8_imm(0xff ^ mask))
+        b = v8_add(b, "&")
+    }
+    v8_add(b, "=")
+}
+
+/// Updates Z/S from `__r`; optionally clears OV/CY.
+priv fn v8_set_zsn(out: str, clear_ovcy: bool) -> str {
+    let b = v8_add(out, "__v")
+    b = v8_add(b, "__r")
+    b = v8_add(b, "0x1f")
+    b = v8_add(b, ">>")
+    b = v8_add(b, "1")
+    b = v8_add(b, "&")
+    b = v8_add(b, "=")
+    let b = v8_set_flag(b, V8_S, "__v")
+    let b = v8_add(b, "__v")
+    b = v8_add(b, "__r")
+    b = v8_add(b, "0")
+    b = v8_add(b, "==")
+    b = v8_add(b, "=")
+    let b = v8_set_flag(b, V8_Z, "__v")
+    if clear_ovcy {
+        b = v8_set_flag_const(b, V8_OV, false)
+        b = v8_set_flag_const(b, V8_CY, false)
+    }
+    b
+}
+
+/// Emits `__e = (base + sign-extended disp) & 0xffffffff`.
+priv fn v8_emit_ea(out: str, mem: V8Mem) -> str {
+    let off = v8_i64_raw(mem.disp)
+    let b = v8_add(out, "__e")
+    let b = v8_add(b, mem.base)
+    let b = v8_add(b, v8_imm(off))
+    let b = v8_add(b, "+")
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    v8_add(b, "=")
+}
+
+/// Loads `bits` little-endian bytes at `__e` into `__r` (sign-extending 8/16-bit values).
+priv fn v8_load_at_e(out: str, bits: u64, signed: bool) -> str {
+    if bits == 8 {
+        let b = v8_add(out, "__r")
+        let b = v8_add(b, "[__e]")
+        let b = v8_add(b, "0xff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        if !signed {
+            return b
+        }
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "0x7")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffffff00")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        return v8_add(b, "=")
+    }
+    if bits == 16 {
+        let b = v8_add(out, "__t")
+        let b = v8_add(b, "[__e]")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__u")
+        let b = v8_add(b, "__e")
+        let b = v8_add(b, "0x1")
+        let b = v8_add(b, "+")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__w")
+        let b = v8_add(b, "[__u]")
+        let b = v8_add(b, "0xff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__t")
+        let b = v8_add(b, "__w")
+        let b = v8_add(b, "0x8")
+        let b = v8_add(b, "<<")
+        let b = v8_add(b, "__t")
+        let b = v8_add(b, "0xff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        if !signed {
+            let b = v8_add(b, "__r")
+            let b = v8_add(b, "__t")
+            let b = v8_add(b, "=")
+            return b
+        }
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__t")
+        let b = v8_add(b, "0xf")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__t")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffff0000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        return v8_add(b, "=")
+    }
+    // 32-bit little-endian assembly.
+    let b = v8_add(out, "__u")
+    let b = v8_add(b, "__e")
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "=")
+    let b = v8_add(b, "__t")
+    let b = v8_add(b, "[__u]")
+    let b = v8_add(b, "0xff")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "=")
+    let b = v8_inc_u(b)
+    v8_assemble_word(b)
+}
+
+priv fn v8_inc_u(out: str) -> str {
+    let b = v8_add(out, "__u")
+    let b = v8_add(b, "__u")
+    let b = v8_add(b, "0x1")
+    let b = v8_add(b, "+")
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    v8_add(b, "=")
+}
+
+priv fn v8_assemble_word(out: str) -> str {
+    let b = out.clone()
+    let i: u64 = 1
+    while i < 4 {
+        let shift = i * 8
+        b = v8_add(b, "__t")
+        b = v8_add(b, "__t")
+        b = v8_add(b, "[__u]")
+        b = v8_add(b, v8_imm(shift))
+        b = v8_add(b, "<<")
+        b = v8_add(b, "|")
+        b = v8_add(b, "0xffffffff")
+        b = v8_add(b, "&")
+        b = v8_add(b, "=")
+        if i < 3 {
+            b = v8_inc_u(b)
+        }
+        i += 1
+    }
+    b = v8_add(b, "__r")
+    b = v8_add(b, "__t")
+    v8_add(b, "=")
+}
+
+/// Stores `src` (low `bits` bits) little-endian at `__e`.
+priv fn v8_store_at_e(out: str, bits: u64, src: str) -> str {
+    if bits == 8 {
+        let b = v8_add(out, src)
+        return v8_add(b, "=[__e]")
+    }
+    let nbytes: u64 = if bits == 16 { 2 } else { 4 }
+    let b = v8_add(out, "__u")
+    let b = v8_add(b, "__e")
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "=")
+    let i: u64 = 0
+    while i < nbytes {
+        let shift = i * 8
+        b = v8_add(b, "__w")
+        b = v8_add(b, src)
+        if shift > 0 {
+            b = v8_add(b, v8_imm(shift))
+            b = v8_add(b, ">>")
+        }
+        b = v8_add(b, "0xff")
+        b = v8_add(b, "&")
+        b = v8_add(b, "=")
+        b = v8_add(b, "__w")
+        b = v8_add(b, "=[__u]")
+        if i + 1 < nbytes {
+            b = v8_inc_u(b)
+        }
+        i += 1
+    }
+    b
+}
+
+/// Builds a normalized 0/1 test of one PSW bit into tokens.
+priv fn v8_bit_bool(out: str, mask: u64) -> str {
+    let b = v8_add(out, "psw")
+    let b = v8_add(b, v8_imm(mask))
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "0")
+    let b = v8_add(b, "!=")
+    v8_add(b, "??")
+}
+
+/// Condition expression for V810 condition names/mnemonics, leaving 0/1.
+priv fn v8_cond(out: str, name: str) -> Option<str> {
+    if name == "br" || name == "b" {
+        return .Some(v8_add(out, "1"))
+    }
+    if name == "nop" {
+        return .Some(v8_add(out, "0"))
+    }
+    if name == "bv" {
+        return .Some(v8_bit_bool(out, V8_OV))
+    }
+    if name == "bnv" {
+        let b = v8_bit_bool(out, V8_OV)
+        return .Some(v8_add(b, "!"))
+    }
+    if name == "bl" {
+        return .Some(v8_bit_bool(out, V8_CY))
+    }
+    if name == "bnl" {
+        let b = v8_bit_bool(out, V8_CY)
+        return .Some(v8_add(b, "!"))
+    }
+    if name == "be" {
+        return .Some(v8_bit_bool(out, V8_Z))
+    }
+    if name == "bne" {
+        let b = v8_bit_bool(out, V8_Z)
+        return .Some(v8_add(b, "!"))
+    }
+    if name == "bn" {
+        return .Some(v8_bit_bool(out, V8_S))
+    }
+    if name == "bp" {
+        let b = v8_bit_bool(out, V8_S)
+        return .Some(v8_add(b, "!"))
+    }
+    if name == "bh" || name == "bnh" {
+        // Higher = CY && !Z; BNH is its negation.
+        let b = v8_bit_bool(out, V8_CY)
+        let b = v8_bit_bool(b, V8_Z)
+        let b = v8_add(b, "!")
+        let b = v8_add(b, "&")
+        if name == "bnh" {
+            return .Some(v8_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    if name == "blt" || name == "bge" {
+        let b = v8_bit_bool(out, V8_S)
+        let b = v8_bit_bool(b, V8_OV)
+        let b = v8_add(b, "^")
+        if name == "bge" {
+            return .Some(v8_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    if name == "ble" || name == "bgt" {
+        let b = v8_bit_bool(out, V8_Z)
+        let b = v8_bit_bool(b, V8_S)
+        let b = v8_bit_bool(b, V8_OV)
+        let b = v8_add(b, "^")
+        let b = v8_add(b, "|")
+        if name == "bgt" {
+            return .Some(v8_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+/// Computes `__x +/- __y` into `__r` and Z/S/OV/CY.
+priv fn v8_alu(out: str, is_sub: bool) -> str {
+    let b = v8_add(out, "__r")
+    if is_sub {
+        b = v8_add(b, "__x")
+        b = v8_add(b, "__y")
+        b = v8_add(b, "-")
+    } else {
+        b = v8_add(b, "__x")
+        b = v8_add(b, "__y")
+        b = v8_add(b, "+")
+    }
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "=")
+    // CY
+    let b = v8_add(b, "__v")
+    if is_sub {
+        b = v8_add(b, "__x")
+        b = v8_add(b, "__y")
+        b = v8_add(b, "<")
+    } else {
+        b = v8_add(b, "__x")
+        b = v8_add(b, "__y")
+        b = v8_add(b, "+")
+        b = v8_add(b, "0xffffffff")
+        b = v8_add(b, ">")
+    }
+    let b = v8_add(b, "=")
+    let b = v8_set_flag(b, V8_CY, "__v")
+    // OV
+    let b = v8_add(b, "__v")
+    let b = v8_add(b, "__x")
+    let b = v8_add(b, "__r")
+    let b = v8_add(b, "^")
+    let b = v8_add(b, "__y")
+    let b = v8_add(b, "__r")
+    let b = v8_add(b, "^")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "0x80000000")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "0")
+    let b = v8_add(b, "!=")
+    let b = v8_add(b, "=")
+    let b = v8_set_flag(b, V8_OV, "__v")
+    v8_set_zsn(b, false)
+}
+
+/// Computes `__x op __y` into `__r`, sets Z/S and clears OV/CY.
+priv fn v8_logic(out: str, op_tok: str) -> str {
+    let b = v8_add(out, "__r")
+    let b = v8_add(b, "__x")
+    let b = v8_add(b, "__y")
+    let b = v8_add(b, op_tok)
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "=")
+    v8_set_zsn(b, true)
+}
+
+/// Shift/rotate `__x` by `__c` (0..31) into `__r`; kind: 1 shl, 2 shr, 3 sar.
+priv fn v8_shift(out: str, kind: u64) -> str {
+    // __c is already masked to 5 bits.
+    let b = v8_add(out, "__r")
+    if kind == 1 {
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "<<")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        // CY = (__x >> (32 - c)) & 1 (c == 0 shifts by 32 -> 0)
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0x20")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_set_flag(b, V8_CY, "__v")
+        v8_shift_finish(b)
+    } else if kind == 2 {
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "0x1")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_set_flag(b, V8_CY, "__v")
+        v8_shift_finish(b)
+    } else {
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        // Arithmetic fill when sign bit is set.
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0x80000000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "?{")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "0x20")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "<<")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "}")
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "0x1")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_set_flag(b, V8_CY, "__v")
+        v8_shift_finish(b)
+    }
+}
+
+priv fn v8_shift_finish(out: str) -> str {
+    let b = v8_set_zsn(out, false)
+    v8_set_flag_const(b, V8_OV, false)
+}
+
+/// Unsigned/signed 32-bit divide `__x / __y` into `__r`; divide by zero yields 0.
+priv fn v8_div(out: str, signed: bool) -> str {
+    let b = out.clone()
+    if signed {
+        // __c = sign(x) xor sign(y)
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0x80000000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "0x80000000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "^")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "!=")
+        let b = v8_add(b, "=")
+        // abs(x)
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0x80000000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "?{")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "}")
+        // abs(y)
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "0x80000000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "?{")
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "}")
+        let b = v8_set_imm(b, "__r", 0)
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "!=")
+        let b = v8_add(b, "?{")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "/")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "}")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "?{")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "}")
+        return v8_set_zsn(b, true)
+    }
+    let b = v8_set_imm(b, "__r", 0)
+    let b = v8_add(b, "__y")
+    let b = v8_add(b, "0")
+    let b = v8_add(b, "!=")
+    let b = v8_add(b, "?{")
+    let b = v8_add(b, "__r")
+    let b = v8_add(b, "__x")
+    let b = v8_add(b, "__y")
+    let b = v8_add(b, "/")
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "&")
+    let b = v8_add(b, "=")
+    let b = v8_add(b, "}")
+    v8_set_zsn(b, true)
+}
+
+priv fn v8_sysreg(name: str) -> Option<str> {
+    if name == "PSW" {
+        return .Some("psw")
+    }
+    if name == "EIPC" {
+        return .Some("eipc")
+    }
+    if name == "EIPSW" {
+        return .Some("eipsw")
+    }
+    if name == "FEPC" {
+        return .Some("fepc")
+    }
+    if name == "FEPSW" {
+        return .Some("fepsw")
+    }
+    if name == "ECR" {
+        return .Some("ecr")
+    }
+    if name == "PIR" {
+        return .Some("pir")
+    }
+    if name == "TKCW" {
+        return .Some("tkcw")
+    }
+    if name == "CHCW" {
+        return .Some("chcw")
+    }
+    if name == "ADTRE" {
+        return .Some("adtra")
+    }
+    if name.len() >= 2 && name.byte(0) == 's' {
+        let .Some(v) = v8_parse_dec(name[1..].clone()) else { return .None }
+        return .Some("s${v}")
+    }
+    .None
+}
+
+priv fn v8_small_imm(text: str, min: i64, max: i64) -> Option<u64> {
+    let .Some(v) = v8_parse_signed(text) else { return .None }
+    if v < min || v > max {
+        return .None
+    }
+    .Some(v8_i64_raw(v))
+}
+
+priv fn v8_unsigned_imm(text: str, max: u64) -> Option<u64> {
+    let .Some(v) = v8_parse_dec(text) else { return .None }
+    if v > max {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn v8_lift_binary_reg(parts: [str], base: str, is_cmp: bool) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(src) = v8_parse_reg(parts[0]) else { return .None }
+    let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+    let b = v8_read_reg("", "__x", dst)
+    let b = v8_read_reg(b, "__y", src)
+    if is_cmp {
+        let b = v8_alu(b, true)
+        return .Some(b)
+    }
+    if base == "sub" {
+        let b = v8_alu(b, true)
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    if base == "add" {
+        let b = v8_alu(b, false)
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    if base == "and" || base == "or" || base == "xor" {
+        let tok = if base == "and" { "&" } else if base == "or" { "|" } else { "^" }
+        let b = v8_logic(b, tok)
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    if base == "mul" || base == "mulu" {
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "__y")
+        let b = v8_add(b, "*")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_write_reg(b, dst, "__r")
+        return .Some(v8_set_zsn(b, true))
+    }
+    if base == "div" || base == "divu" {
+        let b = v8_div(b, base == "div")
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    .None
+}
+
+/// Lifts `not r1, r2` cleanly.
+priv fn v8_lift_not(parts: [str]) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(src) = v8_parse_reg(parts[0]) else { return .None }
+    let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+    let b = v8_read_reg("", "__x", src)
+    let b = v8_add(b, "__r")
+    let b = v8_add(b, "__x")
+    let b = v8_add(b, "0xffffffff")
+    let b = v8_add(b, "^")
+    let b = v8_add(b, "=")
+    let b = v8_write_reg(b, dst, "__r")
+    .Some(v8_set_zsn(b, true))
+}
+
+priv fn v8_lift_mov(parts: [str]) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let dst = v8_parse_reg(parts[1])
+    let .Some(dst_name) = dst else { return .None }
+    let src_reg = v8_parse_reg(parts[0])
+    if src_reg is .Some(_) {
+        let .Some(src) = src_reg else { return .None }
+        let b = v8_read_reg("", "__r", src)
+        return .Some(v8_write_reg(b, dst_name, "__r"))
+    }
+    // Format II 5-bit signed immediate.
+    let .Some(imm) = v8_small_imm(parts[0], -16, 15) else { return .None }
+    .Some(v8_set_imm("", dst_name, imm))
+}
+
+priv fn v8_lift_add_cmp_imm(parts: [str], base: str, is_cmp: bool) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+    let .Some(imm) = v8_small_imm(parts[0], -16, 15) else { return .None }
+    let b = v8_read_reg("", "__x", dst)
+    let b = v8_set_imm(b, "__y", imm)
+    if is_cmp {
+        return .Some(v8_alu(b, true))
+    }
+    if base == "add" {
+        let b = v8_alu(b, false)
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    .None
+}
+
+priv fn v8_lift_wide_imm(parts: [str], base: str) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(reg1) = v8_parse_reg(parts[1]) else { return .None }
+    let .Some(reg2) = v8_parse_reg(parts[2]) else { return .None }
+    if base == "movea" || base == "addi" {
+        let .Some(raw) = v8_small_imm(parts[0], -32768, 32767) else { return .None }
+        let b = v8_read_reg("", "__x", reg1)
+        let b = v8_set_imm(b, "__y", raw)
+        if base == "movea" {
+            let b = v8_add(b, "__r")
+            let b = v8_add(b, "__x")
+            let b = v8_add(b, "__y")
+            let b = v8_add(b, "+")
+            let b = v8_add(b, "0xffffffff")
+            let b = v8_add(b, "&")
+            let b = v8_add(b, "=")
+            return .Some(v8_write_reg(b, reg2, "__r"))
+        }
+        let b = v8_alu(b, false)
+        return .Some(v8_write_reg(b, reg2, "__r"))
+    }
+    let .Some(uimm) = v8_parse_hex(parts[0]) else { return .None }
+    if uimm > 0xffff {
+        return .None
+    }
+    let b = v8_read_reg("", "__x", reg1)
+    if base == "movhi" {
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0xffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, v8_imm((uimm << 16) & 0xffffffff))
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        return .Some(v8_write_reg(b, reg2, "__r"))
+    }
+    let b = v8_set_imm(b, "__y", uimm)
+    let tok = if base == "ori" { "|" } else if base == "andi" { "&" } else { "^" }
+    let b = v8_logic(b, tok)
+    .Some(v8_write_reg(b, reg2, "__r"))
+}
+
+priv fn v8_lift_shift(parts: [str], base: str) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+    let src_reg = v8_parse_reg(parts[0])
+    let b = ""
+    let b = if src_reg is .Some(_) {
+        let .Some(src) = src_reg else { return .None }
+        let b = v8_read_reg(b, "__c", src)
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "__c")
+        let b = v8_add(b, "0x1f")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        b
+    } else {
+        let .Some(cnt) = v8_unsigned_imm(parts[0], 31) else { return .None }
+        v8_set_imm(b, "__c", cnt)
+    }
+    let b = v8_read_reg(b, "__x", dst)
+    let kind: u64 = if base == "shl" { 1 } else if base == "shr" { 2 } else { 3 }
+    let b = v8_shift(b, kind)
+    .Some(v8_write_reg(b, dst, "__r"))
+}
+
+priv fn v8_lift_mem(parts: [str], base: str) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let is_load = base == "ld.b" || base == "ld.h" || base == "ld.w" || base == "in.b"
+        || base == "in.h" || base == "in.w"
+    let bits: u64 = if base.ends_with(".b") {
+        8
+    } else if base.ends_with(".h") {
+        16
+    } else {
+        32
+    }
+    if is_load {
+        let .Some(mem) = v8_parse_mem(parts[0]) else { return .None }
+        let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+        let b = v8_emit_ea("", mem)
+        let b = v8_load_at_e(b, bits, base.starts_with("ld."))
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    let .Some(src) = v8_parse_reg(parts[0]) else { return .None }
+    let .Some(mem) = v8_parse_mem(parts[1]) else { return .None }
+    let b = v8_read_reg("", "__r", src)
+    let b = v8_emit_ea(b, mem)
+    .Some(v8_store_at_e(b, bits, "__r"))
+}
+
+priv fn v8_lift_extend(insn: Instruction, base: str) -> Option<str> {
+    let .Some(parts) = v8_split_ops(insn.operands, 1) else { return .None }
+    if parts.len() != 1 {
+        return .None
+    }
+    let .Some(reg) = v8_parse_reg(parts[0]) else { return .None }
+    let b = v8_read_reg("", "__x", reg)
+    let b = if base == "zxh" {
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0xffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        b
+    } else if base == "xb" || base == "extb" || base == "sxb" {
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0x7")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffffff00")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        b
+    } else {
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0xf")
+        let b = v8_add(b, ">>")
+        let b = v8_add(b, "1")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        let b = v8_add(b, "__r")
+        let b = v8_add(b, "__x")
+        let b = v8_add(b, "0")
+        let b = v8_add(b, "__v")
+        let b = v8_add(b, "-")
+        let b = v8_add(b, "0xffff0000")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "|")
+        let b = v8_add(b, "0xffffffff")
+        let b = v8_add(b, "&")
+        let b = v8_add(b, "=")
+        b
+    }
+    .Some(v8_write_reg(b, reg, "__r"))
+}
+
+pub fn lift_v810(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > V8_MAX_MNEMONIC || insn.operands.len() > V8_MAX_TEXT {
+        return .None
+    }
+    let .Some(parts) = v8_split_ops(insn.operands, 3) else { return .None }
+    if m == "nop" {
+        if parts.len() == 0 {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "trap" || m == "halt" {
+        if m == "trap" {
+            if parts.len() != 1 {
+                return .None
+            }
+            let .Some(vec) = v8_unsigned_imm(parts[0], 31) else { return .None }
+            return .Some("")
+        }
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "ei" || m == "di" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some(v8_set_flag_const("", V8_ID, m == "di"))
+    }
+    if m == "reti" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let b = v8_read_reg("", "__r", "eipc")
+        let b = v8_write_reg(b, "pc", "__r")
+        let b = v8_read_reg(b, "__r", "eipsw")
+        return .Some(v8_write_reg(b, "psw", "__r"))
+    }
+    if m == "mov" {
+        return v8_lift_mov(parts)
+    }
+    if m == "movhi" || m == "movea" || m == "addi" || m == "ori" || m == "andi" || m == "xori" {
+        return v8_lift_wide_imm(parts, m)
+    }
+    if m == "setf" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(cond_n) = v8_unsigned_imm(parts[0], 15) else { return .None }
+        let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+        let name = if cond_n == 0 {
+            "bv"
+        } else if cond_n == 1 {
+            "bl"
+        } else if cond_n == 2 {
+            "be"
+        } else if cond_n == 3 {
+            "bnh"
+        } else if cond_n == 4 {
+            "bn"
+        } else if cond_n == 5 {
+            "br"
+        } else if cond_n == 6 {
+            "blt"
+        } else if cond_n == 7 {
+            "ble"
+        } else if cond_n == 8 {
+            "bnv"
+        } else if cond_n == 9 {
+            "bnl"
+        } else if cond_n == 10 {
+            "bne"
+        } else if cond_n == 11 {
+            "bh"
+        } else if cond_n == 12 {
+            "bp"
+        } else if cond_n == 13 {
+            "nop"
+        } else if cond_n == 14 {
+            "bge"
+        } else {
+            "bgt"
+        }
+        let b = v8_add("", "__v")
+        let b = v8_cond(b, name)?
+        let b = v8_add(b, "=")
+        return .Some(v8_write_reg(b, dst, "__v"))
+    }
+    if m == "ldsr" || m == "stsr" {
+        if parts.len() != 2 {
+            return .None
+        }
+        if m == "ldsr" {
+            let .Some(sr) = v8_sysreg(parts[1]) else { return .None }
+            let .Some(src) = v8_parse_reg(parts[0]) else { return .None }
+            let b = v8_read_reg("", "__r", src)
+            return .Some(v8_write_reg(b, sr, "__r"))
+        }
+        let .Some(sr) = v8_sysreg(parts[0]) else { return .None }
+        let .Some(dst) = v8_parse_reg(parts[1]) else { return .None }
+        let b = v8_read_reg("", "__r", sr)
+        return .Some(v8_write_reg(b, dst, "__r"))
+    }
+    if m == "add" || m == "sub" || m == "cmp" || m == "and" || m == "or" || m == "xor"
+        || m == "mul" || m == "mulu" || m == "div" || m == "divu" {
+        if parts.len() != 2 {
+            return .None
+        }
+        // Format II immediate add/cmp has a decimal immediate first.
+        let first_reg = v8_parse_reg(parts[0])
+        if first_reg is .None {
+            if m == "add" || m == "cmp" {
+                return v8_lift_add_cmp_imm(parts, m, m == "cmp")
+            }
+            return .None
+        }
+        return v8_lift_binary_reg(parts, m, m == "cmp")
+    }
+    if m == "not" {
+        return v8_lift_not(parts)
+    }
+    if m == "shl" || m == "shr" || m == "sar" {
+        return v8_lift_shift(parts, m)
+    }
+    if m == "ld.b" || m == "ld.h" || m == "ld.w" || m == "st.b" || m == "st.h"
+        || m == "st.w" || m == "in.b" || m == "in.h" || m == "in.w" || m == "out.b"
+        || m == "out.h" || m == "out.w" {
+        return v8_lift_mem(parts, m)
+    }
+    if m == "xb" || m == "xh" || m == "extb" || m == "extw" || m == "sxb" || m == "sxh"
+        || m == "zxh" {
+        return v8_lift_extend(insn, m)
+    }
+    if m == "jmp" {
+        if parts.len() != 1 || parts[0].len() < 4 || parts[0].byte(0) != '['
+            || parts[0].byte(parts[0].len() - 1) != ']' {
+            return .None
+        }
+        let inner = parts[0][1..parts[0].len() - 1].clone()
+        let .Some(reg) = v8_parse_reg(inner) else { return .None }
+        let b = v8_read_reg("", "__r", reg)
+        return .Some(v8_write_reg(b, "pc", "__r"))
+    }
+    if m == "jr" || m == "jal" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(target) = v8_parse_hex(parts[0]) else { return .None }
+        let b = ""
+        let b = if m == "jal" {
+            let ret = (insn.addr + insn.size) & 0xffffffff
+            v8_set_imm(b, "r31", ret)
+        } else {
+            b
+        }
+        return .Some(v8_set_imm(b, "pc", target & 0xffffffff))
+    }
+    if m == "bv" || m == "bl" || m == "be" || m == "bnh" || m == "bn" || m == "br"
+        || m == "blt" || m == "ble" || m == "bnv" || m == "bnl" || m == "bne" || m == "bh"
+        || m == "bp" || m == "bge" || m == "bgt" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(target) = v8_parse_hex(parts[0]) else { return .None }
+        let next = ((insn.addr & 0xffffffff) + (insn.size & 0xffffffff)) & 0xffffffff
+        if m == "br" {
+            return .Some(v8_set_imm("", "pc", target & 0xffffffff))
+        }
+        let b = v8_set_imm("", "pc", next)
+        let b = v8_cond(b, m)?
+        let b = v8_add(b, "?{")
+        let b = v8_add(b, "pc")
+        let b = v8_add(b, v8_imm(target & 0xffffffff))
+        let b = v8_add(b, "=")
+        return .Some(v8_add(b, "}"))
+    }
+    .None
+}
+
+pub fn lift_v810_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_v810(buf.view_of(), addr) else { return .None }
+    lift_v810(insn)
+}
