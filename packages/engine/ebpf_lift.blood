@@ -1,0 +1,888 @@
+/// eBPF (little-endian and big-endian `decode_ebpf`/`decode_ebpf_be` output) → ESIL lifter:
+/// turns one decoded `Instruction` into a comma-separated expression that `engine.eval_esil`
+/// (il.blood) can run. Pure and deterministic: the same instruction always lifts to the same
+/// string. Unsupported, unknown, malformed or oversized instructions return `.None`; no input
+/// can trap.
+///
+/// Register model (seeded/read through `IlState.regs`):
+/// - `r0`-`r10` are the architecturally defined 64-bit registers (the decoder prints 4-bit
+///   fields, but `r11`-`r15` are rejected as malformed/unsupported). `r10` is the frame pointer
+///   convention, but this lifter does not enforce its read-only rule; it is an ordinary 64-bit
+///   register here.
+/// - ALU64 and JMP (64-bit) results are full 64-bit wrapping values. ALU32 and JMP32 operands
+///   work on the low 32 bits; every ALU32 write is masked with `0xffffffff` (zero-extended to
+///   64 bits, as eBPF specifies). JMP32 comparisons mask both sides to 32 bits.
+/// - 32-bit immediates are parsed from the decoder's `0x...` hex text. For ALU64/JMP64 and
+///   `stdw` stores the immediate is sign-extended from bit 31 to 64 bits; ALU32/JMP32 use the
+///   raw low 32 bits. `lddw` assigns the full decoded 64-bit value.
+/// - `pc` is the 64-bit program counter. Ordinary instructions do not advance it. `ja`/`ja32`
+///   set `pc` to the decoded target; conditional jumps first set `pc` to the fallthrough
+///   `addr + 8` and then overwrite it with the target when the condition holds.
+/// - eBPF is little-endian for memory accesses in this model: `ldx*` loads zero-extend to 64
+///   bits and `st*`/`stx*` stores write the low 1/2/4/8 bytes. Memory is a flat byte-addressed
+///   space (`[base+off]` effective address wraps modulo 2^64) assembled from il.blood byte
+///   cells; stack helpers use the same flat memory with `r10` as the usual base.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `lddw rD, 0x...`.
+/// - ALU/ALU64: `add`, `sub`, `mul`, `div`, `or`, `and`, `lsh`, `rsh`, `neg`, `mod`, `xor`,
+///   `mov`, `arsh` with 32/64 suffix, immediate or register sources (signed/unsigned as above).
+///   `div`/`mod` by zero yield 0 without failing `eval_esil` (documented convention matching
+///   the kernel interpreter's zero result); shift counts are masked to 31 (32-bit) or 63
+///   (64-bit). 32-bit arithmetic right shift works on the signed low 32 bits and zero-extends
+///   the result; 64-bit arithmetic right shift sign-fills bit 63.
+/// - Endian conversion assuming a little-endian host: `le16`/`le32`/`le64` mask/zero-extend to
+///   the named width, and `be16`/`be32`/`be64` byte-swap the low width bytes and zero-extend.
+/// - Loads `ldxb`/`ldxh`/`ldxw`/`ldxdw` and stores `stb`/`sth`/`stw`/`stdw` (immediate) and
+///   `stxb`/`stxh`/`stxw`/`stxdw` (register).
+/// - Atomics at width `w` (32-bit) or `dw` (64-bit): `atomadd`, `atomor`, `atomand`, `atomxor`
+///   and their `atomfetch*` forms, `atomxchg`, and `atomcmpxchg`. The operation runs on the low
+///   width bits; `fetch`/`xchg` write the old value (zero-extended to 64) into the source
+///   register, and `cmpxchg` compares against `r0`, stores the source when equal, and always
+///   writes the old value into `r0`. Unknown `atomicw`/`atomicdw` immediate forms are `.None`.
+/// - Jumps `ja`/`ja32` and conditional `jeq`/`jgt`/`jge`/`jset`/`jne`/`jsgt`/`jsge`/`jlt`/
+///   `jle`/`jslt`/`jsle` (and `...32`), immediate or register rhs; signed comparisons flip
+///   bit 63 (or bit 31 for JMP32) of both sides before the VM's unsigned compare.
+///
+/// Not lifted (`.None`): `call` and `exit` (no helper/call-frame or return convention is
+/// modeled), legacy packet-access `ldabsw`/`ldabsh`/`ldabsb`/`ldindw`/`ldindh`/`ldindb`,
+/// `???`/unknown mnemonics, out-of-range register numbers, and malformed/oversized operand
+/// text. Scratch registers `__e` (effective address), `__q` (load cursor), `__t` (loaded/old
+/// value), `__v` (store byte cursor), `__a`/`__b`/`__n` (ALU temporaries) are written by lifts
+/// and stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const EL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const EL_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const EL_MAX_PART: u64 = 80
+/// Longest numeric literal accepted.
+priv const EL_MAX_IMM: u64 = 24
+/// Most comma-separated operands accepted.
+priv const EL_MAX_PARTS: u64 = 4
+/// Largest signed memory displacement accepted (the decoder emits signed 16-bit offsets).
+priv const EL_MAX_DISP: u64 = 0x7fffffff
+
+priv const EL_MASK32: u64 = 0xffffffff
+priv const EL_MASK64: u64 = 0xffffffffffffffff
+priv const EL_SIGN32: u64 = 0x80000000
+priv const EL_SIGN64: u64 = 0x8000000000000000
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn el_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn el_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn el_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn el_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > EL_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if el_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; never negative.
+priv fn el_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > EL_MAX_IMM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return el_parse_digits(text[2..], 16)
+    }
+    el_parse_digits(text, 10)
+}
+
+/// Sign-extends a 32-bit pattern to 64 bits.
+priv fn el_sext32(v: u64) -> u64 {
+    if (v & EL_SIGN32) != 0 {
+        v | 0xffffffff00000000
+    } else {
+        v
+    }
+}
+
+/// Parses `r0`-`r10` (no leading zeros) to its index.
+priv fn el_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if text.len() == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if !el_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 10 {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn el_reg_tok(idx: u64) -> str {
+    "r${idx}"
+}
+
+/// Splits operand text on top-level commas (parentheses/brackets group their contents) into at
+/// most `EL_MAX_PARTS` trimmed parts; rejects unbalanced delimiters and oversized parts.
+priv fn el_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > EL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let par: u64 = 0
+    let br: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            par += 1
+        } else if b == ')' {
+            if par == 0 {
+                return .None
+            }
+            par -= 1
+        } else if b == '[' {
+            br += 1
+        } else if b == ']' {
+            if br == 0 {
+                return .None
+            }
+            br -= 1
+        } else if b == ',' && par == 0 && br == 0 {
+            if out.len() >= EL_MAX_PARTS {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.len() > EL_MAX_PART {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if par != 0 || br != 0 || out.len() >= EL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.len() > EL_MAX_PART {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses `[rN+off]` / `[rN-off]` (decoder syntax) to `(reg index, 64-bit two's-complement
+/// displacement)`.
+priv fn el_parse_mem(text: str) -> Option<(u64, u64)> {
+    if text.len() < 4 || text.len() > EL_MAX_PART {
+        return .None
+    }
+    let last = text.len() - 1
+    if text.byte(0) != '[' || text.byte(last) != ']' {
+        return .None
+    }
+    let inner = text[1..last].trim().clone()
+    if inner.len() < 2 || inner.byte(0) != 'r' {
+        return .None
+    }
+    let i: u64 = 1
+    while i < inner.len() && el_is_digit(inner.byte(i)) {
+        i += 1
+    }
+    if i == 1 {
+        return .None
+    }
+    let .Some(reg) = el_reg(inner[0..i]) else { return .None }
+    let rest = inner[i..inner.len()].trim().clone()
+    if rest.is_empty() {
+        return .Some((reg, 0))
+    }
+    let sign = rest.byte(0)
+    if sign != '+' && sign != '-' {
+        return .None
+    }
+    if rest.len() < 2 {
+        return .None
+    }
+    let magtext = rest[1..rest.len()].trim().clone()
+    if magtext.is_empty() || magtext.len() > EL_MAX_IMM {
+        return .None
+    }
+    let mag: u64 = 0
+    let j: u64 = 0
+    while j < magtext.len() {
+        let b = magtext.byte(j)
+        if !el_is_digit(b) {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if mag > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        mag = mag * 10 + d
+        j += 1
+    }
+    if mag > EL_MAX_DISP {
+        return .None
+    }
+    let disp: u64 = if sign == '-' && mag != 0 {
+        std.u64.MAX - mag + 1
+    } else {
+        mag
+    }
+    .Some((reg, disp))
+}
+
+/// Sets an arbitrary register name to a token expression.
+priv fn el_set(out: str, name: str, value_expr: str) -> str {
+    let b = el_add(out, name)
+    b = el_add(b, value_expr)
+    el_add(b, "=")
+}
+
+/// `rN = value_expr` (64-bit, full width).
+priv fn el_assign(out: str, idx: u64, value_expr: str) -> str {
+    el_set(out, el_reg_tok(idx), value_expr)
+}
+
+/// `rN = (value_expr) & mask`.
+priv fn el_assign_mask(out: str, idx: u64, value_expr: str, mask: u64) -> str {
+    let b = el_add(out, el_reg_tok(idx))
+    b = el_add(b, value_expr)
+    b = el_add(b, el_imm_tok(mask))
+    b = el_add(b, "&")
+    el_add(b, "=")
+}
+
+/// RHS value expression for ALU/JMP: register (masked to 32 bits when `is64` is false) or a
+/// 32-bit immediate (sign-extended to 64 when `is64` is true, raw when false).
+priv fn el_rhs_expr(text: str, is64: bool) -> Option<str> {
+    if !text.is_empty() && text.byte(0) == 'r' {
+        let idx = el_reg(text)?
+        let tok = el_reg_tok(idx)
+        if is64 {
+            return .Some(tok)
+        }
+        let e = el_add(tok, el_imm_tok(EL_MASK32))
+        return .Some(el_add(e, "&"))
+    }
+    let raw = el_parse_num(text)?
+    if raw > EL_MASK32 {
+        return .None
+    }
+    let v: u64 = if is64 { el_sext32(raw) } else { raw }
+    .Some(el_imm_tok(v))
+}
+
+/// `__e = base + disp` (flat byte-addressed effective address).
+priv fn el_ea(out: str, base: u64, disp: u64) -> str {
+    let b = el_add(out, "__e")
+    b = el_add(b, el_reg_tok(base))
+    if disp != 0 {
+        b = el_add(b, el_imm_tok(disp))
+        b = el_add(b, "+")
+    }
+    el_add(b, "=")
+}
+
+/// Loads `width` little-endian bytes at `__e` into `__t` (zero-extended); `__q` is the cursor
+/// and `__e` is preserved.
+priv fn el_load(out: str, width: u64) -> str {
+    let b = el_add(out, "__q")
+    b = el_add(b, "__e")
+    b = el_add(b, "=")
+    b = el_add(b, "__t")
+    b = el_add(b, "[__q]")
+    b = el_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = el_add(b, "__q")
+        b = el_add(b, "__q")
+        b = el_add(b, "0x1")
+        b = el_add(b, "+")
+        b = el_add(b, "=")
+        b = el_add(b, "__t")
+        b = el_add(b, "[__q]")
+        b = el_add(b, el_imm_tok(i * 8))
+        b = el_add(b, "<<")
+        b = el_add(b, "__t")
+        b = el_add(b, "|")
+        b = el_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Stores the low `width` little-endian bytes of `src_expr` at `__e` via `__v`/`__e` cursors.
+priv fn el_store(out: str, width: u64, src_expr: str) -> str {
+    let b = el_add(out, "__v")
+    b = el_add(b, src_expr)
+    b = el_add(b, "=")
+    let i: u64 = 0
+    while i < width {
+        b = el_add(b, "__v")
+        b = el_add(b, "=[__e]")
+        if i + 1 < width {
+            b = el_add(b, "__e")
+            b = el_add(b, "__e")
+            b = el_add(b, "0x1")
+            b = el_add(b, "+")
+            b = el_add(b, "=")
+            b = el_add(b, "__v")
+            b = el_add(b, "__v")
+            b = el_add(b, "0x8")
+            b = el_add(b, ">>")
+            b = el_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Byte-swapped low `bytes` (2/4/8) of `src` as an expression leaving one value.
+priv fn el_bswap_expr(src: str, bytes: u64) -> str {
+    let expr = ""
+    let i: u64 = 0
+    while i < bytes {
+        let byte_mask: u64 = 0xff
+        let mask = byte_mask << (i * 8)
+        let from = i * 8
+        let to = (bytes - 1 - i) * 8
+        let term = el_add(src, el_imm_tok(mask))
+        let term2 = el_add(term, "&")
+        let term3: str = if to > from {
+            el_add(el_add(term2, el_imm_tok(to - from)), "<<")
+        } else if from > to {
+            el_add(el_add(term2, el_imm_tok(from - to)), ">>")
+        } else {
+            term2
+        }
+        if i == 0 {
+            expr = term3
+        } else {
+            expr = el_add(expr, term3)
+            expr = el_add(expr, "|")
+        }
+        i += 1
+    }
+    expr
+}
+
+/// Lifts `le16`/`le32`/`le64`/`be16`/`be32`/`be64`.
+priv fn el_lift_endian(m: str, ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let d = el_reg(ops[0])?
+    let le = m.starts_with("le")
+    let width: u64 = if m == "le16" || m == "be16" {
+        2
+    } else if m == "le32" || m == "be32" {
+        4
+    } else if m == "le64" || m == "be64" {
+        8
+    } else {
+        return .None
+    }
+    let mask: u64 = if width == 8 {
+        EL_MASK64
+    } else if width == 4 {
+        EL_MASK32
+    } else {
+        0xffff
+    }
+    let src = el_reg_tok(d)
+    if le {
+        return .Some(el_assign_mask("", d, src, mask))
+    }
+    let swapped = el_bswap_expr(src, width)
+    .Some(el_assign_mask("", d, swapped, mask))
+}
+
+/// Lifts one ALU/ALU64 instruction (`base` is the name without the 32/64 suffix).
+priv fn el_lift_alu(base: str, is64: bool, ops: [str]) -> Option<str> {
+    if base == "neg" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let d = el_reg(ops[0])?
+        let d_tok = el_reg_tok(d)
+        let expr = el_add(el_add(el_add("", "0x0"), d_tok), "-")
+        if is64 {
+            return .Some(el_assign("", d, expr))
+        }
+        return .Some(el_assign_mask("", d, expr, EL_MASK32))
+    }
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = el_reg(ops[0])?
+    let rhs = el_rhs_expr(ops[1], is64)?
+    let d_tok = el_reg_tok(d)
+    if base == "mov" {
+        if is64 {
+            return .Some(el_assign("", d, rhs))
+        }
+        return .Some(el_assign_mask("", d, rhs, EL_MASK32))
+    }
+    if base == "add" || base == "sub" || base == "mul" || base == "or" || base == "and"
+        || base == "xor" {
+        let op: str = if base == "add" {
+            "+"
+        } else if base == "sub" {
+            "-"
+        } else if base == "mul" {
+            "*"
+        } else if base == "or" {
+            "|"
+        } else if base == "and" {
+            "&"
+        } else {
+            "^"
+        }
+        let expr = el_add(el_add(el_add("", d_tok), rhs), op)
+        if is64 {
+            return .Some(el_assign("", d, expr))
+        }
+        return .Some(el_assign_mask("", d, expr, EL_MASK32))
+    }
+    if base == "lsh" || base == "rsh" || base == "arsh" {
+        let amt_mask: u64 = if is64 { 0x3f } else { 0x1f }
+        let amt = el_add(el_add(el_add("", rhs), el_imm_tok(amt_mask)), "&")
+        if base == "lsh" || base == "rsh" {
+            let src_expr = el_add("", d_tok)
+            if !is64 {
+                src_expr = el_add(src_expr, el_imm_tok(EL_MASK32))
+                src_expr = el_add(src_expr, "&")
+            }
+            let expr = el_add(el_add(src_expr, amt), if base == "lsh" { "<<" } else { ">>" })
+            if is64 {
+                return .Some(el_assign("", d, expr))
+            }
+            return .Some(el_assign_mask("", d, expr, EL_MASK32))
+        }
+        if is64 {
+            let expr = el_add("", d_tok)
+            expr = el_add(expr, amt)
+            expr = el_add(expr, ">>")
+            expr = el_add(expr, d_tok)
+            expr = el_add(expr, "0x3f")
+            expr = el_add(expr, ">>")
+            expr = el_add(expr, el_imm_tok(EL_MASK64))
+            expr = el_add(expr, "0x40")
+            expr = el_add(expr, amt)
+            expr = el_add(expr, "-")
+            expr = el_add(expr, "<<")
+            expr = el_add(expr, "*")
+            expr = el_add(expr, "|")
+            return .Some(el_assign("", d, expr))
+        }
+        // 32-bit arithmetic shift: sign-extend low 32 bits, shift right, zero-extend result.
+        let out = el_add("__a", d_tok)
+        out = el_add(out, el_imm_tok(EL_MASK32))
+        out = el_add(out, "&")
+        out = el_add(out, "=")
+        let expr = el_add("", "__a")
+        expr = el_add(expr, amt)
+        expr = el_add(expr, ">>")
+        expr = el_add(expr, "__a")
+        expr = el_add(expr, "0x1f")
+        expr = el_add(expr, ">>")
+        expr = el_add(expr, el_imm_tok(EL_MASK32))
+        expr = el_add(expr, "0x20")
+        expr = el_add(expr, amt)
+        expr = el_add(expr, "-")
+        expr = el_add(expr, "<<")
+        expr = el_add(expr, el_imm_tok(EL_MASK32))
+        expr = el_add(expr, "&")
+        expr = el_add(expr, "*")
+        expr = el_add(expr, "|")
+        return .Some(el_assign_mask(out, d, expr, EL_MASK32))
+    }
+    if base == "div" || base == "mod" {
+        let op: str = if base == "div" { "/" } else { "%" }
+        let out = el_add("__a", d_tok)
+        if !is64 {
+            out = el_add(out, el_imm_tok(EL_MASK32))
+            out = el_add(out, "&")
+        }
+        out = el_add(out, "=")
+        out = el_add(out, "__b")
+        out = el_add(out, rhs)
+        out = el_add(out, "=")
+        out = el_add(out, d_tok)
+        out = el_add(out, "0x0")
+        out = el_add(out, "=")
+        out = el_add(out, "__b")
+        out = el_add(out, "??")
+        out = el_add(out, "?{")
+        out = el_add(out, d_tok)
+        out = el_add(out, "__a")
+        out = el_add(out, "__b")
+        out = el_add(out, op)
+        if !is64 {
+            out = el_add(out, el_imm_tok(EL_MASK32))
+            out = el_add(out, "&")
+        }
+        out = el_add(out, "=")
+        out = el_add(out, "}")
+        return .Some(out)
+    }
+    .None
+}
+
+/// True when `base` is a conditional jump mnemonic.
+priv fn el_is_jmp(base: str) -> bool {
+    base == "jeq" || base == "jgt" || base == "jge" || base == "jset" || base == "jne"
+        || base == "jsgt" || base == "jsge" || base == "jlt" || base == "jle" || base == "jslt"
+        || base == "jsle"
+}
+
+/// Lifts unconditional/conditional jumps (`is32` selects JMP32).
+priv fn el_lift_jump(insn: Instruction, base: str, is32: bool, ops: [str]) -> Option<str> {
+    if base == "ja" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(target) = insn.target else { return .None }
+        let op_target = el_parse_num(ops[0])?
+        if op_target != target {
+            return .None
+        }
+        return .Some(el_set("", "pc", el_imm_tok(target)))
+    }
+    if !el_is_jmp(base) || ops.len() != 3 {
+        return .None
+    }
+    let d = el_reg(ops[0])?
+    let .Some(target) = insn.target else { return .None }
+    let op_target = el_parse_num(ops[2])?
+    if op_target != target {
+        return .None
+    }
+    let is64 = !is32
+    let rhs = el_rhs_expr(ops[1], is64)?
+    let d_tok = el_reg_tok(d)
+    let left = el_add("", d_tok)
+    let right = el_add("", rhs)
+    let sign_tok = if is32 {
+        el_imm_tok(EL_SIGN32)
+    } else {
+        el_imm_tok(EL_SIGN64)
+    }
+    if is32 {
+        left = el_add(left, el_imm_tok(EL_MASK32))
+        left = el_add(left, "&")
+        // rhs_expr for 32-bit registers/immediates is already masked
+    }
+    let signed = base == "jsgt" || base == "jsge" || base == "jslt" || base == "jsle"
+    if signed {
+        left = el_add(left, sign_tok)
+        left = el_add(left, "^")
+        right = el_add(right, sign_tok)
+        right = el_add(right, "^")
+    }
+    let cond = left
+    cond = el_add(cond, right)
+    if base == "jset" {
+        cond = el_add(cond, "&")
+        cond = el_add(cond, "??")
+    } else {
+        let op: str = if base == "jeq" {
+            "=="
+        } else if base == "jne" {
+            "!="
+        } else if base == "jgt" || base == "jsgt" {
+            ">"
+        } else if base == "jge" || base == "jsge" {
+            ">="
+        } else if base == "jlt" || base == "jslt" {
+            "<"
+        } else {
+            "<="
+        }
+        cond = el_add(cond, op)
+    }
+    let fallthrough = insn.addr.wrapping_add(8)
+    let out = el_set("", "pc", el_imm_tok(fallthrough))
+    out = el_add(out, cond)
+    out = el_add(out, "?{")
+    out = el_set(out, "pc", el_imm_tok(target))
+    out = el_add(out, "}")
+    .Some(out)
+}
+
+/// Lifts `ldx*` load.
+priv fn el_lift_load(m: str, ops: [str]) -> Option<str> {
+    let width: u64 = if m == "ldxb" {
+        1
+    } else if m == "ldxh" {
+        2
+    } else if m == "ldxw" {
+        4
+    } else if m == "ldxdw" {
+        8
+    } else {
+        return .None
+    }
+    if ops.len() != 2 {
+        return .None
+    }
+    let d = el_reg(ops[0])?
+    let (base, disp) = el_parse_mem(ops[1])?
+    let out = el_ea("", base, disp)
+    out = el_load(out, width)
+    .Some(el_assign(out, d, "__t"))
+}
+
+/// Lifts `st*`/`stx*` store.
+priv fn el_lift_store(m: str, ops: [str]) -> Option<str> {
+    let is_reg = m == "stxb" || m == "stxh" || m == "stxw" || m == "stxdw"
+    let is_imm = m == "stb" || m == "sth" || m == "stw" || m == "stdw"
+    if !is_reg && !is_imm {
+        return .None
+    }
+    let width: u64 = if m == "stxb" || m == "stb" {
+        1
+    } else if m == "stxh" || m == "sth" {
+        2
+    } else if m == "stxw" || m == "stw" {
+        4
+    } else {
+        8
+    }
+    if ops.len() != 2 {
+        return .None
+    }
+    let (base, disp) = el_parse_mem(ops[0])?
+    let out = el_ea("", base, disp)
+    if is_reg {
+        let s = el_reg(ops[1])?
+        return .Some(el_store(out, width, el_reg_tok(s)))
+    }
+    let raw = el_parse_num(ops[1])?
+    if raw > EL_MASK32 {
+        return .None
+    }
+    .Some(el_store(out, width, el_imm_tok(el_sext32(raw))))
+}
+
+/// Maps an atomic base stem (without the `w`/`dw` width suffix) to `(kind, fetch)`.
+/// kind: 1 add, 2 or, 3 and, 4 xor, 5 xchg, 6 cmpxchg.
+priv fn el_atomic_kind(stem: str) -> Option<(u64, bool)> {
+    if stem == "atomadd" {
+        .Some((1, false))
+    } else if stem == "atomfetchadd" {
+        .Some((1, true))
+    } else if stem == "atomor" {
+        .Some((2, false))
+    } else if stem == "atomfetchor" {
+        .Some((2, true))
+    } else if stem == "atomand" {
+        .Some((3, false))
+    } else if stem == "atomfetchand" {
+        .Some((3, true))
+    } else if stem == "atomxor" {
+        .Some((4, false))
+    } else if stem == "atomfetchxor" {
+        .Some((4, true))
+    } else if stem == "atomxchg" {
+        .Some((5, false))
+    } else if stem == "atomcmpxchg" {
+        .Some((6, false))
+    } else {
+        .None
+    }
+}
+
+/// Lifts one atomic store (`atom...`).
+priv fn el_lift_atomic(m: str, ops: [str]) -> Option<str> {
+    let spec: Option<(u64, bool, u64)> = .None
+    if m.ends_with("dw") && m.len() > 2 {
+        let stem = m[0..m.len() - 2].clone()
+        if el_atomic_kind(stem) is .Some(_) {
+            let .Some((kind, fetch)) = el_atomic_kind(stem) else { return .None }
+            spec = .Some((kind, fetch, 8))
+        }
+    }
+    if spec is .None && m.ends_with("w") && m.len() > 1 {
+        let stem = m[0..m.len() - 1].clone()
+        if el_atomic_kind(stem) is .Some(_) {
+            let .Some((kind, fetch)) = el_atomic_kind(stem) else { return .None }
+            spec = .Some((kind, fetch, 4))
+        }
+    }
+    let .Some((kind, fetch, width)) = spec else { return .None }
+    let mask: u64 = if width == 8 { EL_MASK64 } else { EL_MASK32 }
+    if ops.len() != 2 {
+        return .None
+    }
+    let (base, disp) = el_parse_mem(ops[0])?
+    let s = el_reg(ops[1])?
+    let s_tok = el_reg_tok(s)
+    let out = el_ea("", base, disp)
+    let out2 = el_load(out, width)
+    if kind == 6 {
+        let new_src = s_tok.clone()
+        if width == 4 {
+            new_src = el_add(new_src, el_imm_tok(mask))
+            new_src = el_add(new_src, "&")
+        }
+        let ctx = el_set(out2, "__n", new_src)
+        let cond = el_add("__t", "r0")
+        if width == 4 {
+            cond = el_add(cond, el_imm_tok(mask))
+            cond = el_add(cond, "&")
+        }
+        let cond2 = el_add(cond, "==")
+        let ctx2 = el_add(ctx, cond2)
+        let ctx3 = el_add(ctx2, "?{")
+        let ctx4 = el_store(ctx3, width, "__n")
+        let ctx5 = el_add(ctx4, "}")
+        return .Some(el_assign(ctx5, 0, "__t"))
+    }
+    if kind == 5 {
+        let new_val = el_add("", s_tok)
+        if width == 4 {
+            new_val = el_add(new_val, el_imm_tok(mask))
+            new_val = el_add(new_val, "&")
+        }
+        let ctx = el_store(out2, width, new_val)
+        return .Some(el_assign(ctx, s, "__t"))
+    }
+    let op: str = if kind == 1 {
+        "+"
+    } else if kind == 2 {
+        "|"
+    } else if kind == 3 {
+        "&"
+    } else {
+        "^"
+    }
+    let new_val = el_add("", "__t")
+    new_val = el_add(new_val, s_tok)
+    new_val = el_add(new_val, op)
+    if width == 4 {
+        new_val = el_add(new_val, el_imm_tok(mask))
+        new_val = el_add(new_val, "&")
+    }
+    let ctx = el_set(out2, "__n", new_val)
+    let ctx2 = el_store(ctx, width, "__n")
+    if fetch {
+        return .Some(el_assign(ctx2, s, "__t"))
+    }
+    .Some(ctx2)
+}
+
+/// Lifts one decoded eBPF instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_ebpf(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m.is_empty() || m.len() > EL_MAX_MNEMONIC {
+        return .None
+    }
+    let ops = el_split_ops(insn.operands)?
+    if m == "lddw" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let d = el_reg(ops[0])?
+        let v = el_parse_num(ops[1])?
+        return .Some(el_assign("", d, el_imm_tok(v)))
+    }
+    if m == "le16" || m == "le32" || m == "le64" || m == "be16" || m == "be32" || m == "be64" {
+        return el_lift_endian(m, ops)
+    }
+    if m == "call" || m == "exit" {
+        return .None
+    }
+    let is32_jump = m.ends_with("32") && m.len() > 2
+    let jbase: str = if is32_jump {
+        m[0..m.len() - 2].clone()
+    } else {
+        m.clone()
+    }
+    if jbase == "ja" || el_is_jmp(jbase) {
+        return el_lift_jump(insn, jbase, is32_jump, ops)
+    }
+    let is64 = m.ends_with("64") && m.len() > 2
+    let is32 = m.ends_with("32") && m.len() > 2
+    if is64 || is32 {
+        let base = m[0..m.len() - 2].clone()
+        if base == "add" || base == "sub" || base == "mul" || base == "div" || base == "or"
+            || base == "and" || base == "lsh" || base == "rsh" || base == "neg"
+            || base == "mod" || base == "xor" || base == "mov" || base == "arsh" {
+            return el_lift_alu(base, is64, ops)
+        }
+    }
+    if m == "ldxb" || m == "ldxh" || m == "ldxw" || m == "ldxdw" {
+        return el_lift_load(m, ops)
+    }
+    if m == "stb" || m == "sth" || m == "stw" || m == "stdw" || m == "stxb" || m == "stxh"
+        || m == "stxw" || m == "stxdw" {
+        return el_lift_store(m, ops)
+    }
+    if m.starts_with("atom") {
+        return el_lift_atomic(m, ops)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img`: little-endian images use
+/// `decode_ebpf`, other images use `decode_ebpf_be` (matching `disassemble_ebpf`). `.None` when
+/// readable bytes are truncated, undecodable or unsupported.
+pub fn lift_ebpf_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 16) else { return .None }
+    let decoded: Option<Instruction> = if img.info.little_endian {
+        decode_ebpf(buf.view_of(), addr)
+    } else {
+        decode_ebpf_be(buf.view_of(), addr)
+    }
+    let .Some(insn) = decoded else { return .None }
+    lift_ebpf(insn)
+}

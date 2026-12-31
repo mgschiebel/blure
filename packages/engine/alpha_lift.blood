@@ -1,0 +1,1029 @@
+/// DEC Alpha (AXP 64-bit, little-endian `decode_alpha` output) → ESIL lifter: turns one decoded
+/// `Instruction` into a comma-separated expression that `engine.evalp_esil` (il.blood) can run.
+/// Pure and deterministic: the same instruction always lifts to the same string. Unsupported,
+/// unknown, malformed or oversized instructions return `.None`; no input can trap.
+///
+/// Register model (seeded/read through `IlState.regs`):
+/// - `r0`-`r31` are 64-bit integer registers. `r31` reads as literal `0x0` and writes to it are
+///   dropped with `pop` per the Alpha architecture (`nop` is `bis r31, r31, r31`).
+/// - No condition flags are modeled. Expand-condition comparisons (`cmpeq`, `cmplt`, `cmple`,
+///   `cmpult`, `cmpule`, `cmpgt`, `cmpbge`) write a 0/1 (or byte bitmask for `cmpbge`) value
+///   into the destination register, as Alpha does.
+/// - `*l` longword arithmetic/longword compare inputs produce a 32-bit result that is
+///   sign-extended to 64 bits (Alpha's 32-bit result rule); `*q` operations wrap at 64 bits.
+///   Shifts (`sll`/`srl`/`sra`) are full 64-bit; the shift count is the second source operand
+///   (`Rb` or the 8-bit literal) masked to 6 bits. `sllv`/`srlv`/`srav` are accepted as aliases
+///   for the same register forms. `cmpgt`/`cmpugt`/`mulh` are accepted aliases though the
+///   decoder does not emit them; signed `mulh` uses the unsigned high product with the standard
+///   two's-complement correction.
+/// - Literals in operate format are the decoder's unsigned 8-bit `0x...` token; signed 16-bit
+///   displacements are parsed from the decoder's signed hex (`0x10` / `-0x4`).
+/// - `pc` is the 64-bit program counter. Ordinary instructions do not advance it; branch
+///   fallthrough is `addr + 4`. `br`/`bsr` write the return address (`addr + 4`) into `Ra`
+///   unless `Ra` is `r31` (the decoder prints `br target` for zero-link `br r31`), then set
+///   `pc` to the decoded target. Conditional branches set `pc` to the fallthrough and
+///   overwrite it when the condition holds. `jmp`/`jsr`/`ret`/`jsr_coroutine` write `Ra`
+///   (unless `r31`) and set `pc` to `Rb & ~3`; prediction hints are ignored (`ret` is the
+///   same register-indirect return convention; `hw_ret` is not decoded and returns `.None`).
+///   `call_pal` returns `.None` because PALcode is OS/privileged and not modeled.
+/// - Memory is a flat byte-addressed little-endian space with a 64-bit wrapped effective
+///   address `base + sext16(disp)`; alignment traps are not modeled and `ldq_u`/`stq_u` use
+///   the same flat effective address. Loads zero/sign-extend exactly: `ldbu` 8→64 unsigned,
+///   `ldwu` 16→64 unsigned, `ldl`/`ldw` 32→64 signed, `ldq`/`ldq_u` 64-bit; stores write the
+///   low 8/16/32/64 bits (`stb` 1, `stw` 2, `stl` 4, `stq`/`stq_u` 8). Locked/conditional forms
+///   (`ldl_l`, `ldq_l`, `stl_c`, `stq_c`) are not modeled and return `.None`.
+/// - `lda` is `Ra = Rb + sext16(disp)`; `ldah` is `Ra = Rb + (sext16(disp) << 16)`. The
+///   `ldi`/`ldil` decoder aliases (base `r31`) are the immediate-only forms.
+/// - Byte manipulation (`ext*`, `ins*`, `msk*`, `zap`, `zapnot`) follows the Alpha byte
+///   offset `Rb[2:0]` and keeps the low order byte 0 at bits 0-7 (little-endian byte
+///   convention). `amask` assumes the base EV4 architecture mask of 0 (`Rc = Rb`, requiring
+///   `Ra = r31`); `/v` overflow traps are not modeled (same result as the plain operation).
+///
+/// Not lifted (`.None`): floating-point, PAL-specific `???` words, `call_pal`, unknown
+/// mnemonics, locked/conditional load/store forms, malformed register/number syntax, and
+/// oversized operand text. Scratch registers `__e` (effective address), `__t` (loaded value),
+/// `__v` (store cursor), `__r`/`__c` (result/temporary), `__m` (byte mask) and `__h0`-`__h8`
+/// (high-multiply temporaries) are written by lifts and stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const ALP_MAX_MNEMONIC: u64 = 20
+/// Longest full operand text accepted.
+priv const ALP_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const ALP_MAX_PART: u64 = 80
+/// Longest numeric literal accepted.
+priv const ALP_MAX_IMM: u64 = 24
+/// Most comma-separated operands accepted.
+priv const ALP_MAX_PARTS: u64 = 4
+
+priv const ALP_MASK32: u64 = 0xffffffff
+priv const ALP_MASK64: u64 = 0xffffffffffffffff
+priv const ALP_SIGN32: u64 = 0x80000000
+priv const ALP_SIGN64: u64 = 0x8000000000000000
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn alp_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn alp_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn alp_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn alp_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > ALP_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if alp_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`-prefixed hex or plain decimal; never negative.
+priv fn alp_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > ALP_MAX_IMM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return alp_parse_digits(text[2..], 16)
+    }
+    alp_parse_digits(text, 10)
+}
+
+priv fn alp_two_comp(neg: bool, mag: u64) -> u64 {
+    if neg && mag != 0 {
+        std.u64.MAX - mag + 1
+    } else {
+        mag
+    }
+}
+
+/// Parses an optionally signed literal bounded to `[-max_neg, max_pos]` into its 64-bit
+/// two's-complement value.
+priv fn alp_parse_signed(text: str, max_pos: u64, max_neg: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > ALP_MAX_IMM {
+        return .None
+    }
+    let t = text.clone()
+    let neg = false
+    if t.byte(0) == '-' {
+        neg = true
+        t = t[1..].trim().clone()
+    } else if t.byte(0) == '+' {
+        t = t[1..].trim().clone()
+    }
+    if t.is_empty() || t.len() > ALP_MAX_IMM {
+        return .None
+    }
+    let mag = alp_parse_num(t)?
+    if neg {
+        if mag > max_neg {
+            return .None
+        }
+    } else if mag > max_pos {
+        return .None
+    }
+    .Some(alp_two_comp(neg, mag))
+}
+
+/// Parses `r0`-`r31` (no leading zeros) to its index.
+priv fn alp_parse_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if text.len() == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if !alp_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 31 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Register token for reads: `r31` reads as literal 0.
+priv fn alp_reg_tok(idx: u64) -> str {
+    if idx == 31 {
+        return "0x0"
+    }
+    "r${idx}"
+}
+
+/// Splits operand text on top-level commas (parentheses group their contents) into at most
+/// `ALP_MAX_PARTS` trimmed parts; rejects unbalanced delimiters and oversized parts.
+priv fn alp_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > ALP_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let par: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            par += 1
+        } else if b == ')' {
+            if par == 0 {
+                return .None
+            }
+            par -= 1
+        } else if b == ',' && par == 0 {
+            if out.len() >= ALP_MAX_PARTS {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.len() > ALP_MAX_PART {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if par != 0 || out.len() >= ALP_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.len() > ALP_MAX_PART {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses `disp(rB)` to `(base index, two's-complement 64-bit displacement)`.
+priv fn alp_parse_mem(text: str) -> Option<(u64, u64)> {
+    if text.len() < 4 || text.len() > ALP_MAX_PART {
+        return .None
+    }
+    let last = text.len() - 1
+    if text.byte(last) != ')' {
+        return .None
+    }
+    let open: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < last && !found {
+        let b = text.byte(i)
+        if b == '(' {
+            open = i
+            found = true
+        } else if b == ')' {
+            return .None
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    let rb = alp_parse_reg(text[open + 1..last].trim())?
+    let disp_text = text[0..open].trim().clone()
+    if disp_text.is_empty() {
+        return .Some((rb, 0))
+    }
+    let disp = alp_parse_signed(disp_text, 0x7fff, 0x8000)?
+    .Some((rb, disp))
+}
+
+/// Parses `(rB)` for register-indirect branches.
+priv fn alp_parse_paren_reg(text: str) -> Option<u64> {
+    if text.len() < 4 || text.len() > ALP_MAX_PART {
+        return .None
+    }
+    let last = text.len() - 1
+    if text.byte(0) != '(' || text.byte(last) != ')' {
+        return .None
+    }
+    alp_parse_reg(text[1..last].trim())
+}
+
+/// Operate source token: register (r31 reads 0) or unsigned 8-bit literal.
+priv fn alp_operand_tok(text: str) -> Option<str> {
+    if !text.is_empty() && text.byte(0) == 'r' {
+        let idx = alp_parse_reg(text)?
+        return .Some(alp_reg_tok(idx))
+    }
+    let lit = alp_parse_num(text)?
+    if lit > 0xff {
+        return .None
+    }
+    .Some(alp_imm_tok(lit))
+}
+
+/// Sets an arbitrary register name to a token expression.
+priv fn alp_set(out: str, name: str, value_expr: str) -> str {
+    let b = alp_add(out, name)
+    b = alp_add(b, value_expr)
+    alp_add(b, "=")
+}
+
+/// Assigns to `rDst`; writes to `r31` evaluate the expression and discard it with `pop`.
+priv fn alp_assign(out: str, dst: u64, value_expr: str) -> str {
+    if dst == 31 {
+        let b = alp_add(out, value_expr)
+        return alp_add(b, "pop")
+    }
+    alp_set(out, alp_reg_tok(dst), value_expr)
+}
+
+/// Effective address `__e = base + disp` (base `r31` reads as 0).
+priv fn alp_ea(out: str, base: u64, disp: u64) -> str {
+    let b = alp_add(out, "__e")
+    b = alp_add(b, alp_reg_tok(base))
+    if disp != 0 {
+        b = alp_add(b, alp_imm_tok(disp))
+        b = alp_add(b, "+")
+    }
+    alp_add(b, "=")
+}
+
+/// Loads `width` little-endian bytes at `__e` into `__t` (zero-extended), advancing `__e`.
+priv fn alp_load(out: str, width: u64) -> str {
+    let b = alp_add(out, "__t")
+    b = alp_add(b, "[__e]")
+    b = alp_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = alp_add(b, "__e")
+        b = alp_add(b, "__e")
+        b = alp_add(b, "0x1")
+        b = alp_add(b, "+")
+        b = alp_add(b, "=")
+        b = alp_add(b, "__t")
+        b = alp_add(b, "[__e]")
+        b = alp_add(b, alp_imm_tok(i * 8))
+        b = alp_add(b, "<<")
+        b = alp_add(b, "__t")
+        b = alp_add(b, "|")
+        b = alp_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Stores the low `width` little-endian bytes of `src_tok` at `__e` via `__v`/`__e`.
+priv fn alp_store(out: str, width: u64, src_tok: str) -> str {
+    let b = alp_add(out, "__v")
+    b = alp_add(b, src_tok)
+    b = alp_add(b, "=")
+    let i: u64 = 0
+    while i < width {
+        b = alp_add(b, "__v")
+        b = alp_add(b, "=[__e]")
+        if i + 1 < width {
+            b = alp_add(b, "__e")
+            b = alp_add(b, "__e")
+            b = alp_add(b, "0x1")
+            b = alp_add(b, "+")
+            b = alp_add(b, "=")
+            b = alp_add(b, "__v")
+            b = alp_add(b, "__v")
+            b = alp_add(b, "0x8")
+            b = alp_add(b, ">>")
+            b = alp_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Puts the low 32 bits of `src_expr`, sign-extended to 64, into scratch `__r`.
+priv fn alp_sext32_scratch(out: str, src_expr: str) -> str {
+    let masked = alp_add(src_expr, alp_imm_tok(ALP_MASK32))
+    masked = alp_add(masked, "&")
+    let b = alp_set(out, "__r", masked)
+    let b2 = alp_add(b, "__r")
+    let b3 = alp_add(b2, alp_imm_tok(ALP_SIGN32))
+    let b4 = alp_add(b3, "&")
+    let b5 = alp_add(b4, "?{")
+    let or_expr = alp_add(alp_add("__r", alp_imm_tok(0xffffffff00000000)), "|")
+    let b6 = alp_set(b5, "__r", or_expr)
+    alp_add(b6, "}")
+}
+
+/// Assigns the sign-extended low 32 bits of `src_expr` to `dst`.
+priv fn alp_assign_sext32(out: str, dst: u64, src_expr: str) -> str {
+    let b = alp_sext32_scratch(out, src_expr)
+    alp_assign(b, dst, "__r")
+}
+
+/// Binary token expression `a op b`.
+priv fn alp_bin(a: str, b: str, op: str) -> str {
+    let e = alp_add(a, b)
+    alp_add(e, op)
+}
+
+/// Signed 64-bit compare expression (bit 63 flipped on both sides).
+priv fn alp_cmp_signed(a: str, b: str, op: str) -> str {
+    let e = alp_add(a, alp_imm_tok(ALP_SIGN64))
+    e = alp_add(e, "^")
+    e = alp_add(e, b)
+    e = alp_add(e, alp_imm_tok(ALP_SIGN64))
+    e = alp_add(e, "^")
+    alp_add(e, op)
+}
+
+/// Parses the common three-operand operate shape `Ra, Rb/lit, Rc` to `(ra, b token, rc)`.
+priv fn alp_ops3(ops: [str]) -> Option<(u64, str, u64)> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let ra = alp_parse_reg(ops[0])?
+    let b = alp_operand_tok(ops[1])?
+    let rc = alp_parse_reg(ops[2])?
+    .Some((ra, b, rc))
+}
+
+/// High 64 unsigned bits of `a * b` into scratch `__r`.
+priv fn alp_umulh_scratch(out: str, a: str, b: str) -> str {
+    let ctx = alp_set(out, "__h0", alp_bin(a, alp_imm_tok(ALP_MASK32), "&"))
+    ctx = alp_set(ctx, "__h1", alp_bin(a, "0x20", ">>"))
+    ctx = alp_set(ctx, "__h2", alp_bin(b, alp_imm_tok(ALP_MASK32), "&"))
+    ctx = alp_set(ctx, "__h3", alp_bin(b, "0x20", ">>"))
+    ctx = alp_set(ctx, "__h4", alp_bin("__h0", "__h2", "*"))
+    ctx = alp_set(ctx, "__h5", alp_bin("__h1", "__h2", "*"))
+    ctx = alp_set(ctx, "__h6", alp_bin("__h0", "__h3", "*"))
+    ctx = alp_set(ctx, "__h7", alp_bin("__h1", "__h3", "*"))
+    let carry = alp_add("__h5", alp_imm_tok(ALP_MASK32))
+    carry = alp_add(carry, "&")
+    carry = alp_add(carry, "__h6")
+    carry = alp_add(carry, alp_imm_tok(ALP_MASK32))
+    carry = alp_add(carry, "&")
+    carry = alp_add(carry, "+")
+    carry = alp_add(carry, "__h4")
+    carry = alp_add(carry, "0x20")
+    carry = alp_add(carry, ">>")
+    carry = alp_add(carry, "+")
+    carry = alp_add(carry, "0x20")
+    carry = alp_add(carry, ">>")
+    ctx = alp_set(ctx, "__h8", carry)
+    let high = alp_add("__h7", "__h5")
+    high = alp_add(high, "0x20")
+    high = alp_add(high, ">>")
+    high = alp_add(high, "+")
+    high = alp_add(high, "__h6")
+    high = alp_add(high, "0x20")
+    high = alp_add(high, ">>")
+    high = alp_add(high, "+")
+    high = alp_add(high, "__h8")
+    high = alp_add(high, "+")
+    alp_set(ctx, "__r", high)
+}
+
+/// High 64 signed bits of `a * b` into scratch `__r` (two's-complement correction from umulh).
+priv fn alp_mulh_scratch(out: str, a: str, b: str) -> str {
+    let ctx = alp_umulh_scratch(out, a, b)
+    let cond_a = alp_add(a, alp_imm_tok(ALP_SIGN64))
+    cond_a = alp_add(cond_a, "&")
+    ctx = alp_add(ctx, cond_a)
+    ctx = alp_add(ctx, "?{")
+    let sub_b = alp_bin("__r", b, "-")
+    ctx = alp_set(ctx, "__r", sub_b)
+    ctx = alp_add(ctx, "}")
+    let cond_b = alp_add(b, alp_imm_tok(ALP_SIGN64))
+    cond_b = alp_add(cond_b, "&")
+    ctx = alp_add(ctx, cond_b)
+    ctx = alp_add(ctx, "?{")
+    let sub_a = alp_bin("__r", a, "-")
+    ctx = alp_set(ctx, "__r", sub_a)
+    alp_add(ctx, "}")
+}
+
+/// Lifts arithmetic/compare/logic/multiply operate instructions (opcodes 0x10, 0x11, 0x13).
+priv fn alp_lift_alu(m: str, ops: [str]) -> Option<str> {
+    let (ra, b, rc) = alp_ops3(ops)?
+    let a = alp_reg_tok(ra)
+    let out = ""
+    if m == "addl" || m == "addl/v" {
+        return .Some(alp_assign_sext32(out, rc, alp_bin(a, b, "+")))
+    }
+    if m == "subl" || m == "subl/v" {
+        return .Some(alp_assign_sext32(out, rc, alp_bin(a, b, "-")))
+    }
+    if m == "addq" || m == "addq/v" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "+")))
+    }
+    if m == "subq" || m == "subq/v" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "-")))
+    }
+    if m == "s4addl" || m == "s8addl" {
+        let shift = if m == "s4addl" { "0x2" } else { "0x3" }
+        let scaled = alp_bin(a, shift, "<<")
+        return .Some(alp_assign_sext32(out, rc, alp_bin(scaled, b, "+")))
+    }
+    if m == "s4subl" || m == "s8subl" {
+        let shift = if m == "s4subl" { "0x2" } else { "0x3" }
+        let scaled = alp_bin(a, shift, "<<")
+        return .Some(alp_assign_sext32(out, rc, alp_bin(scaled, b, "-")))
+    }
+    if m == "s4addq" || m == "s8addq" {
+        let shift = if m == "s4addq" { "0x2" } else { "0x3" }
+        let scaled = alp_bin(a, shift, "<<")
+        return .Some(alp_assign(out, rc, alp_bin(scaled, b, "+")))
+    }
+    if m == "s4subq" || m == "s8subq" {
+        let shift = if m == "s4subq" { "0x2" } else { "0x3" }
+        let scaled = alp_bin(a, shift, "<<")
+        return .Some(alp_assign(out, rc, alp_bin(scaled, b, "-")))
+    }
+    if m == "mull" || m == "mull/v" {
+        return .Some(alp_assign_sext32(out, rc, alp_bin(a, b, "*")))
+    }
+    if m == "mulq" || m == "mulq/v" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "*")))
+    }
+    if m == "umulh" {
+        let ctx = alp_umulh_scratch(out, a, b)
+        return .Some(alp_assign(ctx, rc, "__r"))
+    }
+    if m == "mulh" {
+        let ctx = alp_mulh_scratch(out, a, b)
+        return .Some(alp_assign(ctx, rc, "__r"))
+    }
+    if m == "cmpeq" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "==")))
+    }
+    if m == "cmplt" {
+        return .Some(alp_assign(out, rc, alp_cmp_signed(a, b, "<")))
+    }
+    if m == "cmple" {
+        return .Some(alp_assign(out, rc, alp_cmp_signed(a, b, "<=")))
+    }
+    if m == "cmpgt" {
+        return .Some(alp_assign(out, rc, alp_cmp_signed(a, b, ">")))
+    }
+    if m == "cmpult" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "<")))
+    }
+    if m == "cmpule" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "<=")))
+    }
+    if m == "cmpugt" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, ">")))
+    }
+    if m == "and" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "&")))
+    }
+    if m == "bic" {
+        let not_b = alp_bin(b, alp_imm_tok(ALP_MASK64), "^")
+        return .Some(alp_assign(out, rc, alp_bin(a, not_b, "&")))
+    }
+    if m == "bis" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "|")))
+    }
+    if m == "xor" {
+        return .Some(alp_assign(out, rc, alp_bin(a, b, "^")))
+    }
+    if m == "ornot" {
+        let not_b = alp_bin(b, alp_imm_tok(ALP_MASK64), "^")
+        return .Some(alp_assign(out, rc, alp_bin(a, not_b, "|")))
+    }
+    if m == "eqv" {
+        let x = alp_bin(a, b, "^")
+        return .Some(alp_assign(out, rc, alp_bin(x, alp_imm_tok(ALP_MASK64), "^")))
+    }
+    .None
+}
+
+/// Lifts `cmpbge`: bit i of Rc is 1 when byte i of Ra >= byte i of Rb (unsigned).
+priv fn alp_lift_cmpbge(ops: [str]) -> Option<str> {
+    let (ra, b, rc) = alp_ops3(ops)?
+    let a = alp_reg_tok(ra)
+    let out = ""
+    let ctx = alp_set(out, "__r", "0x0")
+    let i: u64 = 0
+    while i < 8 {
+        let byte_a = alp_add(a, alp_imm_tok(i * 8))
+        byte_a = alp_add(byte_a, ">>")
+        byte_a = alp_add(byte_a, "0xff")
+        byte_a = alp_add(byte_a, "&")
+        let byte_b = alp_add(b, alp_imm_tok(i * 8))
+        byte_b = alp_add(byte_b, ">>")
+        byte_b = alp_add(byte_b, "0xff")
+        byte_b = alp_add(byte_b, "&")
+        let term = alp_add("__r", "__r")
+        term = alp_add(term, byte_a)
+        term = alp_add(term, byte_b)
+        term = alp_add(term, ">=")
+        let one: u64 = 1
+        term = alp_add(term, alp_imm_tok(one << i))
+        term = alp_add(term, "*")
+        term = alp_add(term, "|")
+        ctx = alp_set(ctx, "__r", term)
+        i += 1
+    }
+    .Some(alp_assign(ctx, rc, "__r"))
+}
+
+/// Lifts `zap`/`zapnot`: expand the low 8 bits of the second operand into a byte mask.
+priv fn alp_lift_zap(m: str, ops: [str]) -> Option<str> {
+    let (ra, b, rc) = alp_ops3(ops)?
+    let a = alp_reg_tok(ra)
+    let out = ""
+    let ctx = alp_set(out, "__m", "0x0")
+    let i: u64 = 0
+    while i < 8 {
+        let term = alp_add(b, alp_imm_tok(i))
+        term = alp_add(term, ">>")
+        term = alp_add(term, "0x1")
+        term = alp_add(term, "&")
+        let byte_mask: u64 = 0xff
+        term = alp_add(term, alp_imm_tok(byte_mask << (i * 8)))
+        term = alp_add(term, "*")
+        let acc = alp_add("__m", "__m")
+        acc = alp_add(acc, term)
+        acc = alp_add(acc, "|")
+        ctx = alp_set(ctx, "__m", acc)
+        i += 1
+    }
+    if m == "zap" {
+        let not_m = alp_bin("__m", alp_imm_tok(ALP_MASK64), "^")
+        return .Some(alp_assign(ctx, rc, alp_bin(a, not_m, "&")))
+    }
+    if m == "zapnot" {
+        return .Some(alp_assign(ctx, rc, alp_bin(a, "__m", "&")))
+    }
+    .None
+}
+
+/// Lifts shifts (`sll`/`srl`/`sra` and their `*v` aliases).
+priv fn alp_lift_shift(m: str, ops: [str]) -> Option<str> {
+    let (ra, b, rc) = alp_ops3(ops)?
+    let a = alp_reg_tok(ra)
+    let out = ""
+    let amt = alp_bin(b, "0x3f", "&")
+    if m == "sll" || m == "sllv" {
+        return .Some(alp_assign(out, rc, alp_bin(a, amt, "<<")))
+    }
+    if m == "srl" || m == "srlv" {
+        return .Some(alp_assign(out, rc, alp_bin(a, amt, ">>")))
+    }
+    if m == "sra" || m == "srav" {
+        let expr = alp_add(a, amt)
+        expr = alp_add(expr, ">>")
+        expr = alp_add(expr, a)
+        expr = alp_add(expr, "0x3f")
+        expr = alp_add(expr, ">>")
+        expr = alp_add(expr, alp_imm_tok(ALP_MASK64))
+        expr = alp_add(expr, "0x40")
+        expr = alp_add(expr, amt)
+        expr = alp_add(expr, "-")
+        expr = alp_add(expr, "<<")
+        expr = alp_add(expr, "*")
+        expr = alp_add(expr, "|")
+        return .Some(alp_assign(out, rc, expr))
+    }
+    .None
+}
+
+/// Width byte mask for byte-manipulation mnemonics.
+priv fn alp_byteop_mask(m: str) -> Option<u64> {
+    if m == "extbl" || m == "insbl" || m == "mskbl" {
+        .Some(0xff)
+    } else if m == "extwl" || m == "inswl" || m == "mskwl" || m == "extwh" || m == "inswh"
+        || m == "mskwh" {
+        .Some(0xffff)
+    } else if m == "extll" || m == "insll" || m == "mskll" || m == "extlh" || m == "inslh"
+        || m == "msklh" {
+        .Some(ALP_MASK32)
+    } else if m == "extql" || m == "insql" || m == "mskql" || m == "extqh" || m == "insqh"
+        || m == "mskqh" {
+        .Some(ALP_MASK64)
+    } else {
+        .None
+    }
+}
+
+/// Lifts `ext*`, `ins*` and `msk*` byte-manipulation instructions (little-endian byte order).
+priv fn alp_lift_byteop(m: str, ops: [str]) -> Option<str> {
+    let mask = alp_byteop_mask(m)?
+    let (ra, b, rc) = alp_ops3(ops)?
+    let a = alp_reg_tok(ra)
+    let out = ""
+    // shift = (Rb & 7) * 8
+    let shift = alp_add(b, "0x7")
+    shift = alp_add(shift, "&")
+    shift = alp_add(shift, "0x8")
+    shift = alp_add(shift, "*")
+    if m == "extbl" || m == "extwl" || m == "extll" || m == "extql" {
+        let expr = alp_add(a, shift)
+        expr = alp_add(expr, ">>")
+        if mask != ALP_MASK64 {
+            expr = alp_add(expr, alp_imm_tok(mask))
+            expr = alp_add(expr, "&")
+        }
+        return .Some(alp_assign(out, rc, expr))
+    }
+    if m == "extwh" || m == "extlh" || m == "extqh" {
+        let left = alp_add("0x40", shift)
+        left = alp_add(left, "-")
+        left = alp_add(left, "0x3f")
+        left = alp_add(left, "&")
+        let expr = alp_add(a, left)
+        expr = alp_add(expr, "<<")
+        if mask != ALP_MASK64 {
+            expr = alp_add(expr, alp_imm_tok(mask))
+            expr = alp_add(expr, "&")
+        }
+        return .Some(alp_assign(out, rc, expr))
+    }
+    if m == "insbl" || m == "inswl" || m == "insll" || m == "insql" {
+        let expr = alp_add(a, alp_imm_tok(mask))
+        expr = alp_add(expr, "&")
+        expr = alp_add(expr, shift)
+        expr = alp_add(expr, "<<")
+        return .Some(alp_assign(out, rc, expr))
+    }
+    if m == "inswh" || m == "inslh" || m == "insqh" {
+        let amt = alp_add("0x40", shift)
+        amt = alp_add(amt, "-")
+        let expr = alp_add(a, alp_imm_tok(mask))
+        expr = alp_add(expr, "&")
+        expr = alp_add(expr, amt)
+        expr = alp_add(expr, ">>")
+        return .Some(alp_assign(out, rc, expr))
+    }
+    if m == "mskbl" || m == "mskwl" || m == "mskll" || m == "mskql" {
+        let clear = alp_add(alp_imm_tok(mask), shift)
+        clear = alp_add(clear, "<<")
+        clear = alp_add(clear, alp_imm_tok(ALP_MASK64))
+        clear = alp_add(clear, "^")
+        let expr = alp_bin(a, clear, "&")
+        return .Some(alp_assign(out, rc, expr))
+    }
+    if m == "mskwh" || m == "msklh" || m == "mskqh" {
+        let clear = alp_add(alp_imm_tok(mask), "0x40")
+        clear = alp_add(clear, shift)
+        clear = alp_add(clear, "-")
+        clear = alp_add(clear, ">>")
+        clear = alp_add(clear, alp_imm_tok(ALP_MASK64))
+        clear = alp_add(clear, "^")
+        let expr = alp_bin(a, clear, "&")
+        return .Some(alp_assign(out, rc, expr))
+    }
+    .None
+}
+
+/// Lifts conditional moves (`cmov*`) and `amask`.
+priv fn alp_lift_cmov(m: str, ops: [str]) -> Option<str> {
+    if m == "amask" {
+        let (ra, b, rc) = alp_ops3(ops)?
+        if ra != 31 {
+            return .None
+        }
+        return .Some(alp_assign("", rc, b))
+    }
+    let (ra, b, rc) = alp_ops3(ops)?
+    let a = alp_reg_tok(ra)
+    let cond = ""
+    if m == "cmoveq" {
+        cond = alp_bin(a, "0x0", "==")
+    } else if m == "cmovne" {
+        cond = alp_bin(a, "0x0", "!=")
+    } else if m == "cmovlt" {
+        cond = alp_bin(a, alp_imm_tok(ALP_SIGN64), "&")
+    } else if m == "cmovge" {
+        let x = alp_bin(a, alp_imm_tok(ALP_SIGN64), "&")
+        cond = alp_add(x, "!")
+    } else if m == "cmovle" {
+        cond = alp_cmp_signed(a, "0x0", "<=")
+    } else if m == "cmovgt" {
+        cond = alp_cmp_signed(a, "0x0", ">")
+    } else if m == "cmovlbs" {
+        cond = alp_bin(a, "0x1", "&")
+    } else if m == "cmovlbc" {
+        let x = alp_bin(a, "0x1", "&")
+        cond = alp_add(x, "!")
+    } else {
+        return .None
+    }
+    if rc == 31 {
+        return .Some("")
+    }
+    let out = alp_add(cond, "?{")
+    out = alp_assign(out, rc, b)
+    out = alp_add(out, "}")
+    .Some(out)
+}
+
+/// Lifts branches (direct branch format and register-indirect `jmp`/`jsr`/`ret`).
+priv fn alp_lift_branch(m: str, insn: Instruction, ops: [str]) -> Option<str> {
+    if m == "jmp" || m == "jsr" || m == "ret" || m == "jsr_coroutine" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let ra = alp_parse_reg(ops[0])?
+        let rb = alp_parse_paren_reg(ops[1])?
+        let hint_text = ops[2].trim().clone()
+        let _hint = alp_parse_signed(hint_text, 0x8000, 0x8000)?
+        let out = ""
+        let ctx = out
+        if ra != 31 {
+            let next = insn.addr.wrapping_add(4)
+            ctx = alp_assign(ctx, ra, alp_imm_tok(next))
+        }
+        let target = alp_bin(alp_reg_tok(rb), "0xfffffffffffffffc", "&")
+        return .Some(alp_set(ctx, "pc", target))
+    }
+    let direct = m == "br" || m == "bsr" || m == "blbc" || m == "beq" || m == "blt"
+        || m == "ble" || m == "blbs" || m == "bne" || m == "bge" || m == "bgt"
+    if !direct {
+        return .None
+    }
+    let ra: u64 = if m == "br" && ops.len() == 1 {
+        31
+    } else if ops.len() == 2 {
+        alp_parse_reg(ops[0])?
+    } else {
+        return .None
+    }
+    let target_text: str = if m == "br" && ops.len() == 1 {
+        ops[0].clone()
+    } else {
+        ops[1].clone()
+    }
+    let .Some(target) = insn.target else { return .None }
+    let parsed_target = alp_parse_num(target_text.trim())?
+    if parsed_target != target {
+        return .None
+    }
+    if m == "br" || m == "bsr" {
+        let out = ""
+        let ctx = out
+        if ra != 31 {
+            let next = insn.addr.wrapping_add(4)
+            ctx = alp_assign(ctx, ra, alp_imm_tok(next))
+        }
+        return .Some(alp_set(ctx, "pc", alp_imm_tok(target)))
+    }
+    let a = alp_reg_tok(ra)
+    let cond = ""
+    if m == "beq" {
+        cond = alp_bin(a, "0x0", "==")
+    } else if m == "bne" {
+        cond = alp_bin(a, "0x0", "!=")
+    } else if m == "blt" {
+        cond = alp_bin(a, alp_imm_tok(ALP_SIGN64), "&")
+    } else if m == "ble" {
+        cond = alp_cmp_signed(a, "0x0", "<=")
+    } else if m == "bgt" {
+        cond = alp_cmp_signed(a, "0x0", ">")
+    } else if m == "bge" {
+        let x = alp_bin(a, alp_imm_tok(ALP_SIGN64), "&")
+        cond = alp_add(x, "!")
+    } else if m == "blbs" {
+        cond = alp_bin(a, "0x1", "&")
+    } else {
+        let x = alp_bin(a, "0x1", "&")
+        cond = alp_add(x, "!")
+    }
+    let fallthrough = insn.addr.wrapping_add(4)
+    let out = alp_set("", "pc", alp_imm_tok(fallthrough))
+    out = alp_add(out, cond)
+    out = alp_add(out, "?{")
+    out = alp_set(out, "pc", alp_imm_tok(target))
+    out = alp_add(out, "}")
+    .Some(out)
+}
+
+/// Lifts memory-format loads/stores (except `lda`/`ldah`/aliases).
+priv fn alp_lift_mem(m: str, ops: [str]) -> Option<str> {
+    let load = m == "ldbu" || m == "ldwu" || m == "ldl" || m == "ldw" || m == "ldq"
+        || m == "ldq_u"
+    let store = m == "stb" || m == "stw" || m == "stl" || m == "stq" || m == "stq_u"
+    if !load && !store {
+        return .None
+    }
+    if ops.len() != 2 {
+        return .None
+    }
+    let ra = alp_parse_reg(ops[0])?
+    let (rb, disp) = alp_parse_mem(ops[1])?
+    let out = alp_ea("", rb, disp)
+    if store {
+        let width: u64 = if m == "stb" {
+            1
+        } else if m == "stw" {
+            2
+        } else if m == "stl" {
+            4
+        } else {
+            8
+        }
+        return .Some(alp_store(out, width, alp_reg_tok(ra)))
+    }
+    let width: u64 = if m == "ldbu" {
+        1
+    } else if m == "ldwu" {
+        2
+    } else if m == "ldl" || m == "ldw" {
+        4
+    } else {
+        8
+    }
+    let ctx = alp_load(out, width)
+    if m == "ldl" || m == "ldw" {
+        return .Some(alp_assign_sext32(ctx, ra, "__t"))
+    }
+    .Some(alp_assign(ctx, ra, "__t"))
+}
+
+/// `sext16(disp) << 16` valid when disp is a sign-extended 16-bit pattern (for `ldah`/`ldil`).
+priv fn alp_ldah_offset(disp: u64) -> u64 {
+    let low = disp & 0xffff
+    let shifted = low << 16
+    if (shifted & ALP_SIGN32) != 0 {
+        shifted | 0xffffffff00000000
+    } else {
+        shifted
+    }
+}
+
+/// Lifts `lda`/`ldah`/`ldi`/`ldil`.
+priv fn alp_lift_address(m: str, ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let ra = alp_parse_reg(ops[0])?
+    if m == "ldi" || m == "ldil" {
+        let disp = alp_parse_signed(ops[1], 0x7fff, 0x8000)?
+        if m == "ldi" {
+            return .Some(alp_assign("", ra, alp_imm_tok(disp)))
+        }
+        let off = alp_ldah_offset(disp)
+        return .Some(alp_assign("", ra, alp_imm_tok(off)))
+    }
+    let (rb, disp) = alp_parse_mem(ops[1])?
+    let base = alp_reg_tok(rb)
+    if m == "lda" {
+        if disp == 0 {
+            return .Some(alp_assign("", ra, base))
+        }
+        let expr = alp_add(base, alp_imm_tok(disp))
+        let expr2 = alp_add(expr, "+")
+        return .Some(alp_assign("", ra, expr2))
+    }
+    if m == "ldah" {
+        let off = alp_ldah_offset(disp)
+        if off == 0 {
+            return .Some(alp_assign("", ra, base))
+        }
+        let expr = alp_add(base, alp_imm_tok(off))
+        let expr2 = alp_add(expr, "+")
+        return .Some(alp_assign("", ra, expr2))
+    }
+    .None
+}
+
+/// Lifts one decoded Alpha instruction to an ESIL expression for `evalp_esil`.
+/// Returns `.None` for unsupported mnemonics/operands (never traps).
+pub fn lift_alpha(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m.is_empty() || m.len() > ALP_MAX_MNEMONIC {
+        return .None
+    }
+    let ops = alp_split_ops(insn.operands)?
+    if m == "nop" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "mov" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let src = alp_operand_tok(ops[0])?
+        let dst = alp_parse_reg(ops[1])?
+        return .Some(alp_assign("", dst, src))
+    }
+    if m == "lda" || m == "ldah" || m == "ldi" || m == "ldil" {
+        return alp_lift_address(m, ops)
+    }
+    if m == "ldbu" || m == "ldwu" || m == "ldl" || m == "ldw" || m == "ldq" || m == "ldq_u"
+        || m == "stb" || m == "stw" || m == "stl" || m == "stq" || m == "stq_u" {
+        return alp_lift_mem(m, ops)
+    }
+    if m == "br" || m == "bsr" || m == "blbc" || m == "beq" || m == "blt" || m == "ble"
+        || m == "blbs" || m == "bne" || m == "bge" || m == "bgt" || m == "jmp"
+        || m == "jsr" || m == "ret" || m == "jsr_coroutine" {
+        return alp_lift_branch(m, insn, ops)
+    }
+    if m == "call_pal" {
+        return .None
+    }
+    if m == "sll" || m == "srl" || m == "sra" || m == "sllv" || m == "srlv" || m == "srav" {
+        return alp_lift_shift(m, ops)
+    }
+    if m == "zap" || m == "zapnot" {
+        return alp_lift_zap(m, ops)
+    }
+    if alp_byteop_mask(m) is .Some(_) {
+        return alp_lift_byteop(m, ops)
+    }
+    if m == "cmpbge" {
+        return alp_lift_cmpbge(ops)
+    }
+    if m == "cmoveq" || m == "cmovne" || m == "cmovlt" || m == "cmovge" || m == "cmovle"
+        || m == "cmovgt" || m == "cmovlbs" || m == "cmovlbc" || m == "amask" {
+        return alp_lift_cmov(m, ops)
+    }
+    if m == "addl" || m == "addl/v" || m == "subl" || m == "subl/v" || m == "addq"
+        || m == "addq/v" || m == "subq" || m == "subq/v" || m == "s4addl" || m == "s8addl"
+        || m == "s4subl" || m == "s8subl" || m == "s4addq" || m == "s8addq" || m == "s4subq"
+        || m == "s8subq" || m == "mull" || m == "mull/v" || m == "mulq" || m == "mulq/v"
+        || m == "umulh" || m == "mulh" || m == "cmpeq" || m == "cmplt" || m == "cmple"
+        || m == "cmpgt" || m == "cmpult" || m == "cmpule" || m == "cmpugt" || m == "and"
+        || m == "bic" || m == "bis" || m == "xor" || m == "ornot" || m == "eqv" {
+        return alp_lift_alu(m, ops)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` with `decode_alpha`. `.None` when
+/// readable bytes are truncated, undecodable or unsupported.
+pub fn lift_alpha_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_alpha(buf.view_of(), addr) else { return .None }
+    lift_alpha(insn)
+}
