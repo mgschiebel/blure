@@ -1,0 +1,2267 @@
+/// Renesas H8/500 (H8500) -> ESIL lifter: turns one decoded `Instruction` from `h8500.blood`
+/// into a comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always lifts to the same string. Unsupported, truncated
+/// or malformed instructions return `.None`; oversized mnemonic/operand text is rejected before
+/// scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `r0`..`r7` are canonical 16-bit registers (masked with `0xffff`). Byte operations read
+///   `rN & 0xff` and write the low byte preserving the high byte (`rN = (rN & 0xff00) |
+///   (value & 0xff)`); the decoder has no `.l`/`.h` operand names. `sp` is an alias for `r7`
+///   (stack operations use `r7`), and `fp` is an alias for `r6` (`link`/`unlk` and `mov:f`).
+/// - `sr` is the 16-bit status register and `ccr` is its low-byte alias. CCR flags follow the
+///   H8/500 layout: `C=0x01`, `V=0x02`, `Z=0x04`, `N=0x08`, `H=0x20`, `I=0x80`; upper bits of
+///   `sr` are preserved. `br`, `ep`, `dp` and `tp` are 16-bit system registers; byte accesses
+///   use their low byte. Arithmetic updates N/Z/V/C/H, logic updates N/Z and clears V/C,
+///   shifts update N/Z/V/C, `btst` updates Z only, and `ldc`/`stc`/`andc`/`orc`/`xorc` move
+///   or combine control-register values.
+/// - `pc` is the 24-bit program counter (masked with `0xffffff`), matching decoder targets.
+/// - Effective addresses are 16-bit and wrap modulo 0x10000: register `rN`, `@rN`, `@rN+`
+///   (post-increment by 1/2), `@-rN` (pre-decrement by 1/2), `@(d:8,rN)` / `@(d:16,rN)`
+///   (signed displacement), `@0xNN:8` / `@0xNNNN:16` absolute, and immediate `#...`.
+///   Word memory accesses are big-endian (high byte at the address, low byte at address+1),
+///   matching the big-endian decoder; byte accesses use one cell. `@SP+`/`@-SP` alias
+///   `@r7+`/`@-r7`.
+/// - The stack grows downward from `r7`: pushes decrement then store, pops load then
+///   increment. `bsr`/`jsr` push a 2-byte big-endian return PC and `rts` pops it;
+///   `pjsr`/`prtd` use a 4-byte big-endian return PC and `prts` pops it; `rte` pops PC then
+///   SR (both 16-bit); `rtd #imm` pops a 16-bit PC and adds `imm` to `r7`; `prtd #imm` pops
+///   a 32-bit PC and adds `imm` to `r7`. `ldm`/`stm` transfer selected 16-bit registers
+///   (LDM ascending from `@SP+`, STM descending to `@-SP`; if LDM selects `r7` its loaded
+///   value becomes the stack pointer, otherwise `r7` advances past the popped words);
+///   `link fp,#imm` pushes `fp`,
+///   sets `fp = sp`, then `sp += imm`; `unlk fp` sets `sp = fp` then pops `fp`.
+///   `push`/`pop` move one 16-bit value. `sleep`, `trap/vs` and `trapa #n` are no-ops.
+/// - `scb/f`, `scb/ne` and `scb/eq` decrement the low byte of `rN` (preserving the high byte),
+///   update N/Z from that byte, and branch when the new byte is non-zero (`f`/`ne`) or zero
+///   (`eq`). `dadd`/`dsub` are byte BCD add/subtract with carry/borrow; `adds`/`subs`
+///   sign-extend an explicit 8-bit immediate source for `.w` operations.
+/// - `mulxu.b` produces the 16-bit product in `rN`; `mulxu.w` keeps the low 16 bits.
+///   `divxu.b` divides the 16-bit `rN` by the 8-bit source (quotient low byte, remainder high
+///   byte); `divxu.w` divides the 16-bit `rN` by the 16-bit source (quotient in `rN`,
+///   remainder in scratch `__rem`). Division by zero yields 0 and never fails evaluation.
+///
+/// Supported subset (everything else returns `.None`): all decoder mnemonics listed in the
+/// workstream brief with the effective-address modes above. `mov:e` is a byte move and
+/// `mov:i` is a word move; `mov:f`/`mov:l`/`mov:s` use the decoded `r6`/absolute effective
+/// addresses; `movfpe`/`movtpe` behave as generic loads/stores. For decoder mnemonics without
+/// a `.b`/`.w` suffix (`xor`, `tst`, `tas`, `movfpe`, `movtpe`) the width is inferred from the
+/// low bit3 of the first decoded byte (the EA word bit), defaulting to byte for hand-built
+/// instructions with no bytes. `swap`/`exts`/`extu`/`xch` are 16-bit; `dadd`/`dsub` are byte.
+///
+/// Scratch registers `__ea`, `__ea1`, `__hi`, `__lo`, `__a`, `__b`, `__r`, `__t`, `__v`,
+/// `__ci`, `__c`, `__h`, `__q`, `__p`, `__acc`, `__rem`, `__bit`, `__mask` are written by lifts
+/// and stay in the resulting `IlState.regs`. Every expression consumes its operands and stays
+/// well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+priv const H85L_MAX_MNEMONIC: u64 = 12
+priv const H85L_MAX_TEXT: u64 = 64
+priv const H85L_MAX_DIGITS: u64 = 16
+
+priv const H85L_K_REG: u64 = 1
+priv const H85L_K_IND: u64 = 2
+priv const H85L_K_POST: u64 = 3
+priv const H85L_K_PRE: u64 = 4
+priv const H85L_K_DISP8: u64 = 5
+priv const H85L_K_DISP16: u64 = 6
+priv const H85L_K_ABS8: u64 = 7
+priv const H85L_K_ABS16: u64 = 8
+priv const H85L_K_IMM: u64 = 9
+priv const H85L_K_SP_POST: u64 = 10
+priv const H85L_K_SP_PRE: u64 = 11
+priv const H85L_K_ABS24: u64 = 12
+
+priv const H85L_CCR_C: u64 = 0x01
+priv const H85L_CCR_V: u64 = 0x02
+priv const H85L_CCR_Z: u64 = 0x04
+priv const H85L_CCR_N: u64 = 0x08
+priv const H85L_CCR_H: u64 = 0x20
+
+@derive(Copy)
+priv struct H85lOp {
+    kind: u64
+    reg: u64
+    val: u64
+    disp: i64
+    bits: u64
+}
+
+priv fn h85l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn h85l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn h85l_set(out: str, dst: str, val: str) -> str {
+    let b = h85l_add(out, dst)
+    b = h85l_add(b, val)
+    h85l_add(b, "=")
+}
+
+priv fn h85l_set_imm(out: str, dst: str, v: u64) -> str {
+    h85l_set(out, dst, h85l_imm(v))
+}
+
+priv fn h85l_assign_mask(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = h85l_add(out, dst)
+    b = h85l_add(b, src)
+    b = h85l_add(b, h85l_imm(mask))
+    b = h85l_add(b, "&")
+    h85l_add(b, "=")
+}
+
+priv fn h85l_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.len() > 2 + H85L_MAX_DIGITS {
+        return .None
+    }
+    if text.byte(0) != '0' || (text.byte(1) != 'x' && text.byte(1) != 'X') {
+        return .None
+    }
+    let digits = text[2..]
+    if digits.is_empty() || digits.len() > H85L_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        let d = nib.to_u64()
+        if val > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        val = val * 16 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses an optionally signed decimal integer (used for displacements and branch text).
+priv fn h85l_parse_signed_dec(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > H85L_MAX_DIGITS + 1 {
+        return .None
+    }
+    let neg = false
+    let start: u64 = 0
+    if text.byte(0) == '-' {
+        neg = true
+        start = 1
+    } else if text.byte(0) == '+' {
+        start = 1
+    }
+    if start >= text.len() {
+        return .None
+    }
+    let mag: u64 = 0
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if mag > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        mag = mag * 10 + d
+        i += 1
+    }
+    if mag > 0x7fffffff {
+        return .None
+    }
+    let m = mag.to_i64()
+    if neg {
+        .Some(0 - m)
+    } else {
+        .Some(m)
+    }
+}
+
+priv fn h85l_u64_from_signed(d: i64) -> u64 {
+    if d >= 0 {
+        d.to_u64()
+    } else {
+        let mag = (0 - d).to_u64()
+        if mag == 0 {
+            0
+        } else {
+            (std.u64.MAX - mag) + 1
+        }
+    }
+}
+
+priv fn h85l_parse_reg(text: str) -> Option<u64> {
+    if text.len() != 2 || text.byte(0) != 'r' {
+        return .None
+    }
+    let c = text.byte(1)
+    if c < '0' || c > '7' {
+        return .None
+    }
+    .Some((c - '0').to_u64())
+}
+
+priv fn h85l_reg_name(n: u64) -> str {
+    "r${n}"
+}
+
+priv fn h85l_mk_reg(n: u64) -> H85lOp {
+    H85lOp { kind: H85L_K_REG, reg: n, val: 0, disp: 0, bits: 0 }
+}
+
+priv fn h85l_mk_imm(v: u64, bits: u64) -> H85lOp {
+    H85lOp { kind: H85L_K_IMM, reg: 0, val: v, disp: 0, bits: bits }
+}
+
+priv fn h85l_mk_mem(kind: u64, reg: u64, val: u64, disp: i64) -> H85lOp {
+    H85lOp { kind: kind, reg: reg, val: val, disp: disp, bits: 0 }
+}
+
+/// Parses the decoder's exact operand syntax (register, EA or immediate).
+priv fn h85l_parse_op(raw: str) -> Option<H85lOp> {
+    if raw.is_empty() || raw.len() > H85L_MAX_TEXT {
+        return .None
+    }
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        return .None
+    }
+    let .Some(r) = h85l_parse_reg(text) else {
+        if text.byte(0) == '@' {
+            if text == "@SP+" {
+                return .Some(h85l_mk_mem(H85L_K_SP_POST, 7, 0, 0))
+            }
+            if text == "@-SP" {
+                return .Some(h85l_mk_mem(H85L_K_SP_PRE, 7, 0, 0))
+            }
+            if text.len() == 4 && text.byte(1) == 'r' && text.byte(3) == '+' {
+                let .Some(n) = h85l_parse_reg(text[1..3]) else { return .None }
+                return .Some(h85l_mk_mem(H85L_K_POST, n, 0, 0))
+            }
+            if text.len() == 4 && text.byte(1) == '-' && text.byte(2) == 'r' {
+                let .Some(n) = h85l_parse_reg(text[2..4]) else { return .None }
+                return .Some(h85l_mk_mem(H85L_K_PRE, n, 0, 0))
+            }
+            if text.len() == 3 && text.byte(1) == 'r' {
+                let .Some(n) = h85l_parse_reg(text[1..3]) else { return .None }
+                return .Some(h85l_mk_mem(H85L_K_IND, n, 0, 0))
+            }
+            if text.starts_with("@(") && text.ends_with(")") {
+                let n = text.len()
+                if n < 8 {
+                    return .None
+                }
+                let comma: u64 = 0
+                let found = false
+                let i: u64 = 2
+                while i < n - 1 {
+                    if text.byte(i) == ',' {
+                        if found {
+                            return .None
+                        }
+                        found = true
+                        comma = i
+                    }
+                    i += 1
+                }
+                if !found {
+                    return .None
+                }
+                let left = text[2..comma].trim().clone()
+                let right = text[comma + 1..n - 1].trim().clone()
+                let .Some(rn) = h85l_parse_reg(right) else { return .None }
+                if left.ends_with(":8") {
+                    let .Some(d) = h85l_parse_signed_dec(left[0..left.len() - 2]) else { return .None }
+                    if d < -128 || d > 127 {
+                        return .None
+                    }
+                    return .Some(h85l_mk_mem(H85L_K_DISP8, rn, 0, d))
+                }
+                if left.ends_with(":16") {
+                    let .Some(d) = h85l_parse_signed_dec(left[0..left.len() - 3]) else { return .None }
+                    if d < -32768 || d > 32767 {
+                        return .None
+                    }
+                    return .Some(h85l_mk_mem(H85L_K_DISP16, rn, 0, d))
+                }
+                return .None
+            }
+            if text.starts_with("@0x") {
+                let n = text.len()
+                let colon: u64 = 0
+                let found = false
+                let i: u64 = 3
+                while i < n {
+                    if text.byte(i) == ':' {
+                        if found {
+                            return .None
+                        }
+                        found = true
+                        colon = i
+                    }
+                    i += 1
+                }
+                if !found {
+                    return .None
+                }
+                let .Some(v) = h85l_parse_hex(text[1..colon]) else { return .None }
+                let suf = text[colon..].clone()
+                if suf == ":8" {
+                    if v > 0xff {
+                        return .None
+                    }
+                    return .Some(h85l_mk_mem(H85L_K_ABS8, 0, v, 0))
+                }
+                if suf == ":16" {
+                    if v > 0xffff {
+                        return .None
+                    }
+                    return .Some(h85l_mk_mem(H85L_K_ABS16, 0, v, 0))
+                }
+                if suf == ":24" {
+                    if v > 0xffffff {
+                        return .None
+                    }
+                    return .Some(h85l_mk_mem(H85L_K_ABS24, 0, v, 0))
+                }
+                return .None
+            }
+            return .None
+        }
+        if text.byte(0) == '#' {
+            if text.len() > 2 && text.byte(1) == '0' && (text.byte(2) == 'x' || text.byte(2) == 'X') {
+                let n = text.len()
+                let colon: u64 = 0
+                let found = false
+                let i: u64 = 3
+                while i < n {
+                    if text.byte(i) == ':' {
+                        if found {
+                            return .None
+                        }
+                        found = true
+                        colon = i
+                    }
+                    i += 1
+                }
+                let hex_end = if found { colon } else { n }
+                let .Some(v) = h85l_parse_hex(text[1..hex_end]) else { return .None }
+                if !found {
+                    return .Some(h85l_mk_imm(v, 0))
+                }
+                let suf = text[colon..].clone()
+                if suf == ":8" {
+                    if v > 0xff {
+                        return .None
+                    }
+                    return .Some(h85l_mk_imm(v, 8))
+                }
+                if suf == ":16" {
+                    if v > 0xffff {
+                        return .None
+                    }
+                    return .Some(h85l_mk_imm(v, 16))
+                }
+                return .None
+            }
+            let .Some(d) = h85l_parse_signed_dec(text[1..]) else { return .None }
+            return .Some(h85l_mk_imm(h85l_u64_from_signed(d), 0))
+        }
+        return .None
+    }
+    .Some(h85l_mk_reg(r))
+}
+
+/// Splits operand text on top-level commas into at most two trimmed parts (parenthesized
+/// register lists and displacements keep their commas).
+priv fn h85l_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > H85L_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn h85l_parse_reglist(raw: str) -> Option<u64> {
+    if raw.len() < 2 || raw.len() > H85L_MAX_TEXT {
+        return .None
+    }
+    let text = raw.trim().clone()
+    if !text.starts_with("(") || !text.ends_with(")") {
+        return .None
+    }
+    let inner = text[1..text.len() - 1].trim().clone()
+    if inner.is_empty() {
+        return .Some(0)
+    }
+    let mask: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= inner.len() {
+        if i == inner.len() || inner.byte(i) == ',' {
+            let part = inner[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            let dash: u64 = 0
+            let has_dash = false
+            let j: u64 = 0
+            while j < part.len() {
+                if part.byte(j) == '-' {
+                    if has_dash {
+                        return .None
+                    }
+                    has_dash = true
+                    dash = j
+                }
+                j += 1
+            }
+            if has_dash {
+                let .Some(lo) = h85l_parse_reg(part[0..dash].trim()) else { return .None }
+                let .Some(hi) = h85l_parse_reg(part[dash + 1..].trim()) else { return .None }
+                if lo > hi {
+                    return .None
+                }
+                let k = lo
+                while k <= hi {
+                    mask = mask | (1 << k)
+                    k += 1
+                }
+            } else {
+                let .Some(rn) = h85l_parse_reg(part) else { return .None }
+                mask = mask | (1 << rn)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Some(mask)
+}
+
+/// Width from the decoder mnemonic suffix, or from the EA word bit for unsuffixed mnemonics.
+priv fn h85l_width(insn: Instruction) -> Option<u64> {
+    let m = insn.mnemonic
+    if m.ends_with(".b") {
+        return .Some(8)
+    }
+    if m.ends_with(".w") {
+        return .Some(16)
+    }
+    if m == "mov:e" {
+        return .Some(8)
+    }
+    if m == "mov:i" {
+        return .Some(16)
+    }
+    if m == "xor" || m == "tst" || m == "tas" || m == "movfpe" || m == "movtpe" {
+        if insn.bytes.len() > 0 {
+            if (insn.bytes[0].to_u64() & 0x08) != 0 {
+                return .Some(16)
+            }
+        }
+        return .Some(8)
+    }
+    .None
+}
+
+priv fn h85l_emit_ea(out: str, op: H85lOp, width: u64) -> Option<str> {
+    if op.kind == H85L_K_REG || op.kind == H85L_K_IMM {
+        return .None
+    }
+    let step: u64 = if width == 8 { 1 } else { 2 }
+    let b = out.clone()
+    if op.kind == H85L_K_IND {
+        return .Some(h85l_assign_mask(b, "__ea", h85l_reg_name(op.reg), 0xffff))
+    }
+    if op.kind == H85L_K_POST || op.kind == H85L_K_SP_POST {
+        let rn = h85l_reg_name(op.reg)
+        b = h85l_assign_mask(b, "__ea", rn, 0xffff)
+        b = h85l_add(b, rn)
+        b = h85l_add(b, rn)
+        b = h85l_add(b, h85l_imm(step))
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        return .Some(h85l_add(b, "="))
+    }
+    if op.kind == H85L_K_PRE || op.kind == H85L_K_SP_PRE {
+        let rn = h85l_reg_name(op.reg)
+        b = h85l_add(b, rn)
+        b = h85l_add(b, rn)
+        b = h85l_add(b, h85l_imm(step))
+        b = h85l_add(b, "-")
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        return .Some(h85l_assign_mask(b, "__ea", rn, 0xffff))
+    }
+    if op.kind == H85L_K_DISP8 || op.kind == H85L_K_DISP16 {
+        let rn = h85l_reg_name(op.reg)
+        b = h85l_add(b, "__ea")
+        b = h85l_add(b, rn)
+        if op.disp >= 0 {
+            b = h85l_add(b, h85l_imm(op.disp.to_u64()))
+            b = h85l_add(b, "+")
+        } else {
+            let mag = (0 - op.disp).to_u64()
+            b = h85l_add(b, h85l_imm(mag))
+            b = h85l_add(b, "-")
+        }
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        return .Some(h85l_add(b, "="))
+    }
+    if op.kind == H85L_K_ABS8 || op.kind == H85L_K_ABS16 || op.kind == H85L_K_ABS24 {
+        return .Some(h85l_set_imm(b, "__ea", op.val & 0xffff))
+    }
+    .None
+}
+
+/// Loads a byte or big-endian word from the address already in `__ea`.
+priv fn h85l_load_mem(out: str, width: u64, dst: str) -> str {
+    let b = out.clone()
+    if width == 8 {
+        return h85l_assign_mask(b, dst, "[__ea]", 0xff)
+    }
+    let b = h85l_assign_mask(b, "__hi", "[__ea]", 0xff)
+    let b = h85l_add(b, "__ea1")
+    b = h85l_add(b, "__ea")
+    b = h85l_add(b, "1")
+    b = h85l_add(b, "+")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_assign_mask(b, "__lo", "[__ea1]", 0xff)
+    let b = h85l_add(b, dst)
+    b = h85l_add(b, "__hi")
+    b = h85l_add(b, "8")
+    b = h85l_add(b, "<<")
+    b = h85l_add(b, "__lo")
+    b = h85l_add(b, "|")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    h85l_add(b, "=")
+}
+
+/// Stores a byte or big-endian word to the address already in `__ea`.
+priv fn h85l_store_mem(out: str, width: u64, src: str) -> str {
+    let b = out.clone()
+    if width == 8 {
+        b = h85l_add(b, src)
+        return h85l_add(b, "=[__ea]")
+    }
+    b = h85l_add(b, "__ea1")
+    b = h85l_add(b, "__ea")
+    b = h85l_add(b, "1")
+    b = h85l_add(b, "+")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    b = h85l_add(b, src)
+    b = h85l_add(b, "8")
+    b = h85l_add(b, ">>")
+    b = h85l_add(b, "=[__ea]")
+    b = h85l_add(b, src)
+    h85l_add(b, "=[__ea1]")
+}
+
+priv fn h85l_read_op(out: str, op: H85lOp, width: u64, dst: str) -> Option<str> {
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    if op.kind == H85L_K_REG {
+        return .Some(h85l_assign_mask(out, dst, h85l_reg_name(op.reg), mask))
+    }
+    if op.kind == H85L_K_IMM {
+        return .Some(h85l_set_imm(out, dst, op.val & mask))
+    }
+    let b = h85l_emit_ea(out, op, width)?
+    .Some(h85l_load_mem(b, width, dst))
+}
+
+priv fn h85l_write_op(out: str, op: H85lOp, width: u64, src: str) -> Option<str> {
+    if op.kind == H85L_K_IMM {
+        return .None
+    }
+    if op.kind == H85L_K_REG {
+        let rn = h85l_reg_name(op.reg)
+        if width == 8 {
+            let b = h85l_add(out, rn)
+            b = h85l_add(b, rn)
+            b = h85l_add(b, "0xff00")
+            b = h85l_add(b, "&")
+            b = h85l_add(b, src)
+            b = h85l_add(b, "0xff")
+            b = h85l_add(b, "&")
+            b = h85l_add(b, "|")
+            return .Some(h85l_add(b, "="))
+        }
+        return .Some(h85l_assign_mask(out, rn, src, 0xffff))
+    }
+    let b = h85l_emit_ea(out, op, width)?
+    .Some(h85l_store_mem(b, width, src))
+}
+
+/// Reads a destination operand (register or memory EA) into `dst`; the bool is true when a
+/// memory EA was emitted into `__ea` so the write-back can reuse it.
+priv fn h85l_prep_dst(out: str, op: H85lOp, width: u64, dst: str) -> Option<(str, bool)> {
+    if op.kind == H85L_K_IMM {
+        return .None
+    }
+    if op.kind == H85L_K_REG {
+        let b = h85l_read_op(out, op, width, dst)?
+        return .Some((b, false))
+    }
+    let b = h85l_emit_ea(out, op, width)?
+    let b = h85l_load_mem(b, width, dst)
+    .Some((b, true))
+}
+
+priv fn h85l_finish_dst(out: str, op: H85lOp, width: u64, src: str, had_ea: bool) -> Option<str> {
+    if op.kind == H85L_K_REG {
+        return h85l_write_op(out, op, width, src)
+    }
+    if op.kind == H85L_K_IMM {
+        return .None
+    }
+    if had_ea {
+        return .Some(h85l_store_mem(out, width, src))
+    }
+    let b = h85l_emit_ea(out, op, width)?
+    .Some(h85l_store_mem(b, width, src))
+}
+
+priv fn h85l_flag_v(out: str, mask: u64) -> str {
+    let b = h85l_add(out, "sr")
+    b = h85l_add(b, "sr")
+    b = h85l_add(b, h85l_imm(0xffff ^ mask))
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "__v")
+    b = h85l_add(b, h85l_imm(mask))
+    b = h85l_add(b, "*")
+    b = h85l_add(b, "|")
+    h85l_add(b, "=")
+}
+
+priv fn h85l_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = h85l_add(out, "sr")
+    b = h85l_add(b, "sr")
+    if set {
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "|")
+    } else {
+        b = h85l_add(b, h85l_imm(0xffff ^ mask))
+        b = h85l_add(b, "&")
+    }
+    h85l_add(b, "=")
+}
+
+priv fn h85l_set_nz(out: str, src: str, width: u64) -> str {
+    let top = width - 1
+    let b = h85l_add(out, "__v")
+    b = h85l_add(b, src)
+    b = h85l_add(b, h85l_imm(top))
+    b = h85l_add(b, ">>")
+    b = h85l_add(b, "1")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_flag_v(b, H85L_CCR_N)
+    let b = h85l_add(b, "__v")
+    b = h85l_add(b, src)
+    b = h85l_add(b, "0")
+    b = h85l_add(b, "==")
+    b = h85l_add(b, "=")
+    h85l_flag_v(b, H85L_CCR_Z)
+}
+
+priv fn h85l_set_flag_from(out: str, mask: u64, src: str) -> str {
+    let b = h85l_add(out, "sr")
+    b = h85l_add(b, "sr")
+    b = h85l_add(b, h85l_imm(0xffff ^ mask))
+    b = h85l_add(b, "&")
+    b = h85l_add(b, src)
+    b = h85l_add(b, "1")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, h85l_imm(mask))
+    b = h85l_add(b, "*")
+    b = h85l_add(b, "|")
+    h85l_add(b, "=")
+}
+
+/// Shared ALU: op 1 add, 2 addx, 3 sub, 4 subx, 5 cmp, 6 and, 7 or, 8 xor.
+priv fn h85l_alu(out: str, op: u64, width: u64, src_op: H85lOp, dst_op: H85lOp) -> Option<str> {
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let signbit: u64 = 1 << (width - 1)
+    let (b, mem_ea) = h85l_prep_dst(out, dst_op, width, "__a")?
+    let b = h85l_read_op(b, src_op, width, "__b")?
+    if op == 6 || op == 7 || op == 8 {
+        let tok = if op == 6 {
+            "&"
+        } else if op == 7 {
+            "|"
+        } else {
+            "^"
+        }
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, tok)
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        let b = h85l_finish_dst(b, dst_op, width, "__r", mem_ea)?
+        let b = h85l_set_nz(b, "__r", width)
+        let b = h85l_flag_const(b, H85L_CCR_V, false)
+        return .Some(h85l_flag_const(b, H85L_CCR_C, false))
+    }
+    let is_sub = op == 3 || op == 4 || op == 5
+    let with_carry = op == 2 || op == 4
+    if with_carry {
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+    } else {
+        b = h85l_set_imm(b, "__ci", 0)
+    }
+    if !is_sub {
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, ">")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__h")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, ">")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, h85l_imm(signbit))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "!=")
+        b = h85l_add(b, "=")
+    } else {
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "<")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__h")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "<")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, h85l_imm(signbit))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "!=")
+        b = h85l_add(b, "=")
+    }
+    if op != 5 {
+        b = h85l_finish_dst(b, dst_op, width, "__r", mem_ea)?
+    }
+    b = h85l_set_flag_from(b, H85L_CCR_V, "__v")
+    b = h85l_set_nz(b, "__r", width)
+    b = h85l_set_flag_from(b, H85L_CCR_C, "__c")
+    .Some(h85l_set_flag_from(b, H85L_CCR_H, "__h"))
+}
+
+priv fn h85l_lift_alu(raw: [str], op: u64, width: u64) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = h85l_parse_op(raw[0])?
+    let dst = h85l_parse_op(raw[1])?
+    if dst.kind == H85L_K_IMM {
+        return .None
+    }
+    h85l_alu("", op, width, src, dst)
+}
+
+priv fn h85l_lift_mov(raw: [str], width: u64) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = h85l_parse_op(raw[0])?
+    let dst = h85l_parse_op(raw[1])?
+    if dst.kind == H85L_K_IMM {
+        return .None
+    }
+    let b = h85l_read_op("", src, width, "__r")?
+    h85l_write_op(b, dst, width, "__r")
+}
+
+priv fn h85l_lift_unary(raw: [str], width: u64, kind: u64) -> Option<str> {
+    // kind: 1 not, 2 neg, 3 clr, 4 tst, 5 tas
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = h85l_parse_op(raw[0])?
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let signbit: u64 = 1 << (width - 1)
+    let (b, mem_ea) = h85l_prep_dst("", op, width, "__a")?
+    if kind == 1 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "=")
+        let b = h85l_finish_dst(b, op, width, "__r", mem_ea)?
+        let b = h85l_set_nz(b, "__r", width)
+        return .Some(h85l_flag_const(b, H85L_CCR_V, false))
+    }
+    if kind == 2 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "!=")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, h85l_imm(signbit))
+        b = h85l_add(b, "==")
+        b = h85l_add(b, "=")
+        let b = h85l_finish_dst(b, op, width, "__r", mem_ea)?
+        let b = h85l_set_flag_from(b, H85L_CCR_V, "__v")
+        let b = h85l_set_nz(b, "__r", width)
+        let b = h85l_set_flag_from(b, H85L_CCR_C, "__c")
+        return .Some(h85l_flag_const(b, H85L_CCR_H, false))
+    }
+    if kind == 3 {
+        b = h85l_set_imm(b, "__r", 0)
+        let b = h85l_finish_dst(b, op, width, "__r", mem_ea)?
+        let b = h85l_set_nz(b, "__r", width)
+        let b = h85l_flag_const(b, H85L_CCR_V, false)
+        let b = h85l_flag_const(b, H85L_CCR_C, false)
+        return .Some(h85l_flag_const(b, H85L_CCR_H, false))
+    }
+    if kind == 4 {
+        let b = h85l_set_nz(b, "__a", width)
+        let b = h85l_flag_const(b, H85L_CCR_V, false)
+        let b = h85l_flag_const(b, H85L_CCR_C, false)
+        return .Some(h85l_flag_const(b, H85L_CCR_H, false))
+    }
+    // tas: flags from the original byte, then set the sign bit.
+    b = h85l_add(b, "__r")
+    b = h85l_add(b, "__a")
+    b = h85l_add(b, h85l_imm(signbit))
+    b = h85l_add(b, "|")
+    b = h85l_add(b, h85l_imm(mask))
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_finish_dst(b, op, width, "__r", mem_ea)?
+    let b = h85l_set_nz(b, "__a", width)
+    let b = h85l_flag_const(b, H85L_CCR_V, false)
+    let b = h85l_flag_const(b, H85L_CCR_C, false)
+    .Some(h85l_flag_const(b, H85L_CCR_H, false))
+}
+
+priv fn h85l_lift_shift(raw: [str], width: u64, kind: u64) -> Option<str> {
+    // kind: 1 shal, 2 shar, 3 shll, 4 shlr, 5 rotl, 6 rotr, 7 rotxl, 8 rotxr
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = h85l_parse_op(raw[0])?
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let top = width - 1
+    let signbit: u64 = 1 << top
+    let (b, mem_ea) = h85l_prep_dst("", op, width, "__a")?
+    if kind == 1 || kind == 3 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "<<")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, h85l_imm(top))
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        if kind == 1 {
+            b = h85l_add(b, "__v")
+            b = h85l_add(b, "__a")
+            b = h85l_add(b, "__r")
+            b = h85l_add(b, "^")
+            b = h85l_add(b, h85l_imm(signbit))
+            b = h85l_add(b, "&")
+            b = h85l_add(b, "0")
+            b = h85l_add(b, "!=")
+            b = h85l_add(b, "=")
+        } else {
+            b = h85l_set_imm(b, "__v", 0)
+        }
+    } else if kind == 2 || kind == 4 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, ">>")
+        if kind == 2 {
+            b = h85l_add(b, "__a")
+            b = h85l_add(b, h85l_imm(signbit))
+            b = h85l_add(b, "&")
+            b = h85l_add(b, "|")
+        }
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_set_imm(b, "__v", 0)
+    } else if kind == 5 || kind == 7 {
+        if kind == 7 {
+            b = h85l_add(b, "__ci")
+            b = h85l_add(b, "sr")
+            b = h85l_add(b, "1")
+            b = h85l_add(b, "&")
+            b = h85l_add(b, "=")
+        }
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, h85l_imm(top))
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "<<")
+        if kind == 5 {
+            b = h85l_add(b, "__c")
+        } else {
+            b = h85l_add(b, "__ci")
+        }
+        b = h85l_add(b, "|")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_set_imm(b, "__v", 0)
+    } else {
+        if kind == 8 {
+            b = h85l_add(b, "__ci")
+            b = h85l_add(b, "sr")
+            b = h85l_add(b, "1")
+            b = h85l_add(b, "&")
+            b = h85l_add(b, "=")
+        }
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, ">>")
+        if kind == 6 {
+            b = h85l_add(b, "__c")
+        } else {
+            b = h85l_add(b, "__ci")
+        }
+        b = h85l_add(b, h85l_imm(top))
+        b = h85l_add(b, "<<")
+        b = h85l_add(b, "|")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_set_imm(b, "__v", 0)
+    }
+    let b = h85l_finish_dst(b, op, width, "__r", mem_ea)?
+    let b = h85l_set_flag_from(b, H85L_CCR_V, "__v")
+    let b = h85l_set_nz(b, "__r", width)
+    let b = h85l_set_flag_from(b, H85L_CCR_C, "__c")
+    .Some(h85l_flag_const(b, H85L_CCR_H, false))
+}
+
+priv fn h85l_lift_muldiv(raw: [str], width: u64, is_div: bool) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let src_op = h85l_parse_op(raw[0])?
+    let dst_op = h85l_parse_op(raw[1])?
+    if dst_op.kind != H85L_K_REG {
+        return .None
+    }
+    let b = h85l_read_op("", src_op, width, "__b")?
+    if !is_div {
+        let b = h85l_read_op(b, dst_op, width, "__a")?
+        let b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "*")
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        let b = h85l_write_op(b, dst_op, 16, "__r")?
+        let b = h85l_set_nz(b, "__r", 16)
+        let b = h85l_flag_const(b, H85L_CCR_V, false)
+        let b = h85l_flag_const(b, H85L_CCR_C, false)
+        return .Some(h85l_flag_const(b, H85L_CCR_H, false))
+    }
+    if width == 8 {
+        let b = h85l_read_op(b, dst_op, 16, "__a")?
+        let b = h85l_set_imm(b, "__r", 0)
+        let b = h85l_add(b, "__b")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "!=")
+        b = h85l_add(b, "?{")
+        b = h85l_add(b, "__q")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "/")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__rem")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "%")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__rem")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "8")
+        b = h85l_add(b, "<<")
+        b = h85l_add(b, "__q")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "|")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "}")
+        let b = h85l_write_op(b, dst_op, 16, "__r")?
+        let b = h85l_set_nz(b, "__r", 16)
+        let b = h85l_flag_const(b, H85L_CCR_V, false)
+        let b = h85l_flag_const(b, H85L_CCR_C, false)
+        return .Some(h85l_flag_const(b, H85L_CCR_H, false))
+    }
+    let b = h85l_read_op(b, dst_op, 16, "__a")?
+    let b = h85l_set_imm(b, "__r", 0)
+    let b = h85l_set_imm(b, "__rem", 0)
+    let b = h85l_add(b, "__b")
+    b = h85l_add(b, "0")
+    b = h85l_add(b, "!=")
+    b = h85l_add(b, "?{")
+    b = h85l_add(b, "__r")
+    b = h85l_add(b, "__a")
+    b = h85l_add(b, "__b")
+    b = h85l_add(b, "/")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    b = h85l_add(b, "__rem")
+    b = h85l_add(b, "__a")
+    b = h85l_add(b, "__b")
+    b = h85l_add(b, "%")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    b = h85l_add(b, "}")
+    let b = h85l_write_op(b, dst_op, 16, "__r")?
+    let b = h85l_set_nz(b, "__r", 16)
+    let b = h85l_flag_const(b, H85L_CCR_V, false)
+    let b = h85l_flag_const(b, H85L_CCR_C, false)
+    .Some(h85l_flag_const(b, H85L_CCR_H, false))
+}
+
+priv fn h85l_lift_bit(raw: [str], width: u64, kind: u64) -> Option<str> {
+    // kind: 1 bclr, 2 bnot, 3 bset, 4 btst
+    if raw.len() != 2 {
+        return .None
+    }
+    let src_op = h85l_parse_op(raw[0])?
+    let dst_op = h85l_parse_op(raw[1])?
+    if dst_op.kind == H85L_K_IMM {
+        return .None
+    }
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let idxmask: u64 = if width == 8 { 7 } else { 15 }
+    let b = ""
+    if src_op.kind == H85L_K_IMM {
+        b = h85l_set_imm("", "__bit", src_op.val & idxmask)
+    } else if src_op.kind == H85L_K_REG {
+        let b2 = h85l_read_op("", src_op, 8, "__bit")?
+        b = h85l_assign_mask(b2, "__bit", "__bit", idxmask)
+    } else {
+        return .None
+    }
+    let b = h85l_add(b, "__mask")
+    b = h85l_add(b, "1")
+    b = h85l_add(b, "__bit")
+    b = h85l_add(b, "<<")
+    b = h85l_add(b, "=")
+    let (b, mem_ea) = h85l_prep_dst(b, dst_op, width, "__a")?
+    if kind == 4 {
+        let b = h85l_add(b, "__v")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__mask")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "==")
+        b = h85l_add(b, "=")
+        return .Some(h85l_flag_v(b, H85L_CCR_Z))
+    }
+    if kind == 1 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "__mask")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+    } else if kind == 2 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__mask")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+    } else {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__mask")
+        b = h85l_add(b, "|")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+    }
+    let b = h85l_finish_dst(b, dst_op, width, "__r", mem_ea)?
+    let b = h85l_set_nz(b, "__r", width)
+    .Some(h85l_flag_const(b, H85L_CCR_V, false))
+}
+
+priv fn h85l_cr_valid(name: str) -> bool {
+    name == "sr" || name == "ccr" || name == "br" || name == "ep" || name == "dp" || name == "tp"
+}
+
+priv fn h85l_read_cr(out: str, dst: str, name: str) -> str {
+    if name == "sr" {
+        return h85l_assign_mask(out, dst, "sr", 0xffff)
+    }
+    if name == "ccr" {
+        return h85l_assign_mask(out, dst, "sr", 0xff)
+    }
+    h85l_assign_mask(out, dst, name, 0xffff)
+}
+
+priv fn h85l_write_cr(out: str, src: str, name: str, width: u64) -> str {
+    if name == "sr" {
+        if width == 8 {
+            let b = h85l_add(out, "sr")
+            b = h85l_add(b, "sr")
+            b = h85l_add(b, "0xff00")
+            b = h85l_add(b, "&")
+            b = h85l_add(b, src)
+            b = h85l_add(b, "0xff")
+            b = h85l_add(b, "&")
+            b = h85l_add(b, "|")
+            return h85l_add(b, "=")
+        }
+        return h85l_assign_mask(out, "sr", src, 0xffff)
+    }
+    if name == "ccr" {
+        let b = h85l_add(out, "sr")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "0xff00")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, src)
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "|")
+        return h85l_add(b, "=")
+    }
+    if width == 8 {
+        let b = h85l_add(out, name)
+        b = h85l_add(b, name)
+        b = h85l_add(b, "0xff00")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, src)
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "|")
+        return h85l_add(b, "=")
+    }
+    h85l_assign_mask(out, name, src, 0xffff)
+}
+
+priv fn h85l_lift_ldc(raw: [str], width: u64, is_store: bool) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    if !is_store {
+        let src_op = h85l_parse_op(raw[0])?
+        let cr = raw[1].trim().clone()
+        if !h85l_cr_valid(cr) {
+            return .None
+        }
+        let b = h85l_read_op("", src_op, width, "__r")?
+        return .Some(h85l_write_cr(b, "__r", cr, width))
+    }
+    let cr = raw[0].trim().clone()
+    if !h85l_cr_valid(cr) {
+        return .None
+    }
+    let dst_op = h85l_parse_op(raw[1])?
+    if dst_op.kind == H85L_K_IMM {
+        return .None
+    }
+    let b = h85l_read_cr("", "__r", cr)
+    h85l_write_op(b, dst_op, width, "__r")
+}
+
+priv fn h85l_lift_andc(raw: [str], width: u64, op: u64) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let imm_op = h85l_parse_op(raw[0])?
+    if imm_op.kind != H85L_K_IMM {
+        return .None
+    }
+    let cr = raw[1].trim().clone()
+    if !h85l_cr_valid(cr) {
+        return .None
+    }
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let tok = if op == 1 {
+        "&"
+    } else if op == 2 {
+        "|"
+    } else {
+        "^"
+    }
+    let b = h85l_read_cr("", "__a", cr)
+    b = h85l_add(b, "__r")
+    b = h85l_add(b, "__a")
+    b = h85l_add(b, h85l_imm(imm_op.val & mask))
+    b = h85l_add(b, tok)
+    b = h85l_add(b, h85l_imm(mask))
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    .Some(h85l_write_cr(b, "__r", cr, width))
+}
+
+priv fn h85l_lift_daddsub(raw: [str], is_sub: bool) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let src_op = h85l_parse_op(raw[0])?
+    let dst_op = h85l_parse_op(raw[1])?
+    if src_op.kind != H85L_K_REG || dst_op.kind != H85L_K_REG {
+        return .None
+    }
+    let b = h85l_read_op("", src_op, 8, "__b")?
+    let b = h85l_read_op(b, dst_op, 8, "__a")?
+    let b = h85l_add(b, "__ci")
+    b = h85l_add(b, "sr")
+    b = h85l_add(b, "1")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    if !is_sub {
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__h")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "9")
+        b = h85l_add(b, ">")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__h")
+        b = h85l_add(b, "6")
+        b = h85l_add(b, "*")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "0x9f")
+        b = h85l_add(b, ">")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "0x60")
+        b = h85l_add(b, "*")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+    } else {
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "<")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__h")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "__b")
+        b = h85l_add(b, "0xf")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "__ci")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "<")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__h")
+        b = h85l_add(b, "?{")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "6")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "}")
+        b = h85l_add(b, "__c")
+        b = h85l_add(b, "?{")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "0x60")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "}")
+    }
+    let b = h85l_write_op(b, dst_op, 8, "__r")?
+    let b = h85l_set_nz(b, "__r", 8)
+    let b = h85l_set_flag_from(b, H85L_CCR_C, "__c")
+    let b = h85l_flag_const(b, H85L_CCR_V, false)
+    .Some(h85l_set_flag_from(b, H85L_CCR_H, "__h"))
+}
+
+priv fn h85l_lift_swap(raw: [str], kind: u64) -> Option<str> {
+    // kind: 1 swap, 2 exts, 3 extu
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = h85l_parse_op(raw[0])?
+    if op.kind != H85L_K_REG {
+        return .None
+    }
+    let b = h85l_read_op("", op, 16, "__a")?
+    if kind == 1 {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "8")
+        b = h85l_add(b, "<<")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "8")
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "|")
+        b = h85l_add(b, "=")
+    } else if kind == 2 {
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "7")
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, "0xff00")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "|")
+        b = h85l_add(b, "=")
+    } else {
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+    }
+    let b = h85l_write_op(b, op, 16, "__r")?
+    let b = h85l_set_nz(b, "__r", 16)
+    .Some(h85l_flag_const(b, H85L_CCR_V, false))
+}
+
+priv fn h85l_lift_xch(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let a = h85l_parse_op(raw[0])?
+    let b_op = h85l_parse_op(raw[1])?
+    if a.kind != H85L_K_REG || b_op.kind != H85L_K_REG {
+        return .None
+    }
+    let b = h85l_read_op("", a, 16, "__a")?
+    let b = h85l_read_op(b, b_op, 16, "__b")?
+    let b = h85l_write_op(b, a, 16, "__b")?
+    h85l_write_op(b, b_op, 16, "__a")
+}
+
+priv fn h85l_next(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffffff)
+}
+
+priv fn h85l_branch_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & 0xffffff)
+    }
+    let .Some(next) = h85l_next(insn) else { return .None }
+    let text = insn.operands.trim().clone()
+    let .Some(d) = h85l_parse_signed_dec(text) else { return .None }
+    if d >= 0 {
+        let add = d.to_u64() & 0xffffff
+        return .Some((next + add) & 0xffffff)
+    }
+    let mag = (0 - d).to_u64() & 0xffffff
+    if next >= mag {
+        .Some((next - mag) & 0xffffff)
+    } else {
+        .Some((0x1000000 - (mag - next)) & 0xffffff)
+    }
+}
+
+priv fn h85l_push_word(out: str, src: str) -> str {
+    let b = h85l_add(out, "r7")
+    b = h85l_add(b, "r7")
+    b = h85l_add(b, "2")
+    b = h85l_add(b, "-")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_assign_mask(b, "__ea", "r7", 0xffff)
+    h85l_store_mem(b, 16, src)
+}
+
+priv fn h85l_pop_word(out: str, dst: str) -> str {
+    let b = h85l_assign_mask(out, "__ea", "r7", 0xffff)
+    let b = h85l_load_mem(b, 16, dst)
+    let b = h85l_add(b, "r7")
+    b = h85l_add(b, "r7")
+    b = h85l_add(b, "2")
+    b = h85l_add(b, "+")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    h85l_add(b, "=")
+}
+
+priv fn h85l_push_dword(out: str, src: str) -> str {
+    let b = h85l_add(out, "r7")
+    b = h85l_add(b, "r7")
+    b = h85l_add(b, "4")
+    b = h85l_add(b, "-")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_assign_mask(b, "__ea", "r7", 0xffff)
+    let b = h85l_add(b, "__t")
+    b = h85l_add(b, src)
+    b = h85l_add(b, "16")
+    b = h85l_add(b, ">>")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_store_mem(b, 16, "__t")
+    let b = h85l_add(b, "__ea")
+    b = h85l_add(b, "__ea")
+    b = h85l_add(b, "2")
+    b = h85l_add(b, "+")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_assign_mask(b, "__t", src, 0xffff)
+    h85l_store_mem(b, 16, "__t")
+}
+
+priv fn h85l_pop_dword(out: str, dst: str) -> str {
+    let b = h85l_assign_mask(out, "__ea", "r7", 0xffff)
+    let b = h85l_load_mem(b, 16, "__r")
+    let b = h85l_add(b, "__ea")
+    b = h85l_add(b, "__ea")
+    b = h85l_add(b, "2")
+    b = h85l_add(b, "+")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    b = h85l_add(b, "=")
+    let b = h85l_load_mem(b, 16, "__q")
+    let b = h85l_add(b, dst)
+    b = h85l_add(b, "__r")
+    b = h85l_add(b, "16")
+    b = h85l_add(b, "<<")
+    b = h85l_add(b, "__q")
+    b = h85l_add(b, "|")
+    b = h85l_add(b, "=")
+    let b = h85l_add(b, "r7")
+    b = h85l_add(b, "r7")
+    b = h85l_add(b, "4")
+    b = h85l_add(b, "+")
+    b = h85l_add(b, "0xffff")
+    b = h85l_add(b, "&")
+    h85l_add(b, "=")
+}
+
+/// Emits tokens setting `__v` to 1 when the H8/500 branch condition is taken.
+priv fn h85l_branch_taken(out: str, m: str) -> Option<str> {
+    let b = out.clone()
+    if m == "bhi" {
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "0x05")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "==")
+        return .Some(h85l_add(b, "="))
+    }
+    if m == "bls" {
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "0x05")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "!=")
+        return .Some(h85l_add(b, "="))
+    }
+    if m == "bcc" || m == "bcs" || m == "bne" || m == "beq" || m == "bvc" || m == "bvs"
+        || m == "bpl" || m == "bmi" {
+        let mask: u64 = if m == "bcc" || m == "bcs" {
+            0x01
+        } else if m == "bne" || m == "beq" {
+            0x04
+        } else if m == "bvc" || m == "bvs" {
+            0x02
+        } else {
+            0x08
+        }
+        let invert = m == "bcc" || m == "bne" || m == "bvc" || m == "bpl"
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, h85l_imm(mask))
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        if invert {
+            b = h85l_add(b, "==")
+        } else {
+            b = h85l_add(b, "!=")
+        }
+        return .Some(h85l_add(b, "="))
+    }
+    if m == "bge" || m == "blt" {
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "3")
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "0")
+        if m == "bge" {
+            b = h85l_add(b, "==")
+        } else {
+            b = h85l_add(b, "!=")
+        }
+        return .Some(h85l_add(b, "="))
+    }
+    if m == "bgt" || m == "ble" {
+        b = h85l_add(b, "__t")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "0x04")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "0")
+        b = h85l_add(b, "!=")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "3")
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "sr")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, ">>")
+        b = h85l_add(b, "^")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        if m == "bgt" {
+            b = h85l_add(b, "__v")
+            b = h85l_add(b, "__t")
+            b = h85l_add(b, "__v")
+            b = h85l_add(b, "|")
+            b = h85l_add(b, "0")
+            b = h85l_add(b, "==")
+            b = h85l_add(b, "=")
+        } else {
+            b = h85l_add(b, "__v")
+            b = h85l_add(b, "__t")
+            b = h85l_add(b, "__v")
+            b = h85l_add(b, "|")
+            b = h85l_add(b, "=")
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn h85l_set_pc(out: str, target: u64) -> str {
+    h85l_set_imm(out, "pc", target & 0xffffff)
+}
+
+/// Lifts one decoded H8/500 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/malformed instructions (never traps).
+pub fn lift_h8500(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.is_empty() || insn.mnemonic.len() > H85L_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > H85L_MAX_TEXT {
+        return .None
+    }
+    let raw = h85l_split_ops(insn.operands)?
+    let m = insn.mnemonic
+
+    if m == "nop" || m == "sleep" || m == "trap/vs" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "trapa" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let op = h85l_parse_op(raw[0])?
+        if op.kind != H85L_K_IMM || op.val > 0xf {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "mov:e" || m == "mov:i" || m == "movfpe" || m == "movtpe" || m == "mov:g.b"
+        || m == "mov:g.w" || m == "mov:f.b" || m == "mov:f.w" || m == "mov:l.b"
+        || m == "mov:l.w" || m == "mov:s.b" || m == "mov:s.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        return h85l_lift_mov(raw, w)
+    }
+    if m == "add:q.b" || m == "add:q.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        return h85l_lift_alu(raw, 1, w)
+    }
+    if m == "adds.b" || m == "adds.w" || m == "subs.b" || m == "subs.w" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let src = h85l_parse_op(raw[0])?
+        let dst = h85l_parse_op(raw[1])?
+        if dst.kind == H85L_K_IMM {
+            return .None
+        }
+        if w == 16 && src.kind == H85L_K_IMM && src.bits == 8 {
+            let v = src.val & 0xff
+            if (v & 0x80) != 0 {
+                src = H85lOp { val: v | 0xffffff00, bits: 16, ..src }
+            } else {
+                src = H85lOp { val: v, bits: 16, ..src }
+            }
+        }
+        let op = if m == "adds.b" || m == "adds.w" { 1 } else { 3 }
+        return h85l_alu("", op, w, src, dst)
+    }
+    if m == "addx.b" || m == "addx.w" || m == "subx.b" || m == "subx.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let op = if m == "addx.b" || m == "addx.w" { 2 } else { 4 }
+        return h85l_lift_alu(raw, op, w)
+    }
+    if m == "sub.b" || m == "sub.w" || m == "cmp.b" || m == "cmp.w" || m == "cmp:g.b"
+        || m == "cmp:g.w" || m == "and.b" || m == "and.w" || m == "or.b" || m == "or.w"
+        || m == "xor" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let op: u64 = if m == "sub.b" || m == "sub.w" {
+            3
+        } else if m == "and.b" || m == "and.w" {
+            6
+        } else if m == "or.b" || m == "or.w" {
+            7
+        } else if m == "xor" {
+            8
+        } else {
+            5
+        }
+        return h85l_lift_alu(raw, op, w)
+    }
+    if m == "not.b" || m == "not.w" || m == "neg.b" || m == "neg.w" || m == "clr.b"
+        || m == "clr.w" || m == "tst" || m == "tas" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let kind: u64 = if m == "not.b" || m == "not.w" {
+            1
+        } else if m == "neg.b" || m == "neg.w" {
+            2
+        } else if m == "clr.b" || m == "clr.w" {
+            3
+        } else if m == "tst" {
+            4
+        } else {
+            5
+        }
+        return h85l_lift_unary(raw, w, kind)
+    }
+    if m == "shal.b" || m == "shal.w" || m == "shar.b" || m == "shar.w" || m == "shll.b"
+        || m == "shll.w" || m == "shlr.b" || m == "shlr.w" || m == "rotl.b"
+        || m == "rotl.w" || m == "rotr.b" || m == "rotr.w" || m == "rotxl.b"
+        || m == "rotxl.w" || m == "rotxr.b" || m == "rotxr.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let kind: u64 = if m == "shal.b" || m == "shal.w" {
+            1
+        } else if m == "shar.b" || m == "shar.w" {
+            2
+        } else if m == "shll.b" || m == "shll.w" {
+            3
+        } else if m == "shlr.b" || m == "shlr.w" {
+            4
+        } else if m == "rotl.b" || m == "rotl.w" {
+            5
+        } else if m == "rotr.b" || m == "rotr.w" {
+            6
+        } else if m == "rotxl.b" || m == "rotxl.w" {
+            7
+        } else {
+            8
+        }
+        return h85l_lift_shift(raw, w, kind)
+    }
+    if m == "mulxu.b" || m == "mulxu.w" || m == "divxu.b" || m == "divxu.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let is_div = m == "divxu.b" || m == "divxu.w"
+        return h85l_lift_muldiv(raw, w, is_div)
+    }
+    if m == "bclr.b" || m == "bclr.w" || m == "bnot.b" || m == "bnot.w" || m == "bset.b"
+        || m == "bset.w" || m == "btst.b" || m == "btst.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let kind: u64 = if m == "bclr.b" || m == "bclr.w" {
+            1
+        } else if m == "bnot.b" || m == "bnot.w" {
+            2
+        } else if m == "bset.b" || m == "bset.w" {
+            3
+        } else {
+            4
+        }
+        return h85l_lift_bit(raw, w, kind)
+    }
+    if m == "ldc.b" || m == "ldc.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        return h85l_lift_ldc(raw, w, false)
+    }
+    if m == "stc.b" || m == "stc.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        return h85l_lift_ldc(raw, w, true)
+    }
+    if m == "andc.b" || m == "andc.w" || m == "orc.b" || m == "orc.w" || m == "xorc.b"
+        || m == "xorc.w" {
+        let .Some(w) = h85l_width(insn) else { return .None }
+        let op: u64 = if m == "andc.b" || m == "andc.w" {
+            1
+        } else if m == "orc.b" || m == "orc.w" {
+            2
+        } else {
+            3
+        }
+        return h85l_lift_andc(raw, w, op)
+    }
+    if m == "dadd" {
+        return h85l_lift_daddsub(raw, false)
+    }
+    if m == "dsub" {
+        return h85l_lift_daddsub(raw, true)
+    }
+    if m == "swap" {
+        return h85l_lift_swap(raw, 1)
+    }
+    if m == "exts" {
+        return h85l_lift_swap(raw, 2)
+    }
+    if m == "extu" {
+        return h85l_lift_swap(raw, 3)
+    }
+    if m == "xch" {
+        return h85l_lift_xch(raw)
+    }
+    if m == "ldm" || m == "stm.b" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let b = ""
+        if m == "ldm" {
+            let a = h85l_parse_op(raw[0])?
+            if a.kind != H85L_K_SP_POST {
+                return .None
+            }
+            let .Some(mask) = h85l_parse_reglist(raw[1]) else { return .None }
+            b = h85l_assign_mask(b, "__q", "r7", 0xffff)
+            let i: u64 = 0
+            while i < 8 {
+                if (mask & (1 << i)) != 0 {
+                    b = h85l_assign_mask(b, "__ea", "__q", 0xffff)
+                    b = h85l_load_mem(b, 16, "__r")
+                    b = h85l_add(b, "__q")
+                    b = h85l_add(b, "__q")
+                    b = h85l_add(b, "2")
+                    b = h85l_add(b, "+")
+                    b = h85l_add(b, "0xffff")
+                    b = h85l_add(b, "&")
+                    b = h85l_add(b, "=")
+                    b = h85l_write_op(b, h85l_mk_reg(i), 16, "__r")?
+                }
+                i += 1
+            }
+            if (mask & (1 << 7)) == 0 {
+                b = h85l_assign_mask(b, "r7", "__q", 0xffff)
+            }
+            return .Some(b)
+        }
+        let .Some(mask) = h85l_parse_reglist(raw[0]) else { return .None }
+        let bop = h85l_parse_op(raw[1])?
+        if bop.kind != H85L_K_SP_PRE {
+            return .None
+        }
+        b = h85l_assign_mask(b, "__q", "r7", 0xffff)
+        let i: u64 = 8
+        while i > 0 {
+            i -= 1
+            if (mask & (1 << i)) != 0 {
+                b = h85l_add(b, "__q")
+                b = h85l_add(b, "__q")
+                b = h85l_add(b, "2")
+                b = h85l_add(b, "-")
+                b = h85l_add(b, "0xffff")
+                b = h85l_add(b, "&")
+                b = h85l_add(b, "=")
+                b = h85l_assign_mask(b, "__ea", "__q", 0xffff)
+                b = h85l_read_op(b, h85l_mk_reg(i), 16, "__r")?
+                b = h85l_store_mem(b, 16, "__r")
+            }
+        }
+        b = h85l_assign_mask(b, "r7", "__q", 0xffff)
+        return .Some(b)
+    }
+    if m == "push" || m == "pop" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let op = h85l_parse_op(raw[0])?
+        if m == "push" {
+            let b = h85l_read_op("", op, 16, "__r")?
+            return .Some(h85l_push_word(b, "__r"))
+        }
+        if op.kind == H85L_K_IMM {
+            return .None
+        }
+        let b = h85l_pop_word("", "__r")
+        return h85l_write_op(b, op, 16, "__r")
+    }
+    if m == "link" {
+        if raw.len() != 2 {
+            return .None
+        }
+        if raw[0].trim() != "fp" && raw[0].trim() != "r6" {
+            return .None
+        }
+        let imm = h85l_parse_op(raw[1])?
+        if imm.kind != H85L_K_IMM {
+            return .None
+        }
+        let b = h85l_read_op("", h85l_mk_reg(6), 16, "__r")?
+        let b = h85l_push_word(b, "__r")
+        let b = h85l_assign_mask(b, "r6", "r7", 0xffff)
+        let b = h85l_add(b, "r7")
+        b = h85l_add(b, "r7")
+        b = h85l_add(b, h85l_imm(imm.val & 0xffff))
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        return .Some(h85l_add(b, "="))
+    }
+    if m == "unlk" {
+        if raw.len() != 1 {
+            return .None
+        }
+        if raw[0].trim() != "fp" && raw[0].trim() != "r6" {
+            return .None
+        }
+        let b = h85l_assign_mask("", "r7", "r6", 0xffff)
+        let b = h85l_assign_mask(b, "__ea", "r7", 0xffff)
+        let b = h85l_load_mem(b, 16, "__r")
+        let b = h85l_add(b, "r7")
+        b = h85l_add(b, "r7")
+        b = h85l_add(b, "2")
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        return .Some(h85l_assign_mask(b, "r6", "__r", 0xffff))
+    }
+    if m == "rts" || m == "prts" || m == "rte" {
+        if raw.len() != 0 {
+            return .None
+        }
+        if m == "rts" {
+            let b = h85l_pop_word("", "__q")
+            let b = h85l_add(b, "pc")
+            b = h85l_add(b, "__q")
+            b = h85l_add(b, "0xffffff")
+            b = h85l_add(b, "&")
+            return .Some(h85l_add(b, "="))
+        }
+        if m == "prts" {
+            let b = h85l_pop_dword("", "__p")
+            let b = h85l_add(b, "pc")
+            b = h85l_add(b, "__p")
+            b = h85l_add(b, "0xffffff")
+            b = h85l_add(b, "&")
+            return .Some(h85l_add(b, "="))
+        }
+        let b = h85l_pop_word("", "__q")
+        let b = h85l_pop_word(b, "__r")
+        let b = h85l_add(b, "pc")
+        b = h85l_add(b, "__q")
+        b = h85l_add(b, "0xffffff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        return .Some(h85l_write_cr(b, "__r", "sr", 16))
+    }
+    if m == "rtd" || m == "prtd" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let imm = h85l_parse_op(raw[0])?
+        if imm.kind != H85L_K_IMM {
+            return .None
+        }
+        let b = ""
+        let pcreg = ""
+        if m == "rtd" {
+            b = h85l_pop_word("", "__q")
+            pcreg = "__q"
+        } else {
+            b = h85l_pop_dword("", "__p")
+            pcreg = "__p"
+        }
+        let b = h85l_add(b, "pc")
+        b = h85l_add(b, pcreg)
+        b = h85l_add(b, "0xffffff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "r7")
+        b = h85l_add(b, "r7")
+        b = h85l_add(b, h85l_imm(imm.val & 0xffff))
+        b = h85l_add(b, "+")
+        b = h85l_add(b, "0xffff")
+        b = h85l_add(b, "&")
+        return .Some(h85l_add(b, "="))
+    }
+    if m == "bra" || m == "brn" || m == "bhi" || m == "bls" || m == "bcc" || m == "bcs"
+        || m == "bne" || m == "beq" || m == "bvc" || m == "bvs" || m == "bpl" || m == "bmi"
+        || m == "bge" || m == "blt" || m == "bgt" || m == "ble" {
+        if raw.len() > 1 {
+            return .None
+        }
+        if m == "bra" {
+            let .Some(t) = h85l_branch_target(insn) else { return .None }
+            return .Some(h85l_set_pc("", t))
+        }
+        let .Some(next) = h85l_next(insn) else { return .None }
+        if m == "brn" {
+            return .Some(h85l_set_pc("", next))
+        }
+        let .Some(t) = h85l_branch_target(insn) else { return .None }
+        let b = h85l_set_pc("", next)
+        let b = h85l_branch_taken(b, m)?
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "?{")
+        b = h85l_add(b, "pc")
+        b = h85l_add(b, h85l_imm(t & 0xffffff))
+        b = h85l_add(b, "=")
+        return .Some(h85l_add(b, "}"))
+    }
+    if m == "bsr" {
+        if raw.len() > 1 {
+            return .None
+        }
+        let .Some(t) = h85l_branch_target(insn) else { return .None }
+        let .Some(next) = h85l_next(insn) else { return .None }
+        let b = h85l_set_imm("", "__r", next & 0xffff)
+        let b = h85l_push_word(b, "__r")
+        return .Some(h85l_set_pc(b, t))
+    }
+    if m == "scb/f" || m == "scb/ne" || m == "scb/eq" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rn) = h85l_parse_reg(raw[0].trim()) else { return .None }
+        let .Some(next) = h85l_next(insn) else { return .None }
+        let t: u64 = if insn.target is .Some(_) {
+            let .Some(v) = insn.target else { return .None }
+            v & 0xffffff
+        } else {
+            let .Some(d) = h85l_parse_signed_dec(raw[1].trim()) else { return .None }
+            if d >= 0 {
+                (next + (d.to_u64() & 0xffffff)) & 0xffffff
+            } else {
+                let mag = (0 - d).to_u64() & 0xffffff
+                if next >= mag {
+                    (next - mag) & 0xffffff
+                } else {
+                    (0x1000000 - (mag - next)) & 0xffffff
+                }
+            }
+        }
+        let reg = h85l_mk_reg(rn)
+        let b = h85l_read_op("", reg, 8, "__a")?
+        let b = h85l_add(b, "__r")
+        b = h85l_add(b, "__a")
+        b = h85l_add(b, "1")
+        b = h85l_add(b, "-")
+        b = h85l_add(b, "0xff")
+        b = h85l_add(b, "&")
+        b = h85l_add(b, "=")
+        let b = h85l_write_op(b, reg, 8, "__r")?
+        let b = h85l_set_nz(b, "__r", 8)
+        let b = h85l_set_pc(b, next)
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "__r")
+        b = h85l_add(b, "0")
+        if m == "scb/eq" {
+            b = h85l_add(b, "==")
+        } else {
+            b = h85l_add(b, "!=")
+        }
+        b = h85l_add(b, "=")
+        b = h85l_add(b, "__v")
+        b = h85l_add(b, "?{")
+        b = h85l_add(b, "pc")
+        b = h85l_add(b, h85l_imm(t & 0xffffff))
+        b = h85l_add(b, "=")
+        return .Some(h85l_add(b, "}"))
+    }
+    if m == "jmp" || m == "jsr" || m == "pjmp" || m == "pjsr" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(next) = h85l_next(insn) else { return .None }
+        let op = h85l_parse_op(raw[0])?
+        if op.kind == H85L_K_ABS8 || op.kind == H85L_K_ABS16 || op.kind == H85L_K_ABS24 {
+            let .Some(t) = h85l_branch_target(insn) else { return .None }
+            if m == "jmp" || m == "pjmp" {
+                return .Some(h85l_set_pc("", t))
+            }
+            if m == "jsr" {
+                let b = h85l_set_imm("", "__r", next & 0xffff)
+                let b = h85l_push_word(b, "__r")
+                return .Some(h85l_set_pc(b, t))
+            }
+            let b = h85l_set_imm("", "__p", next & 0xffffff)
+            let b = h85l_push_dword(b, "__p")
+            return .Some(h85l_set_pc(b, t))
+        }
+        if op.kind == H85L_K_IND || op.kind == H85L_K_DISP8 || op.kind == H85L_K_DISP16 {
+            let b = ""
+            if op.kind == H85L_K_IND {
+                b = h85l_assign_mask("", "__q", h85l_reg_name(op.reg), 0xffff)
+            } else {
+                let rn = h85l_reg_name(op.reg)
+                b = h85l_add(b, "__q")
+                b = h85l_add(b, rn)
+                if op.disp >= 0 {
+                    b = h85l_add(b, h85l_imm(op.disp.to_u64()))
+                    b = h85l_add(b, "+")
+                } else {
+                    let mag = (0 - op.disp).to_u64()
+                    b = h85l_add(b, h85l_imm(mag))
+                    b = h85l_add(b, "-")
+                }
+                b = h85l_add(b, "0xffff")
+                b = h85l_add(b, "&")
+                b = h85l_add(b, "=")
+            }
+            if m == "jmp" || m == "pjmp" {
+                let b = h85l_add(b, "pc")
+                b = h85l_add(b, "__q")
+                b = h85l_add(b, "0xffffff")
+                b = h85l_add(b, "&")
+                return .Some(h85l_add(b, "="))
+            }
+            if m == "jsr" {
+                let b = h85l_set_imm(b, "__r", next & 0xffff)
+                let b = h85l_push_word(b, "__r")
+                let b = h85l_add(b, "pc")
+                b = h85l_add(b, "__q")
+                b = h85l_add(b, "0xffffff")
+                b = h85l_add(b, "&")
+                return .Some(h85l_add(b, "="))
+            }
+            let b = h85l_set_imm(b, "__p", next & 0xffffff)
+            let b = h85l_push_dword(b, "__p")
+            let b = h85l_add(b, "pc")
+            b = h85l_add(b, "__q")
+            b = h85l_add(b, "0xffffff")
+            b = h85l_add(b, "&")
+            return .Some(h85l_add(b, "="))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Decodes and lifts one H8/500 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_h8500_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 6) else { return .None }
+    let .Some(insn) = decode_h8500(buf.view_of(), addr) else { return .None }
+    lift_h8500(insn)
+}

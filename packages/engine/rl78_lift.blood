@@ -1,0 +1,2433 @@
+/// Renesas RL78 -> ESIL lifter: turns one decoded `Instruction` from `rl78.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always lifts to the same string. Unsupported, truncated
+/// or malformed instructions return `.None`; oversized mnemonic/operand text is rejected before
+/// scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `x`, `a`, `c`, `b`, `e`, `d`, `l`, `h` are the canonical 8-bit registers (writes mask with
+///   `0xff`). The 16-bit pairs are computed from them exactly as the decoder names them:
+///   `ax = a:x`, `bc = b:c`, `de = d:e`, `hl = h:l` (high byte first). Reading a pair computes
+///   `((hi << 8) | lo) & 0xffff`; writing a pair updates both 8-bit halves. No separate
+///   `ax`/`bc`/`de`/`hl` register is stored.
+/// - `sp` is the canonical 16-bit stack pointer (masked with `0xffff`); `spl`/`sph` are aliases
+///   for its low/high byte, and a 16-bit `movw spl, #imm` writes all of `sp` (SPL/SPH pair).
+///   `psw`, `cs`, `es`, `pmc` and `mem` are 8-bit registers using the decoder's names.
+/// - `pc` is the 20-bit program counter (masked with `0xfffff`), matching decoder targets.
+/// - `psw` layout: `CY=0x01`, `P=0x02`, `ISP0=0x04`, `ISP1=0x08`, `AC=0x10`, `RBS=0x20`,
+///   `Z=0x40`, `I=0x80`. `cy` is the PSW bit 0 alias. Arithmetic updates Z/CY/AC; logic and
+///   shifts update Z/CY (AC preserved); `ei`/`di` set/clear I; `sel` is a no-op (banks are not
+///   modeled).
+/// - Memory is flat byte-addressed 20-bit space via il.blood cells. SADDR/SFR numeric operands
+///   use the decoder's literal addresses (`0xffe20+`, `0xfff00+`); named SFR operands
+///   (`spl`/`sph`/`psw`/`cs`/`es`/`pmc`/`mem`) access the registers above; a 16-bit operand
+///   naming an 8-bit SFR reads/writes its low byte zero-extended (except `spl`, which is the
+///   SPL/SPH pair = `sp`). `es:` prefixes a
+///   16-bit memory address with `(es & 0xf) << 16` (and adds the based index); `!` is 16-bit
+///   absolute and `!!` is 20-bit absolute. Word memory accesses are little-endian (low byte at
+///   the address, high byte at address+1), matching the little-endian decoder.
+/// - The stack grows downward from 16-bit `sp`: pushes decrement then store, pops load then
+///   increment. `call`/`callt` push a 4-byte little-endian return PC; `ret`/`reti`/`retb` pop
+///   it (`reti` also sets PSW.I). `push`/`pop` move 16-bit registers (2 bytes) or `psw` (1
+///   byte) little-endian. `brk`/`halt`/`stop` are no-ops; skip instructions (`sk*`) set scratch
+///   `__skip` to 0/1 and advance `pc` to the fallthrough because the skipped instruction is not
+///   part of the input.
+/// - Multiply/divide mirror the RL78 manual: `mulu` = AX = A * X; `mulhu`/`mulh` =
+///   BCAX = AX * BC (unsigned/signed; low 16 in AX, high 16 in BC); `machu`/`mach` add that
+///   product to the 32-bit MACR at little-endian memory `0xffff0..0xffff3`; `divhu` =
+///   AX quotient / DE remainder of AX / DE; `divwu` = BCAX quotient / HLDE remainder of
+///   BCAX / HLDE. Division by zero leaves quotient all ones and remainder equal to the
+///   dividend (no ESIL division-by-zero error). Multiply/divide update Z from the primary
+///   result and preserve CY/AC.
+///
+/// Supported subset (everything else returns `.None`): all decoder mnemonics listed in the
+/// workstream brief, with register, immediate, SADDR/SFR, direct, absolute, indirect,
+/// displacement, indexed and based memory operands, bit operands, branches/calls and the
+/// system/control no-ops above. `movs`/`cmps` behave as `mov`/`cmp` without pointer
+/// post-update (the decoder only emits `[hl+byte]` forms).
+///
+/// Scratch registers `__ea`, `__ea1`, `__a`, `__b`, `__r`, `__t`, `__v`, `__ci`, `__c`,
+/// `__ac`, `__q`, `__rem`, `__acc`, `__p`, `__ma`, `__mb`, `__sa`, `__sb`, `__mask`, `__skip`
+/// are written by lifts and stay in the resulting `IlState.regs`. Every expression consumes
+/// its operands and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+priv const RL78L_MAX_MNEMONIC: u64 = 8
+priv const RL78L_MAX_TEXT: u64 = 64
+priv const RL78L_MAX_DIGITS: u64 = 16
+
+priv const RL78L_K_REG: u64 = 1
+priv const RL78L_K_IMM: u64 = 2
+priv const RL78L_K_MEM: u64 = 3
+
+priv const RL78L_R_X: u64 = 0
+priv const RL78L_R_A: u64 = 1
+priv const RL78L_R_C: u64 = 2
+priv const RL78L_R_B: u64 = 3
+priv const RL78L_R_E: u64 = 4
+priv const RL78L_R_D: u64 = 5
+priv const RL78L_R_L: u64 = 6
+priv const RL78L_R_H: u64 = 7
+priv const RL78L_R_AX: u64 = 8
+priv const RL78L_R_BC: u64 = 9
+priv const RL78L_R_DE: u64 = 10
+priv const RL78L_R_HL: u64 = 11
+priv const RL78L_R_SP: u64 = 12
+priv const RL78L_R_PSW: u64 = 13
+priv const RL78L_R_CS: u64 = 14
+priv const RL78L_R_ES: u64 = 15
+priv const RL78L_R_PMC: u64 = 16
+priv const RL78L_R_MEM: u64 = 17
+priv const RL78L_R_SPL: u64 = 18
+priv const RL78L_R_SPH: u64 = 19
+
+priv const RL78L_M_DIRECT: u64 = 1
+priv const RL78L_M_ABS16: u64 = 2
+priv const RL78L_M_ABS20: u64 = 3
+priv const RL78L_M_HL: u64 = 4
+priv const RL78L_M_DE: u64 = 5
+priv const RL78L_M_SP: u64 = 6
+priv const RL78L_M_HL_D: u64 = 7
+priv const RL78L_M_DE_D: u64 = 8
+priv const RL78L_M_SP_D: u64 = 9
+priv const RL78L_M_HL_B: u64 = 10
+priv const RL78L_M_HL_C: u64 = 11
+priv const RL78L_M_BASED_B: u64 = 12
+priv const RL78L_M_BASED_C: u64 = 13
+priv const RL78L_M_BASED_BC: u64 = 14
+priv const RL78L_M_IND_ABS: u64 = 15
+
+priv const RL78L_PSW_CY: u64 = 0x01
+priv const RL78L_PSW_AC: u64 = 0x10
+priv const RL78L_PSW_Z: u64 = 0x40
+priv const RL78L_PSW_I: u64 = 0x80
+
+@derive(Copy)
+priv struct Rl78lOp {
+    kind: u64
+    reg: u64
+    val: u64
+    disp: u64
+    mem: u64
+    es: bool
+}
+
+@derive(Copy)
+priv struct Rl78lBit {
+    is_cy: bool
+    bit: u64
+    base: Rl78lOp
+}
+
+priv fn rl78l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn rl78l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn rl78l_set(out: str, dst: str, val: str) -> str {
+    let b = rl78l_add(out, dst)
+    b = rl78l_add(b, val)
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_set_imm(out: str, dst: str, v: u64) -> str {
+    rl78l_set(out, dst, rl78l_imm(v))
+}
+
+priv fn rl78l_assign_mask(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = rl78l_add(out, dst)
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, rl78l_imm(mask))
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_assign_shift_mask(out: str, dst: str, src: str, shift: u64, mask: u64) -> str {
+    let b = rl78l_add(out, dst)
+    b = rl78l_add(b, src)
+    if shift > 0 {
+        b = rl78l_add(b, rl78l_imm(shift))
+        b = rl78l_add(b, ">>")
+    }
+    b = rl78l_add(b, rl78l_imm(mask))
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.len() > 2 + RL78L_MAX_DIGITS {
+        return .None
+    }
+    if text.byte(0) != '0' || (text.byte(1) != 'x' && text.byte(1) != 'X') {
+        return .None
+    }
+    let digits = text[2..]
+    if digits.is_empty() || digits.len() > RL78L_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        let d = nib.to_u64()
+        if val > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        val = val * 16 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn rl78l_parse_dec(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > RL78L_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn rl78l_reg_id(text: str) -> Option<u64> {
+    if text == "x" {
+        return .Some(RL78L_R_X)
+    }
+    if text == "a" {
+        return .Some(RL78L_R_A)
+    }
+    if text == "c" {
+        return .Some(RL78L_R_C)
+    }
+    if text == "b" {
+        return .Some(RL78L_R_B)
+    }
+    if text == "e" {
+        return .Some(RL78L_R_E)
+    }
+    if text == "d" {
+        return .Some(RL78L_R_D)
+    }
+    if text == "l" {
+        return .Some(RL78L_R_L)
+    }
+    if text == "h" {
+        return .Some(RL78L_R_H)
+    }
+    if text == "ax" {
+        return .Some(RL78L_R_AX)
+    }
+    if text == "bc" {
+        return .Some(RL78L_R_BC)
+    }
+    if text == "de" {
+        return .Some(RL78L_R_DE)
+    }
+    if text == "hl" {
+        return .Some(RL78L_R_HL)
+    }
+    if text == "sp" {
+        return .Some(RL78L_R_SP)
+    }
+    if text == "psw" {
+        return .Some(RL78L_R_PSW)
+    }
+    if text == "cs" {
+        return .Some(RL78L_R_CS)
+    }
+    if text == "es" {
+        return .Some(RL78L_R_ES)
+    }
+    if text == "pmc" {
+        return .Some(RL78L_R_PMC)
+    }
+    if text == "mem" {
+        return .Some(RL78L_R_MEM)
+    }
+    if text == "spl" {
+        return .Some(RL78L_R_SPL)
+    }
+    if text == "sph" {
+        return .Some(RL78L_R_SPH)
+    }
+    .None
+}
+
+priv fn rl78l_reg_name(id: u64) -> str {
+    if id == RL78L_R_X {
+        "x"
+    } else if id == RL78L_R_A {
+        "a"
+    } else if id == RL78L_R_C {
+        "c"
+    } else if id == RL78L_R_B {
+        "b"
+    } else if id == RL78L_R_E {
+        "e"
+    } else if id == RL78L_R_D {
+        "d"
+    } else if id == RL78L_R_L {
+        "l"
+    } else if id == RL78L_R_H {
+        "h"
+    } else if id == RL78L_R_SP {
+        "sp"
+    } else if id == RL78L_R_PSW {
+        "psw"
+    } else if id == RL78L_R_CS {
+        "cs"
+    } else if id == RL78L_R_ES {
+        "es"
+    } else if id == RL78L_R_PMC {
+        "pmc"
+    } else if id == RL78L_R_MEM {
+        "mem"
+    } else if id == RL78L_R_SPL {
+        "spl"
+    } else {
+        "sph"
+    }
+}
+
+priv fn rl78l_is_reg8(id: u64) -> bool {
+    (id <= RL78L_R_H) || (id >= RL78L_R_PSW && id <= RL78L_R_SPH)
+}
+
+priv fn rl78l_is_reg16(id: u64) -> bool {
+    (id >= RL78L_R_AX && id <= RL78L_R_SP) || id == RL78L_R_SPL
+}
+
+priv fn rl78l_pair_hi(id: u64) -> str {
+    if id == RL78L_R_AX {
+        "a"
+    } else if id == RL78L_R_BC {
+        "b"
+    } else if id == RL78L_R_DE {
+        "d"
+    } else {
+        "h"
+    }
+}
+
+priv fn rl78l_pair_lo(id: u64) -> str {
+    if id == RL78L_R_AX {
+        "x"
+    } else if id == RL78L_R_BC {
+        "c"
+    } else if id == RL78L_R_DE {
+        "e"
+    } else {
+        "l"
+    }
+}
+
+priv fn rl78l_mk_reg(id: u64) -> Rl78lOp {
+    Rl78lOp { kind: RL78L_K_REG, reg: id, val: 0, disp: 0, mem: 0, es: false }
+}
+
+priv fn rl78l_mk_imm(v: u64) -> Rl78lOp {
+    Rl78lOp { kind: RL78L_K_IMM, reg: 0, val: v, disp: 0, mem: 0, es: false }
+}
+
+priv fn rl78l_mk_mem(mem: u64, val: u64, disp: u64, es: bool) -> Rl78lOp {
+    Rl78lOp { kind: RL78L_K_MEM, reg: 0, val: val, disp: disp, mem: mem, es: es }
+}
+
+priv fn rl78l_parse_op(raw: str) -> Option<Rl78lOp> {
+    if raw.is_empty() || raw.len() > RL78L_MAX_TEXT {
+        return .None
+    }
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        return .None
+    }
+    let es = false
+    if text.starts_with("es:") {
+        es = true
+        text = text[3..].clone()
+    }
+    if text.is_empty() {
+        return .None
+    }
+    if text.byte(0) == '#' {
+        if es {
+            return .None
+        }
+        let .Some(v) = rl78l_parse_hex(text[1..]) else { return .None }
+        return .Some(rl78l_mk_imm(v))
+    }
+    if text.starts_with("!!0x") {
+        let .Some(v) = rl78l_parse_hex(text[2..]) else { return .None }
+        if v > 0xfffff {
+            return .None
+        }
+        return .Some(rl78l_mk_mem(RL78L_M_ABS20, v & 0xfffff, 0, false))
+    }
+    if text.starts_with("!0x") {
+        let .Some(v) = rl78l_parse_hex(text[1..]) else { return .None }
+        if v > 0xffff {
+            return .None
+        }
+        return .Some(rl78l_mk_mem(RL78L_M_ABS16, v & 0xffff, 0, es))
+    }
+    if text.byte(0) == '[' {
+        if !text.ends_with("]") {
+            return .None
+        }
+        if text == "[hl]" {
+            return .Some(rl78l_mk_mem(RL78L_M_HL, 0, 0, es))
+        }
+        if text == "[de]" {
+            return .Some(rl78l_mk_mem(RL78L_M_DE, 0, 0, es))
+        }
+        if text == "[hl+b]" {
+            return .Some(rl78l_mk_mem(RL78L_M_HL_B, 0, 0, es))
+        }
+        if text == "[hl+c]" {
+            return .Some(rl78l_mk_mem(RL78L_M_HL_C, 0, 0, es))
+        }
+        if text.starts_with("[hl+0x") && text.len() > 7 {
+            let .Some(d) = rl78l_parse_hex(text[4..text.len() - 1]) else { return .None }
+            if d > 0xff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_HL_D, 0, d & 0xff, es))
+        }
+        if text.starts_with("[de+0x") && text.len() > 7 {
+            let .Some(d) = rl78l_parse_hex(text[4..text.len() - 1]) else { return .None }
+            if d > 0xff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_DE_D, 0, d & 0xff, es))
+        }
+        if text.starts_with("[sp+0x") && text.len() > 7 {
+            let .Some(d) = rl78l_parse_hex(text[4..text.len() - 1]) else { return .None }
+            if d > 0xff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_SP_D, 0, d & 0xff, es))
+        }
+        if text.starts_with("[0x") {
+            let .Some(a) = rl78l_parse_hex(text[1..text.len() - 1]) else { return .None }
+            if a > 0xfffff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_IND_ABS, a & 0xfffff, 0, es))
+        }
+        return .None
+    }
+    if text.starts_with("0x") {
+        if text.ends_with("[bc]") {
+            let .Some(v) = rl78l_parse_hex(text[0..text.len() - 4]) else { return .None }
+            if v > 0xffff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_BASED_BC, v & 0xffff, 0, es))
+        }
+        if text.ends_with("[b]") {
+            let .Some(v) = rl78l_parse_hex(text[0..text.len() - 3]) else { return .None }
+            if v > 0xffff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_BASED_B, v & 0xffff, 0, es))
+        }
+        if text.ends_with("[c]") {
+            let .Some(v) = rl78l_parse_hex(text[0..text.len() - 3]) else { return .None }
+            if v > 0xffff {
+                return .None
+            }
+            return .Some(rl78l_mk_mem(RL78L_M_BASED_C, v & 0xffff, 0, es))
+        }
+        let .Some(v) = rl78l_parse_hex(text) else { return .None }
+        if v > 0xfffff {
+            return .None
+        }
+        return .Some(rl78l_mk_mem(RL78L_M_DIRECT, v & 0xfffff, 0, es))
+    }
+    if es {
+        return .None
+    }
+    let .Some(id) = rl78l_reg_id(text) else { return .None }
+    .Some(rl78l_mk_reg(id))
+}
+
+priv fn rl78l_parse_bit(raw: str) -> Option<Rl78lBit> {
+    if raw.is_empty() || raw.len() > RL78L_MAX_TEXT {
+        return .None
+    }
+    let text = raw.trim().clone()
+    if text == "cy" {
+        return .Some(Rl78lBit { is_cy: true, bit: 0, base: rl78l_mk_reg(0) })
+    }
+    if text.len() < 3 {
+        return .None
+    }
+    let dot = text.len() - 2
+    if text.byte(dot) != '.' {
+        return .None
+    }
+    let dc = text.byte(dot + 1)
+    if dc < '0' || dc > '7' {
+        return .None
+    }
+    let bit = (dc - '0').to_u64()
+    let .Some(base) = rl78l_parse_op(text[0..dot]) else { return .None }
+    if base.kind == RL78L_K_IMM {
+        return .None
+    }
+    if base.kind == RL78L_K_REG && !rl78l_is_reg8(base.reg) {
+        return .None
+    }
+    .Some(Rl78lBit { is_cy: false, bit: bit, base: base })
+}
+
+priv fn rl78l_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > RL78L_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Emits `dst = ((hi & 0xff) << 8) | (lo & 0xff)`.
+priv fn rl78l_pair_into(out: str, dst: str, pair: u64) -> str {
+    let hi = rl78l_pair_hi(pair)
+    let lo = rl78l_pair_lo(pair)
+    let b = rl78l_add(out, dst)
+    b = rl78l_add(b, hi)
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, lo)
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "|")
+    rl78l_add(b, "=")
+}
+
+/// Applies the ES prefix segment to the 16-bit base currently in `__ea`.
+priv fn rl78l_apply_es(out: str) -> str {
+    let b = rl78l_add(out, "__ea")
+    b = rl78l_add(b, "__ea")
+    b = rl78l_add(b, "es")
+    b = rl78l_add(b, "0xf")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "16")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "__ea")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "0xfffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_add_disp16(out: str, disp: u64) -> str {
+    let b = rl78l_add(out, "__ea")
+    b = rl78l_add(b, "__ea")
+    b = rl78l_add(b, rl78l_imm(disp))
+    b = rl78l_add(b, "+")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_emit_addr(out: str, op: Rl78lOp) -> Option<str> {
+    if op.kind != RL78L_K_MEM {
+        return .None
+    }
+    let b = out.clone()
+    if op.mem == RL78L_M_DIRECT {
+        return .Some(rl78l_set_imm(b, "__ea", op.val & 0xfffff))
+    }
+    if op.mem == RL78L_M_ABS16 {
+        b = rl78l_set_imm(b, "__ea", op.val & 0xffff)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_ABS20 {
+        return .Some(rl78l_set_imm(b, "__ea", op.val & 0xfffff))
+    }
+    if op.mem == RL78L_M_IND_ABS {
+        return .Some(rl78l_set_imm(b, "__ea", op.val & 0xfffff))
+    }
+    if op.mem == RL78L_M_HL {
+        b = rl78l_pair_into(b, "__ea", RL78L_R_HL)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_DE {
+        b = rl78l_pair_into(b, "__ea", RL78L_R_DE)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_SP {
+        b = rl78l_assign_mask(b, "__ea", "sp", 0xffff)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_HL_D {
+        b = rl78l_pair_into(b, "__ea", RL78L_R_HL)
+        b = rl78l_add_disp16(b, op.disp)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_DE_D {
+        b = rl78l_pair_into(b, "__ea", RL78L_R_DE)
+        b = rl78l_add_disp16(b, op.disp)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_SP_D {
+        b = rl78l_assign_mask(b, "__ea", "sp", 0xffff)
+        b = rl78l_add_disp16(b, op.disp)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_HL_B {
+        b = rl78l_pair_into(b, "__ea", RL78L_R_HL)
+        b = rl78l_add(b, "__ea")
+        b = rl78l_add(b, "__ea")
+        b = rl78l_add(b, "b")
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "0xffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_HL_C {
+        b = rl78l_pair_into(b, "__ea", RL78L_R_HL)
+        b = rl78l_add(b, "__ea")
+        b = rl78l_add(b, "__ea")
+        b = rl78l_add(b, "c")
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "0xffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        return .Some(b)
+    }
+    if op.mem == RL78L_M_BASED_B || op.mem == RL78L_M_BASED_C || op.mem == RL78L_M_BASED_BC {
+        b = rl78l_set_imm(b, "__ea", op.val & 0xffff)
+        if op.es {
+            b = rl78l_apply_es(b)
+        }
+        if op.mem == RL78L_M_BASED_BC {
+            b = rl78l_pair_into(b, "__t", RL78L_R_BC)
+            b = rl78l_add(b, "__ea")
+            b = rl78l_add(b, "__ea")
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "+")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+        } else {
+            let idx = if op.mem == RL78L_M_BASED_B { "b" } else { "c" }
+            b = rl78l_add(b, "__ea")
+            b = rl78l_add(b, "__ea")
+            b = rl78l_add(b, idx)
+            b = rl78l_add(b, "0xff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "+")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn rl78l_read_reg8(out: str, dst: str, id: u64) -> Option<str> {
+    if id <= RL78L_R_H || (id >= RL78L_R_PSW && id <= RL78L_R_MEM) {
+        let name = rl78l_reg_name(id)
+        return .Some(rl78l_assign_mask(out, dst, name, 0xff))
+    }
+    if id == RL78L_R_SPL {
+        return .Some(rl78l_assign_mask(out, dst, "sp", 0xff))
+    }
+    if id == RL78L_R_SPH {
+        let b = rl78l_add(out, dst)
+        b = rl78l_add(b, "sp")
+        b = rl78l_add(b, "8")
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        return .Some(rl78l_add(b, "="))
+    }
+    .None
+}
+
+priv fn rl78l_write_reg8(out: str, src: str, id: u64) -> Option<str> {
+    if id <= RL78L_R_H || (id >= RL78L_R_PSW && id <= RL78L_R_MEM) {
+        let name = rl78l_reg_name(id)
+        return .Some(rl78l_assign_mask(out, name, src, 0xff))
+    }
+    if id == RL78L_R_SPL {
+        let b = rl78l_add(out, "sp")
+        b = rl78l_add(b, "sp")
+        b = rl78l_add(b, "0xff00")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, src)
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "|")
+        return .Some(rl78l_add(b, "="))
+    }
+    if id == RL78L_R_SPH {
+        let b = rl78l_add(out, "sp")
+        b = rl78l_add(b, "sp")
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, src)
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "8")
+        b = rl78l_add(b, "<<")
+        b = rl78l_add(b, "|")
+        return .Some(rl78l_add(b, "="))
+    }
+    .None
+}
+
+priv fn rl78l_read_reg16(out: str, dst: str, id: u64) -> Option<str> {
+    if id >= RL78L_R_AX && id <= RL78L_R_HL {
+        return .Some(rl78l_pair_into(out, dst, id))
+    }
+    if id == RL78L_R_SP || id == RL78L_R_SPL {
+        return .Some(rl78l_assign_mask(out, dst, "sp", 0xffff))
+    }
+    if rl78l_is_reg8(id) {
+        return rl78l_read_reg8(out, dst, id)
+    }
+    .None
+}
+
+priv fn rl78l_write_reg16(out: str, src: str, id: u64) -> Option<str> {
+    if id >= RL78L_R_AX && id <= RL78L_R_HL {
+        let hi = rl78l_pair_hi(id)
+        let lo = rl78l_pair_lo(id)
+        let b = rl78l_assign_shift_mask(out, hi, src, 8, 0xff)
+        return .Some(rl78l_assign_mask(b, lo, src, 0xff))
+    }
+    if id == RL78L_R_SP || id == RL78L_R_SPL {
+        return .Some(rl78l_assign_mask(out, "sp", src, 0xffff))
+    }
+    if rl78l_is_reg8(id) {
+        return rl78l_write_reg8(out, src, id)
+    }
+    .None
+}
+
+priv fn rl78l_read_op(out: str, op: Rl78lOp, width: u64, dst: str) -> Option<str> {
+    if width == 8 {
+        if op.kind == RL78L_K_REG {
+            return rl78l_read_reg8(out, dst, op.reg)
+        }
+        if op.kind == RL78L_K_IMM {
+            return .Some(rl78l_set_imm(out, dst, op.val & 0xff))
+        }
+        if op.kind == RL78L_K_MEM {
+            let b = rl78l_emit_addr(out, op)?
+            let b = rl78l_add(b, dst)
+            let b = rl78l_add(b, "[__ea]")
+            let b = rl78l_add(b, "0xff")
+            let b = rl78l_add(b, "&")
+            return .Some(rl78l_add(b, "="))
+        }
+        return .None
+    }
+    if width == 16 {
+        if op.kind == RL78L_K_REG {
+            return rl78l_read_reg16(out, dst, op.reg)
+        }
+        if op.kind == RL78L_K_IMM {
+            return .Some(rl78l_set_imm(out, dst, op.val & 0xffff))
+        }
+        if op.kind == RL78L_K_MEM {
+            let b = rl78l_emit_addr(out, op)?
+            b = rl78l_assign_mask(b, dst, "[__ea]", 0xff)
+            b = rl78l_add(b, "__ea1")
+            b = rl78l_add(b, "__ea")
+            b = rl78l_add(b, "1")
+            b = rl78l_add(b, "+")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+            b = rl78l_assign_mask(b, "__t", "[__ea1]", 0xff)
+            b = rl78l_add(b, dst)
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "8")
+            b = rl78l_add(b, "<<")
+            b = rl78l_add(b, dst)
+            b = rl78l_add(b, "|")
+            return .Some(rl78l_add(b, "="))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn rl78l_write_op(out: str, op: Rl78lOp, width: u64, src: str) -> Option<str> {
+    if op.kind == RL78L_K_IMM {
+        return .None
+    }
+    if width == 8 {
+        if op.kind == RL78L_K_REG {
+            return rl78l_write_reg8(out, src, op.reg)
+        }
+        if op.kind == RL78L_K_MEM {
+            let b = rl78l_emit_addr(out, op)?
+            let b = rl78l_add(b, src)
+            return .Some(rl78l_add(b, "=[__ea]"))
+        }
+        return .None
+    }
+    if width == 16 {
+        if op.kind == RL78L_K_REG {
+            return rl78l_write_reg16(out, src, op.reg)
+        }
+        if op.kind == RL78L_K_MEM {
+            let b = rl78l_emit_addr(out, op)?
+            b = rl78l_add(b, src)
+            b = rl78l_add(b, "=[__ea]")
+            b = rl78l_add(b, "__ea1")
+            b = rl78l_add(b, "__ea")
+            b = rl78l_add(b, "1")
+            b = rl78l_add(b, "+")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+            b = rl78l_add(b, src)
+            b = rl78l_add(b, "8")
+            b = rl78l_add(b, ">>")
+            return .Some(rl78l_add(b, "=[__ea1]"))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn rl78l_flag_v(out: str, mask: u64) -> str {
+    let b = rl78l_add(out, "psw")
+    b = rl78l_add(b, "psw")
+    b = rl78l_add(b, rl78l_imm(0xff ^ mask))
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "__v")
+    b = rl78l_add(b, rl78l_imm(mask))
+    b = rl78l_add(b, "*")
+    b = rl78l_add(b, "|")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = rl78l_add(out, "psw")
+    b = rl78l_add(b, "psw")
+    if set {
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "|")
+    } else {
+        b = rl78l_add(b, rl78l_imm(0xff ^ mask))
+        b = rl78l_add(b, "&")
+    }
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_set_z(out: str, src: str) -> str {
+    let b = rl78l_add(out, "__v")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "0")
+    b = rl78l_add(b, "==")
+    b = rl78l_add(b, "=")
+    rl78l_flag_v(b, RL78L_PSW_Z)
+}
+
+priv fn rl78l_set_c_from(out: str, src: str) -> str {
+    let b = rl78l_add(out, "__v")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    rl78l_flag_v(b, RL78L_PSW_CY)
+}
+
+priv fn rl78l_set_ac_from(out: str, src: str) -> str {
+    let b = rl78l_add(out, "__v")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    rl78l_flag_v(b, RL78L_PSW_AC)
+}
+
+/// Shared ALU for add/addc/sub/subc/cmp/and/or/xor (8-bit) and addw/subw/cmpw (16-bit).
+/// `op`: 1 add, 2 addc, 3 sub, 4 subc, 5 cmp, 6 and, 7 or, 8 xor.
+priv fn rl78l_alu(out: str, op: u64, width: u64, dst: Rl78lOp, src: Rl78lOp) -> Option<str> {
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let b = rl78l_read_op(out, dst, width, "__a")?
+    let b = rl78l_read_op(b, src, width, "__b")?
+    if op == 6 || op == 7 || op == 8 {
+        let tok = if op == 6 {
+            "&"
+        } else if op == 7 {
+            "|"
+        } else {
+            "^"
+        }
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, tok)
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_write_op(b, dst, width, "__r")?
+        b = rl78l_set_z(b, "__r")
+        return .Some(rl78l_flag_const(b, RL78L_PSW_CY, false))
+    }
+    let is_sub = op == 3 || op == 4 || op == 5
+    let with_carry = op == 2 || op == 4
+    if with_carry {
+        b = rl78l_add(b, "__ci")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    } else {
+        b = rl78l_set_imm(b, "__ci", 0)
+    }
+    if !is_sub {
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "__ci")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, ">")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__ac")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "0xf")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "0xf")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "__ci")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "0xf")
+        b = rl78l_add(b, ">")
+        b = rl78l_add(b, "=")
+    } else {
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "__ci")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "-")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "<")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__ac")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "0xf")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "0xf")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "__ci")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "<")
+        b = rl78l_add(b, "=")
+    }
+    if op != 5 {
+        b = rl78l_write_op(b, dst, width, "__r")?
+    }
+    b = rl78l_set_z(b, "__r")
+    b = rl78l_set_c_from(b, "__c")
+    .Some(rl78l_set_ac_from(b, "__ac"))
+}
+
+priv fn rl78l_lift_alu_insn(raw: [str], op: u64, width: u64) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let dst = rl78l_parse_op(raw[0])?
+    let src = rl78l_parse_op(raw[1])?
+    if dst.kind == RL78L_K_IMM {
+        return .None
+    }
+    rl78l_alu("", op, width, dst, src)
+}
+
+priv fn rl78l_lift_mov(raw: [str], width: u64, write_back: bool) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let dst = rl78l_parse_op(raw[0])?
+    let src = rl78l_parse_op(raw[1])?
+    if dst.kind == RL78L_K_IMM {
+        return .None
+    }
+    let b = rl78l_read_op("", src, width, "__r")?
+    if !write_back {
+        return .None
+    }
+    rl78l_write_op(b, dst, width, "__r")
+}
+
+priv fn rl78l_lift_xch(raw: [str], width: u64) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let a = rl78l_parse_op(raw[0])?
+    let bop = rl78l_parse_op(raw[1])?
+    if a.kind == RL78L_K_IMM || bop.kind == RL78L_K_IMM {
+        return .None
+    }
+    let b = rl78l_read_op("", a, width, "__a")?
+    let b = rl78l_read_op(b, bop, width, "__b")?
+    let b = rl78l_write_op(b, a, width, "__b")?
+    rl78l_write_op(b, bop, width, "__a")
+}
+
+priv fn rl78l_lift_incdec(raw: [str], width: u64, dec: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = rl78l_parse_op(raw[0])?
+    if op.kind == RL78L_K_IMM {
+        return .None
+    }
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let b = rl78l_read_op("", op, width, "__a")?
+    let b = rl78l_add(b, "__r")
+    b = rl78l_add(b, "__a")
+    b = rl78l_add(b, "1")
+    if dec {
+        b = rl78l_add(b, "-")
+    } else {
+        b = rl78l_add(b, "+")
+    }
+    b = rl78l_add(b, rl78l_imm(mask))
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    b = rl78l_write_op(b, op, width, "__r")?
+    b = rl78l_set_z(b, "__r")
+    if width == 8 {
+        b = rl78l_add(b, "__ac")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "0xf")
+        b = rl78l_add(b, "&")
+        if dec {
+            b = rl78l_add(b, "0")
+            b = rl78l_add(b, "==")
+        } else {
+            b = rl78l_add(b, "0xf")
+            b = rl78l_add(b, "==")
+        }
+        b = rl78l_add(b, "=")
+        b = rl78l_set_ac_from(b, "__ac")
+    }
+    .Some(b)
+}
+
+priv fn rl78l_lift_const(raw: [str], width: u64, value: u64) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = rl78l_parse_op(raw[0])?
+    if op.kind == RL78L_K_IMM {
+        return .None
+    }
+    let b = rl78l_set_imm("", "__r", value)
+    rl78l_write_op(b, op, width, "__r")
+}
+
+priv fn rl78l_lift_shift(raw: [str], width: u64, kind: u64) -> Option<str> {
+    // kind: 1 shl, 2 shr, 3 sar
+    if raw.len() != 2 {
+        return .None
+    }
+    let op = rl78l_parse_op(raw[0])?
+    if op.kind == RL78L_K_IMM {
+        return .None
+    }
+    let .Some(n) = rl78l_parse_dec(raw[1]) else { return .None }
+    if n == 0 || n >= width {
+        return .None
+    }
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let sign_shift = width - 1
+    let b = rl78l_read_op("", op, width, "__a")?
+    if kind == 1 {
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(n))
+        b = rl78l_add(b, "<<")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(width - n))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    } else if kind == 2 {
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(n))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(n - 1))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    } else {
+        let fill = ((1 << n) - 1) << (width - n)
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(sign_shift))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(n))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "-")
+        b = rl78l_add(b, rl78l_imm(fill))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(n - 1))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    }
+    b = rl78l_write_op(b, op, width, "__r")?
+    b = rl78l_set_z(b, "__r")
+    .Some(rl78l_set_c_from(b, "__c"))
+}
+
+priv fn rl78l_lift_rotate(raw: [str], width: u64, kind: u64) -> Option<str> {
+    // kind: 1 rol, 2 ror, 3 rolc, 4 rorc, 5 rolwc
+    if raw.len() != 2 {
+        return .None
+    }
+    let op = rl78l_parse_op(raw[0])?
+    if op.kind == RL78L_K_IMM {
+        return .None
+    }
+    let .Some(n) = rl78l_parse_dec(raw[1]) else { return .None }
+    if n != 1 {
+        return .None
+    }
+    let mask: u64 = if width == 8 { 0xff } else { 0xffff }
+    let top = width - 1
+    let b = rl78l_read_op("", op, width, "__a")?
+    if kind == 1 || kind == 3 || kind == 5 {
+        if kind == 3 || kind == 5 {
+            b = rl78l_add(b, "__ci")
+            b = rl78l_add(b, "psw")
+            b = rl78l_add(b, "1")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+        }
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(top))
+        b = rl78l_add(b, ">>")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "<<")
+        if kind == 1 {
+            b = rl78l_add(b, "__c")
+        } else {
+            b = rl78l_add(b, "__ci")
+        }
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    } else {
+        if kind == 4 {
+            b = rl78l_add(b, "__ci")
+            b = rl78l_add(b, "psw")
+            b = rl78l_add(b, "1")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+        }
+        b = rl78l_add(b, "__c")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, ">>")
+        if kind == 2 {
+            b = rl78l_add(b, "__c")
+            b = rl78l_add(b, rl78l_imm(top))
+            b = rl78l_add(b, "<<")
+        } else {
+            b = rl78l_add(b, "__ci")
+            b = rl78l_add(b, rl78l_imm(top))
+            b = rl78l_add(b, "<<")
+        }
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    }
+    b = rl78l_write_op(b, op, width, "__r")?
+    b = rl78l_set_z(b, "__r")
+    .Some(rl78l_set_c_from(b, "__c"))
+}
+
+/// Reads 32-bit little-endian MACR at constant address `addr`.
+priv fn rl78l_load32_const(out: str, dst: str, addr: u64) -> str {
+    let b = rl78l_assign_mask(out, dst, "[${rl78l_imm(addr)}]", 0xff)
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "[${rl78l_imm(addr + 1)}]")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "[${rl78l_imm(addr + 2)}]")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "16")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "[${rl78l_imm(addr + 3)}]")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "24")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    rl78l_add(b, "=")
+}
+
+/// Writes 32-bit little-endian MACR at constant address `addr`.
+priv fn rl78l_store32_const(out: str, src: str, addr: u64) -> str {
+    let b = rl78l_add(out, "__t")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "=[${rl78l_imm(addr)}]")
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "=[${rl78l_imm(addr + 1)}]")
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "16")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "=[${rl78l_imm(addr + 2)}]")
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "24")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    b = rl78l_add(b, "__t")
+    rl78l_add(b, "=[${rl78l_imm(addr + 3)}]")
+}
+
+/// Emits `dst = __p` converted from sign/magnitude (16x16 -> signed 32-bit).
+priv fn rl78l_signed_mul(out: str) -> str {
+    let dst = "__p"
+    let a_reg = "__a"
+    let b_reg = "__b"
+    let b = rl78l_add(out, "__sa")
+    b = rl78l_add(b, a_reg)
+    b = rl78l_add(b, "15")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__sb")
+    b = rl78l_add(b, b_reg)
+    b = rl78l_add(b, "15")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "0")
+    b = rl78l_add(b, "__sa")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__ma")
+    b = rl78l_add(b, a_reg)
+    b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "^")
+    b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "0")
+    b = rl78l_add(b, "__sb")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__mb")
+    b = rl78l_add(b, b_reg)
+    b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "^")
+    b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__p")
+    b = rl78l_add(b, "__ma")
+    b = rl78l_add(b, "__mb")
+    b = rl78l_add(b, "*")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__sa")
+    b = rl78l_add(b, "__sa")
+    b = rl78l_add(b, "__sb")
+    b = rl78l_add(b, "^")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "0")
+    b = rl78l_add(b, "__sa")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__p")
+    b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "^")
+    b = rl78l_add(b, "__mask")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "0xffffffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_push32(out: str, src: str) -> str {
+    let b = rl78l_add(out, "sp")
+    b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "4")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_assign_mask(b, "__ea", "sp", 0xffff)
+    let b = rl78l_add(b, src)
+    b = rl78l_add(b, "=[__ea]")
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_add(b, src)
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "=[__ea]")
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_add(b, src)
+    b = rl78l_add(b, "16")
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "=[__ea]")
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_add(b, src)
+    b = rl78l_add(b, "24")
+    b = rl78l_add(b, ">>")
+    rl78l_add(b, "=[__ea]")
+}
+
+priv fn rl78l_inc_ea(out: str) -> str {
+    let b = rl78l_add(out, "__ea")
+    b = rl78l_add(b, "__ea")
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "+")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_pop32(out: str, dst: str) -> str {
+    let b = rl78l_assign_mask(out, "__ea", "sp", 0xffff)
+    let b = rl78l_assign_mask(b, dst, "[__ea]", 0xff)
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_assign_mask(b, "__t", "[__ea]", 0xff)
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_assign_mask(b, "__t", "[__ea]", 0xff)
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "16")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_assign_mask(b, "__t", "[__ea]", 0xff)
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "24")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "4")
+    b = rl78l_add(b, "+")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_push16(out: str, src: str) -> str {
+    let b = rl78l_add(out, "sp")
+    b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "2")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_assign_mask(b, "__ea", "sp", 0xffff)
+    let b = rl78l_add(b, src)
+    b = rl78l_add(b, "=[__ea]")
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_add(b, src)
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, ">>")
+    rl78l_add(b, "=[__ea]")
+}
+
+priv fn rl78l_pop16(out: str, dst: str) -> str {
+    let b = rl78l_assign_mask(out, "__ea", "sp", 0xffff)
+    let b = rl78l_assign_mask(b, dst, "[__ea]", 0xff)
+    let b = rl78l_inc_ea(b)
+    let b = rl78l_assign_mask(b, "__t", "[__ea]", 0xff)
+    let b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "8")
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, dst)
+    b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__t")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    let b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "2")
+    b = rl78l_add(b, "+")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_push8(out: str, src: str) -> str {
+    let b = rl78l_add(out, "sp")
+    b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "-")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    let b = rl78l_assign_mask(b, "__ea", "sp", 0xffff)
+    let b = rl78l_add(b, src)
+    rl78l_add(b, "=[__ea]")
+}
+
+priv fn rl78l_pop8(out: str, dst: str) -> str {
+    let b = rl78l_assign_mask(out, "__ea", "sp", 0xffff)
+    let b = rl78l_assign_mask(b, dst, "[__ea]", 0xff)
+    let b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "sp")
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "+")
+    b = rl78l_add(b, "0xffff")
+    b = rl78l_add(b, "&")
+    rl78l_add(b, "=")
+}
+
+priv fn rl78l_load_bit(out: str, bitop: Rl78lBit, dst: str) -> Option<str> {
+    if bitop.is_cy {
+        let b = rl78l_add(out, dst)
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        return .Some(rl78l_add(b, "="))
+    }
+    let b = rl78l_read_op(out, bitop.base, 8, "__a")?
+    let b = rl78l_add(b, dst)
+    b = rl78l_add(b, "__a")
+    b = rl78l_add(b, rl78l_imm(bitop.bit))
+    b = rl78l_add(b, ">>")
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "&")
+    .Some(rl78l_add(b, "="))
+}
+
+priv fn rl78l_write_bit_const(out: str, bitop: Rl78lBit, value: u64) -> Option<str> {
+    if bitop.is_cy {
+        return .Some(rl78l_flag_const(out, RL78L_PSW_CY, value != 0))
+    }
+    let mask: u64 = 1 << bitop.bit
+    let b = rl78l_read_op(out, bitop.base, 8, "__a")?
+    if value != 0 {
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(mask))
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, "0xff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    } else {
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, rl78l_imm(0xff ^ mask))
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+    }
+    rl78l_write_op(b, bitop.base, 8, "__r")
+}
+
+priv fn rl78l_write_bit_from(out: str, bitop: Rl78lBit, src: str) -> Option<str> {
+    if bitop.is_cy {
+        let b = rl78l_add(out, "psw")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0xfe")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, src)
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "|")
+        return .Some(rl78l_add(b, "="))
+    }
+    let mask: u64 = 1 << bitop.bit
+    let b = rl78l_read_op(out, bitop.base, 8, "__a")?
+    let b = rl78l_add(b, "__r")
+    b = rl78l_add(b, "__a")
+    b = rl78l_add(b, rl78l_imm(0xff ^ mask))
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, src)
+    b = rl78l_add(b, "1")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, rl78l_imm(bitop.bit))
+    b = rl78l_add(b, "<<")
+    b = rl78l_add(b, "|")
+    b = rl78l_add(b, "=")
+    rl78l_write_op(b, bitop.base, 8, "__r")
+}
+
+priv fn rl78l_toggle_bit(out: str, bitop: Rl78lBit) -> Option<str> {
+    if bitop.is_cy {
+        let b = rl78l_add(out, "psw")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "^")
+        return .Some(rl78l_add(b, "="))
+    }
+    let mask: u64 = 1 << bitop.bit
+    let b = rl78l_read_op(out, bitop.base, 8, "__a")?
+    let b = rl78l_add(b, "__r")
+    b = rl78l_add(b, "__a")
+    b = rl78l_add(b, rl78l_imm(mask))
+    b = rl78l_add(b, "^")
+    b = rl78l_add(b, "0xff")
+    b = rl78l_add(b, "&")
+    b = rl78l_add(b, "=")
+    rl78l_write_op(b, bitop.base, 8, "__r")
+}
+
+priv fn rl78l_next(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xfffff)
+}
+
+priv fn rl78l_parse_branch_target(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > RL78L_MAX_TEXT {
+        return .None
+    }
+    if t.starts_with("$$!") {
+        let .Some(v) = rl78l_parse_hex(t[3..]) else { return .None }
+        if v > 0xfffff {
+            return .None
+        }
+        return .Some(v & 0xfffff)
+    }
+    if t.starts_with("$$") {
+        let .Some(v) = rl78l_parse_hex(t[2..]) else { return .None }
+        if v > 0xfffff {
+            return .None
+        }
+        return .Some(v & 0xfffff)
+    }
+    if t.starts_with("!!") {
+        let .Some(v) = rl78l_parse_hex(t[2..]) else { return .None }
+        if v > 0xfffff {
+            return .None
+        }
+        return .Some(v & 0xfffff)
+    }
+    if t.starts_with("!") {
+        let .Some(v) = rl78l_parse_hex(t[1..]) else { return .None }
+        if v > 0xffff {
+            return .None
+        }
+        return .Some(v & 0xfffff)
+    }
+    let .Some(v) = rl78l_parse_hex(t) else { return .None }
+    if v > 0xfffff {
+        return .None
+    }
+    .Some(v & 0xfffff)
+}
+
+priv fn rl78l_target(insn: Instruction, text: str) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & 0xfffff)
+    }
+    rl78l_parse_branch_target(text)
+}
+
+priv fn rl78l_set_pc(out: str, target: u64) -> str {
+    rl78l_set_imm(out, "pc", target & 0xfffff)
+}
+
+/// Emits the condition expression for a conditional branch and appends `?{ pc,target,= }`.
+priv fn rl78l_cond_branch(out: str, mnemonic: str, target: u64) -> Option<str> {
+    let b = out.clone()
+    if mnemonic == "bz" {
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x40")
+        b = rl78l_add(b, "&")
+    } else if mnemonic == "bnz" {
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x40")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "==")
+    } else if mnemonic == "bc" {
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+    } else if mnemonic == "bnc" {
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "==")
+    } else if mnemonic == "bh" {
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x41")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "==")
+    } else if mnemonic == "bnh" {
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x41")
+        b = rl78l_add(b, "&")
+    } else {
+        return .None
+    }
+    b = rl78l_add(b, "?{")
+    b = rl78l_add(b, "pc")
+    b = rl78l_add(b, rl78l_imm(target & 0xfffff))
+    b = rl78l_add(b, "=")
+    .Some(rl78l_add(b, "}"))
+}
+
+priv fn rl78l_skip_cond(out: str, mnemonic: str) -> Option<str> {
+    let b = out.clone()
+    if mnemonic == "skc" {
+        b = rl78l_add(b, "__skip")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "!=")
+    } else if mnemonic == "sknc" {
+        b = rl78l_add(b, "__skip")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "==")
+    } else if mnemonic == "skz" {
+        b = rl78l_add(b, "__skip")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x40")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "!=")
+    } else if mnemonic == "sknz" {
+        b = rl78l_add(b, "__skip")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x40")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "==")
+    } else if mnemonic == "skh" {
+        b = rl78l_add(b, "__skip")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x41")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "==")
+    } else if mnemonic == "sknh" {
+        b = rl78l_add(b, "__skip")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0x41")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "!=")
+    } else {
+        return .None
+    }
+    .Some(rl78l_add(b, "="))
+}
+
+/// Lifts one decoded RL78 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/malformed instructions (never traps).
+pub fn lift_rl78(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.is_empty() || insn.mnemonic.len() > RL78L_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > RL78L_MAX_TEXT {
+        return .None
+    }
+    let raw = rl78l_split_ops(insn.operands)?
+    let m = insn.mnemonic
+
+    if m == "nop" || m == "brk" || m == "halt" || m == "stop" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "ei" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(rl78l_flag_const("", RL78L_PSW_I, true))
+    }
+    if m == "di" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(rl78l_flag_const("", RL78L_PSW_I, false))
+    }
+    if m == "sel" {
+        if raw.len() != 1 {
+            return .None
+        }
+        if raw[0] == "rb0" || raw[0] == "rb1" || raw[0] == "rb2" || raw[0] == "rb3" {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "mov" || m == "movs" {
+        return rl78l_lift_mov(raw, 8, true)
+    }
+    if m == "movw" {
+        return rl78l_lift_mov(raw, 16, true)
+    }
+    if m == "cmps" {
+        return rl78l_lift_alu_insn(raw, 5, 8)
+    }
+    if m == "add" {
+        return rl78l_lift_alu_insn(raw, 1, 8)
+    }
+    if m == "addc" {
+        return rl78l_lift_alu_insn(raw, 2, 8)
+    }
+    if m == "sub" {
+        return rl78l_lift_alu_insn(raw, 3, 8)
+    }
+    if m == "subc" {
+        return rl78l_lift_alu_insn(raw, 4, 8)
+    }
+    if m == "cmp" {
+        return rl78l_lift_alu_insn(raw, 5, 8)
+    }
+    if m == "and" {
+        return rl78l_lift_alu_insn(raw, 6, 8)
+    }
+    if m == "or" {
+        return rl78l_lift_alu_insn(raw, 7, 8)
+    }
+    if m == "xor" {
+        return rl78l_lift_alu_insn(raw, 8, 8)
+    }
+    if m == "addw" {
+        return rl78l_lift_alu_insn(raw, 1, 16)
+    }
+    if m == "subw" {
+        return rl78l_lift_alu_insn(raw, 3, 16)
+    }
+    if m == "cmpw" {
+        return rl78l_lift_alu_insn(raw, 5, 16)
+    }
+    if m == "inc" {
+        return rl78l_lift_incdec(raw, 8, false)
+    }
+    if m == "dec" {
+        return rl78l_lift_incdec(raw, 8, true)
+    }
+    if m == "incw" {
+        return rl78l_lift_incdec(raw, 16, false)
+    }
+    if m == "decw" {
+        return rl78l_lift_incdec(raw, 16, true)
+    }
+    if m == "xch" {
+        return rl78l_lift_xch(raw, 8)
+    }
+    if m == "xchw" {
+        return rl78l_lift_xch(raw, 16)
+    }
+    if m == "oneb" {
+        return rl78l_lift_const(raw, 8, 1)
+    }
+    if m == "clrb" {
+        return rl78l_lift_const(raw, 8, 0)
+    }
+    if m == "onew" {
+        return rl78l_lift_const(raw, 16, 1)
+    }
+    if m == "clrw" {
+        return rl78l_lift_const(raw, 16, 0)
+    }
+    if m == "cmp0" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let op = rl78l_parse_op(raw[0])?
+        let b = rl78l_read_op("", op, 8, "__r")?
+        let b = rl78l_set_z(b, "__r")
+        let b = rl78l_flag_const(b, RL78L_PSW_CY, false)
+        return .Some(rl78l_flag_const(b, RL78L_PSW_AC, false))
+    }
+    if m == "shl" {
+        return rl78l_lift_shift(raw, 8, 1)
+    }
+    if m == "shr" {
+        return rl78l_lift_shift(raw, 8, 2)
+    }
+    if m == "sar" {
+        return rl78l_lift_shift(raw, 8, 3)
+    }
+    if m == "shlw" {
+        return rl78l_lift_shift(raw, 16, 1)
+    }
+    if m == "shrw" {
+        return rl78l_lift_shift(raw, 16, 2)
+    }
+    if m == "sarw" {
+        return rl78l_lift_shift(raw, 16, 3)
+    }
+    if m == "rol" {
+        return rl78l_lift_rotate(raw, 8, 1)
+    }
+    if m == "ror" {
+        return rl78l_lift_rotate(raw, 8, 2)
+    }
+    if m == "rolc" {
+        return rl78l_lift_rotate(raw, 8, 3)
+    }
+    if m == "rorc" {
+        return rl78l_lift_rotate(raw, 8, 4)
+    }
+    if m == "rolwc" {
+        return rl78l_lift_rotate(raw, 16, 5)
+    }
+    if m == "mulu" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let op = rl78l_parse_op(raw[0])?
+        if op.kind != RL78L_K_REG || !rl78l_is_reg8(op.reg) {
+            return .None
+        }
+        let b = rl78l_read_reg8("", "__a", RL78L_R_A)?
+        let b = rl78l_read_reg8(b, "__b", op.reg)?
+        let b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "*")
+        b = rl78l_add(b, "0xffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        let b = rl78l_write_reg16(b, "__t", RL78L_R_AX)?
+        return .Some(rl78l_set_z(b, "__t"))
+    }
+    if m == "mulhu" || m == "mulh" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = rl78l_read_reg16("", "__a", RL78L_R_AX)?
+        let b = rl78l_read_reg16(b, "__b", RL78L_R_BC)?
+        if m == "mulhu" {
+            b = rl78l_add(b, "__p")
+            b = rl78l_add(b, "__a")
+            b = rl78l_add(b, "__b")
+            b = rl78l_add(b, "*")
+            b = rl78l_add(b, "=")
+        } else {
+            b = rl78l_signed_mul(b)
+        }
+        let b = rl78l_assign_mask(b, "__r", "__p", 0xffff)
+        let b = rl78l_write_reg16(b, "__r", RL78L_R_AX)?
+        let b = rl78l_assign_shift_mask(b, "__r", "__p", 16, 0xffff)
+        let b = rl78l_write_reg16(b, "__r", RL78L_R_BC)?
+        return .Some(rl78l_set_z(b, "__p"))
+    }
+    if m == "machu" || m == "mach" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = rl78l_read_reg16("", "__a", RL78L_R_AX)?
+        let b = rl78l_read_reg16(b, "__b", RL78L_R_BC)?
+        if m == "machu" {
+            b = rl78l_add(b, "__p")
+            b = rl78l_add(b, "__a")
+            b = rl78l_add(b, "__b")
+            b = rl78l_add(b, "*")
+            b = rl78l_add(b, "=")
+        } else {
+            b = rl78l_signed_mul(b)
+        }
+        let b = rl78l_load32_const(b, "__acc", 0xffff0)
+        let b = rl78l_add(b, "__acc")
+        b = rl78l_add(b, "__acc")
+        b = rl78l_add(b, "__p")
+        b = rl78l_add(b, "+")
+        b = rl78l_add(b, "0xffffffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        let b = rl78l_store32_const(b, "__acc", 0xffff0)
+        return .Some(rl78l_set_z(b, "__acc"))
+    }
+    if m == "divhu" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = rl78l_read_reg16("", "__a", RL78L_R_AX)?
+        let b = rl78l_read_reg16(b, "__b", RL78L_R_DE)?
+        b = rl78l_set_imm(b, "__q", 0xffff)
+        b = rl78l_set(b, "__rem", "__a")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "!=")
+        b = rl78l_add(b, "?{")
+        b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "/")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__rem")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "%")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "}")
+        let b = rl78l_write_reg16(b, "__q", RL78L_R_AX)?
+        let b = rl78l_write_reg16(b, "__rem", RL78L_R_DE)?
+        return .Some(rl78l_set_z(b, "__q"))
+    }
+    if m == "divwu" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = rl78l_read_reg16("", "__a", RL78L_R_AX)?
+        let b = rl78l_read_reg16(b, "__b", RL78L_R_BC)?
+        let b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "16")
+        b = rl78l_add(b, "<<")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, "0xffffffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        let b = rl78l_read_reg16(b, "__a", RL78L_R_DE)?
+        let b = rl78l_read_reg16(b, "__b", RL78L_R_HL)?
+        let b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "16")
+        b = rl78l_add(b, "<<")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, "0xffffffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        b = rl78l_set_imm(b, "__q", 0xffffffff)
+        b = rl78l_set(b, "__rem", "__q")
+        // Recompute dividend into __rem for the zero-divisor fallback.
+        b = rl78l_read_reg16(b, "__a", RL78L_R_AX)?
+        b = rl78l_read_reg16(b, "__b", RL78L_R_BC)?
+        b = rl78l_add(b, "__rem")
+        b = rl78l_add(b, "__b")
+        b = rl78l_add(b, "16")
+        b = rl78l_add(b, "<<")
+        b = rl78l_add(b, "__a")
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, "0xffffffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        let b = rl78l_set_imm(b, "__q", 0xffffffff)
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "0")
+        b = rl78l_add(b, "!=")
+        b = rl78l_add(b, "?{")
+        b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "__rem")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "/")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__acc")
+        b = rl78l_add(b, "__rem")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "%")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "__rem")
+        b = rl78l_add(b, "__acc")
+        b = rl78l_add(b, "=")
+        b = rl78l_add(b, "}")
+        let b = rl78l_assign_mask(b, "__r", "__q", 0xffff)
+        let b = rl78l_write_reg16(b, "__r", RL78L_R_AX)?
+        let b = rl78l_assign_shift_mask(b, "__r", "__q", 16, 0xffff)
+        let b = rl78l_write_reg16(b, "__r", RL78L_R_BC)?
+        let b = rl78l_assign_mask(b, "__r", "__rem", 0xffff)
+        let b = rl78l_write_reg16(b, "__r", RL78L_R_DE)?
+        let b = rl78l_assign_shift_mask(b, "__r", "__rem", 16, 0xffff)
+        let b = rl78l_write_reg16(b, "__r", RL78L_R_HL)?
+        return .Some(rl78l_set_z(b, "__q"))
+    }
+    if m == "push" || m == "pop" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let op = rl78l_parse_op(raw[0])?
+        if op.kind != RL78L_K_REG {
+            return .None
+        }
+        let is_byte = op.reg == RL78L_R_PSW || (op.reg <= RL78L_R_H)
+        if is_byte {
+            if m == "push" {
+                let b = rl78l_read_reg8("", "__r", op.reg)?
+                return .Some(rl78l_push8(b, "__r"))
+            }
+            let b = rl78l_pop8("", "__r")
+            return rl78l_write_reg8(b, "__r", op.reg)
+        }
+        if op.reg >= RL78L_R_AX && op.reg <= RL78L_R_HL {
+            if m == "push" {
+                let b = rl78l_read_reg16("", "__r", op.reg)?
+                return .Some(rl78l_push16(b, "__r"))
+            }
+            let b = rl78l_pop16("", "__r")
+            return rl78l_write_reg16(b, "__r", op.reg)
+        }
+        return .None
+    }
+    if m == "set1" || m == "clr1" || m == "not1" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let bitop = rl78l_parse_bit(raw[0])?
+        if m == "set1" {
+            return rl78l_write_bit_const("", bitop, 1)
+        }
+        if m == "clr1" {
+            return rl78l_write_bit_const("", bitop, 0)
+        }
+        return rl78l_toggle_bit("", bitop)
+    }
+    if m == "mov1" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let a = rl78l_parse_bit(raw[0])?
+        let b = rl78l_parse_bit(raw[1])?
+        if a.is_cy && b.is_cy {
+            return .None
+        }
+        if a.is_cy {
+            let b = rl78l_load_bit("", b, "__t")?
+            return rl78l_write_bit_from(b, a, "__t")
+        }
+        if b.is_cy {
+            let b = rl78l_load_bit("", b, "__t")?
+            return rl78l_write_bit_from(b, a, "__t")
+        }
+        return .None
+    }
+    if m == "and1" || m == "or1" || m == "xor1" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let a = rl78l_parse_bit(raw[0])?
+        let b = rl78l_parse_bit(raw[1])?
+        if !a.is_cy || b.is_cy {
+            return .None
+        }
+        let b = rl78l_load_bit("", b, "__t")?
+        let tok = if m == "and1" {
+            "&"
+        } else if m == "or1" {
+            "|"
+        } else {
+            "^"
+        }
+        let b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, tok)
+        b = rl78l_add(b, "=")
+        let b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "psw")
+        b = rl78l_add(b, "0xfe")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "__r")
+        b = rl78l_add(b, "1")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "|")
+        return .Some(rl78l_add(b, "="))
+    }
+    if m == "bt" || m == "bf" || m == "btclr" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let bitop = rl78l_parse_bit(raw[0])?
+        let .Some(t) = rl78l_target(insn, raw[1]) else { return .None }
+        let .Some(next) = rl78l_next(insn) else { return .None }
+        let b = rl78l_set_pc("", next)
+        let b = rl78l_load_bit(b, bitop, "__t")?
+        if m == "bt" {
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "?{")
+            b = rl78l_add(b, "pc")
+            b = rl78l_add(b, rl78l_imm(t & 0xfffff))
+            b = rl78l_add(b, "=")
+            return .Some(rl78l_add(b, "}"))
+        }
+        if m == "bf" {
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "0")
+            b = rl78l_add(b, "==")
+            b = rl78l_add(b, "?{")
+            b = rl78l_add(b, "pc")
+            b = rl78l_add(b, rl78l_imm(t & 0xfffff))
+            b = rl78l_add(b, "=")
+            return .Some(rl78l_add(b, "}"))
+        }
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "?{")
+        let b = rl78l_write_bit_const(b, bitop, 0)?
+        b = rl78l_add(b, "pc")
+        b = rl78l_add(b, rl78l_imm(t & 0xfffff))
+        b = rl78l_add(b, "=")
+        return .Some(rl78l_add(b, "}"))
+    }
+    if m == "br" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let target_text = raw[0].trim().clone()
+        if target_text == "ax" || target_text == "bc" || target_text == "de" || target_text == "hl" {
+            let .Some(rid) = rl78l_reg_id(target_text) else { return .None }
+            let b = rl78l_read_reg16("", "__q", rid)?
+            let b = rl78l_assign_mask(b, "__t", "cs", 0xf)
+            let b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "16")
+            b = rl78l_add(b, "<<")
+            b = rl78l_add(b, "=")
+            let b = rl78l_add(b, "__q")
+            b = rl78l_add(b, "__q")
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "|")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+            b = rl78l_add(b, "pc")
+            b = rl78l_add(b, "__q")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            return .Some(rl78l_add(b, "="))
+        }
+        let .Some(t) = rl78l_target(insn, raw[0]) else { return .None }
+        return .Some(rl78l_set_pc("", t))
+    }
+    if m == "call" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let target_text = raw[0].trim().clone()
+        let .Some(next) = rl78l_next(insn) else { return .None }
+        let b = rl78l_set_imm("", "__r", next)
+        if target_text == "ax" || target_text == "bc" || target_text == "de" || target_text == "hl" {
+            let .Some(rid) = rl78l_reg_id(target_text) else { return .None }
+            let b = rl78l_read_reg16(b, "__q", rid)?
+            let b = rl78l_assign_mask(b, "__t", "cs", 0xf)
+            let b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "16")
+            b = rl78l_add(b, "<<")
+            b = rl78l_add(b, "=")
+            let b = rl78l_add(b, "__q")
+            b = rl78l_add(b, "__q")
+            b = rl78l_add(b, "__t")
+            b = rl78l_add(b, "|")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            b = rl78l_add(b, "=")
+            let b = rl78l_push32(b, "__r")
+            b = rl78l_add(b, "pc")
+            b = rl78l_add(b, "__q")
+            b = rl78l_add(b, "0xfffff")
+            b = rl78l_add(b, "&")
+            return .Some(rl78l_add(b, "="))
+        }
+        let .Some(t) = rl78l_target(insn, raw[0]) else { return .None }
+        let b = rl78l_set_imm(b, "__q", t & 0xfffff)
+        let b = rl78l_push32(b, "__r")
+        let b = rl78l_add(b, "pc")
+        b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "0xfffff")
+        b = rl78l_add(b, "&")
+        return .Some(rl78l_add(b, "="))
+    }
+    if m == "callt" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let op = rl78l_parse_op(raw[0])?
+        if op.kind != RL78L_K_MEM {
+            return .None
+        }
+        let .Some(next) = rl78l_next(insn) else { return .None }
+        let b = rl78l_set_imm("", "__r", next)
+        let b = rl78l_read_op(b, op, 16, "__q")?
+        let b = rl78l_assign_mask(b, "__t", "cs", 0xf)
+        let b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "16")
+        b = rl78l_add(b, "<<")
+        b = rl78l_add(b, "=")
+        let b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "__t")
+        b = rl78l_add(b, "|")
+        b = rl78l_add(b, "0xfffff")
+        b = rl78l_add(b, "&")
+        b = rl78l_add(b, "=")
+        let b = rl78l_push32(b, "__r")
+        let b = rl78l_add(b, "pc")
+        b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "0xfffff")
+        b = rl78l_add(b, "&")
+        return .Some(rl78l_add(b, "="))
+    }
+    if m == "ret" || m == "retb" || m == "reti" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = rl78l_pop32("", "__q")
+        let b = rl78l_add(b, "pc")
+        b = rl78l_add(b, "__q")
+        b = rl78l_add(b, "0xfffff")
+        b = rl78l_add(b, "&")
+        let b = rl78l_add(b, "=")
+        if m == "reti" {
+            return .Some(rl78l_flag_const(b, RL78L_PSW_I, true))
+        }
+        return .Some(b)
+    }
+    if m == "bz" || m == "bnz" || m == "bc" || m == "bnc" || m == "bh" || m == "bnh" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = rl78l_target(insn, raw[0]) else { return .None }
+        let .Some(next) = rl78l_next(insn) else { return .None }
+        let b = rl78l_set_pc("", next)
+        return rl78l_cond_branch(b, m, t)
+    }
+    if m == "skc" || m == "sknc" || m == "skz" || m == "sknz" || m == "skh" || m == "sknh" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let .Some(next) = rl78l_next(insn) else { return .None }
+        let b = rl78l_skip_cond("", m)?
+        let b = rl78l_set_pc(b, next)
+        return .Some(b)
+    }
+    .None
+}
+
+/// Decodes and lifts one RL78 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_rl78_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 5) else { return .None }
+    let .Some(insn) = decode_rl78(buf.view_of(), addr) else { return .None }
+    lift_rl78(insn)
+}
