@@ -1,0 +1,2708 @@
+/// DEC VAX → ESIL lifter: turns one decoded `Instruction` from `vax.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `r0`-`r11`, `ap`, `fp`, `sp`, `pc` are 32-bit registers named exactly as the decoder
+///   prints them. Byte/word reads return only the low bits; byte/word writes to a register
+///   replace only the low bits and preserve the upper bits (per the VAX architecture). Long
+///   writes replace all 32 bits; quad operands use an even register pair `rN` (low 32 bits) +
+///   `r(N+1)` (high 32 bits) or 8 little-endian memory bytes.
+/// - `psl` is the synthetic processor status longword: C `0x1`, V `0x2`, Z `0x4`, N `0x8`.
+///   Only the low condition-code nibble is modified; upper PSL bits (including C when a
+///   VAX instruction leaves C unchanged) are preserved.
+///
+/// Memory is little-endian byte-addressed. Effective addresses and `pc` are 32-bit
+/// (masked with `0xffffffff`). Operand specifiers are parsed from the exact text the decoder
+/// emits: literals/immediates `#0x…`, registers, `(rN)`, `-(rN)`, `(rN)+`, `@(rN)+`,
+/// `disp(rN)`, `@disp(rN)`, `@addr`, and indexed `base[rX]`.
+/// - Autoincrement/autodecrement side effects are emitted: `(rN)+` increments the register by
+///   the operand width after computing the address, `-(rN)` decrements by the width before,
+///   and deferred `@(rN)+` increments by 4 (the pointer width) and dereferences a 4-byte
+///   little-endian pointer. `@disp(rN)` also dereferences a 4-byte pointer. Indexed operands
+///   add the 32-bit index register value to the base effective address.
+/// - `disp(pc)` uses `(insn.addr + insn.size) & 0xffffffff` as the PC base (next-instruction
+///   approximation, since the decoded text does not carry each operand's end offset).
+/// - Register-mode operands have no address, so `mova*`/`pusha*` return `.None` for them.
+///   `-(pc)`/`(pc)+`/`@(pc)+` return `.None` (cannot mutate PC as an operand side effect).
+///
+/// Control flow: branches use `insn.target` when present, else the formatted numeric target
+/// operand. Conditional branches first set `pc` to the 32-bit fallthrough (`addr + size`),
+/// then overwrite it with the target when the condition holds. `jsb`/`bsb*`/`calls`/`callg`
+/// push the 4-byte fallthrough return address on the stack (`sp -= 4`) and set `pc`; the full
+/// VAX call-frame/argument-list processing is not modeled. `ret`/`rsb`/`return` pop a 4-byte
+/// return address from `sp` into `pc`; `halt`/`nop`/`bpt`/`chm*` lift as no-ops (traps are
+/// not modeled). `jmp` sets `pc` to its (possibly indirect) target.
+///
+/// Supported subset (everything else returns `.None`): `nop`, `halt`, `bpt`, `chm*`, `ret`,
+/// `rsb`, `jsb`, `jmp`, `callg`, `calls`, `pushl`, `pushab`/`pushaw`/`pushal`/`pushaq`,
+/// `pushr`/`popr` (constant masks limited to r0-r11/ap/fp), moves/mova/movz/cvt, integer ALU
+/// `add`/`sub`/`mul`/`div`/`cmp`/`bis`/`bic`/`xor`/`bit`/`mcom`/`mneg`/`inc`/`dec`/`tst`/
+/// `clr`/`adwc`/`sbwc`/`ash`, `emul`/`ediv`, `movpsl`/`bispsw`/`bicpsw`, byte/word branches
+/// and `bsb*`, bit branches `bbs`/`bbc`/`bbss`/`bbcs`/`bbsc`/`bbcc`/`bbssi`/`bbcci`/`blbs`/
+/// `blbc`. Loop branches (`acb*`/`aob*`/`sob*`), `rotl`, bit-field/string/queue/floating/
+/// packed/context instructions, `mtpr`/`mfpr`, `ffs`/`ffc`, and `???` are `.None`.
+///
+/// Arithmetic notes: integer multiply/divide are signed (overflow V for multiply, divide by
+/// zero yields dividend/zero with V=1 and never an ESIL error; signed quotient overflow is not
+/// detected). Immediates/literals are masked to the operand width on read. `ash*` accepts a
+/// runtime byte count (sign-extended), clamps shifts to the operand width, and computes
+/// left-shift overflow by verifying arithmetic right-shift recovery. Scratch registers `__e`
+/// (effective address), `__m` (saved EA), `__x`/`__y` (operands), `__r` (result), `__t`/`__d`/
+/// `__p`/`__q`/`__w`/`__v` (wide/division temps), `__b` (byte temp), `__c` (shift count) and
+/// `__f` (flags temp) stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const VXL_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const VXL_MAX_TEXT: u64 = 192
+/// Longest single operand accepted.
+priv const VXL_MAX_OPERAND: u64 = 80
+/// Longest numeric literal accepted.
+priv const VXL_MAX_NUM: u64 = 20
+priv const VXL_MASK32: u64 = 0xffffffff
+priv const VXL_SIGN64: u64 = 0x8000000000000000
+priv const VXL_KEEP_FLAGS: u64 = 0xfffffffffffffff0
+priv const VXL_KEEP_C: u64 = 0xfffffffffffffff1
+
+@derive(Copy, Eq)
+priv enum VxlKind {
+    Imm
+    Reg
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum VxlMode {
+    Plain
+    Indirect
+    PostInc
+    PreDec
+    Disp
+    Abs
+    PostIncDef
+    DispDef
+}
+
+priv struct VxlOp {
+    kind: VxlKind
+    mode: VxlMode
+    reg: str
+    disp: i64
+    value: u64
+    index: str
+    has_index: bool
+}
+
+priv fn vxl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn vxl_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn vxl_neg_raw(mag: u64) -> u64 {
+    if mag == 0 {
+        0
+    } else {
+        (std.u64.MAX - mag) + 1
+    }
+}
+
+priv fn vxl_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+priv fn vxl_i64_tok(d: i64) -> str {
+    if d < 0 {
+        return vxl_imm(vxl_neg_raw(vxl_abs_i64(d)))
+    }
+    vxl_imm(d.to_u64())
+}
+
+priv fn vxl_mask_val(width: u64) -> u64 {
+    if width == 1 {
+        0xff
+    } else if width == 2 {
+        0xffff
+    } else if width == 4 {
+        0xffffffff
+    } else {
+        std.u64.MAX
+    }
+}
+
+priv fn vxl_mask_tok(width: u64) -> str {
+    "0x${hex_u64(vxl_mask_val(width))}"
+}
+
+priv fn vxl_sign_tok(width: u64) -> str {
+    if width == 1 {
+        "0x80"
+    } else if width == 2 {
+        "0x8000"
+    } else if width == 4 {
+        "0x80000000"
+    } else {
+        "0x8000000000000000"
+    }
+}
+
+priv fn vxl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn vxl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > VXL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if vxl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses unsigned `0x`-hex or decimal.
+priv fn vxl_parse_unsigned(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > VXL_MAX_NUM {
+        return .None
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return vxl_parse_digits(t[2..], 16)
+    }
+    vxl_parse_digits(t, 10)
+}
+
+/// Parses an immediate after `#` (unsigned hex/decimal or signed `-` magnitude).
+priv fn vxl_parse_imm_text(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > VXL_MAX_NUM {
+        return .None
+    }
+    if t.byte(0) == '-' {
+        let rest = t[1..].trim().clone()
+        if rest.is_empty() || rest.len() > VXL_MAX_NUM {
+            return .None
+        }
+        let .Some(mag) = vxl_parse_unsigned(rest) else { return .None }
+        return .Some(vxl_neg_raw(mag))
+    }
+    vxl_parse_unsigned(t)
+}
+
+/// Parses a signed displacement (`0x…` / `-0x…`, decimal also accepted).
+priv fn vxl_parse_disp(text: str) -> Option<i64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > VXL_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        let rest = t[1..].trim().clone()
+        if rest.is_empty() || rest.len() > VXL_MAX_NUM {
+            return .None
+        }
+        let .Some(mag) = vxl_parse_unsigned(rest) else { return .None }
+        if mag > 0xffffffff {
+            return .None
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    let .Some(mag) = vxl_parse_unsigned(t) else { return .None }
+    if mag > 0xffffffff {
+        return .None
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn vxl_reg_valid(text: str) -> bool {
+    if text == "ap" || text == "fp" || text == "sp" || text == "pc" {
+        return true
+    }
+    if text.len() == 2 {
+        if text.byte(0) != 'r' {
+            return false
+        }
+        let d = text.byte(1)
+        return d >= '0' && d <= '9'
+    }
+    if text.len() == 3 && text.byte(0) == 'r' && text.byte(1) == '1' {
+        let d = text.byte(2)
+        return d == '0' || d == '1'
+    }
+    false
+}
+
+/// Maps an even quad register pair name to `(low, high)` registers.
+priv fn vxl_quad_pair(name: str) -> Option<(str, str)> {
+    if name == "r0" {
+        .Some(("r0", "r1"))
+    } else if name == "r2" {
+        .Some(("r2", "r3"))
+    } else if name == "r4" {
+        .Some(("r4", "r5"))
+    } else if name == "r6" {
+        .Some(("r6", "r7"))
+    } else if name == "r8" {
+        .Some(("r8", "r9"))
+    } else if name == "r10" {
+        .Some(("r10", "r11"))
+    } else {
+        .None
+    }
+}
+
+priv fn vxl_op_imm(v: u64) -> VxlOp {
+    VxlOp {
+        kind: .Imm,
+        mode: .Plain,
+        reg: "",
+        disp: 0,
+        value: v,
+        index: "",
+        has_index: false,
+    }
+}
+
+priv fn vxl_op_reg(name: str) -> VxlOp {
+    VxlOp {
+        kind: .Reg,
+        mode: .Plain,
+        reg: name.clone(),
+        disp: 0,
+        value: 0,
+        index: "",
+        has_index: false,
+    }
+}
+
+priv fn vxl_op_mem(mode: VxlMode, reg: str, disp: i64, value: u64) -> VxlOp {
+    VxlOp {
+        kind: .Mem,
+        mode,
+        reg: reg.clone(),
+        disp,
+        value,
+        index: "",
+        has_index: false,
+    }
+}
+
+/// Parses one operand in the exact textual forms `decode_vax` emits.
+priv fn vxl_parse_op(text: str) -> Option<VxlOp> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n == 0 || n > VXL_MAX_OPERAND {
+        return .None
+    }
+    // Indexed form: base[rX]. Decoder never nests indexes; reject malformed brackets.
+    if t.byte(n - 1) == ']' {
+        let open: u64 = 0
+        let count: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let b = t.byte(i)
+            if b == '[' {
+                open = i
+                count += 1
+            } else if b == ']' && i != n - 1 {
+                return .None
+            }
+            i += 1
+        }
+        if count != 1 || open == 0 || open >= n - 1 {
+            return .None
+        }
+        let idx = t[open + 1..n - 1].trim().clone()
+        if !vxl_reg_valid(idx) {
+            return .None
+        }
+        let base_text = t[0..open].trim().clone()
+        if base_text.is_empty() {
+            return .None
+        }
+        let .Some(base) = vxl_parse_op(base_text) else { return .None }
+        if base.kind != .Mem || base.has_index {
+            return .None
+        }
+        return .Some(VxlOp {
+            kind: base.kind,
+            mode: base.mode,
+            reg: base.reg.clone(),
+            disp: base.disp,
+            value: base.value,
+            index: idx,
+            has_index: true,
+        })
+    }
+    let first = t.byte(0)
+    if first == '#' {
+        let rest = t[1..].trim().clone()
+        let .Some(v) = vxl_parse_imm_text(rest) else { return .None }
+        return .Some(vxl_op_imm(v))
+    }
+    if first == '@' {
+        let rest = t[1..].trim().clone()
+        let rn = rest.len()
+        if rn == 0 {
+            return .None
+        }
+        if rest.byte(0) == '(' && rn >= 4 && rest.byte(rn - 1) == '+' && rest.byte(rn - 2) == ')' {
+            let inner = rest[1..rn - 2].trim().clone()
+            if !vxl_reg_valid(inner) {
+                return .None
+            }
+            return .Some(vxl_op_mem(.PostIncDef, inner, 0, 0))
+        }
+        let open: u64 = 0
+        let has_open = false
+        let i: u64 = 0
+        while i < rn {
+            let b = rest.byte(i)
+            if b == '(' {
+                if has_open {
+                    return .None
+                }
+                open = i
+                has_open = true
+            } else if b == ')' && i != rn - 1 {
+                return .None
+            }
+            i += 1
+        }
+        if has_open {
+            if open == 0 || rest.byte(rn - 1) != ')' {
+                return .None
+            }
+            let disp_text = rest[0..open].trim().clone()
+            let reg = rest[open + 1..rn - 1].trim().clone()
+            if !vxl_reg_valid(reg) {
+                return .None
+            }
+            let .Some(d) = vxl_parse_disp(disp_text) else { return .None }
+            return .Some(vxl_op_mem(.DispDef, reg, d, 0))
+        }
+        let .Some(addr) = vxl_parse_unsigned(rest) else { return .None }
+        return .Some(vxl_op_mem(.Abs, "", 0, addr & VXL_MASK32))
+    }
+    if first == '(' {
+        if n >= 4 && t.byte(n - 1) == '+' && t.byte(n - 2) == ')' {
+            let inner = t[1..n - 2].trim().clone()
+            if !vxl_reg_valid(inner) {
+                return .None
+            }
+            return .Some(vxl_op_mem(.PostInc, inner, 0, 0))
+        }
+        if t.byte(n - 1) == ')' {
+            let inner = t[1..n - 1].trim().clone()
+            if !vxl_reg_valid(inner) {
+                return .None
+            }
+            return .Some(vxl_op_mem(.Indirect, inner, 0, 0))
+        }
+        return .None
+    }
+    if first == '-' {
+        if n >= 2 && t.byte(1) == '(' {
+            if n >= 4 && t.byte(n - 1) == ')' {
+                let inner = t[2..n - 1].trim().clone()
+                if !vxl_reg_valid(inner) {
+                    return .None
+                }
+                return .Some(vxl_op_mem(.PreDec, inner, 0, 0))
+            }
+            return .None
+        }
+        // Otherwise fall through to the signed-displacement parser.
+    }
+    // Displacement: disp(rN) (including negative disp).
+    let open: u64 = 0
+    let has_open = false
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b == '(' {
+            if has_open {
+                return .None
+            }
+            open = i
+            has_open = true
+        } else if b == ')' && i != n - 1 {
+            return .None
+        }
+        i += 1
+    }
+    if has_open {
+        if open == 0 || t.byte(n - 1) != ')' {
+            return .None
+        }
+        let disp_text = t[0..open].trim().clone()
+        let reg = t[open + 1..n - 1].trim().clone()
+        if !vxl_reg_valid(reg) {
+            return .None
+        }
+        let .Some(d) = vxl_parse_disp(disp_text) else { return .None }
+        return .Some(vxl_op_mem(.Disp, reg, d, 0))
+    }
+    if vxl_reg_valid(t) {
+        return .Some(vxl_op_reg(t))
+    }
+    .None
+}
+
+/// Splits top-level comma-separated operand text, respecting parentheses and brackets.
+priv fn vxl_split_ops(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > VXL_MAX_TEXT {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            if paren == 0 {
+                return .None
+            }
+            paren -= 1
+        } else if b == '[' {
+            bracket += 1
+        } else if b == ']' {
+            if bracket == 0 {
+                return .None
+            }
+            bracket -= 1
+        } else if b == ',' && paren == 0 && bracket == 0 {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if paren != 0 || bracket != 0 || out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Loads little-endian `width` bytes from `__e` into `dst`, advancing `__e` past the access.
+priv fn vxl_inc_e(out: str) -> str {
+    let b = vxl_add(out, "__e")
+    b = vxl_add(b, "__e")
+    b = vxl_add(b, "0x1")
+    b = vxl_add(b, "+")
+    b = vxl_add(b, "0xffffffff")
+    b = vxl_add(b, "&")
+    vxl_add(b, "=")
+}
+
+priv fn vxl_load_mem(out: str, dst: str, width: u64) -> str {
+    let b = vxl_add(out, dst)
+    b = vxl_add(b, "[__e]")
+    b = vxl_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = vxl_inc_e(b)
+        let c = vxl_add(b, "__b")
+        let c = vxl_add(c, "[__e]")
+        let c = vxl_add(c, "=")
+        let c = vxl_add(c, "__b")
+        let c = vxl_add(c, "__b")
+        let c = vxl_add(c, vxl_imm(i * 8))
+        let c = vxl_add(c, "<<")
+        let c = vxl_add(c, "=")
+        let c = vxl_add(c, dst)
+        let c = vxl_add(c, dst)
+        let c = vxl_add(c, "__b")
+        let c = vxl_add(c, "|")
+        b = vxl_add(c, "=")
+        i += 1
+    }
+    vxl_inc_e(b)
+}
+
+/// Stores little-endian `width` bytes of `src` at `__e`, advancing `__e` past the access.
+priv fn vxl_store_mem(out: str, width: u64, src: str) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < width {
+        let shift = i * 8
+        let c = vxl_add(b, "__b")
+        let c = vxl_add(c, src)
+        if shift > 0 {
+            c = vxl_add(c, vxl_imm(shift))
+            c = vxl_add(c, ">>")
+        }
+        c = vxl_add(c, "0xff")
+        c = vxl_add(c, "&")
+        let c = vxl_add(c, "=")
+        let d = vxl_add(c, "__b")
+        let d = vxl_add(d, "=[__e]")
+        b = vxl_inc_e(d)
+        i += 1
+    }
+    b
+}
+
+/// Emits tokens computing a displacement/displacement-deferred base into `__e`.
+priv fn vxl_emit_disp_addr(out: str, reg: str, disp: i64, insn: Instruction) -> str {
+    let b = out.clone()
+    if reg == "pc" {
+        let base = (insn.addr & VXL_MASK32).wrapping_add(insn.size & VXL_MASK32) & VXL_MASK32
+        let ea = if disp < 0 {
+            base.wrapping_sub(vxl_abs_i64(disp))
+        } else {
+            base.wrapping_add(disp.to_u64())
+        } & VXL_MASK32
+        let c = vxl_add(b, "__e")
+        let c = vxl_add(c, vxl_imm(ea))
+        return vxl_add(c, "=")
+    }
+    let c = vxl_add(b, "__e")
+    c = vxl_add(c, reg)
+    c = vxl_add(c, vxl_i64_tok(disp))
+    c = vxl_add(c, "+")
+    c = vxl_add(c, "0xffffffff")
+    let c = vxl_add(c, "&")
+    vxl_add(c, "=")
+}
+
+/// Emits tokens computing an operand's effective address into `__e`, applying side effects.
+priv fn vxl_emit_ea(out: str, op: VxlOp, width: u64, insn: Instruction) -> Option<str> {
+    if op.kind != .Mem {
+        return .None
+    }
+    let b = out.clone()
+    if op.mode is .Indirect {
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+    } else if op.mode is .PostInc {
+        if op.reg == "pc" {
+            return .None
+        }
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, vxl_imm(width))
+        b = vxl_add(b, "+")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+    } else if op.mode is .PreDec {
+        if op.reg == "pc" {
+            return .None
+        }
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, vxl_imm(width))
+        b = vxl_add(b, "-")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+    } else if op.mode is .Disp {
+        b = vxl_emit_disp_addr(b, op.reg, op.disp, insn)
+    } else if op.mode is .Abs {
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, vxl_imm(op.value & VXL_MASK32))
+        b = vxl_add(b, "=")
+    } else if op.mode is .PostIncDef {
+        if op.reg == "pc" {
+            return .None
+        }
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "+")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        b = vxl_load_mem(b, "__t", 4)
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, "__t")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+    } else if op.mode is .DispDef {
+        b = vxl_emit_disp_addr(b, op.reg, op.disp, insn)
+        b = vxl_load_mem(b, "__t", 4)
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, "__t")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+    } else {
+        return .None
+    }
+    if op.has_index {
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, op.index)
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "+")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+    }
+    .Some(b)
+}
+
+/// Reads an operand into `dst`, masked to the operand width.
+priv fn vxl_read_op(out: str, op: VxlOp, width: u64, dst: str, insn: Instruction) -> Option<str> {
+    if op.kind is .Imm {
+        let b = vxl_add(out, dst)
+        b = vxl_add(b, vxl_imm(op.value & vxl_mask_val(width)))
+        return .Some(vxl_add(b, "="))
+    }
+    if op.kind is .Reg {
+        if width == 8 {
+            let .Some(pair) = vxl_quad_pair(op.reg) else { return .None }
+            let lo = pair.0
+            let hi = pair.1
+            let b = vxl_add(out, dst)
+            b = vxl_add(b, lo)
+            b = vxl_add(b, "0xffffffff")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, "=")
+            let c = vxl_add(b, dst)
+            let c = vxl_add(c, dst)
+            let c = vxl_add(c, hi)
+            let c = vxl_add(c, "0xffffffff")
+            let c = vxl_add(c, "&")
+            let c = vxl_add(c, "0x20")
+            let c = vxl_add(c, "<<")
+            let c = vxl_add(c, "|")
+            return .Some(vxl_add(c, "="))
+        }
+        let b = vxl_add(out, dst)
+        b = vxl_add(b, op.reg)
+        b = vxl_add(b, vxl_mask_tok(width))
+        b = vxl_add(b, "&")
+        return .Some(vxl_add(b, "="))
+    }
+    let b = vxl_emit_ea(out, op, width, insn)?
+    .Some(vxl_load_mem(b, dst, width))
+}
+
+/// Writes `src` to a destination operand. Register byte/word writes preserve upper bits.
+priv fn vxl_write_op(out: str, op: VxlOp, width: u64, src: str, insn: Instruction) -> Option<str> {
+    if op.kind is .Imm {
+        return .None
+    }
+    if op.kind is .Reg {
+        if width == 8 {
+            let .Some(pair) = vxl_quad_pair(op.reg) else { return .None }
+            let lo = pair.0
+            let hi = pair.1
+            let b = vxl_add(out, lo)
+            b = vxl_add(b, src)
+            b = vxl_add(b, "0xffffffff")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, "=")
+            let c = vxl_add(b, hi)
+            c = vxl_add(c, src)
+            c = vxl_add(c, "0x20")
+            c = vxl_add(c, ">>")
+            c = vxl_add(c, "0xffffffff")
+            c = vxl_add(c, "&")
+            return .Some(vxl_add(c, "="))
+        }
+        if width == 1 {
+            let b = vxl_add(out, op.reg)
+            b = vxl_add(b, op.reg)
+            b = vxl_add(b, "0xffffff00")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, src)
+            b = vxl_add(b, "0xff")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, "|")
+            return .Some(vxl_add(b, "="))
+        }
+        if width == 2 {
+            let b = vxl_add(out, op.reg)
+            b = vxl_add(b, op.reg)
+            b = vxl_add(b, "0xffff0000")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, src)
+            b = vxl_add(b, "0xffff")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, "|")
+            return .Some(vxl_add(b, "="))
+        }
+        let b = vxl_add(out, op.reg)
+        b = vxl_add(b, src)
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        return .Some(vxl_add(b, "="))
+    }
+    let b = vxl_emit_ea(out, op, width, insn)?
+    .Some(vxl_store_mem(b, width, src))
+}
+
+/// Reads a read-modify-write destination, saving its EA in `__m`.
+priv fn vxl_read_dst(out: str, op: VxlOp, width: u64, dst: str, insn: Instruction) -> Option<str> {
+    if op.kind is .Mem {
+        let b = vxl_emit_ea(out, op, width, insn)?
+        b = vxl_add(b, "__m")
+        b = vxl_add(b, "__e")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        return .Some(vxl_load_mem(b, dst, width))
+    }
+    vxl_read_op(out, op, width, dst, insn)
+}
+
+/// Writes a read-modify-write destination back using the saved `__m` EA.
+priv fn vxl_write_dst(out: str, op: VxlOp, width: u64, src: str, insn: Instruction) -> Option<str> {
+    if op.kind is .Mem {
+        let b = vxl_add(out, "__e")
+        b = vxl_add(b, "__m")
+        b = vxl_add(b, "0xffffffff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        return .Some(vxl_store_mem(b, width, src))
+    }
+    vxl_write_op(out, op, width, src, insn)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flag helpers (PSL low nibble: C 0x1, V 0x2, Z 0x4, N 0x8).
+// ---------------------------------------------------------------------------------------------
+
+priv fn vxl_f_zero(out: str) -> str {
+    let b = vxl_add(out, "__f")
+    b = vxl_add(b, "0")
+    vxl_add(b, "=")
+}
+
+/// ORs Z and N bits for `__r` at `width` into `__f`.
+priv fn vxl_f_or_nz(out: str, width: u64) -> str {
+    let sign = vxl_sign_tok(width)
+    let b = vxl_add(out, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "==")
+    b = vxl_add(b, "0x4")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    b = vxl_add(b, "=")
+    let c = vxl_add(b, "__f")
+    c = vxl_add(c, "__f")
+    c = vxl_add(c, "__r")
+    c = vxl_add(c, sign)
+    c = vxl_add(c, "&")
+    c = vxl_add(c, "0")
+    c = vxl_add(c, "!=")
+    c = vxl_add(c, "0x8")
+    c = vxl_add(c, "*")
+    c = vxl_add(c, "|")
+    vxl_add(c, "=")
+}
+
+/// Merges `__f & f_mask` into `psl`, preserving bits set in `keep_mask`.
+priv fn vxl_commit_flags(out: str, keep_mask: u64, f_mask: u64) -> str {
+    let b = vxl_add(out, "psl")
+    b = vxl_add(b, "psl")
+    b = vxl_add(b, vxl_imm(keep_mask))
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, vxl_imm(f_mask))
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "|")
+    vxl_add(b, "=")
+}
+
+/// Sets N/Z in `__f` from `__r` width, clears V, and commits preserving `psl` bits outside
+/// `keep_mask`.
+priv fn vxl_finish_nz(out: str, width: u64, keep_mask: u64, f_mask: u64) -> str {
+    let b = vxl_f_zero(out)
+    let b = vxl_f_or_nz(b, width)
+    vxl_commit_flags(b, keep_mask, f_mask)
+}
+
+/// Computes `__r = (__x + __y) & mask` and N/Z/V/C in `__f` (widths 1/2/4).
+priv fn vxl_compute_add(out: str, width: u64) -> str {
+    let mask = vxl_mask_tok(width)
+    let sign = vxl_sign_tok(width)
+    let b = vxl_add(out, "__t")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "+")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "__t")
+    b = vxl_add(b, mask)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "=")
+    // C = __t > mask
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__t")
+    b = vxl_add(b, mask)
+    b = vxl_add(b, ">")
+    b = vxl_add(b, "0x1")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "=")
+    // V = (((x ^ r) & (y ^ r) & sign) != 0) << 1
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "^")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "^")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "0x2")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    b = vxl_add(b, "=")
+    // Z = __r == 0
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "==")
+    b = vxl_add(b, "0x4")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    b = vxl_add(b, "=")
+    // N = (__r & sign) != 0
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "0x8")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    vxl_add(b, "=")
+}
+
+/// Computes `__r = (__x - __y) & mask` and N/Z/V/C in `__f` (widths 1/2/4).
+priv fn vxl_compute_sub(out: str, width: u64) -> str {
+    let mask = vxl_mask_tok(width)
+    let sign = vxl_sign_tok(width)
+    let b = vxl_add(out, "__r")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "-")
+    b = vxl_add(b, mask)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "=")
+    // C = __x < __y
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "<")
+    b = vxl_add(b, "0x1")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "=")
+    // V = (((x ^ y) & (x ^ r) & sign) != 0) << 1
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "^")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "^")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "0x2")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    b = vxl_add(b, "=")
+    // Z
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "==")
+    b = vxl_add(b, "0x4")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    b = vxl_add(b, "=")
+    // N
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__f")
+    b = vxl_add(b, "__r")
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "0x8")
+    b = vxl_add(b, "*")
+    b = vxl_add(b, "|")
+    vxl_add(b, "=")
+}
+
+/// Sign-extends register `name` in place from `width` (1/2/4) to 64-bit two's complement.
+priv fn vxl_sext_reg(out: str, name: str, width: u64) -> str {
+    let sign = vxl_sign_tok(width)
+    let b = vxl_add(out, name)
+    b = vxl_add(b, name)
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "^")
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "-")
+    vxl_add(b, "=")
+}
+
+/// Emits a guarded signed 64-bit division of `__x` by `__y`: quotient in `__q`, remainder in
+/// `__w`, divide-by-zero flag in `__v` (1 when divisor is zero). `__x`/`__y` are preserved.
+priv fn vxl_sdiv64(out: str) -> str {
+    let b = vxl_add(out, "__q")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__w")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__v")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "=")
+    // Divisor zero: quotient = dividend (low bits), remainder = 0, V = 1.
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "==")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, "__q")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__v")
+    b = vxl_add(b, "0x1")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "}")
+    // Nonzero divisor: abs-based signed division.
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, "__d")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "0x8000000000000000")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, "__d")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "-")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "}")
+    b = vxl_add(b, "__t")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "0x8000000000000000")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, "__t")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "-")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "}")
+    b = vxl_add(b, "__q")
+    b = vxl_add(b, "__t")
+    b = vxl_add(b, "__d")
+    b = vxl_add(b, "/")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__w")
+    b = vxl_add(b, "__t")
+    b = vxl_add(b, "__d")
+    b = vxl_add(b, "%")
+    b = vxl_add(b, "=")
+    // Remainder keeps the dividend's sign.
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "0x8000000000000000")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, "__w")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "__w")
+    b = vxl_add(b, "-")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "}")
+    // Quotient sign = sign(dividend) XOR sign(divisor).
+    b = vxl_add(b, "__p")
+    b = vxl_add(b, "__x")
+    b = vxl_add(b, "__y")
+    b = vxl_add(b, "^")
+    b = vxl_add(b, "0x8000000000000000")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__p")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, "__q")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "__q")
+    b = vxl_add(b, "-")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "}")
+    vxl_add(b, "}")
+}
+
+priv struct VxlShift {
+    dst: str
+    src: str
+    count: str
+}
+
+/// Emits `dst = arithmetic_right_shift(src, count)` for width 4/8, count < bits.
+priv fn vxl_emit_ashr(out: str, names: VxlShift, width: u64) -> str {
+    let dst = names.dst
+    let src = names.src
+    let count = names.count
+    let mask = vxl_mask_tok(width)
+    let sign = vxl_sign_tok(width)
+    let b = vxl_add(out, dst)
+    b = vxl_add(b, src)
+    b = vxl_add(b, count)
+    b = vxl_add(b, ">>")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__b")
+    b = vxl_add(b, mask)
+    b = vxl_add(b, count)
+    b = vxl_add(b, ">>")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__b")
+    b = vxl_add(b, mask)
+    b = vxl_add(b, "__b")
+    b = vxl_add(b, "^")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, src)
+    b = vxl_add(b, sign)
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "0")
+    b = vxl_add(b, "!=")
+    b = vxl_add(b, "?{")
+    b = vxl_add(b, dst)
+    b = vxl_add(b, dst)
+    b = vxl_add(b, "__b")
+    b = vxl_add(b, "|")
+    b = vxl_add(b, "=")
+    vxl_add(b, "}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction lifters.
+// ---------------------------------------------------------------------------------------------
+
+priv fn vxl_lift_move(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let dst = vxl_parse_op(ops[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = vxl_read_op("", src, width, "__x", insn)?
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "=")
+    let b = vxl_write_op(b, dst, width, "__r", insn)?
+    .Some(vxl_finish_nz(b, width, VXL_KEEP_C, 0xc))
+}
+
+priv fn vxl_lift_mova(insn: Instruction, ops: Vec<str>, src_width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let dst = vxl_parse_op(ops[1])?
+    if dst.kind is .Imm || src.kind != .Mem {
+        return .None
+    }
+    let b = vxl_emit_ea("", src, src_width, insn)?
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__e")
+    let b = vxl_add(b, "0xffffffff")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    let b = vxl_write_op(b, dst, 4, "__r", insn)?
+    .Some(vxl_finish_nz(b, 4, VXL_KEEP_C, 0xc))
+}
+
+priv fn vxl_lift_cmp(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src1 = vxl_parse_op(ops[0])?
+    let src2 = vxl_parse_op(ops[1])?
+    let b = vxl_read_op("", src1, width, "__x", insn)?
+    let b = vxl_read_op(b, src2, width, "__y", insn)?
+    let b = vxl_compute_sub(b, width)
+    // CMP always clears V (spec: V <- 0).
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xd))
+}
+
+priv fn vxl_lift_bit(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let mask_op = vxl_parse_op(ops[0])?
+    let src = vxl_parse_op(ops[1])?
+    let mask = vxl_mask_tok(width)
+    let b = vxl_read_op("", mask_op, width, "__y", insn)?
+    let b = vxl_read_op(b, src, width, "__x", insn)?
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    .Some(vxl_finish_nz(b, width, VXL_KEEP_C, 0xc))
+}
+
+priv fn vxl_lift_mcom(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let dst = vxl_parse_op(ops[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let mask = vxl_mask_tok(width)
+    let b = vxl_read_op("", src, width, "__x", insn)?
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "^")
+    let b = vxl_add(b, "=")
+    let b = vxl_write_op(b, dst, width, "__r", insn)?
+    .Some(vxl_finish_nz(b, width, VXL_KEEP_C, 0xc))
+}
+
+priv fn vxl_lift_mneg(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let dst = vxl_parse_op(ops[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = vxl_read_op("", src, width, "__y", insn)?
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "=")
+    let b = vxl_compute_sub(b, width)
+    let b = vxl_write_op(b, dst, width, "__r", insn)?
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+priv fn vxl_lift_tst(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let b = vxl_read_op("", src, width, "__r", insn)?
+    .Some(vxl_finish_nz(b, width, VXL_KEEP_FLAGS, 0xc))
+}
+
+priv fn vxl_lift_clr(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let dst = vxl_parse_op(ops[0])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = vxl_add("", "__r")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "=")
+    let b = vxl_write_op(b, dst, width, "__r", insn)?
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "0x4")
+    let b = vxl_add(b, "=")
+    .Some(vxl_commit_flags(b, VXL_KEEP_C, 0xf))
+}
+
+priv fn vxl_lift_incdec(insn: Instruction, ops: Vec<str>, width: u64, is_inc: bool) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let dst = vxl_parse_op(ops[0])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let b = vxl_read_dst("", dst, width, "__x", insn)?
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "0x1")
+    let b = vxl_add(b, "=")
+    let b = if is_inc {
+        vxl_compute_add(b, width)
+    } else {
+        vxl_compute_sub(b, width)
+    }
+    let b = vxl_write_dst(b, dst, width, "__r", insn)?
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+/// Lifts signed multiply for widths 1/2/4: low product in `__r`, signed overflow in V, C=0.
+priv fn vxl_lift_mul(insn: Instruction, src: VxlOp, dst: VxlOp, width: u64, is2: bool) -> Option<str> {
+    let mask = vxl_mask_tok(width)
+    let sign = vxl_sign_tok(width)
+    let b = if is2 {
+        let b = vxl_read_op("", src, width, "__y", insn)?
+        vxl_read_dst(b, dst, width, "__x", insn)?
+    } else {
+        let b = vxl_read_op("", src, width, "__y", insn)?
+        vxl_read_op(b, dst, width, "__x", insn)?
+    }
+    // Sign-extend both operands so 64-bit product is exact signed product.
+    let b = vxl_sext_reg(b, "__x", width)
+    let b = vxl_sext_reg(b, "__y", width)
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    // Expected sign-extended low result in __d.
+    let b = vxl_add(b, "__d")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, sign)
+    let b = vxl_add(b, "^")
+    let b = vxl_add(b, sign)
+    let b = vxl_add(b, "-")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_zero(b)
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__d")
+    let b = vxl_add(b, "!=")
+    let b = vxl_add(b, "0x2")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_or_nz(b, width)
+    let b = if is2 {
+        vxl_write_dst(b, dst, width, "__r", insn)?
+    } else {
+        vxl_write_op(b, dst, width, "__r", insn)?
+    }
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+/// Lifts signed integer divide (widths 1/2/4) with safe divide-by-zero.
+priv fn vxl_lift_div(insn: Instruction, src: VxlOp, dst: VxlOp, width: u64, is2: bool) -> Option<str> {
+    let mask = vxl_mask_tok(width)
+    let b = if is2 {
+        let b = vxl_read_op("", src, width, "__y", insn)?
+        vxl_read_dst(b, dst, width, "__x", insn)?
+    } else {
+        let b = vxl_read_op("", src, width, "__y", insn)?
+        vxl_read_op(b, dst, width, "__x", insn)?
+    }
+    let b = vxl_sext_reg(b, "__x", width)
+    let b = vxl_sext_reg(b, "__y", width)
+    let b = vxl_sdiv64(b)
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__q")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_zero(b)
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__v")
+    let b = vxl_add(b, "0x2")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_or_nz(b, width)
+    let b = if is2 {
+        vxl_write_dst(b, dst, width, "__r", insn)?
+    } else {
+        vxl_write_op(b, dst, width, "__r", insn)?
+    }
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+/// Lifts 2- or 3-operand integer ALU `add`/`sub`/`mul`/`div`/`bis`/`bic`/`xor`.
+priv fn vxl_lift_alu(insn: Instruction, ops: Vec<str>, base: str, width: u64, arity: u64) -> Option<str> {
+    let mask = vxl_mask_tok(width)
+    if arity == 2 {
+        if ops.len() != 2 {
+            return .None
+        }
+        let src = vxl_parse_op(ops[0])?
+        let dst = vxl_parse_op(ops[1])?
+        if dst.kind is .Imm {
+            return .None
+        }
+        if base == "mul" {
+            return vxl_lift_mul(insn, src, dst, width, true)
+        }
+        if base == "div" {
+            return vxl_lift_div(insn, src, dst, width, true)
+        }
+        let b = vxl_read_op("", src, width, "__y", insn)?
+        let b = vxl_read_dst(b, dst, width, "__x", insn)?
+        let b = if base == "add" {
+            vxl_compute_add(b, width)
+        } else if base == "sub" {
+            vxl_compute_sub(b, width)
+        } else if base == "bis" {
+            let c = vxl_add(b, "__r")
+            let c = vxl_add(c, "__x")
+            let c = vxl_add(c, "__y")
+            let c = vxl_add(c, "|")
+            let c = vxl_add(c, mask)
+            let c = vxl_add(c, "&")
+            let c = vxl_add(c, "=")
+            vxl_finish_nz(c, width, VXL_KEEP_C, 0xc)
+        } else if base == "bic" {
+            let c = vxl_add(b, "__r")
+            let c = vxl_add(c, "__x")
+            let c = vxl_add(c, "__y")
+            let c = vxl_add(c, mask)
+            let c = vxl_add(c, "^")
+            let c = vxl_add(c, "&")
+            let c = vxl_add(c, mask)
+            let c = vxl_add(c, "&")
+            let c = vxl_add(c, "=")
+            vxl_finish_nz(c, width, VXL_KEEP_C, 0xc)
+        } else {
+            let c = vxl_add(b, "__r")
+            let c = vxl_add(c, "__x")
+            let c = vxl_add(c, "__y")
+            let c = vxl_add(c, "^")
+            let c = vxl_add(c, mask)
+            let c = vxl_add(c, "&")
+            let c = vxl_add(c, "=")
+            vxl_finish_nz(c, width, VXL_KEEP_C, 0xc)
+        }
+        let b = if base == "add" || base == "sub" {
+            vxl_write_dst(b, dst, width, "__r", insn)?
+        } else {
+            vxl_write_dst(b, dst, width, "__r", insn)?
+        }
+        if base == "add" || base == "sub" {
+            return .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+        }
+        return .Some(b)
+    }
+    if ops.len() != 3 {
+        return .None
+    }
+    let op1 = vxl_parse_op(ops[0])?
+    let op2 = vxl_parse_op(ops[1])?
+    let dst = vxl_parse_op(ops[2])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    if base == "mul" {
+        let b = vxl_read_op("", op1, width, "__y", insn)?
+        let b = vxl_read_op(b, op2, width, "__x", insn)?
+        let b = vxl_sext_reg(b, "__x", width)
+        let b = vxl_sext_reg(b, "__y", width)
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "__y")
+        let b = vxl_add(b, "*")
+        let b = vxl_add(b, "=")
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, mask)
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        let sign = vxl_sign_tok(width)
+        let b = vxl_add(b, "__d")
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, sign)
+        let b = vxl_add(b, "^")
+        let b = vxl_add(b, sign)
+        let b = vxl_add(b, "-")
+        let b = vxl_add(b, "=")
+        let b = vxl_f_zero(b)
+        let b = vxl_add(b, "__f")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__d")
+        let b = vxl_add(b, "!=")
+        let b = vxl_add(b, "0x2")
+        let b = vxl_add(b, "*")
+        let b = vxl_add(b, "=")
+        let b = vxl_f_or_nz(b, width)
+        let b = vxl_write_op(b, dst, width, "__r", insn)?
+        return .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+    }
+    if base == "div" {
+        let b = vxl_read_op("", op1, width, "__y", insn)?
+        let b = vxl_read_op(b, op2, width, "__x", insn)?
+        let b = vxl_sext_reg(b, "__x", width)
+        let b = vxl_sext_reg(b, "__y", width)
+        let b = vxl_sdiv64(b)
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, "__q")
+        let b = vxl_add(b, mask)
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        let b = vxl_f_zero(b)
+        let b = vxl_add(b, "__f")
+        let b = vxl_add(b, "__v")
+        let b = vxl_add(b, "0x2")
+        let b = vxl_add(b, "*")
+        let b = vxl_add(b, "=")
+        let b = vxl_f_or_nz(b, width)
+        let b = vxl_write_op(b, dst, width, "__r", insn)?
+        return .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+    }
+    let b = vxl_read_op("", op1, width, "__y", insn)?
+    let b = vxl_read_op(b, op2, width, "__x", insn)?
+    let b = if base == "add" {
+        vxl_compute_add(b, width)
+    } else if base == "sub" {
+        vxl_compute_sub(b, width)
+    } else if base == "bis" {
+        let c = vxl_add(b, "__r")
+        let c = vxl_add(c, "__x")
+        let c = vxl_add(c, "__y")
+        let c = vxl_add(c, "|")
+        let c = vxl_add(c, mask)
+        let c = vxl_add(c, "&")
+        let c = vxl_add(c, "=")
+        vxl_finish_nz(c, width, VXL_KEEP_C, 0xc)
+    } else if base == "bic" {
+        let c = vxl_add(b, "__r")
+        let c = vxl_add(c, "__x")
+        let c = vxl_add(c, "__y")
+        let c = vxl_add(c, mask)
+        let c = vxl_add(c, "^")
+        let c = vxl_add(c, "&")
+        let c = vxl_add(c, mask)
+        let c = vxl_add(c, "&")
+        let c = vxl_add(c, "=")
+        vxl_finish_nz(c, width, VXL_KEEP_C, 0xc)
+    } else {
+        let c = vxl_add(b, "__r")
+        let c = vxl_add(c, "__x")
+        let c = vxl_add(c, "__y")
+        let c = vxl_add(c, "^")
+        let c = vxl_add(c, mask)
+        let c = vxl_add(c, "&")
+        let c = vxl_add(c, "=")
+        vxl_finish_nz(c, width, VXL_KEEP_C, 0xc)
+    }
+    let b = vxl_write_op(b, dst, width, "__r", insn)?
+    if base == "add" || base == "sub" {
+        return .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+    }
+    .Some(b)
+}
+
+/// Lifts `adwc` (add with carry) and `sbwc` (subtract with borrow), width 4.
+priv fn vxl_lift_carry_arith(insn: Instruction, ops: Vec<str>, name: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let dst = vxl_parse_op(ops[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let width: u64 = 4
+    let mask = vxl_mask_tok(4)
+    let sign = vxl_sign_tok(4)
+    let b = vxl_read_op("", src, width, "__y", insn)?
+    let b = vxl_read_dst(b, dst, width, "__x", insn)?
+    if name == "adwc" {
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "__y")
+        let b = vxl_add(b, "+")
+        let b = vxl_add(b, "=")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "psl")
+        let b = vxl_add(b, "0x1")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "+")
+        let b = vxl_add(b, "=")
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, mask)
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        // Effective second addend y + C (masked) for overflow formula.
+        let b = vxl_add(b, "__d")
+        let b = vxl_add(b, "__y")
+        let b = vxl_add(b, "psl")
+        let b = vxl_add(b, "0x1")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "+")
+        let b = vxl_add(b, mask)
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        let b = vxl_add(b, "__f")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, mask)
+        let b = vxl_add(b, ">")
+        let b = vxl_add(b, "0x1")
+        let b = vxl_add(b, "*")
+        let b = vxl_add(b, "=")
+        let b = vxl_add(b, "__f")
+        let b = vxl_add(b, "__f")
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, "^")
+        let b = vxl_add(b, "__d")
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, "^")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, sign)
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "0")
+        let b = vxl_add(b, "!=")
+        let b = vxl_add(b, "0x2")
+        let b = vxl_add(b, "*")
+        let b = vxl_add(b, "|")
+        let b = vxl_add(b, "=")
+        let b = vxl_f_or_nz(b, width)
+        let b = vxl_write_dst(b, dst, width, "__r", insn)?
+        return .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+    }
+    // sbwc: dst = x - y - C, using +2^32 bias to avoid 64-bit underflow.
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "0x100000000")
+    let b = vxl_add(b, "+")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "-")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "psl")
+    let b = vxl_add(b, "0x1")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "-")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "0x100000000")
+    let b = vxl_add(b, "<")
+    let b = vxl_add(b, "0x1")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "^")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "^")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, sign)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "!=")
+    let b = vxl_add(b, "0x2")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "|")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_or_nz(b, width)
+    let b = vxl_write_dst(b, dst, width, "__r", insn)?
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+/// Lifts `cvt*` (`kind` = 0) and `movz*` (`kind` = 1): src_width -> dst_width.
+priv fn vxl_lift_convert(insn: Instruction, ops: Vec<str>, src_width: u64, dst_width: u64, is_movz: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let src = vxl_parse_op(ops[0])?
+    let dst = vxl_parse_op(ops[1])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let smask = vxl_mask_tok(src_width)
+    let dmask = vxl_mask_tok(dst_width)
+    let b = vxl_read_op("", src, src_width, "__x", insn)?
+    let b = if is_movz {
+        let c = vxl_add(b, "__r")
+        let c = vxl_add(c, "__x")
+        let c = vxl_add(c, dmask)
+        let c = vxl_add(c, "&")
+        vxl_add(c, "=")
+    } else if src_width < dst_width {
+        // Sign extension.
+        let sign = vxl_sign_tok(src_width)
+        let c = vxl_add(b, "__r")
+        let c = vxl_add(c, "__x")
+        let c = vxl_add(c, sign)
+        let c = vxl_add(c, "^")
+        let c = vxl_add(c, sign)
+        let c = vxl_add(c, "-")
+        let c = vxl_add(c, dmask)
+        let c = vxl_add(c, "&")
+        vxl_add(c, "=")
+    } else {
+        // Truncation keeps the low bits of destination width.
+        let c = vxl_add(b, "__r")
+        let c = vxl_add(c, "__x")
+        let c = vxl_add(c, smask)
+        let c = vxl_add(c, "&")
+        let c = vxl_add(c, dmask)
+        let c = vxl_add(c, "&")
+        vxl_add(c, "=")
+    }
+    let b = vxl_write_op(b, dst, dst_width, "__r", insn)?
+    if is_movz {
+        .Some(vxl_finish_nz(b, dst_width, VXL_KEEP_C, 0xc))
+    } else {
+        .Some(vxl_finish_nz(b, dst_width, VXL_KEEP_FLAGS, 0xc))
+    }
+}
+
+/// Lifts `ashl`/`ashq`: runtime signed byte count with clamping and overflow flag.
+priv fn vxl_lift_ash(insn: Instruction, ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let count_op = vxl_parse_op(ops[0])?
+    let src = vxl_parse_op(ops[1])?
+    let dst = vxl_parse_op(ops[2])?
+    if dst.kind is .Imm {
+        return .None
+    }
+    let mask = vxl_mask_tok(width)
+    let sign = vxl_sign_tok(width)
+    let bits: u64 = width * 8
+    let b = vxl_read_op("", count_op, 1, "__c", insn)?
+    let b = vxl_read_op(b, src, width, "__x", insn)?
+    // Sign-extend the byte count to 64 bits.
+    let b = vxl_sext_reg(b, "__c", 1)
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__v")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "=")
+    // Negative count: arithmetic right shift.
+    let b = vxl_add(b, "__c")
+    let b = vxl_add(b, "0x8000000000000000")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "!=")
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "__c")
+    let b = vxl_add(b, "-")
+    let b = vxl_add(b, "=")
+    // shift >= bits: fill with sign bit.
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, vxl_imm(bits))
+    let b = vxl_add(b, ">=")
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, sign)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "!=")
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "}")
+    let b = vxl_add(b, "}")
+    // shift < bits: arithmetic right shift.
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, vxl_imm(bits))
+    let b = vxl_add(b, "<")
+    let b = vxl_add(b, "?{")
+    let b = vxl_emit_ashr(b, VxlShift { dst: "__r", src: "__x", count: "__t" }, width)
+    let b = vxl_add(b, "}")
+    let b = vxl_add(b, "}")
+    // Non-negative count: left shift.
+    let b = vxl_add(b, "__c")
+    let b = vxl_add(b, "0x8000000000000000")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "==")
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "__c")
+    let b = vxl_add(b, vxl_imm(bits))
+    let b = vxl_add(b, "<")
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__c")
+    let b = vxl_add(b, "<<")
+    let b = vxl_add(b, mask)
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__c")
+    let b = vxl_add(b, "0")
+    let b = vxl_add(b, "!=")
+    let b = vxl_add(b, "?{")
+    // __t = arithmetic right shift of __r by __c; if != __x then overflow.
+    let b = vxl_emit_ashr(b, VxlShift { dst: "__t", src: "__r", count: "__c" }, width)
+    let b = vxl_add(b, "__v")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "!=")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "}")
+    let b = vxl_add(b, "}")
+    let b = vxl_add(b, "}")
+    let b = vxl_f_zero(b)
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__v")
+    let b = vxl_add(b, "0x2")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_or_nz(b, width)
+    let b = vxl_write_op(b, dst, width, "__r", insn)?
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+/// Lifts `emul` (32x32+32 -> 64-bit product).
+priv fn vxl_lift_emul(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 4 {
+        return .None
+    }
+    let op_mulr = vxl_parse_op(ops[0])?
+    let op_muld = vxl_parse_op(ops[1])?
+    let op_add = vxl_parse_op(ops[2])?
+    let prod = vxl_parse_op(ops[3])?
+    if prod.kind is .Imm {
+        return .None
+    }
+    let b = vxl_read_op("", op_mulr, 4, "__y", insn)?
+    let b = vxl_read_op(b, op_muld, 4, "__x", insn)?
+    let b = vxl_read_op(b, op_add, 4, "__d", insn)?
+    let b = vxl_sext_reg(b, "__x", 4)
+    let b = vxl_sext_reg(b, "__y", 4)
+    let b = vxl_sext_reg(b, "__d", 4)
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "__d")
+    let b = vxl_add(b, "+")
+    let b = vxl_add(b, "=")
+    let b = vxl_write_op(b, prod, 8, "__r", insn)?
+    .Some(vxl_finish_nz(b, 8, VXL_KEEP_FLAGS, 0xc))
+}
+
+/// Lifts `ediv` (64-bit dividend / 32-bit divisor -> 32-bit quotient, remainder).
+priv fn vxl_lift_ediv(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 4 {
+        return .None
+    }
+    let divr = vxl_parse_op(ops[0])?
+    let divd = vxl_parse_op(ops[1])?
+    let quo = vxl_parse_op(ops[2])?
+    let rem = vxl_parse_op(ops[3])?
+    if quo.kind is .Imm || rem.kind is .Imm {
+        return .None
+    }
+    let b = vxl_read_op("", divr, 4, "__y", insn)?
+    let b = vxl_sext_reg(b, "__y", 4)
+    let b = vxl_read_op(b, divd, 8, "__x", insn)?
+    let b = vxl_sdiv64(b)
+    let b = vxl_write_op(b, quo, 4, "__q", insn)?
+    let b = vxl_write_op(b, rem, 4, "__w", insn)?
+    let b = vxl_add(b, "__r")
+    let b = vxl_add(b, "__q")
+    let b = vxl_add(b, "0xffffffff")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_zero(b)
+    let b = vxl_add(b, "__f")
+    let b = vxl_add(b, "__v")
+    let b = vxl_add(b, "0x2")
+    let b = vxl_add(b, "*")
+    let b = vxl_add(b, "=")
+    let b = vxl_f_or_nz(b, 4)
+    .Some(vxl_commit_flags(b, VXL_KEEP_FLAGS, 0xf))
+}
+
+/// Pushes a 32-bit value (token `src`) onto the VAX stack (`sp`).
+priv fn vxl_push_long(out: str, src: str) -> str {
+    let b = vxl_add(out, "sp")
+    b = vxl_add(b, "sp")
+    b = vxl_add(b, "0x4")
+    b = vxl_add(b, "-")
+    b = vxl_add(b, "0xffffffff")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "=")
+    b = vxl_add(b, "__e")
+    b = vxl_add(b, "sp")
+    b = vxl_add(b, "0xffffffff")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "=")
+    vxl_store_mem(b, 4, src)
+}
+
+/// Sets `pc` to a constant 32-bit address.
+priv fn vxl_set_pc(out: str, target: u64) -> str {
+    let b = vxl_add(out, "pc")
+    b = vxl_add(b, vxl_imm(target & VXL_MASK32))
+    vxl_add(b, "=")
+}
+
+/// Pushes the 4-byte fallthrough address and sets `pc` to `__t`.
+priv fn vxl_call_to(out: str, insn: Instruction) -> str {
+    let ret = (insn.addr & VXL_MASK32).wrapping_add(insn.size & VXL_MASK32) & VXL_MASK32
+    let b = vxl_add(out, "__x")
+    b = vxl_add(b, vxl_imm(ret))
+    b = vxl_add(b, "=")
+    let b = vxl_push_long(b, "__x")
+    let b = vxl_add(b, "pc")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "0xffffffff")
+    let b = vxl_add(b, "&")
+    vxl_add(b, "=")
+}
+
+/// Places a direct or indirect control-transfer target in `__t`.
+priv fn vxl_emit_target(out: str, text: str, target: Option<u64>, insn: Instruction) -> Option<str> {
+    if target is .Some(t) {
+        let b = vxl_add(out, "__t")
+        let b = vxl_add(b, vxl_imm(t & VXL_MASK32))
+        return .Some(vxl_add(b, "="))
+    }
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > VXL_MAX_OPERAND {
+        return .None
+    }
+    // Control operands resolved by the decoder are printed as bare numeric addresses.
+    if t.byte(0) != '#' && t.byte(0) != '@' && t.byte(0) != '(' && t.byte(0) != '-' {
+        if vxl_parse_unsigned(t) is .Some {
+            let .Some(v) = vxl_parse_unsigned(t) else { return .None }
+            let b = vxl_add(out, "__t")
+            let b = vxl_add(b, vxl_imm(v & VXL_MASK32))
+            return .Some(vxl_add(b, "="))
+        }
+    }
+    let .Some(op) = vxl_parse_op(t) else { return .None }
+    if op.kind is .Mem {
+        let b = vxl_emit_ea(out, op, 4, insn)?
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__e")
+        let b = vxl_add(b, "0xffffffff")
+        let b = vxl_add(b, "&")
+        return .Some(vxl_add(b, "="))
+    }
+    if op.kind is .Reg {
+        let b = vxl_add(out, "__t")
+        let b = vxl_add(b, op.reg)
+        let b = vxl_add(b, "0xffffffff")
+        let b = vxl_add(b, "&")
+        return .Some(vxl_add(b, "="))
+    }
+    let b = vxl_add(out, "__t")
+    let b = vxl_add(b, vxl_imm(op.value & VXL_MASK32))
+    .Some(vxl_add(b, "="))
+}
+
+priv fn vxl_branch_target(insn: Instruction, text: str) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t & VXL_MASK32)
+    }
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > VXL_MAX_OPERAND {
+        return .None
+    }
+    let .Some(v) = vxl_parse_unsigned(t) else { return .None }
+    .Some(v & VXL_MASK32)
+}
+
+/// Pushes the flag/post-value condition for a VAX conditional branch onto the ESIL stack.
+priv fn vxl_push_cond(out: str, name: str) -> Option<str> {
+    let b = out.clone()
+    if name == "beq" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "&")
+        return .Some(b)
+    }
+    if name == "bne" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "!")
+        return .Some(b)
+    }
+    if name == "bcc" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x1")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "!")
+        return .Some(b)
+    }
+    if name == "bcs" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x1")
+        b = vxl_add(b, "&")
+        return .Some(b)
+    }
+    if name == "bvc" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x2")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "!")
+        return .Some(b)
+    }
+    if name == "bvs" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x2")
+        b = vxl_add(b, "&")
+        return .Some(b)
+    }
+    if name == "bge" || name == "blt" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x8")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x2")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "*")
+        b = vxl_add(b, "==")
+        if name == "blt" {
+            b = vxl_add(b, "!")
+        }
+        return .Some(b)
+    }
+    if name == "bgt" || name == "ble" {
+        if name == "ble" {
+            b = vxl_add(b, "psl")
+            b = vxl_add(b, "0x4")
+            b = vxl_add(b, "&")
+        }
+        // N == V: (psl & 0x8) == ((psl & 0x2) * 4)
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x8")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x2")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "*")
+        b = vxl_add(b, "==")
+        if name == "bgt" {
+            b = vxl_add(b, "psl")
+            b = vxl_add(b, "0x4")
+            b = vxl_add(b, "&")
+            b = vxl_add(b, "!")
+            b = vxl_add(b, "&")
+        } else {
+            b = vxl_add(b, "!")
+            b = vxl_add(b, "|")
+        }
+        return .Some(b)
+    }
+    if name == "bgtru" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "!")
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x1")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "!")
+        b = vxl_add(b, "&")
+        return .Some(b)
+    }
+    if name == "blequ" {
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x4")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "psl")
+        b = vxl_add(b, "0x1")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "|")
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn vxl_push_return(out: str, insn: Instruction) -> str {
+    let ret = (insn.addr & VXL_MASK32).wrapping_add(insn.size & VXL_MASK32) & VXL_MASK32
+    let b = vxl_add(out, "__x")
+    b = vxl_add(b, vxl_imm(ret))
+    b = vxl_add(b, "=")
+    vxl_push_long(b, "__x")
+}
+
+priv fn vxl_lift_ret(insn: Instruction) -> Option<str> {
+    let b = vxl_add("", "__e")
+    b = vxl_add(b, "sp")
+    b = vxl_add(b, "0xffffffff")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "=")
+    let b = vxl_load_mem(b, "__t", 4)
+    let b = vxl_add(b, "sp")
+    b = vxl_add(b, "sp")
+    b = vxl_add(b, "0x4")
+    b = vxl_add(b, "+")
+    b = vxl_add(b, "0xffffffff")
+    b = vxl_add(b, "&")
+    b = vxl_add(b, "=")
+    let b = vxl_add(b, "pc")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "0xffffffff")
+    let b = vxl_add(b, "&")
+    .Some(vxl_add(b, "="))
+}
+
+/// Lifts `pushr`/`popr` constant register masks (r0-r11, ap, fp).
+priv fn vxl_lift_pushr(insn: Instruction, ops: Vec<str>, is_push: bool) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let mask_op = vxl_parse_op(ops[0])?
+    if mask_op.kind != .Imm {
+        return .None
+    }
+    let mask = mask_op.value
+    if (mask & 0xc000) != 0 {
+        return .None
+    }
+    let b = ""
+    if is_push {
+        let i: u64 = 0
+        while i < 14 {
+            let one: u64 = 1
+            let bit = one << i
+            if (mask & bit) != 0 {
+                let name = if i < 12 {
+                    "r${i}"
+                } else if i == 12 {
+                    "ap"
+                } else {
+                    "fp"
+                }
+                b = vxl_push_long(b, name)
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 14
+        while i > 0 {
+            i -= 1
+            let one: u64 = 1
+            let bit = one << i
+            if (mask & bit) != 0 {
+                let name = if i < 12 {
+                    "r${i}"
+                } else if i == 12 {
+                    "ap"
+                } else {
+                    "fp"
+                }
+                let c = vxl_add(b, "__e")
+                let c = vxl_add(c, "sp")
+                let c = vxl_add(c, "0xffffffff")
+                let c = vxl_add(c, "&")
+                let c = vxl_add(c, "=")
+                let c = vxl_load_mem(c, name, 4)
+                let c = vxl_add(c, "sp")
+                let c = vxl_add(c, "sp")
+                let c = vxl_add(c, "0x4")
+                let c = vxl_add(c, "+")
+                let c = vxl_add(c, "0xffffffff")
+                let c = vxl_add(c, "&")
+                b = vxl_add(c, "=")
+            }
+        }
+    }
+    .Some(b)
+}
+
+priv fn vxl_lift_branch(insn: Instruction, ops: Vec<str>, name: str) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let target = vxl_branch_target(insn, ops[0])?
+    let fall = (insn.addr & VXL_MASK32).wrapping_add(insn.size & VXL_MASK32) & VXL_MASK32
+    if name == "brb" || name == "brw" {
+        return .Some(vxl_set_pc("", target))
+    }
+    if name == "bsbb" || name == "bsbw" {
+        let b = vxl_push_return("", insn)
+        return .Some(vxl_set_pc(b, target))
+    }
+    let b = vxl_set_pc("", fall)
+    let b = vxl_push_cond(b, name)?
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "pc")
+    let b = vxl_add(b, vxl_imm(target))
+    let b = vxl_add(b, "=")
+    .Some(vxl_add(b, "}"))
+}
+
+priv fn vxl_lift_control(insn: Instruction, ops: Vec<str>, name: str) -> Option<str> {
+    if name == "jsb" || name == "jmp" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let b = vxl_emit_target("", ops[0], insn.target, insn)?
+        if name == "jmp" {
+            let b = vxl_add(b, "pc")
+            let b = vxl_add(b, "__t")
+            let b = vxl_add(b, "0xffffffff")
+            let b = vxl_add(b, "&")
+            return .Some(vxl_add(b, "="))
+        }
+        return .Some(vxl_call_to(b, insn))
+    }
+    if name == "callg" || name == "calls" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let _ = vxl_parse_op(ops[0])?
+        let b = vxl_emit_target("", ops[1], insn.target, insn)?
+        return .Some(vxl_call_to(b, insn))
+    }
+    .None
+}
+
+priv fn vxl_lift_bit_branch(insn: Instruction, ops: Vec<str>, name: str) -> Option<str> {
+    if name == "blbs" || name == "blbc" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let src = vxl_parse_op(ops[0])?
+        let target = vxl_branch_target(insn, ops[1])?
+        let fall = (insn.addr & VXL_MASK32).wrapping_add(insn.size & VXL_MASK32) & VXL_MASK32
+        let b = vxl_set_pc("", fall)
+        let b = vxl_read_op(b, src, 1, "__x", insn)?
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "0x1")
+        let b = vxl_add(b, "&")
+        if name == "blbc" {
+            b = vxl_add(b, "!")
+        }
+        let b = vxl_add(b, "?{")
+        let b = vxl_add(b, "pc")
+        let b = vxl_add(b, vxl_imm(target))
+        let b = vxl_add(b, "=")
+        return .Some(vxl_add(b, "}"))
+    }
+    if name == "bbssi" || name == "bbcci" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let pos_op = vxl_parse_op(ops[0])?
+        let src = vxl_parse_op(ops[1])?
+        if src.kind is .Imm {
+            return .None
+        }
+        let b = vxl_read_op("", pos_op, 4, "__y", insn)?
+        let b = vxl_read_dst(b, src, 1, "__x", insn)?
+        // __t = 1 << (__y & 7)
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "0x1")
+        let b = vxl_add(b, "__y")
+        let b = vxl_add(b, "0x7")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "<<")
+        let b = vxl_add(b, "=")
+        if name == "bbssi" {
+            let b = vxl_add(b, "__x")
+            let b = vxl_add(b, "__x")
+            let b = vxl_add(b, "__t")
+            let b = vxl_add(b, "|")
+            let b = vxl_add(b, "0xff")
+            let b = vxl_add(b, "&")
+            let b = vxl_add(b, "=")
+            return vxl_write_dst(b, src, 1, "__x", insn)
+        }
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "0xff")
+        let b = vxl_add(b, "^")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "0xff")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        return vxl_write_dst(b, src, 1, "__x", insn)
+    }
+    // BBS/BBC/BBSS/BBCS/BBSC/BBCC: pos, src, target.
+    if ops.len() != 3 {
+        return .None
+    }
+    let pos_op = vxl_parse_op(ops[0])?
+    let src = vxl_parse_op(ops[1])?
+    if src.kind is .Imm {
+        return .None
+    }
+    let target = vxl_branch_target(insn, ops[2])?
+    let is_set = name == "bbs" || name == "bbss" || name == "bbsc"
+    let writes_set = name == "bbss" || name == "bbcs"
+    let writes_clear = name == "bbsc" || name == "bbcc"
+    let fall = (insn.addr & VXL_MASK32).wrapping_add(insn.size & VXL_MASK32) & VXL_MASK32
+    let b = vxl_set_pc("", fall)
+    let b = vxl_read_op(b, pos_op, 4, "__y", insn)?
+    let b = if writes_set || writes_clear {
+        vxl_read_dst(b, src, 1, "__x", insn)?
+    } else {
+        vxl_read_op(b, src, 1, "__x", insn)?
+    }
+    // __t = 1 << (__y & 7); __d keeps the old tested bit for the branch.
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "0x1")
+    let b = vxl_add(b, "__y")
+    let b = vxl_add(b, "0x7")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "<<")
+    let b = vxl_add(b, "=")
+    let b = vxl_add(b, "__d")
+    let b = vxl_add(b, "__x")
+    let b = vxl_add(b, "__t")
+    let b = vxl_add(b, "&")
+    let b = vxl_add(b, "=")
+    if writes_set {
+        b = vxl_add(b, "__x")
+        b = vxl_add(b, "__x")
+        b = vxl_add(b, "__t")
+        b = vxl_add(b, "|")
+        b = vxl_add(b, "0xff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        b = vxl_write_dst(b, src, 1, "__x", insn)?
+    } else if writes_clear {
+        b = vxl_add(b, "__x")
+        b = vxl_add(b, "__x")
+        b = vxl_add(b, "__t")
+        b = vxl_add(b, "0xff")
+        b = vxl_add(b, "^")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "0xff")
+        b = vxl_add(b, "&")
+        b = vxl_add(b, "=")
+        b = vxl_write_dst(b, src, 1, "__x", insn)?
+    }
+    let b = vxl_add(b, "__d")
+    if !is_set {
+        b = vxl_add(b, "!")
+    }
+    let b = vxl_add(b, "?{")
+    let b = vxl_add(b, "pc")
+    let b = vxl_add(b, vxl_imm(target))
+    let b = vxl_add(b, "=")
+    .Some(vxl_add(b, "}"))
+}
+
+priv fn vxl_alu_spec(m: str) -> Option<(str, u64, u64)> {
+    let n = m.len()
+    if n < 4 {
+        return .None
+    }
+    let last = m.byte(n - 1)
+    if last != '2' && last != '3' {
+        return .None
+    }
+    let arity: u64 = if last == '2' { 2 } else { 3 }
+    let wc = m.byte(n - 2)
+    let width: u64 = if wc == 'b' {
+        1
+    } else if wc == 'w' {
+        2
+    } else if wc == 'l' {
+        4
+    } else {
+        return .None
+    }
+    let base: str = m[0..n - 2].trim().clone()
+    if base == "add" || base == "sub" || base == "mul" || base == "div" || base == "bis"
+        || base == "bic" || base == "xor" {
+        return .Some((base, width, arity))
+    }
+    .None
+}
+
+/// Lifts one decoded VAX instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/unknown/malformed instructions (never traps).
+pub fn lift_vax(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > VXL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > VXL_MAX_TEXT {
+        return .None
+    }
+    if m == "???" {
+        return .None
+    }
+    let ops = vxl_split_ops(insn.operands, 4)?
+    if m == "nop" || m == "halt" || m == "bpt" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "chmk" || m == "chme" || m == "chms" || m == "chmu" || m == "chm" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let _ = vxl_parse_op(ops[0])?
+        return .Some("")
+    }
+    if m == "ret" || m == "rsb" || m == "return" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return vxl_lift_ret(insn)
+    }
+    if m == "jsb" || m == "jmp" || m == "callg" || m == "calls" {
+        return vxl_lift_control(insn, ops, m)
+    }
+    if m == "brb" || m == "brw" || m == "bsbb" || m == "bsbw" {
+        return vxl_lift_branch(insn, ops, m)
+    }
+    if m == "bbs" || m == "bbc" || m == "bbss" || m == "bbcs" || m == "bbsc" || m == "bbcc"
+        || m == "bbssi" || m == "bbcci" || m == "blbs" || m == "blbc" {
+        return vxl_lift_bit_branch(insn, ops, m)
+    }
+    if m == "beq" || m == "bne" || m == "bgt" || m == "ble" || m == "bge" || m == "blt"
+        || m == "bgtru" || m == "blequ" || m == "bvc" || m == "bvs" || m == "bcc" || m == "bcs" {
+        return vxl_lift_branch(insn, ops, m)
+    }
+    if m == "movb" {
+        return vxl_lift_move(insn, ops, 1)
+    }
+    if m == "movw" {
+        return vxl_lift_move(insn, ops, 2)
+    }
+    if m == "movl" {
+        return vxl_lift_move(insn, ops, 4)
+    }
+    if m == "movq" {
+        return vxl_lift_move(insn, ops, 8)
+    }
+    if m == "movab" {
+        return vxl_lift_mova(insn, ops, 1)
+    }
+    if m == "movaw" {
+        return vxl_lift_mova(insn, ops, 2)
+    }
+    if m == "moval" {
+        return vxl_lift_mova(insn, ops, 4)
+    }
+    if m == "movaq" {
+        return vxl_lift_mova(insn, ops, 8)
+    }
+    if m == "cvtbl" {
+        return vxl_lift_convert(insn, ops, 1, 4, false)
+    }
+    if m == "cvtbw" {
+        return vxl_lift_convert(insn, ops, 1, 2, false)
+    }
+    if m == "cvtwl" {
+        return vxl_lift_convert(insn, ops, 2, 4, false)
+    }
+    if m == "cvtwb" {
+        return vxl_lift_convert(insn, ops, 2, 1, false)
+    }
+    if m == "cvtlb" {
+        return vxl_lift_convert(insn, ops, 4, 1, false)
+    }
+    if m == "cvltw" {
+        return vxl_lift_convert(insn, ops, 4, 2, false)
+    }
+    if m == "movzbl" {
+        return vxl_lift_convert(insn, ops, 1, 4, true)
+    }
+    if m == "movzbw" {
+        return vxl_lift_convert(insn, ops, 1, 2, true)
+    }
+    if m == "movzwl" {
+        return vxl_lift_convert(insn, ops, 2, 4, true)
+    }
+    if m == "clrq" {
+        return vxl_lift_clr(insn, ops, 8)
+    }
+    if m == "clrb" {
+        return vxl_lift_clr(insn, ops, 1)
+    }
+    if m == "clrw" {
+        return vxl_lift_clr(insn, ops, 2)
+    }
+    if m == "clrl" {
+        return vxl_lift_clr(insn, ops, 4)
+    }
+    if m == "tstb" {
+        return vxl_lift_tst(insn, ops, 1)
+    }
+    if m == "tstw" {
+        return vxl_lift_tst(insn, ops, 2)
+    }
+    if m == "tstl" {
+        return vxl_lift_tst(insn, ops, 4)
+    }
+    if m == "incb" {
+        return vxl_lift_incdec(insn, ops, 1, true)
+    }
+    if m == "incw" {
+        return vxl_lift_incdec(insn, ops, 2, true)
+    }
+    if m == "incl" {
+        return vxl_lift_incdec(insn, ops, 4, true)
+    }
+    if m == "decb" {
+        return vxl_lift_incdec(insn, ops, 1, false)
+    }
+    if m == "decw" {
+        return vxl_lift_incdec(insn, ops, 2, false)
+    }
+    if m == "decl" {
+        return vxl_lift_incdec(insn, ops, 4, false)
+    }
+    if m == "cmpb" {
+        return vxl_lift_cmp(insn, ops, 1)
+    }
+    if m == "cmpw" {
+        return vxl_lift_cmp(insn, ops, 2)
+    }
+    if m == "cmpl" {
+        return vxl_lift_cmp(insn, ops, 4)
+    }
+    if m == "bitb" {
+        return vxl_lift_bit(insn, ops, 1)
+    }
+    if m == "bitw" {
+        return vxl_lift_bit(insn, ops, 2)
+    }
+    if m == "bitl" {
+        return vxl_lift_bit(insn, ops, 4)
+    }
+    if m == "mcomb" {
+        return vxl_lift_mcom(insn, ops, 1)
+    }
+    if m == "mcomw" {
+        return vxl_lift_mcom(insn, ops, 2)
+    }
+    if m == "mcoml" {
+        return vxl_lift_mcom(insn, ops, 4)
+    }
+    if m == "mnegb" {
+        return vxl_lift_mneg(insn, ops, 1)
+    }
+    if m == "mnegw" {
+        return vxl_lift_mneg(insn, ops, 2)
+    }
+    if m == "mnegl" {
+        return vxl_lift_mneg(insn, ops, 4)
+    }
+    if m == "adwc" || m == "sbwc" {
+        return vxl_lift_carry_arith(insn, ops, m)
+    }
+    if m == "ashl" {
+        return vxl_lift_ash(insn, ops, 4)
+    }
+    if m == "ashq" {
+        return vxl_lift_ash(insn, ops, 8)
+    }
+    if m == "emul" {
+        return vxl_lift_emul(insn, ops)
+    }
+    if m == "ediv" {
+        return vxl_lift_ediv(insn, ops)
+    }
+    if m == "movpsl" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let dst = vxl_parse_op(ops[0])?
+        if dst.kind is .Imm {
+            return .None
+        }
+        let b = vxl_add("", "__x")
+        let b = vxl_add(b, "psl")
+        let b = vxl_add(b, "0xffffffff")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        return vxl_write_op(b, dst, 4, "__x", insn)
+    }
+    if m == "bispsw" || m == "bicpsw" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let src = vxl_parse_op(ops[0])?
+        let b = vxl_read_op("", src, 2, "__x", insn)?
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__x")
+        let b = vxl_add(b, "0xffff")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        if m == "bispsw" {
+            let b = vxl_add(b, "psl")
+            let b = vxl_add(b, "psl")
+            let b = vxl_add(b, "__t")
+            let b = vxl_add(b, "|")
+            return .Some(vxl_add(b, "="))
+        }
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "0xffffffffffffffff")
+        let b = vxl_add(b, "^")
+        let b = vxl_add(b, "=")
+        let b = vxl_add(b, "psl")
+        let b = vxl_add(b, "psl")
+        let b = vxl_add(b, "__t")
+        let b = vxl_add(b, "&")
+        return .Some(vxl_add(b, "="))
+    }
+    if m == "pushl" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let src = vxl_parse_op(ops[0])?
+        let b = vxl_read_op("", src, 4, "__x", insn)?
+        let b = vxl_push_long(b, "__x")
+        return .Some(vxl_finish_nz(b, 4, VXL_KEEP_C, 0xc))
+    }
+    if m == "pushab" || m == "pushaw" || m == "pushal" || m == "pushaq" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let src = vxl_parse_op(ops[0])?
+        if src.kind != .Mem {
+            return .None
+        }
+        let sw: u64 = if m == "pushab" {
+            1
+        } else if m == "pushaw" {
+            2
+        } else if m == "pushal" {
+            4
+        } else {
+            8
+        }
+        let b = vxl_emit_ea("", src, sw, insn)?
+        let b = vxl_add(b, "__r")
+        let b = vxl_add(b, "__e")
+        let b = vxl_add(b, "0xffffffff")
+        let b = vxl_add(b, "&")
+        let b = vxl_add(b, "=")
+        let b = vxl_push_long(b, "__r")
+        return .Some(vxl_finish_nz(b, 4, VXL_KEEP_C, 0xc))
+    }
+    if m == "pushr" {
+        return vxl_lift_pushr(insn, ops, true)
+    }
+    if m == "popr" {
+        return vxl_lift_pushr(insn, ops, false)
+    }
+    let alu = vxl_alu_spec(m)
+    if alu is .Some {
+        let .Some(spec) = alu else { return .None }
+        return vxl_lift_alu(insn, ops, spec.0, spec.1, spec.2)
+    }
+    .None
+}
+
+/// Decodes and lifts one VAX instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Reads at most 64 bytes via `read_upto`; truncated/malformed input is `.None`.
+pub fn lift_vax_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 64) else { return .None }
+    let .Some(insn) = decode_vax(buf.view_of(), addr) else { return .None }
+    lift_vax(insn)
+}
