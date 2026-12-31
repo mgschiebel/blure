@@ -1,0 +1,969 @@
+/// LoongArch (LA32/LA64) → ESIL lifter: turns one decoded `Instruction` from
+/// `loongarch.blood` into a comma-separated expression that `engine.eval_esil` (il.blood) can
+/// run. Pure and deterministic: the same instruction always gives the same string. Unsupported,
+/// illegal or malformed instructions return `.None`; oversized mnemonic/operand text is rejected
+/// before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - The 32 general registers use the decoder's ABI names (`zero`, `ra`, `tp`, `sp`, `a0`-`a7`,
+///   `t0`-`t8`, `r21`, `fp`, `s0`-`s8`). Values are held as 64-bit ESIL registers (LA64 policy;
+///   an `Instruction` carries no XLEN).
+/// - `zero` reads as the literal `0x0` (a seeded `zero` register cannot leak in); a write to
+///   `zero` is dropped after its operands are validated.
+/// - Width policy: `.w` ALU/shift results are computed on the low 32 bits and sign-extended to
+///   64 bits (the LA64 convention), `.d` operations use full 64-bit wrapping arithmetic. The
+///   unsuffixed logical/compare ops (`and`, `or`, `xor`, `nor`, `slt`, `sltu`) are full 64-bit.
+///   Loads sign-extend `ld.b`/`ld.h`/`ld.w`/`ldptr.w` to 64 bits and zero-extend
+///   `ld.bu`/`ld.hu`/`ld.wu`; `ld.d`/`ldptr.d` load 64 bits. Store widths truncate to the low
+///   1/2/4/8 bytes.
+/// - `pc` is a 64-bit program counter. Ordinary instructions do not advance it, matching the
+///   other lifters in this package. Branches write the fallthrough (`addr + 4`) first and then
+///   conditionally overwrite `pc` with the decoded target; `b`/`bl`/`ret`/`jr` write `pc`
+///   directly and `bl`/`jirl` write the link register with `addr + 4` (64-bit wrapping).
+///   Direct branch/jump targets require the decoder's non-negative `.target` (a negative target
+///   has `target == .None` and lifts to `.None`).
+/// - No architectural flags are modeled (LoongArch compares into registers). The VM's own
+///   `carry`/`zero`/`sign` booleans are incidental and not architectural state.
+///
+/// Immediate semantics:
+/// - Signed `si12`/`si14`/`si16`/`si20` operands printed as `-0x...`/`0x...` are parsed with
+///   their field width and used as 64-bit two's-complement values; `andi`/`ori`/`xori` use a
+///   zero-extended 12-bit immediate. Shift counts and bitfield `msb`/`lsb` positions are
+///   decimal as printed by the decoder.
+/// - `lu12i.w rd, si20` sets `rd = SignExtend32(si20 << 12)`; `lu32i.d rd, si20` keeps
+///   `rd[31:0]` and writes `SignExtend64({si20, rd[31:0]}, 64)` (i.e. sign extension of si20
+///   fills bits 63:32); `lu52i.d rd, rj, si12` keeps `rj[51:0]` and writes the low 12 bits of
+///   `si12` into `rd[63:52]`.
+/// - `pcaddi` adds `SignExtend(si20 << 2)`, `pcalau12i` adds `SignExtend(si20 << 12)` and
+///   clears bits 11:0, `pcaddu12i` adds `SignExtend(si20 << 12)`, and `pcaddu18i` adds
+///   `SignExtend(si20 << 18)` to the current instruction address; all additions wrap modulo
+///   2^64.
+///
+/// Memory is flat byte-addressed with 64-bit wrapping effective addresses (`base + offset`),
+/// assembled little-endian from il.blood byte cells. `ldptr`/`stptr` use the decoder's already
+/// scaled byte offset. Bitfield `bstrpick.d` zero-extends the extracted field; `bstrpick.w`/
+/// `bstrins.w` sign-extend their 32-bit result to 64 bits (`bstrins.d` inserts the low
+/// `msb-lsb+1` bits of `rj` at `lsb`).
+///
+/// System/privileged operations not modeled (`break`, `syscall`, `ertn`, `idle`, `dbar`, `ibar`,
+/// `cacop`, `csrrd`, `csrwr`, `csrxchg`, `rdcnt*`, `rdtime*`, `tlbsrch`, `tlbrd`, `tlbwr`,
+/// `tlbflush`), unknown/`???` words, malformed operands and writes that cannot be represented
+/// return `.None`. `nop` lifts to `Some("")`.
+///
+/// Scratch registers `__tmp0` (effective address) and `__tmp1` (loaded/stored value) are written
+/// by memory lifts and stay in the resulting `IlState.regs`. Every expression consumes its
+/// operands and stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const LAL_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text accepted; longer text is rejected without scanning it.
+priv const LAL_MAX_TEXT: u64 = 96
+/// Longest numeric literal accepted.
+priv const LAL_MAX_NUM: u64 = 24
+/// Most comma-separated operands accepted (bitfield forms take four).
+priv const LAL_MAX_PARTS: u64 = 4
+
+priv const LAL_MASK32: u64 = 0xffffffff
+priv const LAL_MASK64: u64 = 0xffffffffffffffff
+priv const LAL_SIGN32: u64 = 0x80000000
+priv const LAL_SIGN64: u64 = 0x8000000000000000
+priv const LAL_LOW52: u64 = 0x000fffffffffffff
+
+priv const LAL_REG: [str; 32] = [
+    "zero", "ra", "tp", "sp", "a0", "a1", "a2", "a3",
+    "a4", "a5", "a6", "a7", "t0", "t1", "t2", "t3",
+    "t4", "t5", "t6", "t7", "t8", "r21", "fp", "s0",
+    "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
+]
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn lal_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn lal_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn lal_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = lal_add(out, dst)
+    b = lal_add(b, lal_imm_tok(v))
+    lal_add(b, "=")
+}
+
+/// Emits `dst, src, =` for a single-token value.
+priv fn lal_set(out: str, dst: str, src: str) -> str {
+    let b = lal_add(out, dst)
+    b = lal_add(b, src)
+    lal_add(b, "=")
+}
+
+priv fn lal_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parses 1..LAL_MAX_NUM digits of the given base into a u64; rejects empty/overflow.
+priv fn lal_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > LAL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if lal_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses a non-negative `0x`-hex or decimal literal.
+priv fn lal_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > LAL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return lal_parse_digits(text[2..], 16)
+    }
+    lal_parse_digits(text, 10)
+}
+
+/// Parses an optionally negated literal into `(negative, magnitude)`.
+priv fn lal_parse_lit(text: str) -> Option<(bool, u64)> {
+    if text.is_empty() || text.len() > LAL_MAX_NUM + 1 {
+        return .None
+    }
+    if text.byte(0) == '-' {
+        let .Some(mag) = lal_parse_num(text[1..]) else { return .None }
+        return .Some((true, mag))
+    }
+    let .Some(mag) = lal_parse_num(text) else { return .None }
+    .Some((false, mag))
+}
+
+/// Converts `(negative, magnitude)` to a 64-bit two's-complement bit pattern.
+priv fn lal_two_comp(neg: bool, mag: u64) -> u64 {
+    if neg && mag != 0 {
+        std.u64.MAX - mag + 1
+    } else {
+        mag
+    }
+}
+
+/// Parses a signed field of `bits` bits (two's-complement value sign-extended to 64 bits).
+priv fn lal_parse_sbits(text: str, bits: u64) -> Option<u64> {
+    let .Some((neg, mag)) = lal_parse_lit(text) else { return .None }
+    let max_mag: u64 = if neg { 1 << (bits - 1) } else { (1 << (bits - 1)) - 1 }
+    if mag > max_mag {
+        return .None
+    }
+    .Some(lal_two_comp(neg, mag))
+}
+
+/// Parses an unsigned `bits`-bit immediate.
+priv fn lal_parse_ubits(text: str, bits: u64) -> Option<u64> {
+    let .Some((neg, mag)) = lal_parse_lit(text) else { return .None }
+    if neg || mag > ((1 << bits) - 1) {
+        return .None
+    }
+    .Some(mag)
+}
+
+/// Parses a decimal shift count or bitfield position (non-negative).
+priv fn lal_parse_dec(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > LAL_MAX_NUM {
+        return .None
+    }
+    lal_parse_digits(text, 10)
+}
+
+/// Parses an absolute target literal (no sign).
+priv fn lal_parse_addr(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) == '-' {
+        return .None
+    }
+    lal_parse_num(text)
+}
+
+/// Maps a decoder register name to its canonical name; anything else is `.None`.
+priv fn lal_parse_reg(text: str) -> Option<str> {
+    if text.is_empty() || text.len() > 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < 32 {
+        if text == LAL_REG[i] {
+            return .Some(LAL_REG[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Token reading a register; `zero` reads as the constant 0.
+priv fn lal_val(reg: str) -> str {
+    if reg == "zero" {
+        "0x0"
+    } else {
+        reg.clone()
+    }
+}
+
+/// Splits operand text on commas into at most four trimmed non-empty parts.
+priv fn lal_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > LAL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= LAL_MAX_PARTS - 1 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= LAL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn lal_low_mask(bits: u64) -> u64 {
+    if bits >= 64 {
+        return LAL_MASK64
+    }
+    (1 << bits) - 1
+}
+
+/// Sign-extends a 32-bit bit pattern to a 64-bit u64.
+priv fn lal_sext32(v: u64) -> u64 {
+    let low = v & LAL_MASK32
+    if (low & LAL_SIGN32) != 0 {
+        low | 0xffffffff00000000
+    } else {
+        low
+    }
+}
+
+/// Appends `,0xffffffff,&,dup,0x1f,>>,0x100000000,*,-,=` to launder a 32-bit result into a
+/// sign-extended 64-bit register value.
+priv fn lal_word_finish(out: str) -> str {
+    let b = lal_add(out, "0xffffffff")
+    b = lal_add(b, "&")
+    b = lal_add(b, "dup")
+    b = lal_add(b, "0x1f")
+    b = lal_add(b, ">>")
+    b = lal_add(b, "0x100000000")
+    b = lal_add(b, "*")
+    b = lal_add(b, "-")
+    lal_add(b, "=")
+}
+
+/// Appends `,dup,bitpos,>>,2^bits,*,-,=` to sign-extend the low `bits` bits of `reg` in place.
+/// The caller has already pushed the destination register name (for the assignment) and value.
+priv fn lal_sext_finish(out: str, bits: u64) -> str {
+    let b = lal_add(out, "dup")
+    b = lal_add(b, lal_imm_tok(bits - 1))
+    b = lal_add(b, ">>")
+    b = lal_add(b, lal_imm_tok(1 << bits))
+    b = lal_add(b, "*")
+    b = lal_add(b, "-")
+    lal_add(b, "=")
+}
+
+/// Token sequence computing the sign-extended 64-bit value of the low 32 bits of `reg_tok`.
+priv fn lal_sext32_expr(reg_tok: str) -> str {
+    let b = lal_add("", reg_tok)
+    b = lal_add(b, "0xffffffff")
+    b = lal_add(b, "&")
+    b = lal_add(b, "dup")
+    b = lal_add(b, "0x1f")
+    b = lal_add(b, ">>")
+    b = lal_add(b, "0x100000000")
+    b = lal_add(b, "*")
+    lal_add(b, "-")
+}
+
+/// Emits `dst = (src_expr >> n_expr)` arithmetic 64-bit shift, with `src_expr`/`n_expr` each
+/// leaving one value on the stack (they may themselves contain commas).
+priv fn lal_emit_sra64(dst: str, src_expr: str, n_expr: str) -> str {
+    let b = lal_add("", dst)
+    b = lal_add(b, src_expr)
+    b = lal_add(b, n_expr)
+    b = lal_add(b, ">>")
+    b = lal_add(b, src_expr)
+    b = lal_add(b, "0x3f")
+    b = lal_add(b, ">>")
+    b = lal_add(b, lal_imm_tok(LAL_MASK64))
+    b = lal_add(b, "64")
+    b = lal_add(b, n_expr)
+    b = lal_add(b, "-")
+    b = lal_add(b, "<<")
+    b = lal_add(b, "*")
+    b = lal_add(b, "|")
+    lal_add(b, "=")
+}
+
+/// Emits a read/modify expression for effective address `__tmp0 = base + off` (64-bit wrap).
+priv fn lal_emit_ea(out: str, base_tok: str, off_tok: str) -> str {
+    let b = lal_add(out, "__tmp0")
+    b = lal_add(b, base_tok)
+    b = lal_add(b, off_tok)
+    b = lal_add(b, "+")
+    lal_add(b, "=")
+}
+
+/// Loads `width` little-endian bytes at `__tmp0` into `__tmp1`, extending to 64 bits.
+priv fn lal_load_mem(out: str, width: u64, signed: bool) -> str {
+    let b = lal_add(out, "__tmp1")
+    b = lal_add(b, "[__tmp0]")
+    b = lal_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = lal_add(b, "__tmp0")
+        b = lal_add(b, "__tmp0")
+        b = lal_add(b, "0x1")
+        b = lal_add(b, "+")
+        b = lal_add(b, "=")
+        b = lal_add(b, "__tmp1")
+        b = lal_add(b, "[__tmp0]")
+        b = lal_add(b, lal_imm_tok(i * 8))
+        b = lal_add(b, "<<")
+        b = lal_add(b, "__tmp1")
+        b = lal_add(b, "|")
+        b = lal_add(b, "=")
+        i += 1
+    }
+    if signed && width < 8 {
+        b = lal_add(b, "__tmp1")
+        b = lal_add(b, "__tmp1")
+        b = lal_sext_finish(b, width * 8)
+    }
+    b
+}
+
+/// Stores `width` little-endian bytes of `__tmp1` at `__tmp0`.
+priv fn lal_store_mem(out: str, width: u64) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < width {
+        b = lal_add(b, "__tmp1")
+        b = lal_add(b, "=[__tmp0]")
+        if i + 1 < width {
+            b = lal_add(b, "__tmp0")
+            b = lal_add(b, "__tmp0")
+            b = lal_add(b, "0x1")
+            b = lal_add(b, "+")
+            b = lal_add(b, "=")
+            b = lal_add(b, "__tmp1")
+            b = lal_add(b, "__tmp1")
+            b = lal_add(b, "0x8")
+            b = lal_add(b, ">>")
+            b = lal_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Lifts one three-register integer ALU/shift instruction.
+priv fn lal_lift_alu3(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let d = lal_parse_reg(parts[0])?
+    let a = lal_parse_reg(parts[1])?
+    let b = lal_parse_reg(parts[2])?
+    if d == "zero" {
+        return .Some("")
+    }
+    let av = lal_val(a)
+    let bv = lal_val(b)
+    let op = ""
+    if m == "add.d" || m == "sub.d" || m == "and" || m == "or" || m == "xor" {
+        op = if m == "add.d" {
+            "+"
+        } else if m == "sub.d" {
+            "-"
+        } else if m == "and" {
+            "&"
+        } else if m == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, bv)
+        bld = lal_add(bld, op)
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "nor" {
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, bv)
+        bld = lal_add(bld, "|")
+        bld = lal_add(bld, lal_imm_tok(LAL_MASK64))
+        bld = lal_add(bld, "^")
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "add.w" || m == "sub.w" {
+        op = if m == "add.w" { "+" } else { "-" }
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, bv)
+        bld = lal_add(bld, op)
+        return .Some(lal_word_finish(bld))
+    }
+    if m == "slt" || m == "sltu" {
+        let bld = lal_add("", d)
+        if m == "slt" {
+            bld = lal_add(bld, av)
+            bld = lal_add(bld, lal_imm_tok(LAL_SIGN64))
+            bld = lal_add(bld, "^")
+            bld = lal_add(bld, bv)
+            bld = lal_add(bld, lal_imm_tok(LAL_SIGN64))
+            bld = lal_add(bld, "^")
+        } else {
+            bld = lal_add(bld, av)
+            bld = lal_add(bld, bv)
+        }
+        bld = lal_add(bld, "<")
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "sll.d" || m == "srl.d" {
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, bv)
+        bld = lal_add(bld, "0x3f")
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, if m == "sll.d" { "<<" } else { ">>" })
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "sra.d" {
+        let n = lal_add("", bv)
+        let n2 = lal_add(n, "0x3f")
+        let n3 = lal_add(n2, "&")
+        return .Some(lal_emit_sra64(d, av, n3))
+    }
+    if m == "sll.w" {
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, bv)
+        bld = lal_add(bld, "0x1f")
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, "<<")
+        return .Some(lal_word_finish(bld))
+    }
+    if m == "srl.w" {
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, "0xffffffff")
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, bv)
+        bld = lal_add(bld, "0x1f")
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, ">>")
+        return .Some(lal_word_finish(bld))
+    }
+    if m == "sra.w" {
+        let src = lal_sext32_expr(av)
+        let n = lal_add("", bv)
+        let n2 = lal_add(n, "0x1f")
+        let n3 = lal_add(n2, "&")
+        return .Some(lal_emit_sra64(d, src, n3))
+    }
+    .None
+}
+
+/// Lifts one immediate ALU/shift instruction.
+priv fn lal_lift_alu_imm(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let d = lal_parse_reg(parts[0])?
+    let a = lal_parse_reg(parts[1])?
+    let av = lal_val(a)
+    if m == "slli.w" || m == "srli.w" || m == "srai.w" || m == "slli.d" || m == "srli.d"
+        || m == "srai.d" {
+        let .Some(sh) = lal_parse_dec(parts[2]) else { return .None }
+        let maxsh: u64 = if m == "slli.w" || m == "srli.w" || m == "srai.w" { 31 } else { 63 }
+        if sh > maxsh {
+            return .None
+        }
+        if d == "zero" {
+            return .Some("")
+        }
+        let sh_tok = lal_imm_tok(sh)
+        if m == "slli.d" || m == "srli.d" {
+            let bld = lal_add("", d)
+            bld = lal_add(bld, av)
+            bld = lal_add(bld, sh_tok)
+            bld = lal_add(bld, if m == "slli.d" { "<<" } else { ">>" })
+            return .Some(lal_add(bld, "="))
+        }
+        if m == "srai.d" {
+            return .Some(lal_emit_sra64(d, av, sh_tok))
+        }
+        if m == "slli.w" {
+            let bld = lal_add("", d)
+            bld = lal_add(bld, av)
+            bld = lal_add(bld, sh_tok)
+            bld = lal_add(bld, "<<")
+            return .Some(lal_word_finish(bld))
+        }
+        if m == "srli.w" {
+            let bld = lal_add("", d)
+            bld = lal_add(bld, av)
+            bld = lal_add(bld, "0xffffffff")
+            bld = lal_add(bld, "&")
+            bld = lal_add(bld, sh_tok)
+            bld = lal_add(bld, ">>")
+            return .Some(lal_word_finish(bld))
+        }
+        // srai.w
+        let src = lal_sext32_expr(av)
+        return .Some(lal_emit_sra64(d, src, sh_tok))
+    }
+    if m == "addi.w" || m == "addi.d" {
+        let .Some(imm64) = lal_parse_sbits(parts[2], 12) else { return .None }
+        if d == "zero" {
+            return .Some("")
+        }
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, lal_imm_tok(imm64))
+        bld = lal_add(bld, "+")
+        if m == "addi.w" {
+            return .Some(lal_word_finish(bld))
+        }
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "slti" || m == "sltui" {
+        let .Some(imm64) = lal_parse_sbits(parts[2], 12) else { return .None }
+        if d == "zero" {
+            return .Some("")
+        }
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        if m == "slti" {
+            bld = lal_add(bld, lal_imm_tok(LAL_SIGN64))
+            bld = lal_add(bld, "^")
+            bld = lal_add(bld, lal_imm_tok(imm64 ^ LAL_SIGN64))
+        } else {
+            bld = lal_add(bld, lal_imm_tok(imm64))
+        }
+        bld = lal_add(bld, "<")
+        bld = lal_add(bld, "=")
+        return .Some(bld)
+    }
+    if m == "andi" || m == "ori" || m == "xori" {
+        let .Some(imm) = lal_parse_ubits(parts[2], 12) else { return .None }
+        if d == "zero" {
+            return .Some("")
+        }
+        let op = if m == "andi" {
+            "&"
+        } else if m == "ori" {
+            "|"
+        } else {
+            "^"
+        }
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, lal_imm_tok(imm))
+        bld = lal_add(bld, op)
+        return .Some(lal_add(bld, "="))
+    }
+    .None
+}
+
+/// Lifts one upper/PC-relative immediate instruction.
+priv fn lal_lift_upper(insn: Instruction, m: str, parts: Vec<str>) -> Option<str> {
+    if m == "lu12i.w" || m == "lu32i.d" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = lal_parse_reg(parts[0])?
+        let .Some(imm64) = lal_parse_sbits(parts[1], 20) else { return .None }
+        if d == "zero" {
+            return .Some("")
+        }
+        if m == "lu12i.w" {
+            let raw = imm64 & 0xfffff
+            let val = lal_sext32((raw << 12) & LAL_MASK32)
+            return .Some(lal_set_imm("", d, val))
+        }
+        let part = (imm64 << 32) & LAL_MASK64
+        let bld = lal_add("", d)
+        bld = lal_add(bld, d)
+        bld = lal_add(bld, "0xffffffff")
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, lal_imm_tok(part))
+        bld = lal_add(bld, "|")
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "lu52i.d" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let d = lal_parse_reg(parts[0])?
+        let a = lal_parse_reg(parts[1])?
+        let .Some(imm64) = lal_parse_sbits(parts[2], 12) else { return .None }
+        if d == "zero" {
+            return .Some("")
+        }
+        let raw = imm64 & 0xfff
+        let part = (raw << 52) & LAL_MASK64
+        let bld = lal_add("", d)
+        bld = lal_add(bld, lal_val(a))
+        bld = lal_add(bld, lal_imm_tok(LAL_LOW52))
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, lal_imm_tok(part))
+        bld = lal_add(bld, "|")
+        return .Some(lal_add(bld, "="))
+    }
+    if m == "pcaddi" || m == "pcalau12i" || m == "pcaddu12i" || m == "pcaddu18i" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = lal_parse_reg(parts[0])?
+        let .Some(imm64) = lal_parse_sbits(parts[1], 20) else { return .None }
+        if d == "zero" {
+            return .Some("")
+        }
+        let off = if m == "pcaddi" {
+            (imm64 << 2) & LAL_MASK64
+        } else if m == "pcaddu18i" {
+            (imm64 << 18) & LAL_MASK64
+        } else {
+            (imm64 << 12) & LAL_MASK64
+        }
+        let sum = insn.addr.wrapping_add(off)
+        let val = if m == "pcalau12i" { sum & 0xfffffffffffff000 } else { sum }
+        return .Some(lal_set_imm("", d, val))
+    }
+    .None
+}
+
+/// Lifts one load/store instruction.
+priv fn lal_lift_mem(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let r0 = lal_parse_reg(parts[0])?
+    let base = lal_parse_reg(parts[1])?
+    let maybe_off = if m == "ldptr.w" || m == "stptr.w" || m == "ldptr.d" || m == "stptr.d" {
+        lal_parse_sbits(parts[2], 16)
+    } else {
+        lal_parse_sbits(parts[2], 12)
+    }
+    let .Some(off) = maybe_off else { return .None }
+    let is_store = m == "st.b" || m == "st.h" || m == "st.w" || m == "st.d" || m == "stptr.w"
+        || m == "stptr.d"
+    if !is_store && r0 == "zero" {
+        return .Some("")
+    }
+    let width: u64 = if m == "ld.b" || m == "ld.bu" || m == "st.b" {
+        1
+    } else if m == "ld.h" || m == "ld.hu" || m == "st.h" {
+        2
+    } else if m == "ld.w" || m == "ld.wu" || m == "st.w" || m == "ldptr.w" || m == "stptr.w" {
+        4
+    } else {
+        8
+    }
+    let signed = m == "ld.b" || m == "ld.h" || m == "ld.w" || m == "ldptr.w"
+    let off_tok = lal_imm_tok(off)
+    let b = lal_emit_ea("", lal_val(base), off_tok)
+    if is_store {
+        let b2 = lal_add(b, "__tmp1")
+        let b2 = lal_add(b2, lal_val(r0))
+        let b2 = lal_add(b2, "=")
+        return .Some(lal_store_mem(b2, width))
+    }
+    let b2 = lal_load_mem(b, width, signed)
+    let b3 = lal_add(b2, r0)
+    let b3 = lal_add(b3, "__tmp1")
+    .Some(lal_add(b3, "="))
+}
+
+/// Lifts `bstrins.*`/`bstrpick.*`.
+priv fn lal_lift_bitfield(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 4 {
+        return .None
+    }
+    let d = lal_parse_reg(parts[0])?
+    let a = lal_parse_reg(parts[1])?
+    let .Some(msb) = lal_parse_dec(parts[2]) else { return .None }
+    let .Some(lsb) = lal_parse_dec(parts[3]) else { return .None }
+    let is_w = m == "bstrins.w" || m == "bstrpick.w"
+    let maxpos: u64 = if is_w { 31 } else { 63 }
+    if msb > maxpos || lsb > maxpos || msb < lsb {
+        return .None
+    }
+    if d == "zero" {
+        return .Some("")
+    }
+    let len = msb - lsb + 1
+    let lowmask = lal_low_mask(len)
+    let av = lal_val(a)
+    if m == "bstrpick.w" {
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, "0xffffffff")
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, lal_imm_tok(lsb))
+        bld = lal_add(bld, ">>")
+        bld = lal_add(bld, lal_imm_tok(lowmask))
+        bld = lal_add(bld, "&")
+        return .Some(lal_word_finish(bld))
+    }
+    if m == "bstrpick.d" {
+        let bld = lal_add("", d)
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, lal_imm_tok(lsb))
+        bld = lal_add(bld, ">>")
+        bld = lal_add(bld, lal_imm_tok(lowmask))
+        bld = lal_add(bld, "&")
+        return .Some(lal_add(bld, "="))
+    }
+    let field_mask = (lowmask << lsb) & LAL_MASK64
+    if m == "bstrins.w" {
+        let keep = LAL_MASK32 ^ field_mask
+        let bld = lal_add("", d)
+        bld = lal_add(bld, d)
+        bld = lal_add(bld, lal_imm_tok(keep))
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, lal_imm_tok(lowmask))
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, lal_imm_tok(lsb))
+        bld = lal_add(bld, "<<")
+        bld = lal_add(bld, "|")
+        return .Some(lal_word_finish(bld))
+    }
+    if m == "bstrins.d" {
+        let keep = LAL_MASK64 ^ field_mask
+        let bld = lal_add("", d)
+        bld = lal_add(bld, d)
+        bld = lal_add(bld, lal_imm_tok(keep))
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, av)
+        bld = lal_add(bld, lal_imm_tok(lowmask))
+        bld = lal_add(bld, "&")
+        bld = lal_add(bld, lal_imm_tok(lsb))
+        bld = lal_add(bld, "<<")
+        bld = lal_add(bld, "|")
+        return .Some(lal_add(bld, "="))
+    }
+    .None
+}
+
+/// Resolves the target of a branch/jump from the decoded `.target` (preferring it) after
+/// validating that the operand text is an absolute literal.
+priv fn lal_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(parsed) = lal_parse_addr(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t)
+    }
+    .Some(parsed)
+}
+
+/// Emits `pc = next; cond ? { pc = target }`.
+priv fn lal_branch_with_cond(insn: Instruction, cond: str, target: u64) -> str {
+    let next = insn.addr.wrapping_add(insn.size)
+    let b = lal_set_imm("", "pc", next)
+    let b = lal_add(b, cond)
+    let b = lal_add(b, "?{")
+    let b = lal_add(b, "pc")
+    let b = lal_add(b, lal_imm_tok(target))
+    let b = lal_add(b, "=")
+    lal_add(b, "}")
+}
+
+/// Lifts a branch/jump instruction.
+priv fn lal_lift_branch(insn: Instruction, m: str, parts: Vec<str>) -> Option<str> {
+    if m == "beq" || m == "bne" || m == "blt" || m == "bge" || m == "bltu" || m == "bgeu" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let rj = lal_parse_reg(parts[0])?
+        let rd = lal_parse_reg(parts[1])?
+        let target = lal_target(insn, parts[2])?
+        let av = lal_val(rj)
+        let bv = lal_val(rd)
+        let cond = lal_add("", av)
+        if m == "beq" || m == "bne" {
+            let c = lal_add(cond, bv)
+            let c2 = if m == "beq" { lal_add(c, "==") } else { lal_add(c, "!=") }
+            return .Some(lal_branch_with_cond(insn, c2, target))
+        }
+        if m == "bltu" || m == "bgeu" {
+            let c = lal_add(cond, bv)
+            let c2 = if m == "bltu" { lal_add(c, "<") } else { lal_add(c, ">=") }
+            return .Some(lal_branch_with_cond(insn, c2, target))
+        }
+        let c = lal_add(cond, lal_imm_tok(LAL_SIGN64))
+        let c = lal_add(c, "^")
+        let c = lal_add(c, bv)
+        let c = lal_add(c, lal_imm_tok(LAL_SIGN64))
+        let c = lal_add(c, "^")
+        let c2 = if m == "blt" { lal_add(c, "<") } else { lal_add(c, ">=") }
+        return .Some(lal_branch_with_cond(insn, c2, target))
+    }
+    if m == "beqz" || m == "bnez" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let rj = lal_parse_reg(parts[0])?
+        let target = lal_target(insn, parts[1])?
+        let cond = lal_add("", lal_val(rj))
+        let cond = lal_add(cond, "0x0")
+        let cond2 = if m == "beqz" { lal_add(cond, "==") } else { lal_add(cond, "!=") }
+        return .Some(lal_branch_with_cond(insn, cond2, target))
+    }
+    if m == "b" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let target = lal_target(insn, parts[0])?
+        return .Some(lal_set_imm("", "pc", target))
+    }
+    if m == "bl" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let target = lal_target(insn, parts[0])?
+        let ret = insn.addr.wrapping_add(4)
+        let b = lal_set_imm("", "ra", ret)
+        return .Some(lal_set_imm(b, "pc", target))
+    }
+    if m == "jirl" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let rd = lal_parse_reg(parts[0])?
+        let rj = lal_parse_reg(parts[1])?
+        let .Some(off) = lal_parse_sbits(parts[2], 18) else { return .None }
+        let b = lal_add("", "__tmp0")
+        b = lal_add(b, lal_val(rj))
+        b = lal_add(b, lal_imm_tok(off))
+        b = lal_add(b, "+")
+        b = lal_add(b, "=")
+        let b = if rd == "zero" {
+            b
+        } else {
+            let n = insn.addr.wrapping_add(4)
+            lal_set_imm(b, rd, n)
+        }
+        let b = lal_set(b, "pc", "__tmp0")
+        return .Some(b)
+    }
+    if m == "jr" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let rj = lal_parse_reg(parts[0])?
+        return .Some(lal_set("", "pc", lal_val(rj)))
+    }
+    if m == "ret" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some(lal_set("", "pc", "ra"))
+    }
+    .None
+}
+
+/// Lifts one decoded LoongArch instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_loongarch(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > LAL_MAX_MNEMONIC || m.len() > LAL_MAX_TEXT {
+        return .None
+    }
+    if insn.operands.len() > LAL_MAX_TEXT {
+        return .None
+    }
+    let parts = lal_split_ops(insn.operands)?
+    if m == "nop" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "add.w" || m == "add.d" || m == "sub.w" || m == "sub.d" || m == "and" || m == "or"
+        || m == "xor" || m == "nor" || m == "slt" || m == "sltu" || m == "sll.w"
+        || m == "sll.d" || m == "srl.w" || m == "srl.d" || m == "sra.w" || m == "sra.d" {
+        return lal_lift_alu3(m, parts)
+    }
+    if m == "addi.w" || m == "addi.d" || m == "slti" || m == "sltui" || m == "andi"
+        || m == "ori" || m == "xori" || m == "slli.w" || m == "srli.w" || m == "srai.w"
+        || m == "slli.d" || m == "srli.d" || m == "srai.d" {
+        return lal_lift_alu_imm(m, parts)
+    }
+    if m == "lu12i.w" || m == "lu32i.d" || m == "lu52i.d" || m == "pcaddi"
+        || m == "pcalau12i" || m == "pcaddu12i" || m == "pcaddu18i" {
+        return lal_lift_upper(insn, m, parts)
+    }
+    if m == "ld.b" || m == "ld.bu" || m == "ld.h" || m == "ld.hu" || m == "ld.w"
+        || m == "ld.wu" || m == "ld.d" || m == "st.b" || m == "st.h" || m == "st.w"
+        || m == "st.d" || m == "ldptr.w" || m == "ldptr.d" || m == "stptr.w"
+        || m == "stptr.d" {
+        return lal_lift_mem(m, parts)
+    }
+    if m == "bstrins.w" || m == "bstrpick.w" || m == "bstrins.d" || m == "bstrpick.d" {
+        return lal_lift_bitfield(m, parts)
+    }
+    if m == "beq" || m == "beqz" || m == "bne" || m == "bnez" || m == "blt" || m == "bge"
+        || m == "bltu" || m == "bgeu" || m == "b" || m == "bl" || m == "jirl" || m == "jr"
+        || m == "ret" {
+        return lal_lift_branch(insn, m, parts)
+    }
+    .None
+}
+
+/// Decodes and lifts one LoongArch instruction at `addr` from `img` (`.None` when undecodable
+/// or unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_loongarch_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_loongarch(buf.view_of(), addr) else { return .None }
+    lift_loongarch(insn)
+}

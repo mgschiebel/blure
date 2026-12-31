@@ -1,0 +1,1268 @@
+/// Xtensa (LX106/ESP8266-class subset from `xtensa.blood`) → ESIL lifter: turns one decoded
+/// `Instruction` into a comma-separated expression that `engine.eval_esil` (il.blood) can run.
+/// Pure and deterministic: the same instruction always gives the same string. Unsupported,
+/// illegal or malformed instructions return `.None`; oversized mnemonic/operand text is rejected
+/// before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `a0`..`a15` are 32-bit address registers (writes are masked with `0xffffffff`). `a1` is the
+///   Windsor-ABI stack pointer; the lifter uses the decoder's `a1` name directly and does not
+///   synthesize a separate `sp` alias.
+/// - `pc` is the 32-bit program counter (masked with `0xffffffff`), matching decoder targets and
+///   fallthrough `(addr + size) & 0xffffffff`. Ordinary instructions do not advance `pc`.
+///   Conditional branches write the fallthrough first and then conditionally overwrite `pc` with
+///   the decoded target. Calls store the return address in `a0` (all `call*`/`callx*` forms; no
+///   register-window rotation or callinc packing is modeled) and `ret`/`ret.n`/`retw`/`retw.n`
+///   jump to `a0`.
+/// - `sar` is the 6-bit shift-amount register (masked with `0x3f`). `lbeg`, `lend`, `lcount` and
+///   `fb` are carried as named 32-bit registers for `rsr`/`wsr`/`xsr` and `loop*`; other special
+///   registers are not modeled and their transfers lift to `.None`.
+/// - No flags are modeled (base Xtensa has no condition flags; branches compare registers or
+///   bits). The VM's own `carry`/`zero`/`sign` booleans are incidental.
+///
+/// Memory is flat byte-addressed little-endian with 32-bit wrapped effective addresses
+/// (`(aN + offset) & 0xffffffff`):
+/// Supported decoder subset (everything else returns `.None`):
+/// - Fixed/narrow moves and constants: `nop`, `nop.n`, `movi`, `movi.n`, `mov`, `mov.n`,
+///   `addi`, `addi.n`, `addmi`.
+/// - Integer ALU: `add`, `add.n`, `sub`, `addx2`/`addx4`/`addx8`, `subx2`/`subx4`/`subx8`,
+///   `and`, `or`, `xor`, `neg`, `abs`, `min`, `max`, `minu`, `maxu`, `extui`, `mull`, `mul16u`,
+///   `mul16s`, `muluh`, `mulsh`, `quos`, `quou`, `rems`, `remu` (divide/remainder by zero
+///   yields 0 instead of trapping `eval_esil`; signed division truncates toward zero).
+/// - Shifts: immediate `slli`/`srli`/`srai`; SAR-based `sll`/`srl`/`sra`/`src`;
+///   synthetic/decoder-listed `ssa8l`, `ssr`, `ssl` (and `ssa8b`) set `sar`.
+///   `sll` shifts left by `(32 - sar)`, `srl`/`sra`/`src` shift right by `sar` (per Xtensa ISA).
+/// - Loads `l8ui`/`l8si`/`l16ui`/`l16si`/`l32i`/`l32i.n`/`l32r` and stores
+///   `s8i`/`s16i`/`s32i`/`s32i.n`. `l32r` loads the word at the decoded absolute literal
+///   target. Unsigned loads zero-extend, signed loads sign-extend to 32 bits.
+/// - Branches `beq`/`bne`/`blt`/`bge`/`bltu`/`bgeu`/`bnone`/`bany`/`ball`/`bnall`/`bbc`/`bbs`/
+///   `bbci`/`bbsi`/`beqz`/`bnez`/`bltz`/`bgez`/`beqi`/`bnei`/`blti`/`bgei`/`bltui`/`bgeui`/
+///   `beqz.n`/`bnez.n`; jumps/calls `j`/`jx`/`call0`/`call4`/`call8`/`call12`/`callx0`/
+///   `callx4`/`callx8`/`callx12`/`ret`/`ret.n`/`retw`/`retw.n`; loops `loop`/`loopnez`/
+///   `loopgtz` (set `lbeg`/`lend`/`lcount`, `lcount = aN - 1`, and `loopnez`/`loopgtz` skip
+///   to the decoded target when the count is zero/non-positive).
+/// - `entry` adjusts the decoded stack register (normally `a1`) by the decoded frame size
+///   (window rotation is not modeled).
+/// - `rsr`/`wsr`/`xsr` for `lbeg`/`lend`/`lcount`/`sar`/`fb`.
+///
+/// Not lifted (`.None`): FPU loads/stores and any `f*` operand (`lsi`, `ssi`, `lsip`, `ssip`),
+/// atomic compare-store `s32c1i`, system/sync ops (`syscall`, `break`, `waiti`, `isync`, `rsync`,
+/// `esync`, `dsync`, `excw`, `memw`, `extw`), Boolean-option `bf`/`bt` and `movsp` (not decoded
+/// by this decoder), unknown/`???` instructions and malformed operands.
+///
+/// Scratch registers `__tmp0` (effective address/working target), `__tmp1` (loaded/stored value)
+/// and `__tmp2` (shift count/saved special register) are written by lifts and stay in the
+/// resulting `IlState.regs`. Every expression consumes its operands and stays well inside
+/// `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const XTL_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text accepted.
+priv const XTL_MAX_TEXT: u64 = 96
+/// Longest numeric literal accepted.
+priv const XTL_MAX_NUM: u64 = 24
+/// Most comma-separated operands accepted.
+priv const XTL_MAX_PARTS: u64 = 4
+
+priv const XTL_MASK32: u64 = 0xffffffff
+priv const XTL_SIGN32: u64 = 0x80000000
+priv const XTL_MASK64: u64 = 0xffffffffffffffff
+priv const XTL_SIGN64: u64 = 0x8000000000000000
+
+priv const XTL_REG: [str; 16] = [
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+    "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15",
+]
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn xtl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn xtl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn xtl_set(out: str, dst: str, src: str) -> str {
+    let b = xtl_add(out, dst)
+    b = xtl_add(b, src)
+    xtl_add(b, "=")
+}
+
+priv fn xtl_set_imm(out: str, dst: str, v: u64) -> str {
+    xtl_set(out, dst, xtl_imm_tok(v))
+}
+
+/// Emits `dst = value_expr & mask`; `value_expr` may contain comma-separated tokens leaving
+/// one value on the stack.
+priv fn xtl_assign_mask(out: str, dst: str, value_expr: str, mask: u64) -> str {
+    let b = xtl_add(out, dst)
+    b = xtl_add(b, value_expr)
+    b = xtl_add(b, xtl_imm_tok(mask))
+    b = xtl_add(b, "&")
+    xtl_add(b, "=")
+}
+
+/// Emits `dst = value_expr` (no mask); `value_expr` may itself contain commas.
+priv fn xtl_assign_expr(out: str, dst: str, value_expr: str) -> str {
+    let b = xtl_add(out, dst)
+    b = xtl_add(b, value_expr)
+    xtl_add(b, "=")
+}
+
+priv fn xtl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn xtl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > XTL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if xtl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses a non-negative `0x`-hex or decimal literal.
+priv fn xtl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > XTL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return xtl_parse_digits(text[2..], 16)
+    }
+    xtl_parse_digits(text, 10)
+}
+
+/// Parses an optionally negated literal into `(negative, magnitude)`.
+priv fn xtl_parse_lit(text: str) -> Option<(bool, u64)> {
+    if text.is_empty() || text.len() > XTL_MAX_NUM + 1 {
+        return .None
+    }
+    if text.byte(0) == '-' {
+        let .Some(mag) = xtl_parse_num(text[1..]) else { return .None }
+        return .Some((true, mag))
+    }
+    let .Some(mag) = xtl_parse_num(text) else { return .None }
+    .Some((false, mag))
+}
+
+/// Converts `(negative, magnitude)` to a 64-bit two's-complement bit pattern.
+priv fn xtl_two_comp(neg: bool, mag: u64) -> u64 {
+    if neg && mag != 0 {
+        std.u64.MAX - mag + 1
+    } else {
+        mag
+    }
+}
+
+/// Parses a signed immediate to its 64-bit two's-complement value (bounded to 32-bit magnitude).
+priv fn xtl_parse_signed(text: str) -> Option<u64> {
+    let .Some((neg, mag)) = xtl_parse_lit(text) else { return .None }
+    if mag > XTL_MASK32 {
+        return .None
+    }
+    .Some(xtl_two_comp(neg, mag))
+}
+
+/// Parses an absolute target literal (no sign).
+priv fn xtl_parse_addr(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) == '-' {
+        return .None
+    }
+    xtl_parse_num(text)
+}
+
+/// Maps a decoder GP register name to its canonical name; anything else is `.None`.
+priv fn xtl_parse_reg(text: str) -> Option<str> {
+    if text.is_empty() || text.len() > 3 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < 16 {
+        if text == XTL_REG[i] {
+            return .Some(XTL_REG[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Maps a modeled special register name; other decoder special names are unsupported.
+priv fn xtl_parse_special(text: str) -> Option<str> {
+    if text == "lbeg" || text == "lend" || text == "lcount" || text == "sar" || text == "fb" {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+priv fn xtl_special_mask(name: str) -> u64 {
+    if name == "sar" {
+        0x3f
+    } else {
+        XTL_MASK32
+    }
+}
+
+/// Splits operand text on commas into at most four trimmed non-empty parts.
+priv fn xtl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > XTL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= XTL_MAX_PARTS - 1 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= XTL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Token sequence computing the sign-extended 64-bit value of the low 32 bits of `tok`.
+priv fn xtl_sext32_expr(tok: str) -> str {
+    let b = xtl_add("", tok)
+    b = xtl_add(b, "0xffffffff")
+    b = xtl_add(b, "&")
+    b = xtl_add(b, "dup")
+    b = xtl_add(b, "0x1f")
+    b = xtl_add(b, ">>")
+    b = xtl_add(b, "0x100000000")
+    b = xtl_add(b, "*")
+    xtl_add(b, "-")
+}
+
+/// Token sequence sign-extending `tok`'s low `bits` bits and masking to 32 bits.
+priv fn xtl_sext_bits_expr(tok: str, bits: u64) -> str {
+    let b = xtl_add("", tok)
+    b = xtl_add(b, xtl_imm_tok((1 << bits) - 1))
+    b = xtl_add(b, "&")
+    b = xtl_add(b, "dup")
+    b = xtl_add(b, xtl_imm_tok(bits - 1))
+    b = xtl_add(b, ">>")
+    b = xtl_add(b, xtl_imm_tok(1 << bits))
+    b = xtl_add(b, "*")
+    b = xtl_add(b, "-")
+    b = xtl_add(b, "0xffffffff")
+    xtl_add(b, "&")
+}
+
+/// Token sequence computing arithmetic 64-bit shift right of `src_expr` by `n_expr`.
+priv fn xtl_sra64_expr(src_expr: str, n_expr: str) -> str {
+    let b = xtl_add("", src_expr)
+    b = xtl_add(b, n_expr)
+    b = xtl_add(b, ">>")
+    b = xtl_add(b, src_expr)
+    b = xtl_add(b, "0x3f")
+    b = xtl_add(b, ">>")
+    b = xtl_add(b, xtl_imm_tok(XTL_MASK64))
+    b = xtl_add(b, "64")
+    b = xtl_add(b, n_expr)
+    b = xtl_add(b, "-")
+    b = xtl_add(b, "<<")
+    b = xtl_add(b, "*")
+    xtl_add(b, "|")
+}
+
+priv fn xtl_emit_ea(base: str, off_tok: str) -> str {
+    let b = xtl_add("", "__tmp0")
+    b = xtl_add(b, base)
+    b = xtl_add(b, off_tok)
+    b = xtl_add(b, "+")
+    b = xtl_add(b, "0xffffffff")
+    b = xtl_add(b, "&")
+    xtl_add(b, "=")
+}
+
+/// Loads `width` little-endian bytes at `__tmp0` into `__tmp1`.
+priv fn xtl_load_mem(out: str, width: u64) -> str {
+    let b = xtl_add(out, "__tmp1")
+    b = xtl_add(b, "[__tmp0]")
+    b = xtl_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = xtl_add(b, "__tmp0")
+        b = xtl_add(b, "__tmp0")
+        b = xtl_add(b, "0x1")
+        b = xtl_add(b, "+")
+        b = xtl_add(b, "0xffffffff")
+        b = xtl_add(b, "&")
+        b = xtl_add(b, "=")
+        b = xtl_add(b, "__tmp1")
+        b = xtl_add(b, "[__tmp0]")
+        b = xtl_add(b, xtl_imm_tok(i * 8))
+        b = xtl_add(b, "<<")
+        b = xtl_add(b, "__tmp1")
+        b = xtl_add(b, "|")
+        b = xtl_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Stores `width` little-endian bytes of `__tmp1` at `__tmp0`.
+priv fn xtl_store_mem(out: str, width: u64) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < width {
+        b = xtl_add(b, "__tmp1")
+        b = xtl_add(b, "=[__tmp0]")
+        if i + 1 < width {
+            b = xtl_add(b, "__tmp0")
+            b = xtl_add(b, "__tmp0")
+            b = xtl_add(b, "0x1")
+            b = xtl_add(b, "+")
+            b = xtl_add(b, "0xffffffff")
+            b = xtl_add(b, "&")
+            b = xtl_add(b, "=")
+            b = xtl_add(b, "__tmp1")
+            b = xtl_add(b, "__tmp1")
+            b = xtl_add(b, "0x8")
+            b = xtl_add(b, ">>")
+            b = xtl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Resolves a decoded absolute branch/loop/literal target after validating its operand text.
+priv fn xtl_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(parsed) = xtl_parse_addr(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & XTL_MASK32)
+    }
+    .Some(parsed & XTL_MASK32)
+}
+
+/// Emits `pc = next; cond ? { pc = target }` with 32-bit fallthrough.
+priv fn xtl_branch_with_cond(insn: Instruction, cond: str, target: u64) -> str {
+    let next = insn.addr.wrapping_add(insn.size) & XTL_MASK32
+    let b = xtl_set_imm("", "pc", next)
+    let b = xtl_add(b, cond)
+    let b = xtl_add(b, "?{")
+    let b = xtl_add(b, "pc")
+    let b = xtl_add(b, xtl_imm_tok(target))
+    let b = xtl_add(b, "=")
+    xtl_add(b, "}")
+}
+
+/// Builds `((a & mask) == b & mask)` style unsigned binary conditions.
+priv fn xtl_cond_unsigned(a: str, b: str, op: str) -> str {
+    let c = xtl_add("", a)
+    c = xtl_add(c, "0xffffffff")
+    c = xtl_add(c, "&")
+    c = xtl_add(c, b)
+    c = xtl_add(c, "0xffffffff")
+    c = xtl_add(c, "&")
+    xtl_add(c, op)
+}
+
+/// Builds signed 32-bit comparison conditions by biasing bit 31.
+priv fn xtl_cond_signed(a: str, b: str, op: str) -> str {
+    let c = xtl_add("", a)
+    c = xtl_add(c, "0xffffffff")
+    c = xtl_add(c, "&")
+    c = xtl_add(c, "0x80000000")
+    c = xtl_add(c, "^")
+    c = xtl_add(c, b)
+    c = xtl_add(c, "0xffffffff")
+    c = xtl_add(c, "&")
+    c = xtl_add(c, "0x80000000")
+    c = xtl_add(c, "^")
+    xtl_add(c, op)
+}
+
+/// Builds a signed 32-bit comparison of register `a` against a 32-bit constant.
+priv fn xtl_cond_signed_imm(a: str, imm32: u64, op: str) -> str {
+    let c = xtl_add("", a)
+    c = xtl_add(c, "0xffffffff")
+    c = xtl_add(c, "&")
+    c = xtl_add(c, "0x80000000")
+    c = xtl_add(c, "^")
+    c = xtl_add(c, xtl_imm_tok(imm32 ^ 0x80000000))
+    xtl_add(c, op)
+}
+
+/// Builds an unsigned 32-bit comparison of register `a` against a 32-bit constant.
+priv fn xtl_cond_unsigned_imm(a: str, imm32: u64, op: str) -> str {
+    let c = xtl_add("", a)
+    c = xtl_add(c, "0xffffffff")
+    c = xtl_add(c, "&")
+    c = xtl_add(c, xtl_imm_tok(imm32))
+    xtl_add(c, op)
+}
+
+/// Lifts a three-register integer ALU instruction.
+priv fn xtl_lift_alu3(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let d = xtl_parse_reg(parts[0])?
+    let a = xtl_parse_reg(parts[1])?
+    let b = xtl_parse_reg(parts[2])?
+    if m == "and" || m == "or" || m == "xor" {
+        let op = if m == "and" {
+            "&"
+        } else if m == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        let val = xtl_add("", a)
+        val = xtl_add(val, b)
+        val = xtl_add(val, op)
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "add" || m == "add.n" || m == "sub" || m == "sub.n" {
+        let op = if m == "add" || m == "add.n" { "+" } else { "-" }
+        let val = xtl_add("", a)
+        val = xtl_add(val, b)
+        val = xtl_add(val, op)
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "addx2" || m == "addx4" || m == "addx8" || m == "subx2" || m == "subx4"
+        || m == "subx8" {
+        let shift: u64 = if m == "addx2" || m == "subx2" {
+            1
+        } else if m == "addx4" || m == "subx4" {
+            2
+        } else {
+            3
+        }
+        let op = if m == "addx2" || m == "addx4" || m == "addx8" { "+" } else { "-" }
+        let val = xtl_add("", a)
+        val = xtl_add(val, xtl_imm_tok(shift))
+        val = xtl_add(val, "<<")
+        val = xtl_add(val, b)
+        val = xtl_add(val, op)
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "min" || m == "max" || m == "minu" || m == "maxu" {
+        let cond = if m == "min" {
+            xtl_cond_signed(a, b, ">")
+        } else if m == "max" {
+            xtl_cond_signed(a, b, "<")
+        } else if m == "minu" {
+            xtl_cond_unsigned(a, b, ">")
+        } else {
+            xtl_cond_unsigned(a, b, "<")
+        }
+        let out = xtl_assign_expr("", "__tmp2", cond)
+        let out = xtl_assign_mask(out, d, a, XTL_MASK32)
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, "?{")
+        let out = xtl_assign_mask(out, d, b, XTL_MASK32)
+        return .Some(xtl_add(out, "}"))
+    }
+    if m == "mull" {
+        let val = xtl_add("", a)
+        val = xtl_add(val, b)
+        val = xtl_add(val, "*")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "mul16u" {
+        let val = xtl_add("", a)
+        val = xtl_add(val, "0xffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, b)
+        val = xtl_add(val, "0xffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, "*")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "mul16s" {
+        let val = xtl_sext_bits_expr(a, 16)
+        val = xtl_add(val, xtl_sext_bits_expr(b, 16))
+        val = xtl_add(val, "*")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "muluh" {
+        let val = xtl_add("", a)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, b)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, "*")
+        val = xtl_add(val, "0x20")
+        val = xtl_add(val, ">>")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "mulsh" {
+        let val = xtl_add("", xtl_sext32_expr(a))
+        val = xtl_add(val, xtl_sext32_expr(b))
+        val = xtl_add(val, "*")
+        val = xtl_add(val, "0x20")
+        val = xtl_add(val, ">>")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "quou" || m == "remu" {
+        let op = if m == "quou" { "/" } else { "%" }
+        let out = xtl_assign_mask("", "__tmp0", b, XTL_MASK32)
+        let out = xtl_set_imm(out, "__tmp2", 0)
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, "0x0")
+        let out = xtl_add(out, "!=")
+        let out = xtl_add(out, "?{")
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, a)
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, op)
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        let out = xtl_add(out, "}")
+        return .Some(xtl_assign_mask(out, d, "__tmp2", XTL_MASK32))
+    }
+    if m == "quos" || m == "rems" {
+        let op = if m == "quos" { "/" } else { "%" }
+        let out = xtl_assign_mask("", "__tmp0", b, XTL_MASK32)
+        let out = xtl_set_imm(out, "__tmp2", 0)
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, "0x0")
+        let out = xtl_add(out, "!=")
+        let out = xtl_add(out, "?{")
+        if m == "quos" {
+            let out2 = xtl_add(out, "__tmp1")
+            let out2 = xtl_add(out2, a)
+            let out2 = xtl_add(out2, "0xffffffff")
+            let out2 = xtl_add(out2, "&")
+            let out2 = xtl_add(out2, b)
+            let out2 = xtl_add(out2, "0xffffffff")
+            let out2 = xtl_add(out2, "&")
+            let out2 = xtl_add(out2, "^")
+            let out2 = xtl_add(out2, "0x1f")
+            let out2 = xtl_add(out2, ">>")
+            let out2 = xtl_add(out2, "0x1")
+            let out2 = xtl_add(out2, "&")
+            let out2 = xtl_add(out2, "=")
+            out = out2
+        } else {
+            let out2 = xtl_add(out, "__tmp1")
+            let out2 = xtl_add(out2, a)
+            let out2 = xtl_add(out2, "0x80000000")
+            let out2 = xtl_add(out2, "&")
+            let out2 = xtl_add(out2, "?{")
+            let out2 = xtl_add(out2, "__tmp1")
+            let out2 = xtl_add(out2, "0x1")
+            let out2 = xtl_add(out2, "=")
+            let out2 = xtl_add(out2, "}")
+            out = out2
+        }
+        // Convert divisor __tmp0 to magnitude.
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, "0x80000000")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "?{")
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, "0x0")
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, "-")
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        let out = xtl_add(out, "}")
+        // Dividend magnitude in __tmp3.
+        let out = xtl_assign_mask(out, "__tmp3", a, XTL_MASK32)
+        let out = xtl_add(out, "__tmp3")
+        let out = xtl_add(out, "0x80000000")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "?{")
+        let out = xtl_add(out, "__tmp3")
+        let out = xtl_add(out, "0x0")
+        let out = xtl_add(out, "__tmp3")
+        let out = xtl_add(out, "-")
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        let out = xtl_add(out, "}")
+        // Magnitude result.
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, "__tmp3")
+        let out = xtl_add(out, "__tmp0")
+        let out = xtl_add(out, op)
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        // Negate if sign flag __tmp1 is set.
+        let out = xtl_add(out, "__tmp1")
+        let out = xtl_add(out, "?{")
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, "0x0")
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, "-")
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        let out = xtl_add(out, "}")
+        let out = xtl_add(out, "}")
+        return .Some(xtl_assign_mask(out, d, "__tmp2", XTL_MASK32))
+    }
+    .None
+}
+
+/// Lifts an immediate/narrow arithmetic or move instruction.
+priv fn xtl_lift_imm(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 && !(m == "movi" || m == "movi.n" || m == "mov" || m == "mov.n") {
+        return .None
+    }
+    if m == "movi" || m == "movi.n" || m == "mov" || m == "mov.n" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        if m == "movi" || m == "movi.n" {
+            let .Some(imm) = xtl_parse_signed(parts[1]) else { return .None }
+            return .Some(xtl_set_imm("", d, imm & XTL_MASK32))
+        }
+        let s = xtl_parse_reg(parts[1])?
+        return .Some(xtl_assign_mask("", d, s, XTL_MASK32))
+    }
+    if m == "addi" || m == "addi.n" || m == "addmi" {
+        let d = xtl_parse_reg(parts[0])?
+        let s = xtl_parse_reg(parts[1])?
+        let .Some(imm) = xtl_parse_signed(parts[2]) else { return .None }
+        let val = xtl_add("", s)
+        val = xtl_add(val, xtl_imm_tok(imm & XTL_MASK32))
+        val = xtl_add(val, "+")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    .None
+}
+
+/// Lifts immediate shift instructions.
+priv fn xtl_lift_shift_imm(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 3 {
+        return .None
+    }
+    let d = xtl_parse_reg(parts[0])?
+    let s = xtl_parse_reg(parts[1])?
+    let .Some(sh) = xtl_parse_num(parts[2]) else { return .None }
+    if m == "slli" {
+        if sh > 32 {
+            return .None
+        }
+        let val = xtl_add("", s)
+        val = xtl_add(val, xtl_imm_tok(sh))
+        val = xtl_add(val, "<<")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "srli" {
+        if sh > 31 {
+            return .None
+        }
+        let val = xtl_add("", s)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, xtl_imm_tok(sh))
+        val = xtl_add(val, ">>")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "srai" {
+        if sh > 31 {
+            return .None
+        }
+        let val = xtl_sra64_expr(xtl_sext32_expr(s), xtl_imm_tok(sh))
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    .None
+}
+
+/// Lifts SAR-based and synthetic shift-amount setup instructions.
+priv fn xtl_lift_shift_sar(m: str, parts: Vec<str>) -> Option<str> {
+    if m == "ssr" || m == "ssl" || m == "ssa8l" || m == "ssa8b" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let s = xtl_parse_reg(parts[0])?
+        if m == "ssr" {
+            let out = xtl_add("", "sar")
+            let out = xtl_add(out, s)
+            let out = xtl_add(out, "0x1f")
+            let out = xtl_add(out, "&")
+            return .Some(xtl_add(out, "="))
+        }
+        if m == "ssl" {
+            let out = xtl_add("", "sar")
+            let out = xtl_add(out, "0x20")
+            let out = xtl_add(out, s)
+            let out = xtl_add(out, "0x1f")
+            let out = xtl_add(out, "&")
+            let out = xtl_add(out, "-")
+            return .Some(xtl_add(out, "="))
+        }
+        if m == "ssa8l" {
+            let out = xtl_add("", "sar")
+            let out = xtl_add(out, s)
+            let out = xtl_add(out, "0x3")
+            let out = xtl_add(out, "&")
+            let out = xtl_add(out, "0x8")
+            let out = xtl_add(out, "*")
+            return .Some(xtl_add(out, "="))
+        }
+        let out = xtl_add("", "sar")
+        let out = xtl_add(out, "0x20")
+        let out = xtl_add(out, s)
+        let out = xtl_add(out, "0x3")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "0x8")
+        let out = xtl_add(out, "*")
+        let out = xtl_add(out, "-")
+        return .Some(xtl_add(out, "="))
+    }
+    if m == "sll" || m == "srl" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        let s = xtl_parse_reg(parts[1])?
+        if m == "sll" {
+            let val = xtl_add("", s)
+            val = xtl_add(val, "0xffffffff")
+            val = xtl_add(val, "&")
+            val = xtl_add(val, "0x20")
+            val = xtl_add(val, "sar")
+            val = xtl_add(val, "0x3f")
+            val = xtl_add(val, "&")
+            val = xtl_add(val, "-")
+            val = xtl_add(val, "<<")
+            return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+        }
+        let val = xtl_add("", s)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, "sar")
+        val = xtl_add(val, "0x3f")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, ">>")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "sra" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        let s = xtl_parse_reg(parts[1])?
+        let out = xtl_add("", "__tmp2")
+        let out = xtl_add(out, "sar")
+        let out = xtl_add(out, "0x3f")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, "0x1f")
+        let out = xtl_add(out, ">")
+        let out = xtl_add(out, "?{")
+        let out = xtl_add(out, "__tmp2")
+        let out = xtl_add(out, "0x1f")
+        let out = xtl_add(out, "=")
+        let out = xtl_add(out, "}")
+        let val = xtl_sra64_expr(xtl_sext32_expr(s), "__tmp2")
+        return .Some(xtl_assign_mask(out, d, val, XTL_MASK32))
+    }
+    if m == "src" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        let a = xtl_parse_reg(parts[1])?
+        let b = xtl_parse_reg(parts[2])?
+        let val = xtl_add("", a)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, "0x20")
+        val = xtl_add(val, "<<")
+        val = xtl_add(val, b)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, "|")
+        val = xtl_add(val, "sar")
+        val = xtl_add(val, "0x3f")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, ">>")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    .None
+}
+
+/// Lifts `extui` and unary neg/abs.
+priv fn xtl_lift_extui_neg_abs(m: str, parts: Vec<str>) -> Option<str> {
+    if m == "extui" {
+        if parts.len() != 4 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        let s = xtl_parse_reg(parts[1])?
+        let .Some(shift) = xtl_parse_num(parts[2]) else { return .None }
+        let .Some(width) = xtl_parse_num(parts[3]) else { return .None }
+        if shift > 31 || width == 0 || width > 32 {
+            return .None
+        }
+        let lowmask: u64 = if width >= 32 { XTL_MASK32 } else { (1 << width) - 1 }
+        let val = xtl_add("", s)
+        val = xtl_add(val, "0xffffffff")
+        val = xtl_add(val, "&")
+        val = xtl_add(val, xtl_imm_tok(shift))
+        val = xtl_add(val, ">>")
+        val = xtl_add(val, xtl_imm_tok(lowmask))
+        val = xtl_add(val, "&")
+        return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+    }
+    if m == "neg" || m == "abs" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        let s = xtl_parse_reg(parts[1])?
+        if m == "neg" {
+            let val = xtl_add("", "0x0")
+            val = xtl_add(val, s)
+            val = xtl_add(val, "-")
+            return .Some(xtl_assign_mask("", d, val, XTL_MASK32))
+        }
+        let out = xtl_assign_mask("", d, s, XTL_MASK32)
+        let out = xtl_add(out, s)
+        let out = xtl_add(out, "0x80000000")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "?{")
+        let neg = xtl_add("", "0x0")
+        let neg = xtl_add(neg, s)
+        let neg = xtl_add(neg, "0xffffffff")
+        let neg = xtl_add(neg, "&")
+        let neg = xtl_add(neg, "-")
+        let out = xtl_assign_mask(out, d, neg, XTL_MASK32)
+        return .Some(xtl_add(out, "}"))
+    }
+    .None
+}
+
+/// Lifts one load/store instruction (including `l32r`).
+priv fn xtl_lift_mem(insn: Instruction, m: str, parts: Vec<str>) -> Option<str> {
+    if m == "l32r" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let d = xtl_parse_reg(parts[0])?
+        let target = xtl_target(insn, parts[1])?
+        let out = xtl_set_imm("", "__tmp0", target)
+        let out = xtl_load_mem(out, 4)
+        return .Some(xtl_assign_mask(out, d, "__tmp1", XTL_MASK32))
+    }
+    if parts.len() != 3 {
+        return .None
+    }
+    if m == "l8ui" || m == "l8si" || m == "l16ui" || m == "l16si" || m == "l32i"
+        || m == "l32i.n" {
+        let d = xtl_parse_reg(parts[0])?
+        let base = xtl_parse_reg(parts[1])?
+        let .Some(off) = xtl_parse_num(parts[2]) else { return .None }
+        if off > XTL_MASK32 {
+            return .None
+        }
+        let width: u64 = if m == "l8ui" || m == "l8si" {
+            1
+        } else if m == "l16ui" || m == "l16si" {
+            2
+        } else {
+            4
+        }
+        let out = xtl_emit_ea(base, xtl_imm_tok(off))
+        let out = xtl_load_mem(out, width)
+        if m == "l8si" {
+            let val = xtl_sext_bits_expr("__tmp1", 8)
+            return .Some(xtl_assign_mask(out, d, val, XTL_MASK32))
+        }
+        if m == "l16si" {
+            let val = xtl_sext_bits_expr("__tmp1", 16)
+            return .Some(xtl_assign_mask(out, d, val, XTL_MASK32))
+        }
+        if m == "l16ui" {
+            return .Some(xtl_assign_mask(out, d, "__tmp1", 0xffff))
+        }
+        if m == "l8ui" {
+            return .Some(xtl_assign_mask(out, d, "__tmp1", 0xff))
+        }
+        return .Some(xtl_assign_mask(out, d, "__tmp1", XTL_MASK32))
+    }
+    if m == "s8i" || m == "s16i" || m == "s32i" || m == "s32i.n" {
+        let s = xtl_parse_reg(parts[0])?
+        let base = xtl_parse_reg(parts[1])?
+        let .Some(off) = xtl_parse_num(parts[2]) else { return .None }
+        if off > XTL_MASK32 {
+            return .None
+        }
+        let width: u64 = if m == "s8i" {
+            1
+        } else if m == "s16i" {
+            2
+        } else {
+            4
+        }
+        let out = xtl_emit_ea(base, xtl_imm_tok(off))
+        let out = xtl_assign_mask(out, "__tmp1", s, XTL_MASK32)
+        return .Some(xtl_store_mem(out, width))
+    }
+    .None
+}
+
+/// Lifts `rsr`/`wsr`/`xsr` for modeled special registers.
+priv fn xtl_lift_special(m: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let r = xtl_parse_reg(parts[0])?
+    let sr = xtl_parse_special(parts[1])?
+    let mask = xtl_special_mask(sr)
+    if m == "rsr" {
+        return .Some(xtl_assign_mask("", r, sr, mask))
+    }
+    if m == "wsr" {
+        return .Some(xtl_assign_mask("", sr, r, mask))
+    }
+    if m == "xsr" {
+        let out = xtl_assign_mask("", "__tmp2", sr, mask)
+        let out = xtl_assign_mask(out, sr, r, mask)
+        return .Some(xtl_assign_mask(out, r, "__tmp2", XTL_MASK32))
+    }
+    .None
+}
+
+/// Lifts conditional branches, jumps, calls, returns and loops.
+priv fn xtl_lift_branch(insn: Instruction, m: str, parts: Vec<str>) -> Option<str> {
+    if m == "beq" || m == "bne" || m == "blt" || m == "bge" || m == "bltu" || m == "bgeu" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let b = xtl_parse_reg(parts[1])?
+        let target = xtl_target(insn, parts[2])?
+        let cond = if m == "beq" {
+            xtl_cond_unsigned(a, b, "==")
+        } else if m == "bne" {
+            xtl_cond_unsigned(a, b, "!=")
+        } else if m == "blt" {
+            xtl_cond_signed(a, b, "<")
+        } else if m == "bge" {
+            xtl_cond_signed(a, b, ">=")
+        } else if m == "bltu" {
+            xtl_cond_unsigned(a, b, "<")
+        } else {
+            xtl_cond_unsigned(a, b, ">=")
+        }
+        return .Some(xtl_branch_with_cond(insn, cond, target))
+    }
+    if m == "bnone" || m == "bany" || m == "ball" || m == "bnall" || m == "bbc" || m == "bbs" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let b = xtl_parse_reg(parts[1])?
+        let target = xtl_target(insn, parts[2])?
+        let cond = if m == "bnone" || m == "bany" {
+            let c = xtl_add("", a)
+            let c = xtl_add(c, b)
+            let c = xtl_add(c, "&")
+            let c = xtl_add(c, "0xffffffff")
+            let c = xtl_add(c, "&")
+            let c = xtl_add(c, "0x0")
+            xtl_add(c, if m == "bnone" { "==" } else { "!=" })
+        } else if m == "ball" || m == "bnall" {
+            let c = xtl_add("", a)
+            let c = xtl_add(c, "0xffffffff")
+            let c = xtl_add(c, "&")
+            let c = xtl_add(c, b)
+            let c = xtl_add(c, "0xffffffff")
+            let c = xtl_add(c, "&")
+            let c = xtl_add(c, "&")
+            let c = xtl_add(c, b)
+            let c = xtl_add(c, "0xffffffff")
+            let c = xtl_add(c, "&")
+            xtl_add(c, if m == "ball" { "==" } else { "!=" })
+        } else {
+            let c = xtl_add("", a)
+            let c = xtl_add(c, b)
+            let c = xtl_add(c, "0x1f")
+            let c = xtl_add(c, "&")
+            let c = xtl_add(c, ">>")
+            let c = xtl_add(c, "0x1")
+            let c = xtl_add(c, "&")
+            if m == "bbc" {
+                let c2 = xtl_add(c, "0x0")
+                xtl_add(c2, "==")
+            } else {
+                let c2 = xtl_add(c, "0x0")
+                xtl_add(c2, "!=")
+            }
+        }
+        return .Some(xtl_branch_with_cond(insn, cond, target))
+    }
+    if m == "bbci" || m == "bbsi" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let .Some(bit) = xtl_parse_num(parts[1]) else { return .None }
+        if bit > 31 {
+            return .None
+        }
+        let target = xtl_target(insn, parts[2])?
+        let c = xtl_add("", a)
+        let c = xtl_add(c, xtl_imm_tok(bit))
+        let c = xtl_add(c, ">>")
+        let c = xtl_add(c, "0x1")
+        let c = xtl_add(c, "&")
+        let c = xtl_add(c, "0x0")
+        let cond = xtl_add(c, if m == "bbci" { "==" } else { "!=" })
+        return .Some(xtl_branch_with_cond(insn, cond, target))
+    }
+    if m == "beqz" || m == "bnez" || m == "beqz.n" || m == "bnez.n" || m == "bltz" || m == "bgez" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let target = xtl_target(insn, parts[1])?
+        if m == "beqz" || m == "bnez" || m == "beqz.n" || m == "bnez.n" {
+            let op = if m == "beqz" || m == "beqz.n" { "==" } else { "!=" }
+            let cond = xtl_cond_unsigned_imm(a, 0, op)
+            return .Some(xtl_branch_with_cond(insn, cond, target))
+        }
+        let c = xtl_add("", a)
+        let c = xtl_add(c, "0x80000000")
+        let c = xtl_add(c, "&")
+        let c = xtl_add(c, "0x0")
+        let cond = xtl_add(c, if m == "bltz" { "!=" } else { "==" })
+        return .Some(xtl_branch_with_cond(insn, cond, target))
+    }
+    if m == "beqi" || m == "bnei" || m == "blti" || m == "bgei" || m == "bltui" || m == "bgeui" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let .Some((neg, mag)) = xtl_parse_lit(parts[1]) else { return .None }
+        if mag > XTL_MASK32 {
+            return .None
+        }
+        let imm32 = xtl_two_comp(neg, mag) & XTL_MASK32
+        let target = xtl_target(insn, parts[2])?
+        let cond = if m == "beqi" || m == "bnei" {
+            xtl_cond_unsigned_imm(a, imm32, if m == "beqi" { "==" } else { "!=" })
+        } else if m == "blti" || m == "bgei" {
+            xtl_cond_signed_imm(a, imm32, if m == "blti" { "<" } else { ">=" })
+        } else {
+            xtl_cond_unsigned_imm(a, imm32, if m == "bltui" { "<" } else { ">=" })
+        }
+        return .Some(xtl_branch_with_cond(insn, cond, target))
+    }
+    if m == "j" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let target = xtl_target(insn, parts[0])?
+        return .Some(xtl_set_imm("", "pc", target))
+    }
+    if m == "jx" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        return .Some(xtl_assign_mask("", "pc", a, XTL_MASK32))
+    }
+    if m == "call0" || m == "call4" || m == "call8" || m == "call12" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let target = xtl_target(insn, parts[0])?
+        let ret = insn.addr.wrapping_add(insn.size) & XTL_MASK32
+        let out = xtl_set_imm("", "a0", ret)
+        return .Some(xtl_set_imm(out, "pc", target))
+    }
+    if m == "callx0" || m == "callx4" || m == "callx8" || m == "callx12" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let ret = insn.addr.wrapping_add(insn.size) & XTL_MASK32
+        let out = xtl_assign_mask("", "__tmp0", a, XTL_MASK32)
+        let out = xtl_set_imm(out, "a0", ret)
+        return .Some(xtl_set(out, "pc", "__tmp0"))
+    }
+    if m == "ret" || m == "ret.n" || m == "retw" || m == "retw.n" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some(xtl_assign_mask("", "pc", "a0", XTL_MASK32))
+    }
+    if m == "loop" || m == "loopnez" || m == "loopgtz" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let a = xtl_parse_reg(parts[0])?
+        let target = xtl_target(insn, parts[1])?
+        let next = insn.addr.wrapping_add(insn.size) & XTL_MASK32
+        let out = xtl_set_imm("", "lbeg", next)
+        let out = xtl_set_imm(out, "lend", target)
+        // lcount = (a - 1) & 0xffffffff
+        let out = xtl_add(out, "lcount")
+        let out = xtl_add(out, a)
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "0x1")
+        let out = xtl_add(out, "-")
+        let out = xtl_add(out, "0xffffffff")
+        let out = xtl_add(out, "&")
+        let out = xtl_add(out, "=")
+        let out = xtl_set_imm(out, "pc", next)
+        if m == "loop" {
+            return .Some(out)
+        }
+        let cond = if m == "loopnez" {
+            xtl_cond_unsigned_imm(a, 0, "==")
+        } else {
+            let c = xtl_cond_unsigned_imm(a, 0, "==")
+            let c2 = xtl_add("", a)
+            let c2 = xtl_add(c2, "0x80000000")
+            let c2 = xtl_add(c2, "&")
+            let c2 = xtl_add(c2, "0x0")
+            let c2 = xtl_add(c2, "!=")
+            let c = xtl_add(c, c2)
+            xtl_add(c, "|")
+        }
+        let out = xtl_add(out, cond)
+        let out = xtl_add(out, "?{")
+        let out = xtl_set_imm(out, "pc", target)
+        return .Some(xtl_add(out, "}"))
+    }
+    if m == "entry" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let s = xtl_parse_reg(parts[0])?
+        let .Some(imm) = xtl_parse_signed(parts[1]) else { return .None }
+        let val = xtl_add("", s)
+        val = xtl_add(val, xtl_imm_tok(imm & XTL_MASK32))
+        val = xtl_add(val, "-")
+        return .Some(xtl_assign_mask("", s, val, XTL_MASK32))
+    }
+    .None
+}
+
+/// Lifts one decoded Xtensa instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_xtensa(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > XTL_MAX_MNEMONIC || m.len() > XTL_MAX_TEXT {
+        return .None
+    }
+    if insn.operands.len() > XTL_MAX_TEXT {
+        return .None
+    }
+    let parts = xtl_split_ops(insn.operands)?
+    if m == "nop" || m == "nop.n" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "movi" || m == "movi.n" || m == "mov" || m == "mov.n" || m == "addi"
+        || m == "addi.n" || m == "addmi" {
+        return xtl_lift_imm(m, parts)
+    }
+    if m == "add" || m == "add.n" || m == "sub" || m == "sub.n" || m == "and" || m == "or"
+        || m == "xor" || m == "addx2" || m == "addx4" || m == "addx8" || m == "subx2"
+        || m == "subx4" || m == "subx8" || m == "min" || m == "max" || m == "minu"
+        || m == "maxu" || m == "mull" || m == "mul16u" || m == "mul16s" || m == "muluh"
+        || m == "mulsh" || m == "quos" || m == "quou" || m == "rems" || m == "remu" {
+        return xtl_lift_alu3(m, parts)
+    }
+    if m == "slli" || m == "srli" || m == "srai" {
+        return xtl_lift_shift_imm(m, parts)
+    }
+    if m == "sll" || m == "srl" || m == "sra" || m == "src" || m == "ssa8l" || m == "ssa8b"
+        || m == "ssr" || m == "ssl" {
+        return xtl_lift_shift_sar(m, parts)
+    }
+    if m == "extui" || m == "neg" || m == "abs" {
+        return xtl_lift_extui_neg_abs(m, parts)
+    }
+    if m == "l8ui" || m == "l8si" || m == "l16ui" || m == "l16si" || m == "l32i"
+        || m == "l32i.n" || m == "l32r" || m == "s8i" || m == "s16i" || m == "s32i"
+        || m == "s32i.n" {
+        return xtl_lift_mem(insn, m, parts)
+    }
+    if m == "rsr" || m == "wsr" || m == "xsr" {
+        return xtl_lift_special(m, parts)
+    }
+    if m == "beq" || m == "bne" || m == "blt" || m == "bge" || m == "bltu" || m == "bgeu"
+        || m == "bnone" || m == "bany" || m == "ball" || m == "bnall" || m == "bbc"
+        || m == "bbs" || m == "bbci" || m == "bbsi" || m == "beqz" || m == "bnez"
+        || m == "beqz.n" || m == "bnez.n" || m == "bltz" || m == "bgez" || m == "beqi"
+        || m == "bnei" || m == "blti" || m == "bgei" || m == "bltui" || m == "bgeui"
+        || m == "j" || m == "jx" || m == "call0" || m == "call4" || m == "call8"
+        || m == "call12" || m == "callx0" || m == "callx4" || m == "callx8"
+        || m == "callx12" || m == "ret" || m == "ret.n" || m == "retw" || m == "retw.n"
+        || m == "loop" || m == "loopnez" || m == "loopgtz" || m == "entry" {
+        return xtl_lift_branch(insn, m, parts)
+    }
+    .None
+}
+
+/// Decodes and lifts one Xtensa instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `img.info.little_endian` to select the little- or big-endian decoder and
+/// `read_upto` so truncated instructions are `.None`, never traps.
+pub fn lift_xtensa_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let decoded: Option<Instruction> = if img.info.little_endian {
+        decode_xtensa(buf.view_of(), addr)
+    } else {
+        decode_xtensa_be(buf.view_of(), addr)
+    }
+    let .Some(insn) = decoded else { return .None }
+    lift_xtensa(insn)
+}
