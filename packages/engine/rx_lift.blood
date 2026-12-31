@@ -1,0 +1,2235 @@
+/// Renesas RX → ESIL lifter: turns one decoded `Instruction` from `rx.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported, illegal or
+/// malformed instructions return `.None`; oversized mnemonic/operand text is rejected before
+/// scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `r0`-`r15` hold 32-bit values (all reads/writes are masked with `0xffffffff`). Small `.b`
+///   and `.w` forms are masked to 8/16 bits and zero-extended into the 32-bit register, except
+///   memory ALU operands that explicitly carry a sign/zero extension suffix (`.b`/`.w` sign-extend,
+///   `.ub`/`.uw` zero-extend, `.l` is 32-bit). `.l` moves and ALU operations always mask to 32
+///   bits. `r0` is used as the stack pointer (USP convention; the PSW.U stack-pointer selector
+///   is preserved as a flag bit but the ISP/USP bank switch is not modeled).
+/// - `pc` is the 32-bit program counter (masked with `0xffffffff`). Ordinary instructions do not
+///   advance `pc`; branches write the fallthrough (`addr + size`, 32-bit) first and then
+///   conditionally overwrite `pc` with the decoded target when the condition holds. Unconditional
+///   jumps/calls write `pc` directly. Calls (`bsr.w`/`bsr.a`/`bsr.l`/`jsr`) push the 32-bit
+///   little-endian return address (`addr + size`) onto the `r0` stack (decrement `r0` by 4, store
+///   low byte first); `rts`/`rte` pop it the same way (`r0` grows upward). `rte` also pops the
+///   saved PSW. Exception vector fetch and ISP/USP switching for `brk`/`int` are not modeled:
+///   `brk`/`int` clear PSW.U and PSW.I, `wait` sets PSW.I.
+/// - `psw` holds the flags C=0x01, Z=0x02, S=0x04, O=0x08, U=0x10, I=0x20 (upper bits
+///   preserved). Arithmetic flags follow the RXv1 manual: ADD/ADC set C on unsigned carry and O on
+///   signed overflow; SUB/SBB/CMP set C when no borrow occurs (unsigned `a >= b`); logic,
+///   MUL and MOV update only Z/S where applicable and preserve untouched flags; SHLL/SHLR/SHAR
+///   update C/Z/S (SHLL also O, cleared when count is 0); ROTL/ROTR update C/Z/S; `div`/`divu`
+///   update only O (zero divisor or signed overflow; the destination is left unchanged instead of
+///   using the architectural undefined value). Memory is flat byte-addressed with 32-bit
+///   wrapping addresses, assembled/stored little-endian. Indexed `[rI, rB]` computes
+///   `(Rb + Ri * size) & 0xffffffff`; post-increment/pre-decrement update the base register by the
+///   operand size.
+///
+/// Supported subset (everything else returns `.None`): `nop`; `brk`/`int`/`wait`; `mov.b/w/l`
+/// and `movu.b/w` immediate/register/load/store/memory-memory/indexed/postinc/predec forms;
+/// `add`/`adc`/`sub`/`sbb`/`cmp`/`and`/`or`/`xor`/`not`/`neg`/`abs`/`inc`/`dec`/`mul`/`div`/
+/// `divu`/`max`/`min`/`tst`/`xchg`/`stz`/`stnz`; shifts/rotates (`shll`/`shlr`/`shar`/`rotl`/
+/// `rotr`/`rolc`/`rorc` and `shl`/`shr`/`sar`/`rol`/`ror` aliases, 1/2/3-operand forms);
+/// `revw`/`revl`; `bra.*`/`bsr.w`/`bsr.a`/`bsr.l`/`jmp`/`jsr`/`beq`/`bne`/`bgeu`/`bltu`/`bgtu`/
+/// `bleu`/`bpz`/`bn`/`bge`/`blt`/`bgt`/`ble`/`bo`/`bno` (and `bc`/`bcs`/`bcc`/`bnc`/`bp`
+/// aliases); `rts`/`rte`; `push.b/w/l`/`pop`.
+///
+/// Scratch registers `__ea`/`__ea1` (effective addresses), `__a`/`__b` (operands), `__r`
+/// (result), `__t`/`__u` (temporary), `__v` (boolean flag), `__ci` (carry/sign helper) and `__x`
+/// stay in the resulting `IlState.regs`. Every expression consumes its operands and stays well
+/// inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const RXL_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text scanned.
+priv const RXL_MAX_TEXT: u64 = 96
+/// Longest single operand accepted.
+priv const RXL_MAX_PART: u64 = 48
+/// Longest numeric literal accepted.
+priv const RXL_MAX_NUM: u64 = 24
+
+priv const RXL_MASK32: u64 = 0xffffffff
+priv const RXL_SIGN32: u64 = 0x80000000
+priv const RXL_F_C: u64 = 0x01
+priv const RXL_F_Z: u64 = 0x02
+priv const RXL_F_S: u64 = 0x04
+priv const RXL_F_O: u64 = 0x08
+priv const RXL_F_U: u64 = 0x10
+priv const RXL_F_I: u64 = 0x20
+
+@derive(Copy, Eq)
+priv enum RxlKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum RxlMem {
+    Indirect
+    Indexed
+    PostInc
+    PreDec
+}
+
+/// One parsed RX operand.
+@derive(Copy)
+priv struct RxlOp {
+    kind: RxlKind
+    mem: RxlMem
+    /// Register number for `.Reg`, base register for memory.
+    reg: u64
+    /// Index register for `.Indexed`.
+    idx: u64
+    /// Displacement for `.Indirect`.
+    disp: u64
+    /// Immediate 32-bit value for `.Imm`.
+    value: u64
+    /// Memory suffix width (0 when absent, otherwise 1/2/4).
+    width: u64
+    /// True when a memory suffix requests sign extension (`.b`/`.w`).
+    signed: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn rxl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn rxl_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn rxl_set_imm(out: str, dst: str, v: u64) -> str {
+    let b = rxl_add(out, dst)
+    b = rxl_add(b, rxl_imm(v))
+    rxl_add(b, "=")
+}
+
+priv fn rxl_set(out: str, dst: str, src: str) -> str {
+    let b = rxl_add(out, dst)
+    b = rxl_add(b, src)
+    rxl_add(b, "=")
+}
+
+/// Emits `dst = src & mask`.
+priv fn rxl_mask_set(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = rxl_add(out, dst)
+    b = rxl_add(b, src)
+    b = rxl_add(b, rxl_imm(mask))
+    b = rxl_add(b, "&")
+    rxl_add(b, "=")
+}
+
+priv fn rxl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn rxl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > RXL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if rxl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses unsigned `0xhex` or decimal.
+priv fn rxl_parse_unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > RXL_MAX_NUM + 2 {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return rxl_parse_digits(text[2..], 16)
+    }
+    rxl_parse_digits(text, 10)
+}
+
+priv fn rxl_parse_imm(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > RXL_MAX_NUM + 3 || text.byte(0) != '#' {
+        return .None
+    }
+    let body = text[1..]
+    if body.byte(0) == '-' {
+        if body.len() < 2 {
+            return .None
+        }
+        let .Some(mag) = rxl_parse_unsigned(body[1..]) else { return .None }
+        if mag > RXL_SIGN32 {
+            return .None
+        }
+        return .Some((0x100000000 - mag) & RXL_MASK32)
+    }
+    let .Some(v) = rxl_parse_unsigned(body) else { return .None }
+    if v > RXL_MASK32 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn rxl_parse_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(n) = rxl_parse_digits(text[1..], 10) else { return .None }
+    if n > 15 {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn rxl_reg_str(n: u64) -> str {
+    "r${n}"
+}
+
+/// Splits comma-separated operands, keeping commas inside `[...]` intact.
+priv fn rxl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > RXL_MAX_TEXT {
+        return .None
+    }
+    if text.trim().is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    if out.len() >= 3 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn rxl_suffix_info(sfx: str) -> Option<(u64, bool)> {
+    if sfx.is_empty() {
+        return .Some((0, false))
+    }
+    if sfx == "b" {
+        return .Some((1, true))
+    }
+    if sfx == "ub" {
+        return .Some((1, false))
+    }
+    if sfx == "w" {
+        return .Some((2, true))
+    }
+    if sfx == "uw" {
+        return .Some((2, false))
+    }
+    if sfx == "l" {
+        return .Some((4, false))
+    }
+    .None
+}
+
+priv fn rxl_parse_mem(text: str) -> Option<RxlOp> {
+    if text.len() < 3 || text.len() > RXL_MAX_PART {
+        return .None
+    }
+    let lb: u64 = 0
+    let has_lb = false
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' {
+            lb = i
+            has_lb = true
+            break
+        }
+        i += 1
+    }
+    if !has_lb {
+        return .None
+    }
+    let rb: u64 = 0
+    let has_rb = false
+    let j = lb + 1
+    while j < text.len() {
+        if text.byte(j) == ']' {
+            rb = j
+            has_rb = true
+            break
+        }
+        if text.byte(j) == '[' {
+            return .None
+        }
+        j += 1
+    }
+    if !has_rb {
+        return .None
+    }
+    let prefix = text[0..lb].trim().clone()
+    let inner = text[lb + 1..rb].trim().clone()
+    let suffix = text[rb + 1..].trim().clone()
+    if inner.is_empty() {
+        return .None
+    }
+    let width: u64 = 0
+    let signed = false
+    if !suffix.is_empty() {
+        if suffix.byte(0) != '.' {
+            return .None
+        }
+        let sfx = suffix[1..].clone()
+        let .Some(info) = rxl_suffix_info(sfx) else { return .None }
+        width = info.0
+        signed = info.1
+    }
+    // Indexed form [rI, rB].
+    let comma: Option<u64> = .None
+    let k: u64 = 0
+    while k < inner.len() {
+        if inner.byte(k) == ',' {
+            if comma is .Some(_) {
+                return .None
+            }
+            comma = .Some(k)
+        }
+        k += 1
+    }
+    if comma is .Some(_) {
+        if !prefix.is_empty() {
+            return .None
+        }
+        let .Some(cpos) = comma else { return .None }
+        let first = inner[0..cpos].trim().clone()
+        let second = inner[cpos + 1..].trim().clone()
+        let .Some(ri) = rxl_parse_reg(first) else { return .None }
+        let .Some(rb_n) = rxl_parse_reg(second) else { return .None }
+        return .Some(RxlOp {
+            kind: .Mem,
+            mem: .Indexed,
+            reg: rb_n,
+            idx: ri,
+            disp: 0,
+            value: 0,
+            width: width,
+            signed: signed,
+        })
+    }
+    if inner.byte(0) == '-' {
+        if !prefix.is_empty() {
+            return .None
+        }
+        let rest = inner[1..].trim().clone()
+        let .Some(reg) = rxl_parse_reg(rest) else { return .None }
+        return .Some(RxlOp {
+            kind: .Mem,
+            mem: .PreDec,
+            reg: reg,
+            idx: 0,
+            disp: 0,
+            value: 0,
+            width: width,
+            signed: signed,
+        })
+    }
+    if inner.byte(inner.len() - 1) == '+' {
+        if !prefix.is_empty() {
+            return .None
+        }
+        let rest = inner[0..inner.len() - 1].trim().clone()
+        let .Some(reg) = rxl_parse_reg(rest) else { return .None }
+        return .Some(RxlOp {
+            kind: .Mem,
+            mem: .PostInc,
+            reg: reg,
+            idx: 0,
+            disp: 0,
+            value: 0,
+            width: width,
+            signed: signed,
+        })
+    }
+    let .Some(reg) = rxl_parse_reg(inner) else { return .None }
+    let disp: u64 = 0
+    if !prefix.is_empty() {
+        let .Some(d) = rxl_parse_unsigned(prefix) else { return .None }
+        if d > RXL_MASK32 {
+            return .None
+        }
+        disp = d
+    }
+    .Some(RxlOp {
+        kind: .Mem,
+        mem: .Indirect,
+        reg: reg,
+        idx: 0,
+        disp: disp,
+        value: 0,
+        width: width,
+        signed: signed,
+    })
+}
+
+priv fn rxl_parse_op(text: str) -> Option<RxlOp> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > RXL_MAX_PART {
+        return .None
+    }
+    if t.byte(0) == '#' {
+        let .Some(v) = rxl_parse_imm(t) else { return .None }
+        return .Some(RxlOp {
+            kind: .Imm,
+            mem: .Indirect,
+            reg: 0,
+            idx: 0,
+            disp: 0,
+            value: v,
+            width: 0,
+            signed: false,
+        })
+    }
+    let has_bracket = false
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '[' {
+            has_bracket = true
+            break
+        }
+        i += 1
+    }
+    if has_bracket {
+        return rxl_parse_mem(t)
+    }
+    let .Some(reg) = rxl_parse_reg(t) else { return .None }
+    .Some(RxlOp {
+        kind: .Reg,
+        mem: .Indirect,
+        reg: reg,
+        idx: 0,
+        disp: 0,
+        value: 0,
+        width: 0,
+        signed: false,
+    })
+}
+
+/// `psw = (psw & ~mask) | (__v * mask)`; `__v` must hold a 0/1 boolean.
+priv fn rxl_flag_v(out: str, mask: u64) -> str {
+    let b = rxl_add(out, "psw")
+    b = rxl_add(b, "psw")
+    b = rxl_add(b, rxl_imm(RXL_MASK32 ^ mask))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, rxl_imm(mask))
+    b = rxl_add(b, "*")
+    b = rxl_add(b, "|")
+    rxl_add(b, "=")
+}
+
+priv fn rxl_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = rxl_add(out, "psw")
+    b = rxl_add(b, "psw")
+    if set {
+        b = rxl_add(b, rxl_imm(mask))
+        b = rxl_add(b, "|")
+    } else {
+        b = rxl_add(b, rxl_imm(RXL_MASK32 ^ mask))
+        b = rxl_add(b, "&")
+    }
+    rxl_add(b, "=")
+}
+
+/// Updates Z and S from `__r` (already 32-bit); preserves C and O.
+priv fn rxl_flags_zs(out: str) -> str {
+    let b = rxl_add(out, "__v")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "==")
+    b = rxl_add(b, "=")
+    b = rxl_flag_v(b, RXL_F_Z)
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "31")
+    b = rxl_add(b, ">>")
+    b = rxl_add(b, "=")
+    rxl_flag_v(b, RXL_F_S)
+}
+
+priv fn rxl_load_reg(out: str, reg: u64, dst: str) -> str {
+    let name = rxl_reg_str(reg)
+    let b = rxl_add(out, dst)
+    b = rxl_add(b, name)
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    rxl_add(b, "=")
+}
+
+/// Emits effective address into `__ea` (32-bit wrapping).
+priv fn rxl_emit_ea(out: str, op: RxlOp, width: u64) -> Option<str> {
+    let b = out.clone()
+    let base = rxl_reg_str(op.reg)
+    if op.mem is .PreDec {
+        if width != 1 && width != 2 && width != 4 {
+            return .None
+        }
+        b = rxl_add(b, base)
+        b = rxl_add(b, base)
+        b = rxl_add(b, rxl_imm(width))
+        b = rxl_add(b, "-")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, base)
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        return .Some(b)
+    }
+    if op.mem is .PostInc {
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, base)
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        return .Some(b)
+    }
+    if op.mem is .Indexed {
+        if width != 1 && width != 2 && width != 4 {
+            return .None
+        }
+        let idx = rxl_reg_str(op.idx)
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, idx)
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        if width > 1 {
+            b = rxl_add(b, "__ea")
+            b = rxl_add(b, "__ea")
+            b = rxl_add(b, rxl_imm(width))
+            b = rxl_add(b, "*")
+            b = rxl_add(b, rxl_imm(RXL_MASK32))
+            b = rxl_add(b, "&")
+            b = rxl_add(b, "=")
+        }
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, base)
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        return .Some(b)
+    }
+    b = rxl_add(b, "__ea")
+    b = rxl_add(b, base)
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    if op.disp != 0 {
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, rxl_imm(op.disp))
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+    }
+    .Some(b)
+}
+
+/// Applies post-increment writeback for a memory operand after its access.
+priv fn rxl_postinc(out: str, op: RxlOp, width: u64) -> Option<str> {
+    if op.mem is .PostInc {
+        if width != 1 && width != 2 && width != 4 {
+            return .None
+        }
+        let base = rxl_reg_str(op.reg)
+        let b = rxl_add(out, base)
+        b = rxl_add(b, base)
+        b = rxl_add(b, rxl_imm(width))
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        return .Some(b)
+    }
+    .Some(out.clone())
+}
+
+/// Loads a 1/2/4-byte little-endian value from `[__ea]` into `__r` (zero-extended, or
+/// sign-extended when `signed` is set for 1/2-byte widths). Clobbers `__t`/`__u`/`__ea1`.
+priv fn rxl_load_mem(out: str, width: u64, signed: bool) -> str {
+    let b = out.clone()
+    if width == 1 {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "[__ea]")
+        b = rxl_add(b, "=")
+    } else if width == 2 {
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "[__ea]")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "[__ea1]")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, "=")
+    } else {
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "[__ea]")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "[__ea1]")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "2")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "[__ea1]")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "3")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "[__ea1]")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "16")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+    }
+    if signed && width == 1 {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "0x80")
+        b = rxl_add(b, "^")
+        b = rxl_add(b, "0x80")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+    } else if signed && width == 2 {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "0x8000")
+        b = rxl_add(b, "^")
+        b = rxl_add(b, "0x8000")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+    }
+    b
+}
+
+/// Stores the low 1/2/4 bytes of `__r` into `[__ea]` little-endian. Clobbers `__ea1`.
+priv fn rxl_store_mem(out: str, width: u64) -> str {
+    let b = rxl_add(out, "__r")
+    b = rxl_add(b, "=[__ea]")
+    if width >= 2 {
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "=[__ea1]")
+    }
+    if width == 4 {
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "2")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "16")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "=[__ea1]")
+        b = rxl_add(b, "__ea1")
+        b = rxl_add(b, "__ea")
+        b = rxl_add(b, "3")
+        b = rxl_add(b, "+")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "24")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "=[__ea1]")
+    }
+    b
+}
+
+/// Loads an operand value into a 32-bit scratch register.
+priv fn rxl_load_into(out: str, op: RxlOp, dst: str, width_ctx: u64) -> Option<str> {
+    let b = out.clone()
+    if op.kind is .Reg {
+        return .Some(rxl_load_reg(b, op.reg, dst))
+    }
+    if op.kind is .Imm {
+        return .Some(rxl_set_imm(b, dst, op.value))
+    }
+    if op.kind is .Mem {
+        let width = if op.width != 0 { op.width } else { width_ctx }
+        if width != 1 && width != 2 && width != 4 {
+            return .None
+        }
+        let .Some(nb) = rxl_emit_ea(b, op, width) else { return .None }
+        b = nb
+        b = rxl_load_mem(b, width, op.signed)
+        let .Some(nb2) = rxl_postinc(b, op, width) else { return .None }
+        b = nb2
+        b = rxl_mask_set(b, dst, "__r", RXL_MASK32)
+        return .Some(b)
+    }
+    .None
+}
+
+/// Stores `__r` to a memory operand (including its EA and post-increment writeback).
+priv fn rxl_store_from_r(out: str, op: RxlOp, width: u64) -> Option<str> {
+    if !(op.kind is .Mem) {
+        return .None
+    }
+    if width != 1 && width != 2 && width != 4 {
+        return .None
+    }
+    let .Some(b) = rxl_emit_ea(out, op, width) else { return .None }
+    let b = rxl_store_mem(b, width)
+    rxl_postinc(b, op, width)
+}
+
+priv fn rxl_lift_mov(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let width: u64 = if m == "mov.b" || m == "movu.b" {
+        1
+    } else if m == "mov.w" || m == "movu.w" {
+        2
+    } else {
+        4
+    }
+    let .Some(src) = rxl_parse_op(raw[0]) else { return .None }
+    let .Some(dst) = rxl_parse_op(raw[1]) else { return .None }
+    if src.kind is .Mem && src.width != 0 {
+        return .None
+    }
+    if dst.kind is .Mem && dst.width != 0 {
+        return .None
+    }
+    if dst.kind is .Imm {
+        return .None
+    }
+    let mask: u64 = if width == 1 {
+        0xff
+    } else if width == 2 {
+        0xffff
+    } else {
+        RXL_MASK32
+    }
+    if dst.kind is .Reg {
+        let dstn = rxl_reg_str(dst.reg)
+        let b = ""
+        if src.kind is .Reg {
+            b = rxl_load_reg(b, src.reg, "__r")
+            b = rxl_mask_set(b, "__r", "__r", mask)
+            return .Some(rxl_set(b, dstn, "__r"))
+        }
+        if src.kind is .Imm {
+            b = rxl_set_imm(b, "__r", src.value & mask)
+            return .Some(rxl_set(b, dstn, "__r"))
+        }
+        let .Some(nb) = rxl_emit_ea(b, src, width) else { return .None }
+        b = nb
+        b = rxl_load_mem(b, width, false)
+        let .Some(nb2) = rxl_postinc(b, src, width) else { return .None }
+        b = nb2
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    // Memory destination.
+    let b = ""
+    if src.kind is .Reg {
+        b = rxl_load_reg(b, src.reg, "__r")
+        b = rxl_mask_set(b, "__r", "__r", mask)
+    } else if src.kind is .Imm {
+        b = rxl_set_imm(b, "__r", src.value & mask)
+    } else {
+        let .Some(nb) = rxl_emit_ea(b, src, width) else { return .None }
+        b = nb
+        b = rxl_load_mem(b, width, false)
+        let .Some(nb2) = rxl_postinc(b, src, width) else { return .None }
+        b = nb2
+        b = rxl_mask_set(b, "__r", "__r", mask)
+    }
+    rxl_store_from_r(b, dst, width)
+}
+
+/// Shared binary ALU core: __a op __b -> __r, updating flags; writes `dst` when non-empty.
+priv fn rxl_alu_add_core(out: str, with_carry: bool, dst: str) -> str {
+    let b = out.clone()
+    if with_carry {
+        b = rxl_add(b, "__ci")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+    } else {
+        b = rxl_set_imm(b, "__ci", 0)
+    }
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "+")
+    if with_carry {
+        b = rxl_add(b, "__ci")
+        b = rxl_add(b, "+")
+    }
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, ">")
+    b = rxl_add(b, "=")
+    b = rxl_flag_v(b, RXL_F_C)
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "^")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "^")
+    b = rxl_add(b, "&")
+    b = rxl_add(b, rxl_imm(RXL_SIGN32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "!=")
+    b = rxl_add(b, "=")
+    b = rxl_flag_v(b, RXL_F_O)
+    b = rxl_flags_zs(b)
+    if !dst.is_empty() {
+        b = rxl_set(b, dst, "__r")
+    }
+    b
+}
+
+priv fn rxl_alu_sub_core(out: str, with_borrow: bool, dst: str) -> str {
+    let b = out.clone()
+    if with_borrow {
+        // SBB subtracts src and !C (borrow when C is clear).
+        b = rxl_add(b, "__ci")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "=")
+    } else {
+        b = rxl_set_imm(b, "__ci", 0)
+    }
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "__ci")
+    b = rxl_add(b, "+")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "-")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, ">=")
+    b = rxl_add(b, "=")
+    b = rxl_flag_v(b, RXL_F_C)
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "^")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "^")
+    b = rxl_add(b, "&")
+    b = rxl_add(b, rxl_imm(RXL_SIGN32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "!=")
+    b = rxl_add(b, "=")
+    b = rxl_flag_v(b, RXL_F_O)
+    b = rxl_flags_zs(b)
+    if !dst.is_empty() {
+        b = rxl_set(b, dst, "__r")
+    }
+    b
+}
+
+priv fn rxl_alu_logic_core(out: str, op_tok: str, dst: str) -> str {
+    let b = rxl_add(out, "__r")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, op_tok)
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_flags_zs(b)
+    if !dst.is_empty() {
+        b = rxl_set(b, dst, "__r")
+    }
+    b
+}
+
+priv fn rxl_alu_div_core(out: str, signed: bool, dst: str) -> str {
+    let b = out.clone()
+    if !signed {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__b")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_O)
+        b = rxl_add(b, "__b")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "?{")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__b")
+        b = rxl_add(b, "/")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "}")
+        if !dst.is_empty() {
+            b = rxl_set(b, dst, "__r")
+        }
+        return b
+    }
+    // __ci = sign_a xor sign_b.
+    b = rxl_add(b, "__ci")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "31")
+    b = rxl_add(b, ">>")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "31")
+    b = rxl_add(b, ">>")
+    b = rxl_add(b, "^")
+    b = rxl_add(b, "=")
+    // __t = |a|
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, rxl_imm(RXL_SIGN32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "-")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "}")
+    // __u = |b|
+    b = rxl_add(b, "__u")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, rxl_imm(RXL_SIGN32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__u")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "-")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "}")
+    // Default result = original dividend.
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    // __x = divisor == 0 || (a == INT_MIN && b == -1).
+    b = rxl_add(b, "__x")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "==")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "0x80000000")
+    b = rxl_add(b, "==")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "0xffffffff")
+    b = rxl_add(b, "==")
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__x")
+    b = rxl_add(b, "1")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "}")
+    b = rxl_add(b, "__v")
+    b = rxl_add(b, "__x")
+    b = rxl_add(b, "=")
+    b = rxl_flag_v(b, RXL_F_O)
+    b = rxl_add(b, "__x")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "==")
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "__u")
+    b = rxl_add(b, "/")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__ci")
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "-")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "}")
+    b = rxl_add(b, "}")
+    if !dst.is_empty() {
+        b = rxl_set(b, dst, "__r")
+    }
+    b
+}
+
+priv fn rxl_alu_maxmin(out: str, is_max: bool, dst: str) -> str {
+    let b = rxl_add(out, "__r")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, rxl_imm(RXL_SIGN32))
+    b = rxl_add(b, "^")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, rxl_imm(RXL_SIGN32))
+    b = rxl_add(b, "^")
+    if is_max {
+        b = rxl_add(b, ">")
+    } else {
+        b = rxl_add(b, "<")
+    }
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "}")
+    if !dst.is_empty() {
+        b = rxl_set(b, dst, "__r")
+    }
+    b
+}
+
+/// Moves `__b` into `dst` when the Z condition (or its inverse) holds.
+priv fn rxl_alu_stz(out: str, when_zero: bool, dst: str) -> str {
+    let b = out.clone()
+    b = rxl_add(b, "psw")
+    b = rxl_add(b, rxl_imm(RXL_F_Z))
+    b = rxl_add(b, "&")
+    if !when_zero {
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+    }
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, dst)
+    b = rxl_add(b, "__b")
+    b = rxl_add(b, "=")
+    rxl_add(b, "}")
+}
+
+priv fn rxl_lift_binary(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 && raw.len() != 3 {
+        return .None
+    }
+    if raw.len() == 3 && (m == "adc" || m == "sbb" || m == "cmp" || m == "div" || m == "divu"
+        || m == "max" || m == "min" || m == "tst" || m == "stz" || m == "stnz") {
+        return .None
+    }
+    let .Some(o0) = rxl_parse_op(raw[0]) else { return .None }
+    let .Some(o1) = rxl_parse_op(raw[1]) else { return .None }
+    // xchg has its own operand ordering and also writes memory.
+    if m == "xchg" {
+        return rxl_lift_xchg(raw)
+    }
+    if m == "stz" || m == "stnz" {
+        if raw.len() != 2 {
+            return .None
+        }
+        if o1.kind != .Reg {
+            return .None
+        }
+        let dstn = rxl_reg_str(o1.reg)
+        let b = rxl_load_into("", o0, "__b", 4)?
+        return .Some(rxl_alu_stz(b, m == "stz", dstn))
+    }
+    let left: RxlOp = if raw.len() == 2 {
+        if m == "sub" || m == "sbb" || m == "cmp" {
+            o1
+        } else {
+            o1
+        }
+    } else {
+        if m == "sub" {
+            o1
+        } else {
+            o0
+        }
+    }
+    let right: RxlOp = if raw.len() == 2 {
+        o0
+    } else if m == "sub" {
+        o0
+    } else {
+        o1
+    }
+    let dst_op: RxlOp = if raw.len() == 2 { o1 } else {
+        let .Some(o2) = rxl_parse_op(raw[2]) else { return .None }
+        o2
+    }
+    if dst_op.kind != .Reg {
+        return .None
+    }
+    let dstn = rxl_reg_str(dst_op.reg)
+    let write_dst = m != "cmp" && m != "tst"
+    let dst_name = if write_dst { dstn } else { "" }
+    let b = ""
+    if raw.len() == 2 {
+        // Two-operand forms default to destination = dest op src.
+        if left.kind is .Reg {
+            b = rxl_load_reg(b, left.reg, "__a")
+        } else {
+            b = rxl_load_into(b, left, "__a", 4)?
+        }
+    } else {
+        b = rxl_load_into(b, left, "__a", 4)?
+    }
+    b = rxl_load_into(b, right, "__b", 4)?
+    if m == "add" {
+        return .Some(rxl_alu_add_core(b, false, dst_name))
+    }
+    if m == "adc" {
+        if raw.len() != 2 {
+            return .None
+        }
+        return .Some(rxl_alu_add_core(b, true, dst_name))
+    }
+    if m == "sub" {
+        return .Some(rxl_alu_sub_core(b, false, dst_name))
+    }
+    if m == "sbb" {
+        if raw.len() != 2 {
+            return .None
+        }
+        return .Some(rxl_alu_sub_core(b, true, dst_name))
+    }
+    if m == "cmp" {
+        if raw.len() != 2 {
+            return .None
+        }
+        return .Some(rxl_alu_sub_core(b, false, ""))
+    }
+    if m == "and" || m == "tst" {
+        return .Some(rxl_alu_logic_core(b, "&", dst_name))
+    }
+    if m == "or" {
+        return .Some(rxl_alu_logic_core(b, "|", dst_name))
+    }
+    if m == "xor" {
+        return .Some(rxl_alu_logic_core(b, "^", dst_name))
+    }
+    if m == "mul" {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__b")
+        b = rxl_add(b, "*")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        if !dst_name.is_empty() {
+            b = rxl_set(b, dst_name, "__r")
+        }
+        return .Some(b)
+    }
+    if m == "div" {
+        return .Some(rxl_alu_div_core(b, true, dst_name))
+    }
+    if m == "divu" {
+        return .Some(rxl_alu_div_core(b, false, dst_name))
+    }
+    if m == "max" {
+        return .Some(rxl_alu_maxmin(b, true, dst_name))
+    }
+    if m == "min" {
+        return .Some(rxl_alu_maxmin(b, false, dst_name))
+    }
+    .None
+}
+
+priv fn rxl_lift_xchg(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(src) = rxl_parse_op(raw[0]) else { return .None }
+    let .Some(dst) = rxl_parse_op(raw[1]) else { return .None }
+    if dst.kind != .Reg {
+        return .None
+    }
+    let dstn = rxl_reg_str(dst.reg)
+    if src.kind is .Reg {
+        let srcn = rxl_reg_str(src.reg)
+        let b = rxl_load_reg("", src.reg, "__t")
+        let b = rxl_load_reg(b, dst.reg, "__u")
+        let b = rxl_set(b, srcn, "__u")
+        let b = rxl_set(b, dstn, "__t")
+        return .Some(b)
+    }
+    if src.kind is .Mem {
+        let width = if src.width != 0 { src.width } else { 4 }
+        let .Some(b) = rxl_emit_ea("", src, width) else { return .None }
+        let b = rxl_load_mem(b, width, src.signed)
+        let b = rxl_load_reg(b, dst.reg, "__t")
+        let b = rxl_mask_set(b, dstn, "__r", RXL_MASK32)
+        let b = rxl_mask_set(b, "__r", "__t", RXL_MASK32)
+        let b = rxl_store_mem(b, width)
+        let .Some(b) = rxl_postinc(b, src, width) else { return .None }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn rxl_lift_unary(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 && raw.len() != 2 {
+        return .None
+    }
+    let .Some(o0) = rxl_parse_op(raw[0]) else { return .None }
+    let dst: RxlOp = if raw.len() == 1 {
+        o0
+    } else {
+        let .Some(o1) = rxl_parse_op(raw[1]) else { return .None }
+        o1
+    }
+    if dst.kind != .Reg {
+        return .None
+    }
+    let dstn = rxl_reg_str(dst.reg)
+    let b = ""
+    if raw.len() == 1 {
+        b = rxl_load_reg(b, o0.reg, "__a")
+    } else {
+        b = rxl_load_into(b, o0, "__a", 4)?
+    }
+    if m == "not" {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "^")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "neg" {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_C)
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0x80000000")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_O)
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "abs" {
+        b = rxl_mask_set(b, "__r", "__a", RXL_MASK32)
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, rxl_imm(RXL_SIGN32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "?{")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "}")
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0x80000000")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_O)
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "rolc" {
+        // __t = old C; __u = shifted-out bit.
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "31")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_C)
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "rorc" {
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "31")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_C)
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "revw" {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0xff00ff00")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0x00ff00ff")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "revl" {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0xff")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "24")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0xff00")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "0xff0000")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "8")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "24")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    .None
+}
+
+priv fn rxl_load_count(out: str, op: RxlOp) -> Option<str> {
+    let b = out.clone()
+    if op.kind is .Imm {
+        return .Some(rxl_set_imm(b, "__c", op.value & 0x1f))
+    }
+    if op.kind is .Reg {
+        let name = rxl_reg_str(op.reg)
+        let b = rxl_add(b, "__c")
+        b = rxl_add(b, name)
+        b = rxl_add(b, "0x1f")
+        b = rxl_add(b, "&")
+        return .Some(rxl_add(b, "="))
+    }
+    .None
+}
+
+priv fn rxl_apply_c_from_tmp(out: str) -> str {
+    let b = rxl_add(out, "__v")
+    b = rxl_add(b, "__u")
+    b = rxl_add(b, "=")
+    rxl_flag_v(b, RXL_F_C)
+}
+
+/// Emits __r = data shifted by __c, updating flags per RX manual.
+priv fn rxl_shift_core(out: str, kind: u64) -> str {
+    // kind: 1 SHLL, 2 SHLR, 3 SHAR.
+    let b = out.clone()
+    if kind == 1 {
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        // O = (sign changed) when count != 0, else 0.
+        b = rxl_set_imm(b, "__v", 0)
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "?{")
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "^")
+        b = rxl_add(b, "31")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "}")
+        b = rxl_flag_v(b, RXL_F_O)
+        // C = shifted-out bit, or 0 when count is 0.
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "?{")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "0x20")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "}")
+        b = rxl_apply_c_from_tmp(b)
+        return rxl_flags_zs(b)
+    }
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__c")
+    b = rxl_add(b, ">>")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    if kind == 3 {
+        // Arithmetic right shift: fill with sign bits when count != 0.
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, rxl_imm(RXL_SIGN32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "?{")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "0x20")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "0xffffffff")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__u")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "}")
+        b = rxl_flag_const(b, RXL_F_O, false)
+    }
+    // C = shifted-out bit (bit c-1), or 0 when count is 0.
+    b = rxl_add(b, "__u")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__c")
+    b = rxl_add(b, "0")
+    b = rxl_add(b, "!=")
+    b = rxl_add(b, "?{")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, "__c")
+    b = rxl_add(b, "1")
+    b = rxl_add(b, "-")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__u")
+    b = rxl_add(b, "__a")
+    b = rxl_add(b, "__t")
+    b = rxl_add(b, ">>")
+    b = rxl_add(b, "1")
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "}")
+    b = rxl_apply_c_from_tmp(b)
+    rxl_flags_zs(b)
+}
+
+priv fn rxl_lift_shift(m: str, raw: [str]) -> Option<str> {
+    let kind: u64 = if m == "shll" || m == "shl" {
+        1
+    } else if m == "shlr" || m == "shr" {
+        2
+    } else if m == "shar" || m == "sar" {
+        3
+    } else {
+        0
+    }
+    if kind == 0 {
+        return .None
+    }
+    if raw.len() != 2 && raw.len() != 3 {
+        return .None
+    }
+    let .Some(count_op) = rxl_parse_op(raw[0]) else { return .None }
+    if count_op.kind is .Mem {
+        return .None
+    }
+    let .Some(data_op) = rxl_parse_op(raw[1]) else { return .None }
+    if data_op.kind != .Reg {
+        return .None
+    }
+    let dst_n: u64 = if raw.len() == 2 {
+        data_op.reg
+    } else {
+        let .Some(dst_op) = rxl_parse_op(raw[2]) else { return .None }
+        if dst_op.kind != .Reg {
+            return .None
+        }
+        dst_op.reg
+    };
+    let b = rxl_load_count("", count_op)?
+    let b = rxl_load_reg(b, data_op.reg, "__a")
+    let b = rxl_shift_core(b, kind)
+    .Some(rxl_set(b, rxl_reg_str(dst_n), "__r"))
+}
+
+priv fn rxl_lift_rotate(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(count_op) = rxl_parse_op(raw[0]) else { return .None }
+    if count_op.kind is .Mem {
+        return .None
+    }
+    let .Some(dst_op) = rxl_parse_op(raw[1]) else { return .None }
+    if dst_op.kind != .Reg {
+        return .None
+    }
+    let dstn = rxl_reg_str(dst_op.reg)
+    let b = rxl_load_count("", count_op)?
+    let b = rxl_load_reg(b, dst_op.reg, "__a")
+    if m == "rotl" || m == "rol" {
+        // __t = 32 - count; __r = ((__a << c) | (__a >> (32-c))) & mask.
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "0x20")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        // C = LSB of result.
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_C)
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    if m == "rotr" || m == "ror" {
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "0x20")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, "-")
+        b = rxl_add(b, "=")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__c")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "__a")
+        b = rxl_add(b, "__t")
+        b = rxl_add(b, "<<")
+        b = rxl_add(b, "|")
+        b = rxl_add(b, rxl_imm(RXL_MASK32))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        // C = MSB of result.
+        b = rxl_add(b, "__v")
+        b = rxl_add(b, "__r")
+        b = rxl_add(b, "31")
+        b = rxl_add(b, ">>")
+        b = rxl_add(b, "1")
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "=")
+        b = rxl_flag_v(b, RXL_F_C)
+        b = rxl_flags_zs(b)
+        return .Some(rxl_set(b, dstn, "__r"))
+    }
+    .None
+}
+
+priv fn rxl_lift_incdec(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(op) = rxl_parse_op(raw[0]) else { return .None }
+    let is_inc = m == "inc"
+    if op.kind is .Reg {
+        let dstn = rxl_reg_str(op.reg)
+        let b = rxl_load_reg("", op.reg, "__a")
+        let b = rxl_set_imm(b, "__b", 1)
+        if is_inc {
+            return .Some(rxl_alu_add_core(b, false, dstn))
+        }
+        return .Some(rxl_alu_sub_core(b, false, dstn))
+    }
+    if op.kind is .Mem {
+        let width = if op.width != 0 { op.width } else { 4 }
+        if width != 1 && width != 2 && width != 4 {
+            return .None
+        }
+        let .Some(b) = rxl_emit_ea("", op, width) else { return .None }
+        let b = rxl_load_mem(b, width, op.signed)
+        let b = rxl_mask_set(b, "__a", "__r", RXL_MASK32)
+        let b = rxl_set_imm(b, "__b", 1)
+        let b = if is_inc {
+            rxl_alu_add_core(b, false, "")
+        } else {
+            rxl_alu_sub_core(b, false, "")
+        }
+        let b = rxl_store_mem(b, width)
+        let .Some(b) = rxl_postinc(b, op, width) else { return .None }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn rxl_push_const(out: str, v: u64) -> str {
+    let b = rxl_add(out, "r0")
+    b = rxl_add(b, "r0")
+    b = rxl_add(b, "4")
+    b = rxl_add(b, "-")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "__ea")
+    b = rxl_add(b, "r0")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, rxl_imm(v & 0xff))
+    b = rxl_add(b, "=[__ea]")
+    let b = rxl_add(b, "__ea1")
+    let b = rxl_add(b, "__ea")
+    let b = rxl_add(b, "1")
+    let b = rxl_add(b, "+")
+    let b = rxl_add(b, rxl_imm(RXL_MASK32))
+    let b = rxl_add(b, "&")
+    let b = rxl_add(b, "=")
+    let b = rxl_add(b, rxl_imm((v >> 8) & 0xff))
+    let b = rxl_add(b, "=[__ea1]")
+    let b = rxl_add(b, "__ea1")
+    let b = rxl_add(b, "__ea")
+    let b = rxl_add(b, "2")
+    let b = rxl_add(b, "+")
+    let b = rxl_add(b, rxl_imm(RXL_MASK32))
+    let b = rxl_add(b, "&")
+    let b = rxl_add(b, "=")
+    let b = rxl_add(b, rxl_imm((v >> 16) & 0xff))
+    let b = rxl_add(b, "=[__ea1]")
+    let b = rxl_add(b, "__ea1")
+    let b = rxl_add(b, "__ea")
+    let b = rxl_add(b, "3")
+    let b = rxl_add(b, "+")
+    let b = rxl_add(b, rxl_imm(RXL_MASK32))
+    let b = rxl_add(b, "&")
+    let b = rxl_add(b, "=")
+    let b = rxl_add(b, rxl_imm((v >> 24) & 0xff))
+    rxl_add(b, "=[__ea1]")
+}
+
+priv fn rxl_pop_const(out: str, reg: str) -> str {
+    // Loads 4 bytes at [r0] into `reg`, then r0 += 4.
+    let b = rxl_add(out, "__ea")
+    b = rxl_add(b, "r0")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_load_mem(b, 4, false)
+    b = rxl_add(b, reg)
+    b = rxl_add(b, "__r")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b = rxl_add(b, "r0")
+    b = rxl_add(b, "r0")
+    b = rxl_add(b, "4")
+    b = rxl_add(b, "+")
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    b = rxl_add(b, "=")
+    b
+}
+
+priv fn rxl_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some(((insn.addr & RXL_MASK32) + (insn.size & RXL_MASK32)) & RXL_MASK32)
+}
+
+priv fn rxl_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & RXL_MASK32)
+    }
+    let op = insn.operands.trim()
+    let .Some(t) = rxl_parse_unsigned(op) else { return .None }
+    .Some(t & RXL_MASK32)
+}
+
+priv fn rxl_branch_base(m: str) -> str {
+    let i: u64 = 0
+    while i < m.len() {
+        if m.byte(i) == '.' {
+            return m[0..i].clone()
+        }
+        i += 1
+    }
+    m.clone()
+}
+
+priv fn rxl_append_cond(out: str, base: str) -> Option<str> {
+    let b = out.clone()
+    if base == "beq" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_Z))
+        return .Some(rxl_add(b, "&"))
+    }
+    if base == "bne" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_Z))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        return .Some(rxl_add(b, "=="))
+    }
+    if base == "bgeu" || base == "bc" || base == "bcs" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_C))
+        return .Some(rxl_add(b, "&"))
+    }
+    if base == "bltu" || base == "bnc" || base == "bcc" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_C))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        return .Some(rxl_add(b, "=="))
+    }
+    if base == "bgtu" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_C))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_Z))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+        return .Some(rxl_add(b, "&"))
+    }
+    if base == "bleu" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_C))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_Z))
+        b = rxl_add(b, "&")
+        return .Some(rxl_add(b, "|"))
+    }
+    if base == "bpz" || base == "bp" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_S))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        return .Some(rxl_add(b, "=="))
+    }
+    if base == "bn" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_S))
+        return .Some(rxl_add(b, "&"))
+    }
+    if base == "bge" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_S))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_O))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        return .Some(rxl_add(b, "=="))
+    }
+    if base == "blt" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_S))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_O))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        return .Some(rxl_add(b, "!="))
+    }
+    if base == "bgt" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_Z))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "==")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_S))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_O))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "==")
+        return .Some(rxl_add(b, "&"))
+    }
+    if base == "ble" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_Z))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_S))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_O))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        b = rxl_add(b, "!=")
+        b = rxl_add(b, "!=")
+        return .Some(rxl_add(b, "|"))
+    }
+    if base == "bo" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_O))
+        return .Some(rxl_add(b, "&"))
+    }
+    if base == "bno" {
+        b = rxl_add(b, "psw")
+        b = rxl_add(b, rxl_imm(RXL_F_O))
+        b = rxl_add(b, "&")
+        b = rxl_add(b, "0")
+        return .Some(rxl_add(b, "=="))
+    }
+    .None
+}
+
+priv fn rxl_lift_reg_branch(m: str, raw: [str], insn: Instruction) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(op) = rxl_parse_op(raw[0]) else { return .None }
+    if op.kind != .Reg {
+        return .None
+    }
+    let reg = rxl_reg_str(op.reg)
+    let b = ""
+    if m == "bsr.l" || m == "jsr" {
+        let .Some(ret) = rxl_next_addr(insn) else { return .None }
+        b = rxl_push_const(b, ret)
+    }
+    b = rxl_add(b, "pc")
+    b = rxl_add(b, reg)
+    b = rxl_add(b, rxl_imm(RXL_MASK32))
+    b = rxl_add(b, "&")
+    .Some(rxl_add(b, "="))
+}
+
+priv fn rxl_lift_cond_branch(m: str, insn: Instruction) -> Option<str> {
+    let base = rxl_branch_base(m)
+    let .Some(target) = rxl_target(insn) else { return .None }
+    let .Some(next) = rxl_next_addr(insn) else { return .None }
+    let b = rxl_set_imm("", "pc", next)
+    let .Some(b) = rxl_append_cond(b, base) else { return .None }
+    let b = rxl_add(b, "?{")
+    let b = rxl_add(b, "pc")
+    let b = rxl_add(b, rxl_imm(target))
+    let b = rxl_add(b, "=")
+    .Some(rxl_add(b, "}"))
+}
+
+priv fn rxl_lift_pushpop(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(op) = rxl_parse_op(raw[0]) else { return .None }
+    if op.kind != .Reg {
+        return .None
+    }
+    if m == "pop" {
+        return .Some(rxl_pop_const("", rxl_reg_str(op.reg)))
+    }
+    let width: u64 = if m == "push.b" {
+        1
+    } else if m == "push.w" {
+        2
+    } else {
+        4
+    }
+    let mask: u64 = if width == 1 {
+        0xff
+    } else if width == 2 {
+        0xffff
+    } else {
+        RXL_MASK32
+    }
+    let b = rxl_load_reg("", op.reg, "__r")
+    let b = rxl_mask_set(b, "__r", "__r", mask)
+    // Push always decrements r0 by 4 and writes a longword.
+    let b = rxl_add(b, "r0")
+    let b = rxl_add(b, "r0")
+    let b = rxl_add(b, "4")
+    let b = rxl_add(b, "-")
+    let b = rxl_add(b, rxl_imm(RXL_MASK32))
+    let b = rxl_add(b, "&")
+    let b = rxl_add(b, "=")
+    let b = rxl_add(b, "__ea")
+    let b = rxl_add(b, "r0")
+    let b = rxl_add(b, rxl_imm(RXL_MASK32))
+    let b = rxl_add(b, "&")
+    let b = rxl_add(b, "=")
+    .Some(rxl_store_mem(b, 4))
+}
+
+/// Lifts one decoded RX instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_rx(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > RXL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > RXL_MAX_TEXT {
+        return .None
+    }
+    let raw = rxl_split_ops(insn.operands)?
+    if m == "nop" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "brk" || m == "int" || m == "wait" {
+        if m == "int" {
+            if raw.len() != 1 {
+                return .None
+            }
+            let .Some(op) = rxl_parse_op(raw[0]) else { return .None }
+            if op.kind != .Imm || op.value > 0xff {
+                return .None
+            }
+        } else if raw.len() != 0 {
+            return .None
+        }
+        if m == "wait" {
+            let b = rxl_flag_const("", RXL_F_I, true)
+            return .Some(b)
+        }
+        // brk/int clear PSW.U and PSW.I.
+        let b = rxl_flag_const("", RXL_F_U, false)
+        return .Some(rxl_flag_const(b, RXL_F_I, false))
+    }
+    if m == "rts" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(rxl_pop_const("", "pc"))
+    }
+    if m == "rte" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = rxl_pop_const("", "pc")
+        return .Some(rxl_pop_const(b, "psw"))
+    }
+    if m == "jmp" || m == "jsr" || m == "bra.l" || m == "bsr.l" {
+        return rxl_lift_reg_branch(m, raw, insn)
+    }
+    if m == "bra.s" || m == "bra.b" || m == "bra.w" || m == "bra.a" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(target) = rxl_target(insn) else { return .None }
+        return .Some(rxl_set_imm("", "pc", target))
+    }
+    if m == "bsr.w" || m == "bsr.a" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(target) = rxl_target(insn) else { return .None }
+        let .Some(ret) = rxl_next_addr(insn) else { return .None }
+        let b = rxl_push_const("", ret)
+        return .Some(rxl_set_imm(b, "pc", target))
+    }
+    let base = rxl_branch_base(m)
+    if base == "beq" || base == "bne" || base == "bgeu" || base == "bltu" || base == "bgtu"
+        || base == "bleu" || base == "bpz" || base == "bp" || base == "bn" || base == "bge"
+        || base == "blt" || base == "bgt" || base == "ble" || base == "bo" || base == "bno"
+        || base == "bc" || base == "bcs" || base == "bnc" || base == "bcc" {
+        if raw.len() != 1 {
+            return .None
+        }
+        return rxl_lift_cond_branch(m, insn)
+    }
+    if m == "mov.b" || m == "mov.w" || m == "mov.l" || m == "mov" || m == "movu.b"
+        || m == "movu.w" {
+        return rxl_lift_mov(m, raw)
+    }
+    if m == "push.b" || m == "push.w" || m == "push.l" || m == "pop" {
+        return rxl_lift_pushpop(m, raw)
+    }
+    if m == "shll" || m == "shlr" || m == "shar" || m == "shl" || m == "shr" || m == "sar" {
+        return rxl_lift_shift(m, raw)
+    }
+    if m == "rotl" || m == "rotr" || m == "rol" || m == "ror" {
+        return rxl_lift_rotate(m, raw)
+    }
+    if m == "inc" || m == "dec" {
+        return rxl_lift_incdec(m, raw)
+    }
+    if m == "not" || m == "neg" || m == "abs" || m == "rolc" || m == "rorc" || m == "revw"
+        || m == "revl" {
+        return rxl_lift_unary(m, raw)
+    }
+    if m == "add" || m == "adc" || m == "sub" || m == "sbb" || m == "cmp" || m == "and"
+        || m == "or" || m == "xor" || m == "mul" || m == "div" || m == "divu" || m == "max"
+        || m == "min" || m == "tst" || m == "xchg" || m == "stz" || m == "stnz" {
+        return rxl_lift_binary(m, raw)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_rx_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 8) else { return .None }
+    let .Some(insn) = decode_rx(buf.view_of(), addr) else { return .None }
+    lift_rx(insn)
+}
