@@ -1,0 +1,994 @@
+/// Qualcomm Hexagon → ESIL lifter: turns one decoded `Instruction` from `hexagon.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction and address always give the same string. Unsupported,
+/// unknown, malformed or oversized instructions return `.None`; no input can trap.
+///
+/// Register/predicate/packet model (seeded and read through `IlState.regs`):
+/// - `r0`-`r31` are 32-bit unsigned general registers. Reads are masked with `0xffffffff`
+///   before use and every write is masked to `0xffffffff` (wrapping 32-bit arithmetic).
+///   `r31` is the link register used by `call`/`ret`, not a zero register.
+/// - `p0`-`p3` are predicate registers holding 0 or 1. `cmpeq`/`cmpgt`/`cmpgtu` write 1 when
+///   the (signed/unsigned, 32-bit) comparison holds and 0 otherwise. `mux` reads `pN` with the
+///   convention "nonzero selects rS, zero selects rT". Conditional `jump`/`call` guard on
+///   `pN != 0`, and the decoder's `!pN` form guards on `pN == 0`. The lifter does not decode
+///   packet-level predication guards; all non-flow instructions execute unconditionally.
+/// - `pc` is the 32-bit program counter (written through `0xffffffff`). Ordinary instructions
+///   do not advance it. Flow instructions use fallthrough `(addr + 4) & 0xffffffff`:
+///   unconditional `jump` sets `pc` to the target; `call` writes fallthrough into `r31` then
+///   sets `pc` to the target. Conditional `jump`/`call` set `pc` to the fallthrough and
+///   overwrite it (and `r31` for a call) only when the predicate matches. `ret` (the decoder's
+///   `jumpr r31` alias) and `jumpr rN` set `pc` from the register.
+/// - Negative/underflow branch targets decode with `target == .None` and print `-0x...`; they
+///   are not lifted (`.None`). Positive targets prefer the decoded `.target` when present.
+/// - `loop0`/`loop1 target, count` set the hardware loop pseudo-registers `sa0`/`lc0` or
+///   `sa1`/`lc1` and advance `pc` to the fallthrough; the packet `:endloop0`/`:endloop1`
+///   annotations are not decoded as separate instructions by `hexagon.blood`.
+/// - `brkpt` and `trap0`/`trap imm` validate their operand and lift to an empty expression
+///   (debugger/exception events are not modeled).
+///
+/// Memory is a flat byte-addressed little-endian space with a 32-bit wrapped effective
+/// address `(base + disp) & 0xffffffff`; the decoder's displacements are already scaled bytes.
+/// `memb`/`memub`/`memh`/`memuh`/`memw` loads sign- or zero-extend 1/2/4 bytes into the
+/// 32-bit destination register; `memd` loads 8 bytes into a consecutive register pair
+/// `rHi:rLo` (low 32 bits into the even `rLo`, high 32 bits into the odd `rHi`). Stores write
+/// only the low 1/2/4 bytes of the source (or the low 4 bytes of `rLo` then `rHi` for
+/// `memd`). The decoder prints the same mnemonic/operand syntax for loads and stores, so
+/// memory lifts distinguish them from the raw instruction word (`0x9x` load / `0xAx` store)
+/// and return `.None` when fewer than 4 raw bytes are present.
+///
+/// Operations: `nop`, `mov`, `movi` (sign-extended 16-bit), `add` (register or 16-bit
+/// immediate), `sub`, `and`/`or` (register or 10-bit immediate), `xor`, `asl`/`lsr`/`asr`
+/// (5-bit immediate or register count masked to `0x1f`, with 32-bit arithmetic right shift),
+/// `lsl` (register), `mul` (low 32 bits), `mux`, `cmpeq`/`cmpgt`/`cmpgtu` (register or 10-bit
+/// immediate). Anything else, `???`, truncated or malformed operand text, unbalanced
+/// parentheses, oversized text or numbers, and loads/stores with an unexpected opcode byte
+/// return `.None`.
+///
+/// Scratch registers `__ea` (effective address), `__v` (loaded/stored value) and `__n`
+/// (register shift count) are written by lifts and stay in the resulting `IlState.regs`.
+/// Every expression consumes its operands and stays well inside `MAX_IL_STEPS` and
+/// `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const HXL_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text accepted.
+priv const HXL_MAX_TEXT: u64 = 96
+/// Longest numeric literal accepted.
+priv const HXL_MAX_NUM: u64 = 24
+/// Most comma-separated operands accepted (mux takes four).
+priv const HXL_MAX_PARTS: u64 = 4
+
+priv const HXL_MASK32: u64 = 0xffffffff
+priv const HXL_SIGN32: u64 = 0x80000000
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn hxl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn hxl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `dst = src`.
+priv fn hxl_set(out: str, dst: str, src: str) -> str {
+    let b = hxl_add(out, dst)
+    b = hxl_add(b, src)
+    hxl_add(b, "=")
+}
+
+/// Emits `dst = imm`.
+priv fn hxl_set_imm(out: str, dst: str, v: u64) -> str {
+    hxl_set(out, dst, hxl_imm_tok(v))
+}
+
+priv fn hxl_reg_name(idx: u64) -> str {
+    "r${idx & 0x1f}"
+}
+
+priv fn hxl_pred_name(idx: u64) -> str {
+    "p${idx & 0x3}"
+}
+
+priv fn hxl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parses 1..HXL_MAX_NUM digits of the given base into a u64; rejects empty/overflow.
+priv fn hxl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > HXL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if hxl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses a non-negative `0x`-hex or decimal literal.
+priv fn hxl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > HXL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return hxl_parse_digits(text[2..], 16)
+    }
+    hxl_parse_digits(text, 10)
+}
+
+/// Parses an optionally negated literal into `(negative, magnitude)`.
+priv fn hxl_parse_lit(text: str) -> Option<(bool, u64)> {
+    if text.is_empty() || text.len() > HXL_MAX_NUM + 1 {
+        return .None
+    }
+    let t = text.clone()
+    if t.byte(0) == '-' {
+        let .Some(mag) = hxl_parse_num(t[1..]) else { return .None }
+        return .Some((true, mag))
+    }
+    let .Some(mag) = hxl_parse_num(t) else { return .None }
+    .Some((false, mag))
+}
+
+/// Converts `(negative, magnitude)` to a 64-bit two's-complement bit pattern.
+priv fn hxl_two_comp(neg: bool, mag: u64) -> u64 {
+    if neg && mag != 0 {
+        std.u64.MAX - mag + 1
+    } else {
+        mag
+    }
+}
+
+/// Parses a signed field of `bits` bits (two's-complement value sign-extended to 64 bits).
+priv fn hxl_parse_sbits(text: str, bits: u64) -> Option<u64> {
+    let .Some(lit) = hxl_parse_lit(text) else { return .None }
+    let neg = lit.0
+    let mag = lit.1
+    let max_mag: u64 = if neg { 1 << (bits - 1) } else { (1 << (bits - 1)) - 1 }
+    if mag > max_mag {
+        return .None
+    }
+    .Some(hxl_two_comp(neg, mag))
+}
+
+/// Parses a signed 32-bit displacement/scaled offset as a 32-bit bit pattern.
+priv fn hxl_parse_signed32(text: str) -> Option<u64> {
+    let .Some(lit) = hxl_parse_lit(text) else { return .None }
+    let neg = lit.0
+    let mag = lit.1
+    let max_mag: u64 = if neg { 0x80000000 } else { 0x7fffffff }
+    if mag > max_mag {
+        return .None
+    }
+    .Some(hxl_two_comp(neg, mag) & HXL_MASK32)
+}
+
+/// Parses a non-negative absolute target literal fitting in 32 bits.
+priv fn hxl_parse_addr(text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) == '-' {
+        return .None
+    }
+    let .Some(v) = hxl_parse_num(text) else { return .None }
+    if v > HXL_MASK32 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses `r0`-`r31` (without leading zeros) to its register index.
+priv fn hxl_parse_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if text.len() == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if !hxl_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 31 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses `p0`-`p3` to its predicate index.
+priv fn hxl_parse_pred(text: str) -> Option<u64> {
+    if text.len() != 2 || text.byte(0) != 'p' {
+        return .None
+    }
+    let b = text.byte(1)
+    if b < '0' || b > '3' {
+        return .None
+    }
+    .Some((b - '0').to_u64())
+}
+
+/// Parses `0`-`31` decimal (without leading zeros) to a value.
+priv fn hxl_parse_dec(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 2 {
+        return .None
+    }
+    if text.len() == 2 && text.byte(0) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !hxl_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 31 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses a consecutive register pair `rHi:Lo` with odd `Hi` and `Lo == Hi - 1`
+/// (the decoder omits the `r` prefix on the low register, e.g. `r1:0`).
+priv fn hxl_parse_pair(text: str) -> Option<(u64, u64)> {
+    if text.len() < 4 || text.len() > 6 {
+        return .None
+    }
+    let colon: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ':' {
+            if found {
+                return .None
+            }
+            colon = i
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    if colon == 0 || colon + 1 >= text.len() {
+        return .None
+    }
+    let .Some(hi) = hxl_parse_reg(text[0..colon]) else { return .None }
+    let .Some(lo) = hxl_parse_dec(text[colon + 1..text.len()]) else { return .None }
+    if (hi & 1) == 0 || lo + 1 != hi {
+        return .None
+    }
+    .Some((hi, lo))
+}
+
+/// Splits operand text on top-level commas (parentheses group their contents) into at most
+/// `HXL_MAX_PARTS` trimmed non-empty parts; rejects unbalanced delimiters and oversized text.
+priv fn hxl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > HXL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= HXL_MAX_PARTS - 1 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    if out.len() >= HXL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses the decoder's memory operand `(rB, disp)` into `(base index, disp32)`.
+priv fn hxl_parse_mem(text: str) -> Option<(u64, u64)> {
+    if text.len() < 5 || text.len() > HXL_MAX_TEXT {
+        return .None
+    }
+    if text.byte(0) != '(' || text.byte(text.len() - 1) != ')' {
+        return .None
+    }
+    let inner = text[1..text.len() - 1].trim().clone()
+    if inner.is_empty() {
+        return .None
+    }
+    let comma: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == '(' || b == ')' {
+            return .None
+        }
+        if b == ',' {
+            if found {
+                return .None
+            }
+            comma = i
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        return .None
+    }
+    if comma == 0 || comma + 1 >= inner.len() {
+        return .None
+    }
+    let base_text = inner[0..comma].trim().clone()
+    let disp_text = inner[comma + 1..inner.len()].trim().clone()
+    let .Some(base) = hxl_parse_reg(base_text) else { return .None }
+    let .Some(disp) = hxl_parse_signed32(disp_text) else { return .None }
+    .Some((base, disp))
+}
+
+/// Parses a conditional predicate operand `pN` or `!pN` into `(index, negated)`.
+priv fn hxl_parse_cond_pred(text: str) -> Option<(u64, bool)> {
+    let t = text.clone()
+    let neg = false
+    if t.len() > 0 && t.byte(0) == '!' {
+        neg = true
+        t = t[1..].trim().clone()
+    }
+    let .Some(pd) = hxl_parse_pred(t) else { return .None }
+    .Some((pd, neg))
+}
+
+/// Resolves a branch target: validates the absolute operand and prefers the decoded `.target`.
+priv fn hxl_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(parsed) = hxl_parse_addr(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & HXL_MASK32)
+    }
+    .Some(parsed)
+}
+
+priv fn hxl_fallthrough(insn: Instruction) -> u64 {
+    insn.addr.wrapping_add(4) & HXL_MASK32
+}
+
+/// Appends tokens for `(rN & 0xffffffff)`.
+priv fn hxl_push_reg32(out: str, idx: u64) -> str {
+    let b = hxl_add(out, hxl_reg_name(idx))
+    b = hxl_add(b, hxl_imm_tok(HXL_MASK32))
+    hxl_add(b, "&")
+}
+
+/// Emits `dst = ((rA & mask) op (rB & mask)) & mask`.
+priv fn hxl_assign32_reg(out: str, dst: u64, a: u64, b: u64, op: str) -> str {
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_push_reg32(t, a)
+    t = hxl_push_reg32(t, b)
+    t = hxl_add(t, op)
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits `dst = ((rA & mask) op imm32) & mask`.
+priv fn hxl_assign32_imm(out: str, dst: u64, a: u64, imm32: u64, op: str) -> str {
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_push_reg32(t, a)
+    t = hxl_add(t, hxl_imm_tok(imm32 & HXL_MASK32))
+    t = hxl_add(t, op)
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits `dst = rS & mask`.
+priv fn hxl_mov(out: str, dst: u64, src: u64) -> str {
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_push_reg32(t, src)
+    hxl_add(t, "=")
+}
+
+/// Emits `pD = comparison(rS, rT)`; kind 0 eq, 1 signed gt, 2 unsigned gt.
+priv fn hxl_cmp_reg(out: str, pd: u64, rs: u64, rt: u64, kind: u64) -> str {
+    let t = hxl_add(out, hxl_pred_name(pd))
+    t = hxl_push_reg32(t, rs)
+    if kind == 1 {
+        t = hxl_add(t, hxl_imm_tok(HXL_SIGN32))
+        t = hxl_add(t, "^")
+    }
+    t = hxl_push_reg32(t, rt)
+    if kind == 1 {
+        t = hxl_add(t, hxl_imm_tok(HXL_SIGN32))
+        t = hxl_add(t, "^")
+    }
+    t = hxl_add(t, if kind == 0 { "==" } else { ">" })
+    hxl_add(t, "=")
+}
+
+/// Emits `pD = comparison(rS, imm32)`; kind 0 eq, 1 signed gt, 2 unsigned gt.
+priv fn hxl_cmp_imm(out: str, pd: u64, rs: u64, imm32: u64, kind: u64) -> str {
+    let t = hxl_add(out, hxl_pred_name(pd))
+    t = hxl_push_reg32(t, rs)
+    if kind == 1 {
+        t = hxl_add(t, hxl_imm_tok(HXL_SIGN32))
+        t = hxl_add(t, "^")
+    }
+    t = hxl_add(t, hxl_imm_tok(imm32 & HXL_MASK32))
+    if kind == 1 {
+        t = hxl_add(t, hxl_imm_tok(HXL_SIGN32))
+        t = hxl_add(t, "^")
+    }
+    t = hxl_add(t, if kind == 0 { "==" } else { ">" })
+    hxl_add(t, "=")
+}
+
+/// Emits a 32-bit left or logical-right shift by a 5-bit immediate.
+priv fn hxl_shift_imm(out: str, dst: u64, src: u64, sh: u64, left: bool) -> str {
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_push_reg32(t, src)
+    t = hxl_add(t, hxl_imm_tok(sh & 0x1f))
+    t = hxl_add(t, if left { "<<" } else { ">>" })
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits a 32-bit arithmetic right shift by a 5-bit immediate with sign fill.
+priv fn hxl_asr_imm(out: str, dst: u64, src: u64, sh: u64) -> str {
+    let s = sh & 0x1f
+    let fill = (HXL_MASK32 << (32 - s)) & HXL_MASK32
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_push_reg32(t, src)
+    t = hxl_add(t, hxl_imm_tok(s))
+    t = hxl_add(t, ">>")
+    t = hxl_push_reg32(t, src)
+    t = hxl_add(t, hxl_imm_tok(31))
+    t = hxl_add(t, ">>")
+    t = hxl_add(t, hxl_imm_tok(fill))
+    t = hxl_add(t, "*")
+    t = hxl_add(t, "|")
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits a 32-bit shift by register count masked to 5 bits; kind 0 asr, 1 lsr, 2 left.
+priv fn hxl_shift_reg(out: str, dst: u64, src: u64, cnt: u64, kind: u64) -> str {
+    if kind != 0 {
+        let op = if kind == 1 { ">>" } else { "<<" }
+        let t = hxl_add(out, hxl_reg_name(dst))
+        t = hxl_push_reg32(t, src)
+        t = hxl_add(t, hxl_reg_name(cnt))
+        t = hxl_add(t, hxl_imm_tok(0x1f))
+        t = hxl_add(t, "&")
+        t = hxl_add(t, op)
+        t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+        t = hxl_add(t, "&")
+        return hxl_add(t, "=")
+    }
+    let t = hxl_add(out, "__v")
+    t = hxl_push_reg32(t, src)
+    t = hxl_add(t, "=")
+    t = hxl_add(t, "__n")
+    t = hxl_add(t, hxl_reg_name(cnt))
+    t = hxl_add(t, hxl_imm_tok(0x1f))
+    t = hxl_add(t, "&")
+    t = hxl_add(t, "=")
+    t = hxl_add(t, hxl_reg_name(dst))
+    t = hxl_add(t, "__v")
+    t = hxl_add(t, "__n")
+    t = hxl_add(t, ">>")
+    t = hxl_add(t, "__v")
+    t = hxl_add(t, hxl_imm_tok(31))
+    t = hxl_add(t, ">>")
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, hxl_imm_tok(0x20))
+    t = hxl_add(t, "__n")
+    t = hxl_add(t, "-")
+    t = hxl_add(t, "<<")
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    t = hxl_add(t, "*")
+    t = hxl_add(t, "|")
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits `rD = pN ? (rS & mask) : (rT & mask)`.
+priv fn hxl_mux(out: str, rd: u64, pd: u64, rs: u64, rt: u64) -> str {
+    let t = hxl_add(out, hxl_pred_name(pd))
+    t = hxl_add(t, "0x0")
+    t = hxl_add(t, "!=")
+    t = hxl_add(t, "?{")
+    t = hxl_add(t, hxl_reg_name(rd))
+    t = hxl_push_reg32(t, rs)
+    t = hxl_add(t, "=")
+    t = hxl_add(t, "}")
+    t = hxl_add(t, hxl_pred_name(pd))
+    t = hxl_add(t, "0x0")
+    t = hxl_add(t, "==")
+    t = hxl_add(t, "?{")
+    t = hxl_add(t, hxl_reg_name(rd))
+    t = hxl_push_reg32(t, rt)
+    t = hxl_add(t, "=")
+    hxl_add(t, "}")
+}
+
+/// Emits `__ea = ((base & mask) + disp32) & mask`.
+priv fn hxl_ea(out: str, base: u64, disp32: u64) -> str {
+    let t = hxl_add(out, "__ea")
+    t = hxl_push_reg32(t, base)
+    t = hxl_add(t, hxl_imm_tok(disp32 & HXL_MASK32))
+    t = hxl_add(t, "+")
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Loads `width` little-endian bytes at `__ea` into `__v`, advancing `__ea` inside the word.
+priv fn hxl_load_bytes(out: str, width: u64) -> str {
+    let b = hxl_add(out, "__v")
+    b = hxl_add(b, "[__ea]")
+    b = hxl_add(b, "=")
+    let i: u64 = 1
+    while i < width {
+        b = hxl_add(b, "__ea")
+        b = hxl_add(b, "__ea")
+        b = hxl_add(b, "0x1")
+        b = hxl_add(b, "+")
+        b = hxl_add(b, hxl_imm_tok(HXL_MASK32))
+        b = hxl_add(b, "&")
+        b = hxl_add(b, "=")
+        b = hxl_add(b, "__v")
+        b = hxl_add(b, "__v")
+        b = hxl_add(b, "[__ea]")
+        b = hxl_add(b, hxl_imm_tok(i * 8))
+        b = hxl_add(b, "<<")
+        b = hxl_add(b, "|")
+        b = hxl_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Emits `rD = (__v & mask) & 0xffffffff` (zero-extend/truncate a loaded word).
+priv fn hxl_assign_plain(out: str, dst: u64, mask: u64) -> str {
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_add(t, "__v")
+    t = hxl_add(t, hxl_imm_tok(mask))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits sign extension of the low `bits` bits of `__v` into a 32-bit register.
+priv fn hxl_assign_sext(out: str, dst: u64, bits: u64) -> str {
+    let low_mask = (1 << bits) - 1
+    let sign = 1 << (bits - 1)
+    let t = hxl_add(out, hxl_reg_name(dst))
+    t = hxl_add(t, "__v")
+    t = hxl_add(t, hxl_imm_tok(low_mask))
+    t = hxl_add(t, "&")
+    t = hxl_add(t, hxl_imm_tok(sign))
+    t = hxl_add(t, "^")
+    t = hxl_add(t, hxl_imm_tok(sign))
+    t = hxl_add(t, "-")
+    t = hxl_add(t, hxl_imm_tok(HXL_MASK32))
+    t = hxl_add(t, "&")
+    hxl_add(t, "=")
+}
+
+/// Emits `__v = rN & 0xffffffff`.
+priv fn hxl_capture_reg32(out: str, src: u64) -> str {
+    let t = hxl_add(out, "__v")
+    t = hxl_push_reg32(t, src)
+    hxl_add(t, "=")
+}
+
+/// Stores the low `n` bytes of `__v` at `__ea`, shifting __v and advancing __ea after each.
+priv fn hxl_store_bytes(out: str, n: u64) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < n {
+        b = hxl_add(b, "__v")
+        b = hxl_add(b, "=[__ea]")
+        b = hxl_add(b, "__ea")
+        b = hxl_add(b, "__ea")
+        b = hxl_add(b, "0x1")
+        b = hxl_add(b, "+")
+        b = hxl_add(b, hxl_imm_tok(HXL_MASK32))
+        b = hxl_add(b, "&")
+        b = hxl_add(b, "=")
+        if i + 1 < n {
+            b = hxl_add(b, "__v")
+            b = hxl_add(b, "__v")
+            b = hxl_add(b, "0x8")
+            b = hxl_add(b, ">>")
+            b = hxl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Returns true when the raw opcode byte marks a store (0xAx); false for a load (0x9x).
+priv fn hxl_mem_is_store(insn: Instruction) -> Option<bool> {
+    if insn.bytes.len() < 4 {
+        return .None
+    }
+    let w = insn.bytes[0].to_u64() |
+        (insn.bytes[1].to_u64() << 8) |
+        (insn.bytes[2].to_u64() << 16) |
+        (insn.bytes[3].to_u64() << 24)
+    if (w & 0xF9000000) == 0x91000000 {
+        return .Some(false)
+    }
+    if (w & 0xF9000000) == 0xA1000000 {
+        return .Some(true)
+    }
+    .None
+}
+
+/// Lifts a load or store mnemonic (`memb`/`memub`/`memh`/`memuh`/`memw`/`memd`). Loads and
+/// stores share printed mnemonics; `hxl_mem_is_store` reads the raw word to distinguish them.
+priv fn hxl_lift_mem(insn: Instruction, parts: Vec<str>, m: str) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(is_store) = hxl_mem_is_store(insn) else { return .None }
+    let .Some(mem) = hxl_parse_mem(parts[1]) else { return .None }
+    let base = mem.0
+    let disp = mem.1
+    let width: u64 = if m == "memb" || m == "memub" {
+        1
+    } else if m == "memh" || m == "memuh" {
+        2
+    } else if m == "memw" {
+        4
+    } else {
+        8
+    }
+    if is_store {
+        if m == "memub" || m == "memuh" {
+            return .None
+        }
+        let b = hxl_ea("", base, disp)
+        if width == 8 {
+            let .Some(pair) = hxl_parse_pair(parts[0]) else { return .None }
+            let b = hxl_capture_reg32(b, pair.1)
+            let b = hxl_store_bytes(b, 4)
+            let b = hxl_capture_reg32(b, pair.0)
+            let b = hxl_store_bytes(b, 4)
+            return .Some(b)
+        }
+        let .Some(src) = hxl_parse_reg(parts[0]) else { return .None }
+        let b = hxl_capture_reg32(b, src)
+        return .Some(hxl_store_bytes(b, width))
+    }
+    let b = hxl_ea("", base, disp)
+    let b = hxl_load_bytes(b, width)
+    if width == 8 {
+        let .Some(pair) = hxl_parse_pair(parts[0]) else { return .None }
+        let b = hxl_add(b, hxl_reg_name(pair.1))
+        b = hxl_add(b, "__v")
+        b = hxl_add(b, hxl_imm_tok(HXL_MASK32))
+        b = hxl_add(b, "&")
+        b = hxl_add(b, "=")
+        let b = hxl_add(b, hxl_reg_name(pair.0))
+        b = hxl_add(b, "__v")
+        b = hxl_add(b, hxl_imm_tok(0x20))
+        b = hxl_add(b, ">>")
+        b = hxl_add(b, hxl_imm_tok(HXL_MASK32))
+        b = hxl_add(b, "&")
+        let b = hxl_add(b, "=")
+        return .Some(b)
+    }
+    let .Some(dst) = hxl_parse_reg(parts[0]) else { return .None }
+    if m == "memb" {
+        return .Some(hxl_assign_sext(b, dst, 8))
+    }
+    if m == "memub" {
+        return .Some(hxl_assign_plain(b, dst, 0xff))
+    }
+    if m == "memh" {
+        return .Some(hxl_assign_sext(b, dst, 16))
+    }
+    if m == "memuh" {
+        return .Some(hxl_assign_plain(b, dst, 0xffff))
+    }
+    .Some(hxl_assign_plain(b, dst, HXL_MASK32))
+}
+
+/// Builds the `pN != 0` or `pN == 0` (`!pN`) condition token sequence.
+priv fn hxl_cond_pred_tok(pd: u64, neg: bool) -> str {
+    let c = hxl_add("", hxl_pred_name(pd))
+    c = hxl_add(c, "0x0")
+    hxl_add(c, if neg { "==" } else { "!=" })
+}
+
+/// Emits `pc = fallthrough; cond ? { [r31 = fallthrough;] pc = target }`.
+priv fn hxl_branch_cond(insn: Instruction, cond: str, target: u64, call: bool) -> str {
+    let fall = hxl_fallthrough(insn)
+    let b = hxl_set_imm("", "pc", fall)
+    b = hxl_add(b, cond)
+    b = hxl_add(b, "?{")
+    if call {
+        b = hxl_set_imm(b, "r31", fall)
+    }
+    b = hxl_set_imm(b, "pc", target)
+    hxl_add(b, "}")
+}
+
+/// Emits `pc = rN & 0xffffffff`.
+priv fn hxl_set_pc_reg(out: str, idx: u64) -> str {
+    let b = hxl_add(out, "pc")
+    b = hxl_push_reg32(b, idx)
+    hxl_add(b, "=")
+}
+
+/// Lifts one decoded Hexagon instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/malformed instructions (never traps).
+pub fn lift_hexagon(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > HXL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > HXL_MAX_TEXT {
+        return .None
+    }
+    let .Some(parts) = hxl_split_ops(insn.operands) else { return .None }
+
+    if m == "nop" || m == "brkpt" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "trap0" || m == "trap" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(imm) = hxl_parse_num(parts[0]) else { return .None }
+        if imm > 0xff {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "ret" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some(hxl_set_pc_reg("", 31))
+    }
+    if m == "jumpr" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(rt) = hxl_parse_reg(parts[0]) else { return .None }
+        return .Some(hxl_set_pc_reg("", rt))
+    }
+    if m == "mov" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[1]) else { return .None }
+        return .Some(hxl_mov("", rd, rs))
+    }
+    if m == "movi" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(imm) = hxl_parse_sbits(parts[1], 16) else { return .None }
+        return .Some(hxl_set_imm("", hxl_reg_name(rd), imm & HXL_MASK32))
+    }
+    if m == "add" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[1]) else { return .None }
+        let maybe_rt = hxl_parse_reg(parts[2])
+        if maybe_rt is .Some(_) {
+            let .Some(rt) = maybe_rt else { return .None }
+            return .Some(hxl_assign32_reg("", rd, rs, rt, "+"))
+        }
+        let .Some(imm) = hxl_parse_sbits(parts[2], 16) else { return .None }
+        return .Some(hxl_assign32_imm("", rd, rs, imm & HXL_MASK32, "+"))
+    }
+    if m == "sub" || m == "mul" || m == "xor" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[1]) else { return .None }
+        let .Some(rt) = hxl_parse_reg(parts[2]) else { return .None }
+        let op = if m == "sub" {
+            "-"
+        } else if m == "mul" {
+            "*"
+        } else {
+            "^"
+        }
+        return .Some(hxl_assign32_reg("", rd, rs, rt, op))
+    }
+    if m == "and" || m == "or" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[1]) else { return .None }
+        let op = if m == "and" { "&" } else { "|" }
+        let maybe_rt = hxl_parse_reg(parts[2])
+        if maybe_rt is .Some(_) {
+            let .Some(rt) = maybe_rt else { return .None }
+            return .Some(hxl_assign32_reg("", rd, rs, rt, op))
+        }
+        let .Some(imm) = hxl_parse_sbits(parts[2], 10) else { return .None }
+        return .Some(hxl_assign32_imm("", rd, rs, imm & HXL_MASK32, op))
+    }
+    if m == "cmpeq" || m == "cmpgt" || m == "cmpgtu" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(pd) = hxl_parse_pred(parts[0]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[1]) else { return .None }
+        let kind: u64 = if m == "cmpeq" {
+            0
+        } else if m == "cmpgt" {
+            1
+        } else {
+            2
+        }
+        let maybe_rt = hxl_parse_reg(parts[2])
+        if maybe_rt is .Some(_) {
+            let .Some(rt) = maybe_rt else { return .None }
+            return .Some(hxl_cmp_reg("", pd, rs, rt, kind))
+        }
+        let .Some(imm) = hxl_parse_sbits(parts[2], 10) else { return .None }
+        return .Some(hxl_cmp_imm("", pd, rs, imm & HXL_MASK32, kind))
+    }
+    if m == "asl" || m == "lsr" || m == "asr" || m == "lsl" {
+        if parts.len() != 3 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[1]) else { return .None }
+        let maybe_rt = hxl_parse_reg(parts[2])
+        if maybe_rt is .Some(_) {
+            let .Some(rt) = maybe_rt else { return .None }
+            let kind: u64 = if m == "asr" {
+                0
+            } else if m == "lsr" {
+                1
+            } else {
+                2
+            }
+            return .Some(hxl_shift_reg("", rd, rs, rt, kind))
+        }
+        if m == "lsl" {
+            return .None
+        }
+        let .Some(sh) = hxl_parse_num(parts[2]) else { return .None }
+        if sh > 31 {
+            return .None
+        }
+        if m == "asr" {
+            return .Some(hxl_asr_imm("", rd, rs, sh))
+        }
+        return .Some(hxl_shift_imm("", rd, rs, sh, m == "asl"))
+    }
+    if m == "mux" {
+        if parts.len() != 4 {
+            return .None
+        }
+        let .Some(rd) = hxl_parse_reg(parts[0]) else { return .None }
+        let .Some(pd) = hxl_parse_pred(parts[1]) else { return .None }
+        let .Some(rs) = hxl_parse_reg(parts[2]) else { return .None }
+        let .Some(rt) = hxl_parse_reg(parts[3]) else { return .None }
+        return .Some(hxl_mux("", rd, pd, rs, rt))
+    }
+    if m == "memb" || m == "memub" || m == "memh" || m == "memuh" || m == "memw"
+        || m == "memd" {
+        return hxl_lift_mem(insn, parts, m)
+    }
+    if m == "jump" || m == "call" {
+        if parts.len() == 1 {
+            let .Some(target) = hxl_target(insn, parts[0]) else { return .None }
+            if m == "call" {
+                let b = hxl_set_imm("", "r31", hxl_fallthrough(insn))
+                return .Some(hxl_set_imm(b, "pc", target))
+            }
+            return .Some(hxl_set_imm("", "pc", target))
+        }
+        if parts.len() == 2 {
+            let .Some(cp) = hxl_parse_cond_pred(parts[0]) else { return .None }
+            let .Some(target) = hxl_target(insn, parts[1]) else { return .None }
+            let cond = hxl_cond_pred_tok(cp.0, cp.1)
+            return .Some(hxl_branch_cond(insn, cond, target, m == "call"))
+        }
+        return .None
+    }
+    if m == "loop0" || m == "loop1" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(target) = hxl_target(insn, parts[0]) else { return .None }
+        let .Some(count) = hxl_parse_num(parts[1]) else { return .None }
+        if count > 0x3ff {
+            return .None
+        }
+        let slot = if m == "loop0" { "0" } else { "1" }
+        let b = hxl_set_imm("", "sa${slot}", target)
+        b = hxl_set_imm(b, "lc${slot}", count)
+        return .Some(hxl_set_imm(b, "pc", hxl_fallthrough(insn)))
+    }
+    .None
+}
+
+/// Decodes and lifts one Hexagon instruction at `addr` from `img` (`.None` when undecodable
+/// or unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_hexagon_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_hexagon(buf.view_of(), addr) else { return .None }
+    lift_hexagon(insn)
+}
