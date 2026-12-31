@@ -1,0 +1,891 @@
+/// Pure-Blood EFI Byte Code (EBC) disassembler.
+///
+/// EBC is the little-endian UEFI virtual-machine byte code. Instructions start with one
+/// opcode byte whose low 6 bits select the operation and whose high 2 bits are instruction
+/// modifiers, usually operand width and/or immediate/index presence or size. Operand-format
+/// instructions have a second (operand) byte:
+///   bit 7 = operand 2 indirect, bits 4..6 = operand 2 register (`r0`-`r7`),
+///   bit 3 = operand 1 indirect, bits 0..2 = operand 1 register.
+/// Registers are all 64-bit `r0`-`r7` (`r0` is the stack pointer); the dedicated registers
+/// are `flags` and `ip`.
+///
+/// Immediate/index-length rules:
+/// - ALU/CMP/EXTND forms: opcode bit 7 selects an optional 16-bit little-endian field
+///   (signed immediate when operand 2 is direct, natural index when operand 2 is indirect);
+///   opcode bit 6 selects 32-bit (`0`) or 64-bit (`1`) operation.
+/// - MOV and MOVn forms: opcode bit 7/bit 6 select per-operand natural indexes; the
+///   mnemonic's second width letter fixes index size (`w` 16, `d` 32; MOVqq uses 64).
+/// - MOVsn forms: opcode bit 7/bit 6 select per-operand 16/32-bit index or immediate
+///   fields (`movsnw` 16, `movsnd` 32).
+/// - MOVI, MOVIn and MOVREL use opcode bits 6..7 as an immediate/index size code:
+///   `0` reserved, `1` = 16-bit, `2` = 32-bit, `3` = 64-bit. MOVI/MOVREL operand-byte
+///   bit 6 adds an optional 16-bit operand-1 index before the immediate.
+/// - CMPI operand-byte bit 4 adds an optional 16-bit operand-1 index before a 16-bit
+///   (opcode bit 7 = 0) or 32-bit (bit 7 = 1) immediate; opcode bit 6 selects 32/64-bit
+///   comparison.
+/// - PUSH/POP/PUSHn/POPn, LOADSP/STORESP, JMP/JMP8/CALL, BREAK and RET use their own
+///   fixed byte layouts as documented in the UEFI EBC instruction set.
+///
+/// Coverage: every documented opcode 0x00-0x39 is decoded: `break`, `jmp`/`jmp8`/`call`/`ret`,
+/// `cmp` (eq/lte/gte/ulte/ugte), `not`/`neg`, `add`/`sub`/`mul`/`mulu`/`div`/`divu`/`mod`/
+/// `modu`/`and`/`or`/`xor`/`shl`/`shr`/`ashr`, `extndb`/`extndw`/`extndd`, `movbw`-`movqq`,
+/// `movsnw`/`movsnd`, `loadsp`/`storesp`, `push`/`pop`, `cmpi` (w/d and eq/lte/gte/ulte/ugte),
+/// `movnw`/`movnd`, `pushn`/`popn`, `movi`, `movin`, `movrel`. Opcodes that some EBC
+/// references list as NOP (exact bytes 0x27, 0x34, 0x3a-0x3f; reserved in newer UEFI
+/// revisions) decode as a one-byte `nop`.
+///
+/// Formatting: lowercase mnemonics and registers; comma-separated operands; widths are a
+/// `32`/`64` suffix (`add64`, `push32`), condition suffixes are `eq`/`lte`/`gte`/`ulte`/`ugte`
+/// for `cmp` and `cs`/`cc` for conditional jumps; `call`/`jmp` include `a` for absolute calls
+/// (`call32a`, `call64a`) and `ex` for native calls (`call32ex`, `call64exa`). Immediates
+/// are unsigned `0x` lowercase hex masked to their field width. Direct-register additive
+/// immediates print as `rN+0x..`/`rN-0x..`; indirect indexed operands print as
+/// `@rN(+n, +c)` or `@rN(-n, -c)` with natural index fields in decimal. `movrel` prints the
+/// resolved IP-relative effective address (`addr + instruction_size + signed offset`) but
+/// leaves `.target` `.None` because it is a data load. Branch/call instructions store their
+/// resolved absolute target in `.target` when it is statically known from the immediate
+/// (relative targets are resolved from the end of the instruction); register/memory-indirect
+/// targets leave `.target` `.None`.
+///
+/// Malformed input: truncated instructions return `.None`; reserved opcodes and invalid
+/// modifier/width combinations decode as a bounded one-byte `???` instruction whose operand
+/// is the raw opcode byte in `0x` hex, so linear disassembly always advances. All reads are
+/// bounds-checked and no input can trap. Maximum instruction length is 18 bytes (MOVqq with
+/// two 64-bit indexes); `disassemble_ebc` reads up to 18 bytes per step.
+namespace engine
+
+priv fn ebc_byte(bytes: [u8], off: u64) -> Option<u64> {
+    if off < bytes.len() {
+        .Some(bytes[off].to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn ebc_u16(bytes: [u8], off: u64) -> Option<u64> {
+    if off > bytes.len() || bytes.len() - off < 2 {
+        return .None
+    }
+    .Some(bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8))
+}
+
+priv fn ebc_u32(bytes: [u8], off: u64) -> Option<u64> {
+    if off > bytes.len() || bytes.len() - off < 4 {
+        return .None
+    }
+    .Some(bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8) |
+        (bytes[off + 2].to_u64() << 16) | (bytes[off + 3].to_u64() << 24))
+}
+
+priv fn ebc_u64(bytes: [u8], off: u64) -> Option<u64> {
+    if off > bytes.len() || bytes.len() - off < 8 {
+        return .None
+    }
+    .Some(bytes[off].to_u64() |
+        (bytes[off + 1].to_u64() << 8) |
+        (bytes[off + 2].to_u64() << 16) |
+        (bytes[off + 3].to_u64() << 24) |
+        (bytes[off + 4].to_u64() << 32) |
+        (bytes[off + 5].to_u64() << 40) |
+        (bytes[off + 6].to_u64() << 48) |
+        (bytes[off + 7].to_u64() << 56))
+}
+
+priv fn ebc_read_bits(bytes: [u8], off: u64, bits: u64) -> Option<u64> {
+    if bits == 16 {
+        ebc_u16(bytes, off)
+    } else if bits == 32 {
+        ebc_u32(bytes, off)
+    } else {
+        ebc_u64(bytes, off)
+    }
+}
+
+priv fn ebc_bits_mask(bits: u64) -> u64 {
+    if bits == 0 {
+        0
+    } else if bits >= 64 {
+        0xFFFFFFFFFFFFFFFF
+    } else {
+        let one: u64 = 1
+        (one << bits) - 1
+    }
+}
+
+priv fn ebc_mask(raw: u64, bits: u64) -> u64 {
+    if bits >= 64 {
+        raw
+    } else {
+        raw & ebc_bits_mask(bits)
+    }
+}
+
+priv fn ebc_sign_mask(bits: u64) -> u64 {
+    let one: u64 = 1
+    one << (bits - 1)
+}
+
+priv fn ebc_is_neg(raw: u64, bits: u64) -> bool {
+    (ebc_mask(raw, bits) & ebc_sign_mask(bits)) != 0
+}
+
+priv fn ebc_sext_mag(raw: u64, bits: u64) -> u64 {
+    let masked = ebc_mask(raw, bits)
+    if bits >= 64 {
+        let zero: u64 = 0
+        zero.wrapping_sub(masked)
+    } else {
+        let one: u64 = 1
+        (one << bits) - masked
+    }
+}
+
+priv fn ebc_sext(raw: u64, bits: u64) -> i64 {
+    let masked = ebc_mask(raw, bits)
+    if ebc_is_neg(masked, bits) {
+        let mag = ebc_sext_mag(masked, bits).to_i64()
+        0 - mag
+    } else {
+        masked.to_i64()
+    }
+}
+
+priv fn ebc_hex(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn ebc_imm_hex(raw: u64, bits: u64) -> str {
+    ebc_hex(ebc_mask(raw, bits))
+}
+
+priv fn ebc_signed_delta(raw: u64, bits: u64) -> str {
+    let masked = ebc_mask(raw, bits)
+    if ebc_is_neg(masked, bits) {
+        "-0x${hex_u64(ebc_sext_mag(masked, bits))}"
+    } else {
+        "+0x${hex_u64(masked)}"
+    }
+}
+
+priv fn ebc_add_signed(base: u64, raw: u64, bits: u64) -> u64 {
+    let masked = ebc_mask(raw, bits)
+    if bits >= 64 {
+        base.wrapping_add(masked)
+    } else if ebc_is_neg(masked, bits) {
+        base.wrapping_sub(ebc_sext_mag(masked, bits))
+    } else {
+        base.wrapping_add(masked)
+    }
+}
+
+priv fn ebc_sext_u64(raw: u64, bits: u64) -> u64 {
+    let masked = ebc_mask(raw, bits)
+    if bits >= 64 || !ebc_is_neg(masked, bits) {
+        masked
+    } else {
+        let zero: u64 = 0
+        zero.wrapping_sub(ebc_sext_mag(masked, bits))
+    }
+}
+
+priv fn ebc_index_parts(raw: u64, bits: u64) -> (bool, u64, u64) {
+    let masked = ebc_mask(raw, bits)
+    let neg = ebc_is_neg(masked, bits)
+    let w = if bits == 16 {
+        (masked >> 12) & 7
+    } else if bits == 32 {
+        (masked >> 28) & 7
+    } else {
+        (masked >> 60) & 7
+    }
+    let unit: u64 = if bits == 16 { 2 } else if bits == 32 { 4 } else { 8 }
+    let total = bits - 4
+    let a = w * unit
+    let a_clamped = if a > total { total } else { a }
+    let n = if a_clamped == 0 {
+        0
+    } else {
+        masked & ebc_bits_mask(a_clamped)
+    }
+    let c_bits = total - a_clamped
+    let c = if c_bits == 0 {
+        0
+    } else {
+        (masked >> a_clamped) & ebc_bits_mask(c_bits)
+    }
+    (neg, n, c)
+}
+
+priv fn ebc_index_str(raw: u64, bits: u64) -> str {
+    let (neg, n, c) = ebc_index_parts(raw, bits)
+    if neg {
+        "(-${n}, -${c})"
+    } else {
+        "(+${n}, +${c})"
+    }
+}
+
+priv fn ebc_op(reg: u64, indirect: bool) -> str {
+    if indirect {
+        "@r${reg & 7}"
+    } else {
+        "r${reg & 7}"
+    }
+}
+
+priv fn ebc_reg_indexed(reg: u64, indirect: bool, raw: u64, bits: u64) -> str {
+    "${ebc_op(reg, indirect)}${ebc_index_str(raw, bits)}"
+}
+
+priv fn ebc_alu_operand2(bytes: [u8], off: u64, reg: u64, indirect: bool, has: bool) -> Option<str> {
+    if !has {
+        return .Some(ebc_op(reg, indirect))
+    }
+    let raw = ebc_u16(bytes, off)?
+    if indirect {
+        .Some(ebc_reg_indexed(reg, true, raw, 16))
+    } else {
+        .Some("${ebc_op(reg, false)}${ebc_signed_delta(raw, 16)}")
+    }
+}
+
+priv fn ebc_make(bytes: [u8], addr: u64, size: u64, mnemonic: str, operands: str, target: Option<u64>) -> Option<Instruction> {
+    if size == 0 || size > bytes.len() {
+        return .None
+    }
+    let bs = std.slice.to_vec(bytes[0..size])
+    .Some(Instruction {
+        addr,
+        size,
+        bytes: bs,
+        mnemonic: mnemonic.clone(),
+        operands: operands.clone(),
+        target,
+    })
+}
+
+priv fn ebc_unknown(bytes: [u8], addr: u64) -> Option<Instruction> {
+    let op = bytes[0].to_u64()
+    ebc_make(bytes, addr, 1, "???", ebc_hex(op), .None)
+}
+
+priv fn ebc_width_suffix(raw0: u64) -> str {
+    if (raw0 & 0x40) != 0 {
+        "64"
+    } else {
+        "32"
+    }
+}
+
+priv fn ebc_alu_name(op: u64) -> str {
+    if op == 0x0A {
+        "not"
+    } else if op == 0x0B {
+        "neg"
+    } else if op == 0x0C {
+        "add"
+    } else if op == 0x0D {
+        "sub"
+    } else if op == 0x0E {
+        "mul"
+    } else if op == 0x0F {
+        "mulu"
+    } else if op == 0x10 {
+        "div"
+    } else if op == 0x11 {
+        "divu"
+    } else if op == 0x12 {
+        "mod"
+    } else if op == 0x13 {
+        "modu"
+    } else if op == 0x14 {
+        "and"
+    } else if op == 0x15 {
+        "or"
+    } else if op == 0x16 {
+        "xor"
+    } else if op == 0x17 {
+        "shl"
+    } else if op == 0x18 {
+        "shr"
+    } else if op == 0x19 {
+        "ashr"
+    } else if op == 0x1A {
+        "extndb"
+    } else if op == 0x1B {
+        "extndw"
+    } else if op == 0x1C {
+        "extndd"
+    } else {
+        "???"
+    }
+}
+
+priv fn ebc_cmp_cond(op: u64) -> str {
+    if op == 0x05 {
+        "eq"
+    } else if op == 0x06 {
+        "lte"
+    } else if op == 0x07 {
+        "gte"
+    } else if op == 0x08 {
+        "ulte"
+    } else if op == 0x09 {
+        "ugte"
+    } else {
+        ""
+    }
+}
+
+priv fn ebc_cmpi_cond(op: u64) -> str {
+    if op == 0x2D {
+        "eq"
+    } else if op == 0x2E {
+        "lte"
+    } else if op == 0x2F {
+        "gte"
+    } else if op == 0x30 {
+        "ulte"
+    } else if op == 0x31 {
+        "ugte"
+    } else {
+        ""
+    }
+}
+
+priv fn ebc_ded_name(n: u64) -> str {
+    if n == 0 {
+        "flags"
+    } else if n == 1 {
+        "ip"
+    } else {
+        "ded${n}"
+    }
+}
+
+priv fn ebc_move_width_char(code: u64) -> str {
+    if code == 0 {
+        "b"
+    } else if code == 1 {
+        "w"
+    } else if code == 2 {
+        "d"
+    } else {
+        "q"
+    }
+}
+
+priv fn ebc_imm_width_char(code: u64) -> str {
+    if code == 1 {
+        "w"
+    } else if code == 2 {
+        "d"
+    } else {
+        "q"
+    }
+}
+
+priv fn ebc_mov_name(op: u64) -> str {
+    if op == 0x1D {
+        "movbw"
+    } else if op == 0x1E {
+        "movww"
+    } else if op == 0x1F {
+        "movdw"
+    } else if op == 0x20 {
+        "movqw"
+    } else if op == 0x21 {
+        "movbd"
+    } else if op == 0x22 {
+        "movwd"
+    } else if op == 0x23 {
+        "movdd"
+    } else if op == 0x24 {
+        "movqd"
+    } else {
+        "movqq"
+    }
+}
+
+priv fn ebc_mov_index_bits(op: u64) -> u64 {
+    if op == 0x1D || op == 0x1E || op == 0x1F || op == 0x20 {
+        16
+    } else if op == 0x28 {
+        64
+    } else {
+        32
+    }
+}
+
+priv fn ebc_decode_mov_nat(bytes: [u8], addr: u64, raw0: u64, mnemonic: str, idx_bits: u64) -> Option<Instruction> {
+    let b1 = ebc_byte(bytes, 1)?
+    let reg1 = b1 & 7
+    let ind1 = (b1 & 0x08) != 0
+    let reg2 = (b1 >> 4) & 7
+    let ind2 = (b1 & 0x80) != 0
+    let has1 = (raw0 & 0x80) != 0
+    let has2 = (raw0 & 0x40) != 0
+    let off: u64 = 2
+    let raw1: u64 = 0
+    let raw2: u64 = 0
+    if has1 {
+        raw1 = ebc_read_bits(bytes, off, idx_bits)?
+        off += idx_bits / 8
+    }
+    if has2 {
+        raw2 = ebc_read_bits(bytes, off, idx_bits)?
+        off += idx_bits / 8
+    }
+    let op1 = if has1 {
+        ebc_reg_indexed(reg1, ind1, raw1, idx_bits)
+    } else {
+        ebc_op(reg1, ind1)
+    }
+    let op2 = if has2 {
+        ebc_reg_indexed(reg2, ind2, raw2, idx_bits)
+    } else {
+        ebc_op(reg2, ind2)
+    }
+    ebc_make(bytes, addr, off, mnemonic, "${op1}, ${op2}", .None)
+}
+
+priv fn ebc_decode_alu(bytes: [u8], addr: u64, raw0: u64, op: u64) -> Option<Instruction> {
+    let b1 = ebc_byte(bytes, 1)?
+    let has = (raw0 & 0x80) != 0
+    let reg1 = b1 & 7
+    let ind1 = (b1 & 0x08) != 0
+    let reg2 = (b1 >> 4) & 7
+    let ind2 = (b1 & 0x80) != 0
+    let op2 = ebc_alu_operand2(bytes, 2, reg2, ind2, has)?
+    let size: u64 = if has { 4 } else { 2 }
+    let mn = "${ebc_alu_name(op)}${ebc_width_suffix(raw0)}"
+    let op1 = ebc_op(reg1, ind1)
+    ebc_make(bytes, addr, size, mn, "${op1}, ${op2}", .None)
+}
+
+priv fn ebc_decode_cmp(bytes: [u8], addr: u64, raw0: u64, op: u64) -> Option<Instruction> {
+    let b1 = ebc_byte(bytes, 1)?
+    let has = (raw0 & 0x80) != 0
+    let op1 = b1 & 7
+    let op2_reg = (b1 >> 4) & 7
+    let ind2 = (b1 & 0x80) != 0
+    let op2 = ebc_alu_operand2(bytes, 2, op2_reg, ind2, has)?
+    let size: u64 = if has { 4 } else { 2 }
+    let mn = "cmp${ebc_width_suffix(raw0)}${ebc_cmp_cond(op)}"
+    let ops = "${ebc_op(op1, false)}, ${op2}"
+    ebc_make(bytes, addr, size, mn, ops, .None)
+}
+
+priv fn ebc_decode_jmp(bytes: [u8], addr: u64, raw0: u64) -> Option<Instruction> {
+    let is64 = (raw0 & 0x40) != 0
+    let has_imm = (raw0 & 0x80) != 0
+    if is64 && !has_imm {
+        return ebc_unknown(bytes, addr)
+    }
+    let b1 = ebc_byte(bytes, 1)?
+    let len: u64 = if is64 { 10 } else if has_imm { 6 } else { 2 }
+    let cond_suffix = if (b1 & 0x80) != 0 {
+        if (b1 & 0x40) != 0 {
+            "cs"
+        } else {
+            "cc"
+        }
+    } else {
+        ""
+    }
+    if is64 {
+        let imm = ebc_u64(bytes, 2)?
+        let rel = (b1 & 0x10) != 0
+        let target = if rel {
+            addr.wrapping_add(len).wrapping_add(imm)
+        } else {
+            imm
+        }
+        let mn = "jmp64${cond_suffix}"
+        return ebc_make(bytes, addr, len, mn, ebc_hex(target), .Some(target))
+    }
+    let raw32 = if has_imm { ebc_u32(bytes, 2)? } else { 0 }
+    let rel = (b1 & 0x10) != 0
+    let ind1 = (b1 & 0x08) != 0
+    let reg1 = b1 & 7
+    let mn = "jmp32${cond_suffix}"
+    if ind1 {
+        let ops = if has_imm {
+            ebc_reg_indexed(reg1, true, raw32, 32)
+        } else {
+            ebc_op(reg1, true)
+        }
+        return ebc_make(bytes, addr, len, mn, ops, .None)
+    }
+    if reg1 == 0 {
+        let target = if has_imm {
+            if rel {
+                ebc_add_signed(addr.wrapping_add(len), raw32, 32)
+            } else {
+                ebc_sext_u64(raw32, 32)
+            }
+        } else if rel {
+            addr.wrapping_add(len)
+        } else {
+            0
+        }
+        return ebc_make(bytes, addr, len, mn, ebc_hex(target), .Some(target))
+    }
+    let ops = if has_imm {
+        "${ebc_op(reg1, false)}${ebc_signed_delta(raw32, 32)}"
+    } else {
+        ebc_op(reg1, false)
+    }
+    ebc_make(bytes, addr, len, mn, ops, .None)
+}
+
+priv fn ebc_decode_call(bytes: [u8], addr: u64, raw0: u64) -> Option<Instruction> {
+    let is64 = (raw0 & 0x40) != 0
+    let has_imm = (raw0 & 0x80) != 0
+    if is64 && !has_imm {
+        return ebc_unknown(bytes, addr)
+    }
+    let b1 = ebc_byte(bytes, 1)?
+    let native = (b1 & 0x20) != 0
+    let rel = (b1 & 0x10) != 0
+    let ex = if native { "ex" } else { "" }
+    if is64 {
+        let imm = ebc_u64(bytes, 2)?
+        let mn = "call64${ex}a"
+        let target = imm
+        return ebc_make(bytes, addr, 10, mn, ebc_hex(target), .Some(target))
+    }
+    let len: u64 = if has_imm { 6 } else { 2 }
+    let abs = if rel { "" } else { "a" }
+    let mn = "call32${ex}${abs}"
+    let raw32 = if has_imm { ebc_u32(bytes, 2)? } else { 0 }
+    let ind1 = (b1 & 0x08) != 0
+    let reg1 = b1 & 7
+    if ind1 {
+        let ops = if has_imm {
+            ebc_reg_indexed(reg1, true, raw32, 32)
+        } else {
+            ebc_op(reg1, true)
+        }
+        return ebc_make(bytes, addr, len, mn, ops, .None)
+    }
+    if reg1 == 0 {
+        let target = if has_imm {
+            if rel {
+                ebc_add_signed(addr.wrapping_add(len), raw32, 32)
+            } else {
+                ebc_sext_u64(raw32, 32)
+            }
+        } else if rel {
+            addr.wrapping_add(len)
+        } else {
+            0
+        }
+        return ebc_make(bytes, addr, len, mn, ebc_hex(target), .Some(target))
+    }
+    let ops = if has_imm {
+        "${ebc_op(reg1, false)}${ebc_signed_delta(raw32, 32)}"
+    } else {
+        ebc_op(reg1, false)
+    }
+    ebc_make(bytes, addr, len, mn, ops, .None)
+}
+
+/// Decodes one EBC instruction from the start of `bytes` at virtual address `addr`.
+pub fn decode_ebc(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() == 0 {
+        return .None
+    }
+    let raw0 = bytes[0].to_u64()
+    let op = raw0 & 0x3F
+    if raw0 == 0x27 || raw0 == 0x34 || (raw0 >= 0x3A && raw0 <= 0x3F) {
+        return ebc_make(bytes, addr, 1, "nop", "", .None)
+    }
+    if op == 0x00 {
+        if raw0 != 0x00 {
+            return ebc_unknown(bytes, addr)
+        }
+        let code = ebc_byte(bytes, 1)?
+        return ebc_make(bytes, addr, 2, "break", ebc_imm_hex(code, 8), .None)
+    }
+    if op == 0x01 {
+        return ebc_decode_jmp(bytes, addr, raw0)
+    }
+    if op == 0x02 {
+        let off_raw = ebc_byte(bytes, 1)?
+        let cond = (raw0 & 0x80) != 0
+        let cs = (raw0 & 0x40) != 0
+        let suffix = if cond {
+            if cs {
+                "cs"
+            } else {
+                "cc"
+            }
+        } else {
+            ""
+        }
+        let delta = ebc_sext(off_raw, 8) * 2
+        let target = if delta < 0 {
+            addr.wrapping_add(2).wrapping_sub((0 - (delta + 1)).to_u64() + 1)
+        } else {
+            addr.wrapping_add(2).wrapping_add(delta.to_u64())
+        }
+        let mn = "jmp8${suffix}"
+        return ebc_make(bytes, addr, 2, mn, ebc_hex(target), .Some(target))
+    }
+    if op == 0x03 {
+        return ebc_decode_call(bytes, addr, raw0)
+    }
+    if op == 0x04 {
+        if raw0 != 0x04 {
+            return ebc_unknown(bytes, addr)
+        }
+        let _ = ebc_byte(bytes, 1)?
+        return ebc_make(bytes, addr, 2, "ret", "", .None)
+    }
+    if op >= 0x05 && op <= 0x09 {
+        return ebc_decode_cmp(bytes, addr, raw0, op)
+    }
+    if op >= 0x0A && op <= 0x1C {
+        return ebc_decode_alu(bytes, addr, raw0, op)
+    }
+    if op >= 0x1D && op <= 0x24 {
+        return ebc_decode_mov_nat(bytes, addr, raw0, ebc_mov_name(op), ebc_mov_index_bits(op))
+    }
+    if op == 0x25 || op == 0x26 {
+        let idx_bits: u64 = if op == 0x25 { 16 } else { 32 }
+        let mn = if op == 0x25 { "movsnw" } else { "movsnd" }
+        let b1 = ebc_byte(bytes, 1)?
+        let reg1 = b1 & 7
+        let ind1 = (b1 & 0x08) != 0
+        let reg2 = (b1 >> 4) & 7
+        let ind2 = (b1 & 0x80) != 0
+        let has1 = (raw0 & 0x80) != 0
+        let has2 = (raw0 & 0x40) != 0
+        let off: u64 = 2
+        let raw1: u64 = 0
+        let raw2: u64 = 0
+        if has1 {
+            raw1 = ebc_read_bits(bytes, off, idx_bits)?
+            off += idx_bits / 8
+        }
+        if has2 {
+            raw2 = ebc_read_bits(bytes, off, idx_bits)?
+            off += idx_bits / 8
+        }
+        let op1 = if has1 {
+            ebc_reg_indexed(reg1, ind1, raw1, idx_bits)
+        } else {
+            ebc_op(reg1, ind1)
+        }
+        let op2 = if has2 {
+            if ind2 {
+                ebc_reg_indexed(reg2, true, raw2, idx_bits)
+            } else {
+                "${ebc_op(reg2, false)}${ebc_signed_delta(raw2, idx_bits)}"
+            }
+        } else {
+            ebc_op(reg2, ind2)
+        }
+        return ebc_make(bytes, addr, off, mn, "${op1}, ${op2}", .None)
+    }
+    if op == 0x28 {
+        return ebc_decode_mov_nat(bytes, addr, raw0, "movqq", 64)
+    }
+    if op == 0x29 || op == 0x2A {
+        if raw0 != op {
+            return ebc_unknown(bytes, addr)
+        }
+        let b1 = ebc_byte(bytes, 1)?
+        let mn = if op == 0x29 { "loadsp" } else { "storesp" }
+        if op == 0x29 {
+            let ded = ebc_ded_name(b1 & 7)
+            let reg = ebc_op((b1 >> 4) & 7, false)
+            return ebc_make(bytes, addr, 2, mn, "${ded}, ${reg}", .None)
+        }
+        let ded = ebc_ded_name((b1 >> 4) & 7)
+        let reg = ebc_op(b1 & 7, false)
+        return ebc_make(bytes, addr, 2, mn, "${reg}, ${ded}", .None)
+    }
+    if op == 0x2B || op == 0x2C {
+        let b1 = ebc_byte(bytes, 1)?
+        let has = (raw0 & 0x80) != 0
+        let reg = b1 & 7
+        let ind = (b1 & 0x08) != 0
+        let ops = ebc_alu_operand2(bytes, 2, reg, ind, has)?
+        let size: u64 = if has { 4 } else { 2 }
+        let base = if op == 0x2B { "push" } else { "pop" }
+        let mn = "${base}${ebc_width_suffix(raw0)}"
+        return ebc_make(bytes, addr, size, mn, ops, .None)
+    }
+    if op >= 0x2D && op <= 0x31 {
+        let b1 = ebc_byte(bytes, 1)?
+        let imm_bits: u64 = if (raw0 & 0x80) != 0 { 32 } else { 16 }
+        let cmp_bits: u64 = if (raw0 & 0x40) != 0 { 64 } else { 32 }
+        let reg = b1 & 7
+        let ind = (b1 & 0x08) != 0
+        let has_idx = (b1 & 0x10) != 0
+        let off: u64 = 2
+        let idx_raw: u64 = 0
+        let op1 = if has_idx {
+            idx_raw = ebc_u16(bytes, off)?
+            off += 2
+            ebc_reg_indexed(reg, ind, idx_raw, 16)
+        } else {
+            ebc_op(reg, ind)
+        }
+        let imm_raw = ebc_read_bits(bytes, off, imm_bits)?
+        off += imm_bits / 8
+        let imm_ch = if imm_bits == 32 { "d" } else { "w" }
+        let mn = "cmpi${cmp_bits}${imm_ch}${ebc_cmpi_cond(op)}"
+        let ops = "${op1}, ${ebc_imm_hex(imm_raw, imm_bits)}"
+        return ebc_make(bytes, addr, off, mn, ops, .None)
+    }
+    if op == 0x32 || op == 0x33 {
+        let idx_bits: u64 = if op == 0x32 { 16 } else { 32 }
+        let mn = if op == 0x32 { "movnw" } else { "movnd" }
+        return ebc_decode_mov_nat(bytes, addr, raw0, mn, idx_bits)
+    }
+    if op == 0x35 || op == 0x36 {
+        if (raw0 & 0x40) != 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let b1 = ebc_byte(bytes, 1)?
+        let has = (raw0 & 0x80) != 0
+        let reg = b1 & 7
+        let ind = (b1 & 0x08) != 0
+        let ops = ebc_alu_operand2(bytes, 2, reg, ind, has)?
+        let size: u64 = if has { 4 } else { 2 }
+        let mn = if op == 0x35 { "pushn" } else { "popn" }
+        return ebc_make(bytes, addr, size, mn, ops, .None)
+    }
+    if op == 0x37 {
+        let code = (raw0 >> 6) & 3
+        if code == 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let b1 = ebc_byte(bytes, 1)?
+        if (b1 & 0x80) != 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let imm_bits: u64 = if code == 1 {
+            16
+        } else if code == 2 {
+            32
+        } else {
+            64
+        }
+        let move_ch = ebc_move_width_char((b1 >> 4) & 3)
+        let imm_ch = ebc_imm_width_char(code)
+        let reg = b1 & 7
+        let ind = (b1 & 0x08) != 0
+        let has_idx = (b1 & 0x40) != 0
+        let off: u64 = 2
+        let idx_raw: u64 = 0
+        let op1 = if has_idx {
+            idx_raw = ebc_u16(bytes, off)?
+            off += 2
+            ebc_reg_indexed(reg, ind, idx_raw, 16)
+        } else {
+            ebc_op(reg, ind)
+        }
+        let imm_raw = ebc_read_bits(bytes, off, imm_bits)?
+        off += imm_bits / 8
+        let mn = "movi${move_ch}${imm_ch}"
+        let ops = "${op1}, ${ebc_imm_hex(imm_raw, imm_bits)}"
+        return ebc_make(bytes, addr, off, mn, ops, .None)
+    }
+    if op == 0x38 {
+        let code = (raw0 >> 6) & 3
+        if code == 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let b1 = ebc_byte(bytes, 1)?
+        if (b1 & 0x80) != 0 || (b1 & 0x30) != 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let idx_bits: u64 = if code == 1 {
+            16
+        } else if code == 2 {
+            32
+        } else {
+            64
+        }
+        let idx_ch = ebc_imm_width_char(code)
+        let reg = b1 & 7
+        let ind = (b1 & 0x08) != 0
+        let has_idx1 = (b1 & 0x40) != 0
+        let off: u64 = 2
+        let idx1_raw: u64 = 0
+        let op1 = if has_idx1 {
+            idx1_raw = ebc_u16(bytes, off)?
+            off += 2
+            ebc_reg_indexed(reg, ind, idx1_raw, 16)
+        } else {
+            ebc_op(reg, ind)
+        }
+        let idx2_raw = ebc_read_bits(bytes, off, idx_bits)?
+        off += idx_bits / 8
+        let mn = "movin${idx_ch}"
+        let ops = "${op1}, ${ebc_index_str(idx2_raw, idx_bits)}"
+        return ebc_make(bytes, addr, off, mn, ops, .None)
+    }
+    if op == 0x39 {
+        let code = (raw0 >> 6) & 3
+        if code == 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let b1 = ebc_byte(bytes, 1)?
+        if (b1 & 0x80) != 0 || (b1 & 0x30) != 0 {
+            return ebc_unknown(bytes, addr)
+        }
+        let imm_bits: u64 = if code == 1 {
+            16
+        } else if code == 2 {
+            32
+        } else {
+            64
+        }
+        let imm_ch = ebc_imm_width_char(code)
+        let reg = b1 & 7
+        let ind = (b1 & 0x08) != 0
+        let has_idx1 = (b1 & 0x40) != 0
+        let off: u64 = 2
+        let idx1_raw: u64 = 0
+        let op1 = if has_idx1 {
+            idx1_raw = ebc_u16(bytes, off)?
+            off += 2
+            ebc_reg_indexed(reg, ind, idx1_raw, 16)
+        } else {
+            ebc_op(reg, ind)
+        }
+        let imm_raw = ebc_read_bits(bytes, off, imm_bits)?
+        off += imm_bits / 8
+        let resolved = ebc_add_signed(addr.wrapping_add(off), imm_raw, imm_bits)
+        let mn = "movrel${imm_ch}"
+        let ops = "${op1}, ${ebc_hex(resolved)}"
+        return ebc_make(bytes, addr, off, mn, ops, .None)
+    }
+    ebc_unknown(bytes, addr)
+}
+
+/// Disassembles up to `count` little-endian EBC instructions starting at `addr` from the
+/// image, bounded by `Image.read_upto` (max instruction length is 18 bytes). Stops on
+/// truncation or end of section.
+pub fn disassemble_ebc(img: Image, addr: u64, count: u64) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let cur = addr
+    let done: u64 = 0
+    while done < count {
+        let .Some(buf) = img.read_upto(cur, 18) else { break }
+        let .Some(insn) = decode_ebc(buf.view_of(), cur) else { break }
+        if insn.size == 0 || insn.size > 18 {
+            break
+        }
+        let step = insn.size
+        out.push(insn)
+        cur = cur.wrapping_add(step)
+        done += 1
+    }
+    out
+}
