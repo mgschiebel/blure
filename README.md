@@ -17,8 +17,8 @@ for the full scope, phases, and workstreams.
 > Intel-HEX/S-record/ROM-cartridge-header loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/
 > m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy/i8080/H8/300H/6809/V810/SPC700/RL78/H8/500/MCS-96/
 > OpenRISC/LoongArch/Xtensa/65816/6800/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE/ARC/C166/CR16/
-> EBC/Hexagon/TMS320/TriCore/VAX + JVM + .NET CIL decoders with ESIL lifters for dispatched archs
-> and `emulate_any` straight-line emulation,
+> EBC/Hexagon/TMS320/TriCore/VAX/XCore/M680X + JVM + .NET CIL decoders with ESIL lifters for
+> dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
 > xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 194 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
@@ -42,13 +42,15 @@ for the full scope, phases, and workstreams.
   SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800,
   CHIP-8/SCHIP, Intel 4004, eBPF, DEC Alpha, Renesas RX, Parallax Propeller, Motorola M*CORE,
   Synopsys ARC, Infineon C166/XC16x, National CR16, EFI Byte Code, Qualcomm Hexagon, TI
-  TMS320C54x, Infineon TriCore, DEC VAX decoders and .NET CIL bytecode; ROM/cartridge
-  (GB/NES/SNES/GBA/Genesis) detection in
+  TMS320C54x, Infineon TriCore, DEC VAX, XMOS XCore, Motorola M680X decoders and .NET CIL
+  bytecode; ELF core-dump debugger loader (`core_debug.blood`) and sans-I/O GDB remote debug
+  session driver (`gdb_debug.blood`); ROM/cartridge (GB/NES/SNES/GBA/Genesis) detection in
   `Image.from_bytes`; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for every dispatched
   architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/
   SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/
-  Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE) and bounded multi-arch emulation
-  (`emulate_any`); 6502/Z80/8051/AVR/m68k mini assemblers; multi-arch switch-table recovery
+  Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE/ARC/C166/CR16/EBC/Hexagon/TMS320/TriCore/
+  VAX) and bounded multi-arch emulation (`emulate_any`); 6502/Z80/8051/AVR/m68k mini
+  assemblers; multi-arch switch-table recovery
   (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC, exposed via `switch_tables`);
   pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
   with CFG structuring, type recovery and expression simplification; static analysis
@@ -104,13 +106,14 @@ for the full scope, phases, and workstreams.
 - `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
   functions, imports, exports, strings), segments/relocs/resources/xrefs/types/graph/
   annotations/structured-decompiler/DWARF-types/dataflow/structs/callconv/vtables/plugins/
-  debug panes, hexdump and disassembly panes (including JVM class methods via `:method`) with
+  debug/maps/threads/stack panes, hexdump and disassembly panes (including JVM class methods via `:method`) with
   cursor scrolling, selection, Enter-to-seek, status bar; M68K/SPARC/multi-arch Pseudo; runtime
   themes/keymaps (`:theme`, `:keymap`), live local debug commands
   (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
   certificate summary (`:pecert`), byte-pattern search (`:search bytes <hex>`), image hash
   summary (`:hash`), PDB C13 lines pane (`:pdb <path>`, `:pane pdb`/`:pdblines`), console mini
-  assembler (`:asm <arch> <instruction>`), local `:open <path>`, config
+  assembler (`:asm <arch> <instruction>`), debug maps/threads/stack views (`:maps`, `:threads`,
+  `:stack`/`:pane stack`), local `:open <path>`, config
   updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
   N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
   the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel

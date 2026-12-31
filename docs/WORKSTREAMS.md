@@ -446,6 +446,26 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-42.16 | `WS-42.16-avr-ldd-std-fix.md` | Fix AVR `ldd`/`std` Y-pointer mask + regression tests | DONE |
 | WS-42.17 | `WS-42.17-emulate-new-archs-ii.md` | 7 Wave 42 archs wired into `emulate_any` | DONE |
 
+### Wave 43 — Integration VII, Phase 2 breadth batch G, Phase 3 start (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-43.1 | `WS-43.1-engine-integration-viii.md` | Dispatch for ARC/C166/CR16/EBC/Hexagon/TMS320/TriCore/VAX | DONE |
+| WS-43.2 | `WS-43.2-arc-lift.md` | Synopsys ARC ESIL lifter | DONE |
+| WS-43.3 | `WS-43.3-c166-cr16-lift.md` | Infineon C166 + National CR16 ESIL lifters | DONE |
+| WS-43.4 | `WS-43.4-ebc-lift.md` | EFI Byte Code ESIL lifter (+ lint cleanup) | DONE |
+| WS-43.5 | `WS-43.5-hexagon-lift.md` | Qualcomm Hexagon ESIL lifter | DONE |
+| WS-43.6 | `WS-43.6-tms320-lift.md` | TI TMS320C54x ESIL lifter | DONE |
+| WS-43.7 | `WS-43.7-tricore-lift.md` | Infineon TriCore ESIL lifter | DONE |
+| WS-43.8 | `WS-43.8-vax-lift.md` | DEC VAX ESIL lifter | DONE |
+| WS-43.9 | `WS-43.9-xcore-decoder.md` | XMOS XCore disassembler | DONE |
+| WS-43.10 | `WS-43.10-m680x-decoder.md` | Motorola M680X (68HC11/CPU12) disassembler | DONE |
+| WS-43.11 | `WS-43.11-core-debug-loader.md` | ELF core-dump debugger loader (`core_debug.blood`) | DONE |
+| WS-43.12 | `WS-43.12-gdb-debug-session.md` | GDB remote debug session driver (`gdb_debug.blood`) | DONE |
+| WS-43.13 | `WS-43.13-tui-debug-panes.md` | TUI Maps/Threads/Stack panes + Wave 43 `--raw` archs | DONE |
+| WS-43.14 | `WS-43.14-mcp-integration-vii.md` | MCP lift/open_raw for Wave 43 archs (194 tools) | DONE |
+| WS-43.15 | `WS-43.15-emulate-new-archs-iii.md` | 8 Wave 43 archs wired into `emulate_any` | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

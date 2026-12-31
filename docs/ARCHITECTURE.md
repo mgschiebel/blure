@@ -136,7 +136,7 @@ to keep parallel workstreams conflict-free.
 |---|---|
 | Session | `open`, `info`, `seek` (done); `close`, `state`, `io_maps` (planned) |
 | Metadata | `list_sections`, `list_segments`, `list_symbols`, `list_imports`, `list_exports`, `list_strings`, `list_relocs`, `list_notes`, `list_vtables`, `dwarf_lines`, `dwarf_functions`, `dwarf_aranges`, `dwarf_ranges`, `dwarf_locations`, `dwarf_addr`, `elf_versions`, `elf_symbol_version`, `list_versioned_symbols`, `elf_dynamic`, `elf_gnu_properties`, `elf_relr`, `elf_tls`, `list_rtti`, `list_msvc_rtti`, `list_resources`, `pe_debug`, `pe_exports`, `pe_imports`, `pe_load_config`, `pe_tls`, `pe_delay_imports`, `pe_bound_imports`, `macho_exports`, `macho_fixups`, `macho_binds`, `macho_rebases`, `macho_lazy_binds`, `macho_weak_binds`, `vtable_methods`, `wasm_names`, `wasm_types`, `verify_dex`, `dex_map_list` (done); `list_entries`, `list_classes`, `list_headers` (planned) |
-| IL | `lift_instruction` (done; single instruction to ESIL for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE); `emulate`/`eval_esil` (done; `emulate_any` covers the same archs except Dalvik/WASM/X86/V850/S390) |
+| IL | `lift_instruction` (done; single instruction to ESIL for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE/ARC/C166/CR16/EBC/Hexagon/TMS320/TriCore/VAX); `emulate`/`eval_esil` (done; `emulate_any` covers the same archs except Dalvik/WASM/X86/V850/S390) |
 | Data | `hexdump`, `search_bytes`, `search_strings`, `search_signature`, `search_flirt`, `search_flirt_sig`, `read_bytes`, `inquiry`, `diff_file`, `patch_bytes`, `list_archive` (done; in-memory image only, capped at 4096 bytes); `search_rop` (planned) |
 | Disassembly | `disassemble`, `disassemble_dalvik`, `list_functions`, `function_at`, `function_info`, `pseudocode`, `x86_flags` (done); `blocks` (covered by `function_info`) |
 | Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables` (multi-arch via `switch_multi.blood`), `stack_frames`, `dataflow`, `list_loops`, `list_noreturn`, `demangle` (done); `rename_function`, `set_type` (planned) |
@@ -199,7 +199,7 @@ Backend:
   `seek <addr>` (hex `0x…` or decimal; aliases `s`, `goto`), `pane <name>` (`sections`,
   `functions`, `imports`, `exports`, `strings`, `disassembly`, `hexdump`, `xrefs`, `types`,
   `graph`, `annotations`, `pseudo`, `vtables`, `debug`, `plugins`, `dwarf`, `dataflow`,
-  `segments`, `relocs`, `resources`, `structs`, `callconv`, `pdb` + short aliases),
+  `segments`, `relocs`, `resources`, `structs`, `callconv`, `pdb`, `maps`, `threads`, `stack` + short aliases),
   `search [text]` (`find`; filters strings, empty clears), `search bytes <hex>` (byte pattern
   search), `open <path>` (reload local binary), `config set <key> <value>`,
   `method <index|name>` for JVM class disassembly, `pecert` (PE certificate summary), `hash`
@@ -212,14 +212,17 @@ Backend:
   (`engine/theme.blood`: dark/light/solarized/mono) and keymaps (`engine/keymap.blood`:
   default/arrows) drive rendering/keys via `s.config`. The Debug pane (`d` / `:pane debug`)
   shows local live-debug session status/registers/breakpoints via `packages/blure.debug`
-  (local x86-64 only; remote mode shows a local-mode-only notice). The Dwarf pane (`:pane
+  (local x86-64 only; remote mode shows a local-mode-only notice). Maps/Threads/Stack panes
+  (`:maps`, `:threads`, `:stack`/`:pane stack`) show bounded procfs maps/threads and backtrace
+  frames for debug sessions (local-only for maps/threads; backtrace local/remote). The Dwarf pane (`:pane
   dwarf`/`:dwarf`) renders bounded `.debug_info` types; the Dataflow pane (`:pane
   dataflow`/`:dataflow`) shows per-block register dataflow for x86-64/AArch64/RISC-V. Pseudo
   covers x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM; Structs and Callconv panes
   show recovered aggregate layouts and calling conventions; the PDB pane shows bounded C13
   line tables from `:pdb <path>` (local only). Local CLI accepts `--raw <arch>
   [--base ADDR] [--bits N] [--big-endian] FILE` for raw firmware images (all decoded archs,
-  incl. Wave 40 rl78/h8500/mcs96/or1k/loongarch/xtensa/m65816/m6800). `Esc` cancels,
+  incl. Wave 40-43 rl78/h8500/mcs96/or1k/loongarch/xtensa/m65816/m6800/chip8/i4004/ebpf/alpha/rx/
+  propeller/mcore/arc/c166/cr16/ebc/hexagon/tms320/tricore/vax). `Esc` cancels,
   Backspace edits. Command semantics are intentionally Blood-native, not rizin-compatible (per
   `docs/DECISIONS.md`).
 - Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
