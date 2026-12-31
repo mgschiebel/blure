@@ -1,0 +1,1974 @@
+/// Multi-architecture jump-table/switch recovery, complementing the x86-64 `switch.blood`.
+///
+/// `find_switch_tables_multi` delegates `.X86_64` to `find_switch_tables` and returns empty for
+/// unsupported architectures. Every analyzed function is scanned linearly over its blocks
+/// (discontinuous blocks restart the per-arch state), capped at `SWITCHM_MAX_INSNS` per function.
+/// Tables are capped at `SWITCHM_MAX_ENTRIES` and every read is section/file-bounds checked;
+/// tables with no executable target are dropped, and address math is overflow-checked.
+///
+/// Supported conservative patterns (each requires a tracked table base and a dispatch that uses
+/// the loaded slot):
+/// - AArch64: `adr`/`adrp`+`add` table base, register-offset `ldr`/`ldrb`/`ldrh` (or an `add`
+///   base+index followed by a plain `ldr`) with `lsl`/`uxtw` scaling, optional `subs wzr, ...`
+///   (`cmp`) bound, then `br xN`. Entry size is the loaded width: `ldr x` = 8-byte absolute
+///   pointers, or `ldr w`/`ldrsw` followed by `add xD, base, xD` = 4-byte offsets relative to the
+///   table base (unsigned or signed).
+/// - ARM/Thumb: ARM `ldr pc, [pc, rN, lsl #2]` with the table at `addr+8`; Thumb `tbb [pc, rN]`
+///   (table at `addr+4`, byte offsets) and `tbh [pc, rN, lsl #1]` (halfword offsets) targeting
+///   `pc + 2*entry`. `cmp` immediate bounds are used; Thumb tbb/tbh require a bound.
+/// - MIPS: `lui`+`ori`/`addiu` base, `sll`/unknown index combined with `addu` (or `addiu` offset),
+///   `lw` from the combined base, then `jr` of the loaded register; `sltiu`/`slti` bounds.
+/// - PowerPC: `lis`+`addi`/`ori` base, optional `add` base+index, `lwz rX, disp(rY)`, `mtctr`
+///   (raw fallback decode; `mtctr` is absent from `decode_ppc`), then `bctr`; `cmpli`/`cmpi`
+///   immediate bounds.
+/// - RISC-V (RV32/RV64): `auipc`+`addi` or `lui`+`addi` base, scaled index combined with `add`,
+///   `lw`/`ld`/sized load, then `jalr zero, ...` or compressed `c.jr`; `sltiu`/`slti` bounds.
+///   4-byte entries are tried as absolute addresses, then `image_base + value`; an optional
+///   `add` back to the table base selects table-relative offsets.
+/// - SPARC: `sethi`+`or` base, indexed `ld` from the base (`[%base+%index]`), then `jmpl` of the
+///   loaded register; `subcc ..., %g0` immediate bounds. 4-byte entries.
+///
+/// Four-byte tables default to absolute-with-`image_base` fallback (matching the brief);
+/// endianness follows `Image.info.little_endian`. Results are sorted by `insn_addr` and deduped.
+namespace engine
+
+priv const SWITCHM_MAX_ENTRIES: u64 = 256
+priv const SWITCHM_MAX_INSNS: u64 = 4096
+priv const SWITCHM_MAX_BOUND: u64 = 255
+
+@derive(Copy)
+priv struct SwmReg {
+    value: u64 = 0
+    indexed: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum SwmResolve {
+    AbsoluteThenBase
+    TableRelative
+    PcHalfword
+}
+
+priv struct SwmPending {
+    active: bool = false
+    table_addr: u64 = 0
+    entry_size: u64 = 4
+    loaded_reg: str = ""
+    index_reg: str = ""
+    relative: bool = false
+    mode: SwmResolve = .AbsoluteThenBase
+}
+
+priv struct SwmState {
+    budget: u64 = SWITCHM_MAX_INSNS
+    bound: Option<u64> = .None
+    regs: Map<str, SwmReg>
+    pending: SwmPending = SwmPending {}
+    ctr_reg: str = ""
+    prev_end: u64 = 0
+}
+
+/// Finds switch/jump tables across supported architectures.
+///
+/// Delegates x86-64 to `find_switch_tables`. Results are sorted by dispatch instruction and
+/// deduplicated; unsupported/empty/malformed inputs yield an empty list without trapping.
+pub fn find_switch_tables_multi(img: Image, analysis: Analysis) -> Vec<SwitchTable> {
+    if img.info.arch is .X86_64 {
+        return find_switch_tables(img, analysis)
+    }
+    let out: Vec<SwitchTable> = Vec.new()
+    let arch = img.info.arch
+    let supported = arch is .AArch64 || arch is .Arm || arch is .Thumb || arch is .Mips
+        || arch is .Ppc || arch is .Riscv32 || arch is .Riscv64 || arch is .Sparc
+    if !supported {
+        return out
+    }
+    for fi in 0..analysis.functions.len() {
+        let f = analysis.functions[fi]
+        let st = SwmState { regs: Map.new<str, SwmReg>(), pending: SwmPending {} }
+        if f.blocks.len() > 0 {
+            for b in 0..f.blocks.len() {
+                let blk = f.blocks[b]
+                if b > 0 && blk.addr != st.prev_end {
+                    swm_reset(mut st)
+                }
+                let .Some(end) = swm_range_end(blk.addr, blk.size) else { continue }
+                swm_scan_range(img, arch, blk.addr, end, mut st, mut out)
+                st.prev_end = end
+            }
+        } else if f.size > 0 {
+            let .Some(end) = swm_range_end(f.addr, f.size) else { continue }
+            swm_scan_range(img, arch, f.addr, end, mut st, mut out)
+        }
+    }
+    out.sort_by_key { t => t.insn_addr }
+    swm_dedup(out)
+}
+
+priv fn swm_reset(mut st: SwmState) {
+    st.bound = .None
+    st.regs = Map.new<str, SwmReg>()
+    st.pending.active = false
+    st.pending.relative = false
+    st.pending.loaded_reg = ""
+    st.pending.index_reg = ""
+    st.ctr_reg = ""
+}
+
+priv fn swm_scan_range(
+    img: Image,
+    arch: Arch,
+    start: u64,
+    end: u64,
+    mut st: SwmState,
+    mut out: Vec<SwitchTable>,
+) {
+    let cur = start
+    while cur < end && st.budget > 0 {
+        let .Some(insn) = swm_decode(img, arch, cur) else { break }
+        let step = insn.size
+        if step == 0 || cur > std.u64.MAX - step {
+            break
+        }
+        st.budget -= 1
+        if arch is .AArch64 {
+            swm_a64_insn(img, insn, mut st, mut out)
+        } else if arch is .Arm {
+            swm_arm_insn(img, insn, mut st, mut out)
+        } else if arch is .Thumb {
+            swm_thumb_insn(img, insn, mut st, mut out)
+        } else if arch is .Mips {
+            swm_mips_insn(img, insn, mut st, mut out)
+        } else if arch is .Ppc {
+            swm_ppc_insn(img, insn, mut st, mut out)
+        } else if arch is .Riscv32 || arch is .Riscv64 {
+            swm_rv_insn(img, insn, mut st, mut out)
+        } else if arch is .Sparc {
+            swm_sparc_insn(img, insn, mut st, mut out)
+        }
+        cur += step
+    }
+}
+
+priv fn swm_decode(img: Image, arch: Arch, addr: u64) -> Option<Instruction> {
+    if arch is .AArch64 {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        let v = buf.view_of()
+        if decode_aarch64(v, addr) is .Some(insn) {
+            return .Some(insn)
+        }
+        swm_a64_extra_decode(v, addr)
+    } else if arch is .Arm {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_arm(buf.view_of(), addr)
+    } else if arch is .Thumb {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        let v = buf.view_of()
+        if decode_thumb(v, addr) is .Some(insn) {
+            return .Some(insn)
+        }
+        swm_thumb_extra_decode(v, addr)
+    } else if arch is .Mips {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_mips(buf.view_of(), addr)
+    } else if arch is .Ppc {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        let v = buf.view_of()
+        if img.info.little_endian {
+            if decode_ppc(v, addr) is .Some(insn) {
+                return .Some(insn)
+            }
+        } else if decode_ppc_be(v, addr) is .Some(insn) {
+            return .Some(insn)
+        }
+        swm_ppc_extra_decode(v, addr, img.info.little_endian)
+    } else if arch is .Riscv32 {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_riscv32(buf.view_of(), addr)
+    } else if arch is .Riscv64 {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_riscv64(buf.view_of(), addr)
+    } else if arch is .Sparc {
+        let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+        decode_sparc(buf.view_of(), addr)
+    } else {
+        .None
+    }
+}
+
+/// Raw fallback for AArch64 register-offset integer loads, which `decode_aarch64` lacks.
+priv fn swm_a64_extra_decode(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w = u32_le(bytes, 0)?
+    if (w & 0x3F000000) != 0x38000000 || ((w >> 21) & 1) == 0 || (w & 0xC00) != 0x800 {
+        return .None
+    }
+    let size = ((w >> 30) & 3).to_u64()
+    let opc = ((w >> 22) & 3).to_u64()
+    let opt = ((w >> 13) & 7).to_u64()
+    let s_bit = ((w >> 12) & 1) != 0
+    if opt != 2 && opt != 3 && opt != 6 && opt != 7 {
+        return .None
+    }
+    let name = ""
+    let dest64 = false
+    if opc == 1 {
+        if size == 0 {
+            name = "ldrb"
+            dest64 = false
+        } else if size == 1 {
+            name = "ldrh"
+            dest64 = false
+        } else if size == 2 {
+            name = "ldr"
+            dest64 = false
+        } else {
+            name = "ldr"
+            dest64 = true
+        }
+    } else if opc == 2 {
+        if size == 0 {
+            name = "ldrsb"
+            dest64 = true
+        } else if size == 1 {
+            name = "ldrsh"
+            dest64 = true
+        } else if size == 2 {
+            name = "ldrsw"
+            dest64 = true
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let rn = ((w >> 5) & 31).to_u64()
+    let rt = (w & 31).to_u64()
+    let rm = ((w >> 16) & 31).to_u64()
+    let shift = if s_bit { size } else { 0 }
+    let base = swm_a64_reg(rn, true, true)
+    let dest = swm_a64_reg(rt, dest64, false)
+    let idx_reg = swm_a64_reg(rm, opt == 3 || opt == 7, false)
+    let opt_s = if opt == 3 {
+        "lsl"
+    } else if opt == 2 {
+        "uxtw"
+    } else if opt == 6 {
+        "sxtw"
+    } else {
+        "sxtx"
+    }
+    let idx_text = if opt == 3 && shift == 0 {
+        idx_reg.clone()
+    } else if shift == 0 {
+        "${idx_reg}, ${opt_s}"
+    } else {
+        "${idx_reg}, ${opt_s} #${shift}"
+    }
+    let ops = "${dest}, [${base}, ${idx_text}]"
+    .Some(Instruction {
+        addr,
+        size: 4,
+        bytes: std.slice.to_vec(bytes[0..4]),
+        mnemonic: name,
+        operands: ops,
+        target: .None,
+    })
+}
+
+/// Raw fallback for Thumb-2 `tbb`/`tbh` (PC-relative table branches) and register-offset
+/// `ldr rRt, [rRn, rRm{, lsl #imm2}]` (`ldr pc, [pc, rN, lsl #2]` dispatch tables).
+priv fn swm_thumb_extra_decode(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let h1 = bytes[0].to_u32() | (bytes[1].to_u32() << 8)
+    let h2 = bytes[2].to_u32() | (bytes[3].to_u32() << 8)
+    if (h1 & 0xFFF0) == 0xE8D0 && (h2 & 0xFFE0) == 0xF000 {
+        if (h1 & 0xF) != 0xF {
+            return .None
+        }
+        let is_half = (h2 & 0x10) != 0
+        let rm = (h2 & 0xF).to_u64()
+        let name = if is_half { "tbh" } else { "tbb" }
+        let ops = if is_half { "pc, r${rm}, lsl #1" } else { "pc, r${rm}" }
+        return .Some(Instruction {
+            addr,
+            size: 4,
+            bytes: std.slice.to_vec(bytes[0..4]),
+            mnemonic: name,
+            operands: ops,
+            target: .None,
+        })
+    }
+    if (h1 & 0xFFF0) == 0xF850 && (h2 & 0x0FC0) == 0 {
+        let rn = (h1 & 0xF).to_u64()
+        let rt = ((h2 >> 12) & 0xF).to_u64()
+        let imm2 = ((h2 >> 4) & 3).to_u64()
+        let rm = (h2 & 0xF).to_u64()
+        let base = swm_arm_reg_name(rn)
+        let dest = swm_arm_reg_name(rt)
+        let idx = swm_arm_reg_name(rm)
+        let ops = if imm2 > 0 {
+            "${dest}, [${base}, ${idx}, lsl #${imm2}]"
+        } else {
+            "${dest}, [${base}, ${idx}]"
+        }
+        return .Some(Instruction {
+            addr,
+            size: 4,
+            bytes: std.slice.to_vec(bytes[0..4]),
+            mnemonic: "ldr",
+            operands: ops,
+            target: .None,
+        })
+    }
+    .None
+}
+
+priv fn swm_arm_reg_name(idx: u64) -> str {
+    if idx == 13 {
+        "sp"
+    } else if idx == 14 {
+        "lr"
+    } else if idx == 15 {
+        "pc"
+    } else {
+        "r${idx}"
+    }
+}
+
+/// Raw fallback for PowerPC `mtctr rN` (SPR 9), absent from `decode_ppc`.
+priv fn swm_ppc_extra_decode(bytes: [u8], addr: u64, little_endian: bool) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w = if little_endian {
+        u32_le(bytes, 0)?
+    } else {
+        swm_u32_be(bytes, 0)?
+    }
+    if ((w >> 26) & 0x3F) != 31 || ((w >> 1) & 0x3FF) != 467 {
+        return .None
+    }
+    if ((w >> 16) & 0x1F) != 9 || ((w >> 11) & 0x1F) != 0 {
+        return .None
+    }
+    let r = ((w >> 21) & 31).to_u64()
+    .Some(Instruction {
+        addr,
+        size: 4,
+        bytes: std.slice.to_vec(bytes[0..4]),
+        mnemonic: "mtctr",
+        operands: "r${r}",
+        target: .None,
+    })
+}
+
+priv fn swm_u32_be(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() {
+        return .None
+    }
+    .Some(
+        (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16)
+            | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32(),
+    )
+}
+
+// ── shared table reading / resolution ───────────────────────────────────────────────────────
+
+priv fn swm_read_entry(img: Image, table_addr: u64, entry_size: u64, i: u64) -> Option<u64> {
+    if entry_size != 1 && entry_size != 2 && entry_size != 4 && entry_size != 8 {
+        return .None
+    }
+    if i >= SWITCHM_MAX_ENTRIES {
+        return .None
+    }
+    let off = i * entry_size
+    if table_addr > std.u64.MAX - off {
+        return .None
+    }
+    let .Some(b) = img.read_at(table_addr + off, entry_size) else { return .None }
+    if b.len() < entry_size {
+        return .None
+    }
+    let v: u64 = 0
+    if img.info.little_endian {
+        for k in 0..entry_size {
+            v = v | (b[k].to_u64() << (k * 8))
+        }
+    } else {
+        for k in 0..entry_size {
+            v = (v << 8) | b[k].to_u64()
+        }
+    }
+    .Some(v)
+}
+
+priv fn swm_resolve_entry(
+    img: Image,
+    raw: u64,
+    entry_size: u64,
+    table_addr: u64,
+    base: u64,
+    mode: SwmResolve,
+) -> Option<u64> {
+    if mode is .PcHalfword {
+        if raw == 0 || raw > (std.u64.MAX - table_addr) / 2 {
+            return .None
+        }
+        let t = table_addr + raw * 2
+        if swm_is_exec(img, t) {
+            return .Some(t)
+        }
+        return .None
+    }
+    if mode is .TableRelative {
+        if entry_size == 4 && raw >= 0x80000000 {
+            let mag = 0x100000000 - raw
+            if table_addr >= mag && swm_is_exec(img, table_addr - mag) {
+                return .Some(table_addr - mag)
+            }
+        }
+        if table_addr <= std.u64.MAX - raw {
+            let t = table_addr + raw
+            if swm_is_exec(img, t) {
+                return .Some(t)
+            }
+        }
+        return .None
+    }
+    if entry_size == 4 {
+        if base != 0 && base <= std.u64.MAX - raw {
+            let t = base + raw
+            if swm_is_exec(img, t) {
+                return .Some(t)
+            }
+        }
+        if swm_is_exec(img, raw) {
+            return .Some(raw)
+        }
+        return .None
+    }
+    if swm_is_exec(img, raw) {
+        return .Some(raw)
+    }
+    if base != 0 && base <= std.u64.MAX - raw {
+        let t = base + raw
+        if swm_is_exec(img, t) {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn swm_is_exec(img: Image, addr: u64) -> bool {
+    for i in 0..img.sections.len() {
+        let s = img.sections[i]
+        if s.perms.exec && addr >= s.addr && addr - s.addr < s.size {
+            return true
+        }
+    }
+    false
+}
+
+priv fn swm_grow_count(img: Image, table_addr: u64, entry_size: u64, base: u64, mode: SwmResolve) -> u64 {
+    let n: u64 = 0
+    while n < SWITCHM_MAX_ENTRIES {
+        let .Some(raw) = swm_read_entry(img, table_addr, entry_size, n) else { break }
+        if swm_resolve_entry(img, raw, entry_size, table_addr, base, mode) is .None {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn swm_readable_count(img: Image, table_addr: u64, entry_size: u64, wanted: u64) -> u64 {
+    let cap = if wanted < SWITCHM_MAX_ENTRIES { wanted } else { SWITCHM_MAX_ENTRIES }
+    let n: u64 = 0
+    while n < cap {
+        let .Some(_) = swm_read_entry(img, table_addr, entry_size, n) else { break }
+        n += 1
+    }
+    n
+}
+
+priv fn swm_build_table(
+    img: Image,
+    insn_addr: u64,
+    table_addr: u64,
+    entry_size: u64,
+    bound: Option<u64>,
+    mode: SwmResolve,
+) -> Option<SwitchTable> {
+    if entry_size != 1 && entry_size != 2 && entry_size != 4 && entry_size != 8 {
+        return .None
+    }
+    let wanted: u64 = 0
+    if bound is .Some(b) {
+        if b == 0 {
+            return .None
+        }
+        wanted = if b < SWITCHM_MAX_ENTRIES { b } else { SWITCHM_MAX_ENTRIES }
+    } else {
+        wanted = swm_grow_count(img, table_addr, entry_size, img.info.image_base, mode)
+    }
+    if wanted == 0 {
+        return .None
+    }
+    let slots = swm_readable_count(img, table_addr, entry_size, wanted)
+    if slots == 0 {
+        return .None
+    }
+    let targets: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < slots {
+        let .Some(raw) = swm_read_entry(img, table_addr, entry_size, i) else { break }
+        if swm_resolve_entry(img, raw, entry_size, table_addr, img.info.image_base, mode) is .Some(t) {
+            if !targets.contains(t) {
+                targets.push(t)
+            }
+        }
+        i += 1
+    }
+    if targets.len() == 0 {
+        return .None
+    }
+    .Some(SwitchTable { insn_addr, table_addr, entry_size, count: slots, targets })
+}
+
+priv fn swm_dedup(tables: Vec<SwitchTable>) -> Vec<SwitchTable> {
+    let out: Vec<SwitchTable> = Vec.new()
+    for i in 0..tables.len() {
+        let t = tables[i]
+        let seen = false
+        for j in 0..out.len() {
+            if out[j].insn_addr == t.insn_addr {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn swm_range_end(addr: u64, size: u64) -> Option<u64> {
+    if size > std.u64.MAX - addr {
+        return .None
+    }
+    .Some(addr + size)
+}
+
+priv fn swm_add_signed(base: u64, disp: i64) -> Option<u64> {
+    if disp >= 0 {
+        let d = disp.to_u64()
+        if base > std.u64.MAX - d {
+            return .None
+        }
+        return .Some(base + d)
+    }
+    let mag = (0 - (disp + 1)).to_u64() + 1
+    if base < mag {
+        return .None
+    }
+    .Some(base - mag)
+}
+
+// ── parsing helpers ─────────────────────────────────────────────────────────────────────────
+
+priv fn swm_parse_uint(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let body = if t.byte(0) == '#' && t.len() > 1 {
+        t[1..].trim()
+    } else if t.byte(0) == '+' && t.len() > 1 {
+        t[1..].trim()
+    } else {
+        t
+    }
+    if body.is_empty() {
+        return .None
+    }
+    if body.starts_with("0x") || body.starts_with("0X") {
+        let digits = body[2..]
+        if digits.is_empty() || digits.len() > 16 {
+            return .None
+        }
+        let val: u64 = 0
+        for i in 0..digits.len() {
+            let .Some(n) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+            let d = n.to_u64()
+            if val > (std.u64.MAX - d) / 16 {
+                return .None
+            }
+            val = val * 16 + d
+        }
+        return .Some(val)
+    }
+    if t.len() > 20 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+priv fn swm_parse_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let unsigned = if t.byte(0) == '#' && t.len() > 1 {
+        t[1..].trim()
+    } else {
+        t
+    }
+    if unsigned.is_empty() {
+        return .None
+    }
+    let neg = unsigned.byte(0) == '-'
+    let body = if neg || unsigned.byte(0) == '+' {
+        if unsigned.len() <= 1 {
+            return .None
+        }
+        unsigned[1..].trim()
+    } else {
+        unsigned
+    }
+    let .Some(mag) = swm_parse_uint(body) else { return .None }
+    if mag > std.i64.MAX.to_u64() {
+        return .None
+    }
+    if neg {
+        .Some(0 - mag.to_i64())
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn swm_parse_dec(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return 0
+        }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            return 0
+        }
+        v = v * 10 + d
+    }
+    v
+}
+
+priv fn swm_set_reg(mut regs: Map<str, SwmReg>, name: str, value: u64, indexed: bool) {
+    if name.is_empty() {
+        return
+    }
+    let _ = regs.remove(name.clone())
+    regs.insert(name.clone(), SwmReg { value, indexed })
+}
+
+priv fn swm_clear_reg(mut regs: Map<str, SwmReg>, name: str) {
+    if name.is_empty() {
+        return
+    }
+    let _ = regs.remove(name.clone())
+}
+
+/// Parses `[base{, #disp}]` or `[base, index{, shift}]` into `(base, disp, has_index, shift)`.
+priv fn swm_bracket_parts(ops: str) -> Option<(str, i64, bool, u64, str)> {
+    let lb = ops.find("[") ?? 9999
+    if lb >= ops.len() {
+        return .None
+    }
+    let rb = ops.find("]") ?? 9999
+    if rb <= lb || rb > ops.len() {
+        return .None
+    }
+    let inside = ops[lb + 1..rb].trim()
+    if inside.is_empty() {
+        return .None
+    }
+    let parts = inside.split(",")
+    let base = parts[0].trim()
+    if base.is_empty() {
+        return .None
+    }
+    let disp: i64 = 0
+    let has_index = false
+    let shift: u64 = 0
+    let index = ""
+    if parts.len() >= 2 {
+        let p1 = parts[1].trim()
+        if p1.starts_with("#") {
+            let .Some(d) = swm_parse_int(p1) else { return .None }
+            disp = d
+        } else {
+            has_index = true
+            index = p1.clone()
+            if parts.len() >= 3 {
+                let p2 = parts[2].trim()
+                let hash = p2.find("#") ?? 9999
+                if hash < p2.len() {
+                    shift = swm_parse_dec(p2[hash + 1..].trim())
+                }
+            }
+        }
+    }
+    .Some((base.clone(), disp, has_index, shift, index.clone()))
+}
+
+/// Parses an `<imm>(base)` operand; returns `(base, imm)`.
+priv fn swm_paren_mem(ops: str) -> Option<(str, i64)> {
+    let parts = ops.split(",")
+    if parts.len() == 0 {
+        return .None
+    }
+    let last = parts[parts.len() - 1].trim()
+    let lp = last.find("(") ?? 9999
+    let rp = last.find(")") ?? 9999
+    if lp >= last.len() || lp == 0 || rp <= lp || rp + 1 != last.len() {
+        return .None
+    }
+    let .Some(imm) = swm_parse_int(last[0..lp].trim()) else { return .None }
+    let base = last[lp + 1..rp].trim()
+    if base.is_empty() {
+        return .None
+    }
+    .Some((base.clone(), imm))
+}
+
+// ── AArch64 ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn swm_a64_reg(idx: u64, is64: bool, sp_ok: bool) -> str {
+    if idx == 31 {
+        if sp_ok {
+            "sp"
+        } else if is64 {
+            "xzr"
+        } else {
+            "wzr"
+        }
+    } else if is64 {
+        "x${idx}"
+    } else {
+        "w${idx}"
+    }
+}
+
+priv fn swm_a64_canon(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() || t == "wzr" || t == "xzr" {
+        return ""
+    }
+    if t == "sp" {
+        return "sp"
+    }
+    let c = t.byte(0)
+    if (c == 'x' || c == 'w') && t.len() >= 2 && t.len() <= 4 {
+        for i in 1..t.len() {
+            let d = t.byte(i)
+            if d < '0' || d > '9' {
+                return t.clone()
+            }
+        }
+        let out = "x"
+        out.push(t[1..])
+        return out
+    }
+    t.clone()
+}
+
+priv fn swm_a64_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "adr" || m == "adrp" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = swm_a64_canon(parts[0])
+            if rd.is_empty() {
+                return
+            }
+            if swm_parse_uint(parts[1]) is .Some(addr) {
+                swm_set_reg(mut st.regs, rd, addr, false)
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "cmp" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            if swm_parse_int(parts[1]) is .Some(raw) {
+                if raw >= 0 && raw.to_u64() <= SWITCHM_MAX_BOUND {
+                    st.bound = .Some(raw.to_u64() + 1)
+                }
+            }
+        }
+        return
+    }
+    if (m == "add" || m == "adds" || m == "sub" || m == "subs") && !ops.contains("[") {
+        swm_a64_arith(insn, mut st)
+        return
+    }
+    if m == "mov" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = swm_a64_canon(parts[0])
+            let rm = swm_a64_canon(parts[1])
+            if !rd.is_empty() {
+                if st.regs.lookup(rm) is .Some(src) {
+                    swm_set_reg(mut st.regs, rd, src.value, src.indexed)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+                if st.pending.active && st.pending.loaded_reg == rd {
+                    st.pending.active = false
+                }
+            }
+        }
+        return
+    }
+    if (m == "ldr" || m == "ldrb" || m == "ldrh" || m == "ldrsw" || m == "ldrsb" || m == "ldrsh")
+        && ops.contains("[") {
+        swm_a64_load(insn, mut st)
+        return
+    }
+    if m == "br" {
+        let reg = swm_a64_canon(ops)
+        if st.pending.active && !reg.is_empty() && reg == st.pending.loaded_reg {
+            if swm_build_table(
+                img,
+                insn.addr,
+                st.pending.table_addr,
+                st.pending.entry_size,
+                st.bound,
+                st.pending.mode,
+            ) is .Some(t) {
+                out.push(t)
+            }
+        }
+        st.pending.active = false
+        return
+    }
+    if m == "b" || m.starts_with("b.") || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz"
+        || m == "bl" || m == "blr" || m == "ret" || m == "brk" {
+        st.pending.active = false
+        return
+    }
+    swm_a64_clobber(insn, mut st)
+}
+
+priv fn swm_a64_arith(insn: Instruction, mut st: SwmState) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    let parts = ops.split(",")
+    if parts.len() < 3 {
+        return
+    }
+    let rd = swm_a64_canon(parts[0])
+    let rn = swm_a64_canon(parts[1])
+    let third = parts[2].trim()
+    if third.starts_with("#") {
+        let .Some(raw) = swm_parse_int(third) else { return }
+        if m == "subs" && (parts[0].trim() == "wzr" || parts[0].trim() == "xzr") {
+            if raw >= 0 && raw.to_u64() <= SWITCHM_MAX_BOUND {
+                st.bound = .Some(raw.to_u64() + 1)
+            }
+            return
+        }
+        if rd.is_empty() {
+            return
+        }
+        let delta = if m.starts_with("sub") { 0 - raw } else { raw }
+        if st.regs.lookup(rn) is .Some(base) {
+            if swm_add_signed(base.value, delta) is .Some(v) {
+                swm_set_reg(mut st.regs, rd, v, base.indexed)
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        } else {
+            swm_clear_reg(mut st.regs, rd)
+        }
+        if st.pending.active && st.pending.loaded_reg == rd {
+            st.pending.active = false
+        }
+        return
+    }
+    let rm = swm_a64_canon(third)
+    if m == "add" && parts.len() == 3 && !rd.is_empty() {
+        if st.pending.active && !st.pending.relative {
+            let lr = st.pending.loaded_reg.clone()
+            if rm == lr && st.regs.lookup(rn) is .Some(base) && !base.indexed
+                && base.value == st.pending.table_addr {
+                st.pending.relative = true
+                st.pending.mode = .TableRelative
+                st.pending.loaded_reg = rd.clone()
+                swm_clear_reg(mut st.regs, rd)
+                return
+            }
+            if rn == lr && st.regs.lookup(rm) is .Some(base) && !base.indexed
+                && base.value == st.pending.table_addr {
+                st.pending.relative = true
+                st.pending.mode = .TableRelative
+                st.pending.loaded_reg = rd.clone()
+                swm_clear_reg(mut st.regs, rd)
+                return
+            }
+        }
+    }
+    if rd.is_empty() {
+        return
+    }
+    let a = st.regs.lookup(rn)
+    let b = st.regs.lookup(rm)
+    if a is .Some(base) && b is .None {
+        swm_set_reg(mut st.regs, rd, base.value, true)
+    } else if b is .Some(base) && a is .None {
+        swm_set_reg(mut st.regs, rd, base.value, true)
+    } else {
+        swm_clear_reg(mut st.regs, rd)
+    }
+    if st.pending.active && st.pending.loaded_reg == rd {
+        st.pending.active = false
+    }
+}
+
+priv fn swm_a64_load(insn: Instruction, mut st: SwmState) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    let lb = ops.find("[") ?? 9999
+    if lb >= ops.len() {
+        return
+    }
+    let head = ops[0..lb].trim()
+    let dest_raw = if head.ends_with(",") {
+        head[0..head.len() - 1].trim()
+    } else {
+        head
+    }
+    if dest_raw.is_empty() {
+        return
+    }
+    let dest = swm_a64_canon(dest_raw)
+    let .Some(bp) = swm_bracket_parts(ops) else { return }
+    let (base, disp, has_index, shift, index_raw) = bp
+    let bcanon = swm_a64_canon(base)
+    let entry_size: u64 = if m == "ldrb" || m == "ldrsb" {
+        1
+    } else if m == "ldrh" || m == "ldrsh" {
+        2
+    } else if m == "ldrsw" {
+        4
+    } else if dest_raw.starts_with("w") {
+        4
+    } else {
+        8
+    }
+    let idx = swm_a64_canon(index_raw)
+    let .Some(base_reg) = st.regs.lookup(bcanon) else {
+        st.pending.active = false
+        swm_clear_reg(mut st.regs, dest)
+        return
+    }
+    let usable = if has_index { !base_reg.indexed } else { base_reg.indexed }
+    if !usable || (has_index && idx.is_empty()) {
+        st.pending.active = false
+        swm_clear_reg(mut st.regs, dest)
+        return
+    }
+    let .Some(table_addr) = swm_add_signed(base_reg.value, disp) else {
+        st.pending.active = false
+        swm_clear_reg(mut st.regs, dest)
+        return
+    }
+    let _ = shift
+    if !dest.is_empty() {
+        st.pending.active = true
+        st.pending.table_addr = table_addr
+        st.pending.entry_size = entry_size
+        st.pending.loaded_reg = dest.clone()
+        st.pending.index_reg = idx
+        st.pending.relative = false
+        st.pending.mode = .AbsoluteThenBase
+    }
+    swm_clear_reg(mut st.regs, dest)
+}
+
+priv fn swm_a64_clobber(insn: Instruction, mut st: SwmState) {
+    if insn.operands.is_empty() {
+        return
+    }
+    let ops = insn.operands
+    if ops.starts_with("#") || ops.starts_with("[") || ops.starts_with("{") {
+        return
+    }
+    let comma = ops.find(",") ?? ops.len()
+    let first = ops[0..comma].trim()
+    let r = swm_a64_canon(first)
+    if r.is_empty() {
+        return
+    }
+    swm_clear_reg(mut st.regs, r)
+    if st.pending.active && st.pending.loaded_reg == r {
+        st.pending.active = false
+    }
+}
+
+// ── ARM / Thumb ─────────────────────────────────────────────────────────────────────────────
+
+priv fn swm_arm_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m.starts_with("cmp") {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            if swm_parse_int(parts[1]) is .Some(raw) {
+                if raw >= 0 && raw.to_u64() <= SWITCHM_MAX_BOUND {
+                    st.bound = .Some(raw.to_u64() + 1)
+                }
+            }
+        }
+        return
+    }
+    if (m == "ldr" || (m.len() == 5 && m.starts_with("ldr"))) && ops.starts_with("pc,") {
+        if swm_arm_ldr_pc_table(insn) is .Some(table_addr) {
+            if swm_build_table(img, insn.addr, table_addr, 4, st.bound, .AbsoluteThenBase) is .Some(t) {
+                out.push(t)
+            }
+        }
+        return
+    }
+    if insn.target is .Some(_) && (m.starts_with("b") || m == "bx" || m == "blx") {
+        st.pending.active = false
+    }
+}
+
+/// Returns the PC-relative table address for `ldr pc, [pc, rN, lsl #2]`.
+priv fn swm_arm_ldr_pc_table(insn: Instruction) -> Option<u64> {
+    let ops = insn.operands
+    let comma = ops.find(",") ?? 9999
+    if comma >= ops.len() {
+        return .None
+    }
+    let dest = ops[0..comma].trim()
+    if dest != "pc" {
+        return .None
+    }
+    let lb = ops.find("[") ?? 9999
+    let rb = ops.find("]") ?? 9999
+    if lb >= ops.len() || rb <= lb || rb > ops.len() {
+        return .None
+    }
+    let inside = ops[lb + 1..rb].trim()
+    let parts = inside.split(",")
+    if parts.len() < 3 {
+        return .None
+    }
+    if parts[0].trim() != "pc" {
+        return .None
+    }
+    let idx = parts[1].trim()
+    if !swm_arm_is_reg(idx) {
+        return .None
+    }
+    let sh = parts[2].trim()
+    if !sh.starts_with("lsl #") {
+        return .None
+    }
+    let n = swm_parse_dec(sh[5..].trim())
+    if n != 2 {
+        return .None
+    }
+    if insn.addr > std.u64.MAX - 8 {
+        return .None
+    }
+    .Some(insn.addr + 8)
+}
+
+priv fn swm_arm_is_reg(s: str) -> bool {
+    let t = s.trim()
+    if t == "sp" || t == "lr" || t == "pc" {
+        return true
+    }
+    if t.len() < 2 || t.byte(0) != 'r' {
+        return false
+    }
+    for i in 1..t.len() {
+        let d = t.byte(i)
+        if d < '0' || d > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn swm_thumb_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m.starts_with("cmp") {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            if swm_parse_int(parts[1]) is .Some(raw) {
+                if raw >= 0 && raw.to_u64() <= SWITCHM_MAX_BOUND {
+                    st.bound = .Some(raw.to_u64() + 1)
+                }
+            }
+        }
+        return
+    }
+    if (m == "tbb" || m == "tbh") {
+        if (insn.addr % 4) != 0 || insn.addr > std.u64.MAX - 4 {
+            return
+        }
+        let table_addr = insn.addr + 4
+        let entry_size: u64 = if m == "tbb" { 1 } else { 2 }
+        if swm_build_table(img, insn.addr, table_addr, entry_size, st.bound, .PcHalfword) is .Some(
+            t,
+        ) {
+            out.push(t)
+        }
+        return
+    }
+    if m.starts_with("ldr") && ops.starts_with("pc,") {
+        if insn.addr % 4 != 0 || insn.addr > std.u64.MAX - 4 {
+            return
+        }
+        if swm_bracket_parts(ops) is .Some(bp) {
+            let (base, _disp, has_index, shift, _idx) = bp
+            if base == "pc" && has_index && shift == 2 {
+                if swm_build_table(img, insn.addr, insn.addr + 4, 4, st.bound, .AbsoluteThenBase)
+                    is .Some(t) {
+                    out.push(t)
+                }
+            }
+        }
+        return
+    }
+    if insn.target is .Some(_) && m.starts_with("b") {
+        st.pending.active = false
+    }
+}
+
+// ── MIPS ────────────────────────────────────────────────────────────────────────────────────
+
+priv fn swm_mips_is_load(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "lbu" || m == "lhu" || m == "lwu" || m == "ld"
+}
+
+priv fn swm_mips_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "lui" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rt = parts[0].trim()
+            if swm_parse_uint(parts[1]) is .Some(raw) {
+                swm_set_reg(mut st.regs, rt, (raw & 0xFFFF) << 16, false)
+            } else {
+                swm_clear_reg(mut st.regs, rt)
+            }
+        }
+        return
+    }
+    if m == "ori" || m == "andi" || m == "xori" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rt = parts[0].trim()
+            let rs = parts[1].trim()
+            if swm_parse_uint(parts[2]) is .Some(raw) {
+                if st.regs.lookup(rs) is .Some(base) && !base.indexed {
+                    let v = if m == "andi" { base.value & raw } else if m == "xori" {
+                        base.value ^ raw
+                    } else {
+                        base.value | raw
+                    }
+                    swm_set_reg(mut st.regs, rt, v, false)
+                    return
+                }
+            }
+            swm_clear_reg(mut st.regs, rt)
+        }
+        return
+    }
+    if m == "addiu" || m == "addi" || m == "daddiu" || m == "daddi" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rt = parts[0].trim()
+            let rs = parts[1].trim()
+            if swm_parse_int(parts[2]) is .Some(imm) {
+                if st.regs.lookup(rs) is .Some(base) {
+                    if swm_add_signed(base.value, imm) is .Some(v) {
+                        swm_set_reg(mut st.regs, rt, v, base.indexed)
+                        return
+                    }
+                }
+            }
+            swm_clear_reg(mut st.regs, rt)
+        }
+        return
+    }
+    if m == "addu" || m == "add" || m == "daddu" || m == "dadd" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let rs = parts[1].trim()
+            let rt = parts[2].trim()
+            let a = st.regs.lookup(rs)
+            let b = st.regs.lookup(rt)
+            if a is .Some(x) && b is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if b is .Some(x) && a is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if a is .Some(x) && b is .Some(y) && !x.indexed && !y.indexed {
+                if x.value <= std.u64.MAX - y.value {
+                    swm_set_reg(mut st.regs, rd, x.value + y.value, false)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "sltiu" || m == "slti" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            if swm_parse_int(parts[2]) is .Some(raw) {
+                if raw > 0 && raw.to_u64() <= SWITCHM_MAX_ENTRIES {
+                    st.bound = .Some(raw.to_u64())
+                }
+            }
+            swm_clear_reg(mut st.regs, rd)
+        }
+        return
+    }
+    if swm_mips_is_load(m) && ops.contains("(") {
+        let parts = ops.split(",")
+        if parts.len() < 2 {
+            return
+        }
+        let rd = parts[0].trim()
+        let .Some(pm) = swm_paren_mem(ops) else {
+            st.pending.active = false
+            return
+        }
+        let (base, imm) = pm
+        let entry_size: u64 = if m == "ld" {
+            8
+        } else if m == "lh" || m == "lhu" {
+            2
+        } else if m == "lb" || m == "lbu" {
+            1
+        } else {
+            4
+        }
+        if st.regs.lookup(base) is .Some(base_reg) {
+            if swm_add_signed(base_reg.value, imm) is .Some(table_addr) {
+                st.pending.active = true
+                st.pending.table_addr = table_addr
+                st.pending.entry_size = entry_size
+                st.pending.loaded_reg = rd.clone()
+                st.pending.index_reg = ""
+                st.pending.relative = false
+                st.pending.mode = .AbsoluteThenBase
+            } else {
+                st.pending.active = false
+            }
+        } else {
+            st.pending.active = false
+        }
+        swm_clear_reg(mut st.regs, rd)
+        return
+    }
+    if m == "jr" {
+        let reg = ops.trim()
+        if st.pending.active && st.pending.loaded_reg == reg {
+            if swm_build_table(
+                img,
+                insn.addr,
+                st.pending.table_addr,
+                st.pending.entry_size,
+                st.bound,
+                st.pending.mode,
+            ) is .Some(t) {
+                out.push(t)
+            }
+        }
+        st.pending.active = false
+        return
+    }
+    if m.starts_with("b") || m == "j" || m == "jal" || m == "jalr" || m == "syscall" || m == "nop" {
+        st.pending.active = false
+        return
+    }
+    // Any other register-writing instruction invalidates the destination's tracked constant.
+    if !ops.is_empty() {
+        let comma = ops.find(",") ?? ops.len()
+        let first = ops[0..comma].trim()
+        if swm_mips_is_gpr(first) {
+            swm_clear_reg(mut st.regs, first)
+        }
+    }
+}
+
+priv fn swm_mips_is_gpr(s: str) -> bool {
+    let t = s.trim()
+    t == "zero" || t == "at" || t == "v0" || t == "v1" || t == "a0" || t == "a1"
+        || t == "a2" || t == "a3" || t == "gp" || t == "sp" || t == "fp" || t == "ra"
+        || (t.len() == 2 && (t.byte(0) == 't' || t.byte(0) == 's')
+            && t.byte(1) >= '0' && t.byte(1) <= '9')
+        || (t.len() == 2 && (t.byte(0) == 'k') && (t.byte(1) == '0' || t.byte(1) == '1'))
+}
+
+// ── PowerPC ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn swm_ppc_is_mem(m: str) -> bool {
+    m == "lwz" || m == "lwzu" || m == "lbz" || m == "lbzu" || m == "lhz" || m == "lhzu"
+        || m == "lha" || m == "lhau" || m == "ld" || m == "ldu"
+}
+
+priv fn swm_ppc_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "lis" || m == "li" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if swm_parse_int(parts[1]) is .Some(v) {
+                if m == "lis" && v >= -65536 && v <= 65535 {
+                    let raw16: u64 = if v < 0 { (65536 + v).to_u64() } else { v.to_u64() }
+                    swm_set_reg(mut st.regs, rd, (raw16 & 0xFFFF) << 16, false)
+                    return
+                }
+                if m == "li" && v >= 0 {
+                    swm_set_reg(mut st.regs, rd, v.to_u64(), false)
+                    return
+                }
+            }
+            swm_clear_reg(mut st.regs, rd)
+        }
+        return
+    }
+    if m == "ori" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let ra = parts[0].trim()
+            let rs = parts[1].trim()
+            if swm_parse_uint(parts[2]) is .Some(raw) {
+                if st.regs.lookup(rs) is .Some(base) && !base.indexed {
+                    swm_set_reg(mut st.regs, ra, base.value | raw, false)
+                    return
+                }
+            }
+            swm_clear_reg(mut st.regs, ra)
+        }
+        return
+    }
+    if m == "addi" || m == "addis" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let ra = parts[1].trim()
+            if swm_parse_int(parts[2]) is .Some(imm) {
+                let scaled: i64 = if m == "addis" {
+                    if imm > 131072 || imm < -131072 {
+                        return
+                    }
+                    imm * 65536
+                } else {
+                    imm
+                }
+                if st.regs.lookup(ra) is .Some(base) {
+                    if swm_add_signed(base.value, scaled) is .Some(v) {
+                        swm_set_reg(mut st.regs, rd, v, base.indexed)
+                        return
+                    }
+                }
+            }
+            swm_clear_reg(mut st.regs, rd)
+        }
+        return
+    }
+    if m == "add" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let ra = parts[1].trim()
+            let rb = parts[2].trim()
+            let a = st.regs.lookup(ra)
+            let b = st.regs.lookup(rb)
+            if a is .Some(x) && b is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if b is .Some(x) && a is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if a is .Some(x) && b is .Some(y) && !x.indexed && !y.indexed {
+                if x.value <= std.u64.MAX - y.value {
+                    swm_set_reg(mut st.regs, rd, x.value + y.value, false)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "cmpli" || m == "cmpi" || m == "cmpldi" || m == "cmpdi" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            if swm_parse_int(parts[2]) is .Some(raw) {
+                if raw >= 0 && raw.to_u64() <= SWITCHM_MAX_BOUND {
+                    st.bound = .Some(raw.to_u64() + 1)
+                }
+            }
+        }
+        return
+    }
+    if swm_ppc_is_mem(m) && ops.contains("(") {
+        let parts = ops.split(",")
+        if parts.len() < 2 {
+            return
+        }
+        let rd = parts[0].trim()
+        let .Some(pm) = swm_paren_mem(ops) else {
+            st.pending.active = false
+            return
+        }
+        let (base, disp) = pm
+        let entry_size: u64 = if m == "ld" || m == "ldu" {
+            8
+        } else if m == "lhz" || m == "lhzu" || m == "lha" || m == "lhau" {
+            2
+        } else if m == "lbz" || m == "lbzu" {
+            1
+        } else {
+            4
+        }
+        if st.regs.lookup(base) is .Some(base_reg) {
+            if swm_add_signed(base_reg.value, disp) is .Some(table_addr) {
+                st.pending.active = true
+                st.pending.table_addr = table_addr
+                st.pending.entry_size = entry_size
+                st.pending.loaded_reg = rd.clone()
+                st.pending.index_reg = ""
+                st.pending.relative = false
+                st.pending.mode = .AbsoluteThenBase
+            } else {
+                st.pending.active = false
+            }
+        } else {
+            st.pending.active = false
+        }
+        swm_clear_reg(mut st.regs, rd)
+        return
+    }
+    if m == "mtctr" {
+        st.ctr_reg = ops.trim().clone()
+        return
+    }
+    if m == "bctr" || m == "bcctr" {
+        if st.pending.active {
+            let ok = if st.ctr_reg.is_empty() {
+                true
+            } else {
+                st.ctr_reg == st.pending.loaded_reg
+            }
+            if ok {
+                if swm_build_table(
+                    img,
+                    insn.addr,
+                    st.pending.table_addr,
+                    st.pending.entry_size,
+                    st.bound,
+                    st.pending.mode,
+                ) is .Some(t) {
+                    out.push(t)
+                }
+            }
+        }
+        st.pending.active = false
+        st.ctr_reg = ""
+        return
+    }
+    if m.starts_with("b") || m == "blr" || m == "bclr" || m == "nop" {
+        st.pending.active = false
+        st.ctr_reg = ""
+        return
+    }
+    if m != "nop" && !ops.is_empty() && !m.starts_with("cmp") {
+        let comma = ops.find(",") ?? ops.len()
+        let first = ops[0..comma].trim()
+        if swm_ppc_is_reg(first) {
+            swm_clear_reg(mut st.regs, first)
+        }
+    }
+}
+
+priv fn swm_ppc_is_reg(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 2 || t.byte(0) != 'r' {
+        return false
+    }
+    for i in 1..t.len() {
+        let d = t.byte(i)
+        if d < '0' || d > '9' {
+            return false
+        }
+    }
+    true
+}
+
+// ── RISC-V ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn swm_rv_is_load(m: str) -> bool {
+    m == "lb" || m == "lh" || m == "lw" || m == "ld" || m == "lbu" || m == "lhu" || m == "lwu"
+}
+
+priv fn swm_rv_is_store(m: str) -> bool {
+    m == "sb" || m == "sh" || m == "sw" || m == "sd"
+}
+
+priv fn swm_rv_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "auipc" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if swm_parse_uint(parts[1]) is .Some(raw) {
+                let sext = swm_sext(raw & 0xFFFFF, 20) * 4096
+                if swm_add_signed(insn.addr, sext) is .Some(target) {
+                    swm_set_reg(mut st.regs, rd, target, false)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "lui" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[0].trim()
+            if swm_parse_uint(parts[1]) is .Some(raw) {
+                swm_set_reg(mut st.regs, rd, (raw & 0xFFFFF) << 12, false)
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "addi" || m == "addiw" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let rs1 = parts[1].trim()
+            if swm_parse_int(parts[2]) is .Some(imm) {
+                if st.regs.lookup(rs1) is .Some(base) {
+                    if swm_add_signed(base.value, imm) is .Some(v) {
+                        swm_set_reg(mut st.regs, rd, v, base.indexed)
+                        return
+                    }
+                }
+            }
+            swm_clear_reg(mut st.regs, rd)
+        }
+        return
+    }
+    if m == "add" || m == "sub" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            let rs1 = parts[1].trim()
+            let rs2 = parts[2].trim()
+            if m == "add" && st.pending.active && !st.pending.relative {
+                let lr = st.pending.loaded_reg.clone()
+                let matched = false
+                if rs1 == lr {
+                    if st.regs.lookup(rs2) is .Some(b) && !b.indexed
+                        && b.value == st.pending.table_addr {
+                        matched = true
+                    }
+                } else if rs2 == lr {
+                    if st.regs.lookup(rs1) is .Some(b) && !b.indexed
+                        && b.value == st.pending.table_addr {
+                        matched = true
+                    }
+                }
+                if matched {
+                    st.pending.relative = true
+                    st.pending.mode = .TableRelative
+                    st.pending.loaded_reg = rd.clone()
+                    swm_clear_reg(mut st.regs, rd)
+                    return
+                }
+            }
+            let a = st.regs.lookup(rs1)
+            let b = st.regs.lookup(rs2)
+            if m == "add" && a is .Some(x) && b is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if m == "add" && b is .Some(x) && a is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if a is .Some(x) && b is .Some(y) && !x.indexed && !y.indexed {
+                if m == "add" {
+                    if x.value <= std.u64.MAX - y.value {
+                        swm_set_reg(mut st.regs, rd, x.value + y.value, false)
+                    } else {
+                        swm_clear_reg(mut st.regs, rd)
+                    }
+                } else if x.value >= y.value {
+                    swm_set_reg(mut st.regs, rd, x.value - y.value, false)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+            if st.pending.active && st.pending.loaded_reg == rd {
+                st.pending.active = false
+            }
+        }
+        return
+    }
+    if m == "sltiu" || m == "slti" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rd = parts[0].trim()
+            if swm_parse_int(parts[2]) is .Some(raw) {
+                if raw > 0 && raw.to_u64() <= SWITCHM_MAX_ENTRIES {
+                    st.bound = .Some(raw.to_u64())
+                }
+            }
+            swm_clear_reg(mut st.regs, rd)
+        }
+        return
+    }
+    if swm_rv_is_load(m) && ops.contains("(") {
+        let parts = ops.split(",")
+        if parts.len() < 2 {
+            return
+        }
+        let rd = parts[0].trim()
+        let .Some(pm) = swm_paren_mem(ops) else {
+            st.pending.active = false
+            return
+        }
+        let (base, imm) = pm
+        let entry_size: u64 = if m == "ld" {
+            8
+        } else if m == "lw" || m == "lwu" {
+            4
+        } else if m == "lh" || m == "lhu" {
+            2
+        } else {
+            1
+        }
+        if st.regs.lookup(base) is .Some(base_reg) {
+            if swm_add_signed(base_reg.value, imm) is .Some(table_addr) {
+                st.pending.active = true
+                st.pending.table_addr = table_addr
+                st.pending.entry_size = entry_size
+                st.pending.loaded_reg = rd.clone()
+                st.pending.index_reg = ""
+                st.pending.relative = false
+                st.pending.mode = .AbsoluteThenBase
+            } else {
+                st.pending.active = false
+            }
+        } else {
+            st.pending.active = false
+        }
+        swm_clear_reg(mut st.regs, rd)
+        return
+    }
+    if m == "jalr" || m == "jr" || m == "c.jr" {
+        let target = if m == "c.jr" || m == "jr" {
+            ops.trim().clone()
+        } else {
+            let parts = ops.split(",")
+            if parts.len() < 2 {
+                ""
+            } else {
+                let rd = parts[0].trim()
+                if rd != "zero" {
+                    ""
+                } else if swm_paren_mem(ops) is .Some(pm) {
+                    let (base, _) = pm
+                    base
+                } else {
+                    ""
+                }
+            }
+        }
+        if !target.is_empty() && st.pending.active && st.pending.loaded_reg == target {
+            if swm_build_table(
+                img,
+                insn.addr,
+                st.pending.table_addr,
+                st.pending.entry_size,
+                st.bound,
+                st.pending.mode,
+            ) is .Some(t) {
+                out.push(t)
+            }
+        }
+        st.pending.active = false
+        return
+    }
+    if m.starts_with("b") || m == "jal" || m == "j" || m == "ret" || m.starts_with("c.") {
+        st.pending.active = false
+        return
+    }
+    if !ops.is_empty() && !swm_rv_is_store(m) {
+        let comma = ops.find(",") ?? ops.len()
+        let first = ops[0..comma].trim()
+        if !first.is_empty() && !first.starts_with("#") {
+            swm_clear_reg(mut st.regs, first)
+        }
+    }
+}
+
+priv fn swm_sext(raw: u64, bits: u64) -> i64 {
+    if bits == 0 || bits >= 64 {
+        return raw.to_i64()
+    }
+    let one: u64 = 1
+    let sign = one << (bits - 1)
+    if (raw & sign) != 0 {
+        let full = one << bits
+        let mag = (full - (raw & (full - 1))).to_i64()
+        0 - mag
+    } else {
+        (raw & (sign - 1)).to_i64()
+    }
+}
+
+// ── SPARC ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn swm_sparc_insn(img: Image, insn: Instruction, mut st: SwmState, mut out: Vec<SwitchTable>) {
+    let m = insn.mnemonic
+    let ops = insn.operands
+    if m == "sethi" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[1].trim()
+            let first = parts[0].trim()
+            let lp = first.find("(") ?? 9999
+            let rp = first.find(")") ?? 9999
+            if lp < first.len() && rp > lp && rp < first.len() {
+                let inside = first[lp + 1..rp].trim()
+                if swm_parse_uint(inside) is .Some(v) {
+                    swm_set_reg(mut st.regs, rd, v, false)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "or" || m == "add" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let rs1 = parts[0].trim()
+            let op2 = parts[1].trim()
+            let rd = parts[2].trim()
+            if swm_parse_int(op2) is .Some(imm) {
+                if st.regs.lookup(rs1) is .Some(base) && !base.indexed {
+                    let v: Option<u64> = if m == "or" {
+                        .Some(base.value | imm.to_u64())
+                    } else {
+                        swm_add_signed(base.value, imm)
+                    }
+                    if v is .Some(val) {
+                        swm_set_reg(mut st.regs, rd, val, false)
+                        return
+                    }
+                }
+                swm_clear_reg(mut st.regs, rd)
+                return
+            }
+            let a = st.regs.lookup(rs1)
+            let b = st.regs.lookup(op2)
+            if a is .Some(x) && b is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if b is .Some(x) && a is .None {
+                swm_set_reg(mut st.regs, rd, x.value, true)
+            } else if a is .Some(x) && b is .Some(y) && !x.indexed && !y.indexed {
+                if m == "add" && x.value <= std.u64.MAX - y.value {
+                    swm_set_reg(mut st.regs, rd, x.value + y.value, false)
+                } else if m == "or" {
+                    swm_set_reg(mut st.regs, rd, x.value | y.value, false)
+                } else {
+                    swm_clear_reg(mut st.regs, rd)
+                }
+            } else {
+                swm_clear_reg(mut st.regs, rd)
+            }
+        }
+        return
+    }
+    if m == "subcc" {
+        let parts = ops.split(",")
+        if parts.len() >= 3 {
+            let dest = parts[2].trim()
+            if dest == "%g0" {
+                if swm_parse_int(parts[1]) is .Some(raw) {
+                    if raw >= 0 && raw.to_u64() <= SWITCHM_MAX_BOUND {
+                        st.bound = .Some(raw.to_u64() + 1)
+                    }
+                }
+            }
+        }
+    }
+    if m == "ld" && ops.contains("[") {
+        let parts = ops.split(",")
+        if parts.len() >= 2 {
+            let rd = parts[parts.len() - 1].trim()
+            let lb = ops.find("[") ?? 9999
+            let rb = ops.find("]") ?? 9999
+            if lb < ops.len() && rb > lb && rb < ops.len() {
+                if swm_sparc_mem(ops[lb + 1..rb].trim()) is .Some(sm) {
+                    let (base, disp, has_index, index) = sm
+                    if st.regs.lookup(base) is .Some(base_reg) {
+                        let usable = if has_index { !base_reg.indexed } else { base_reg.indexed }
+                        if usable && swm_add_signed(base_reg.value, disp) is .Some(table_addr) {
+                            st.pending.active = true
+                            st.pending.table_addr = table_addr
+                            st.pending.entry_size = 4
+                            st.pending.loaded_reg = rd.clone()
+                            st.pending.index_reg = index
+                            st.pending.relative = false
+                            st.pending.mode = .AbsoluteThenBase
+                        } else {
+                            st.pending.active = false
+                        }
+                    } else {
+                        st.pending.active = false
+                    }
+                } else {
+                    st.pending.active = false
+                }
+            }
+            swm_clear_reg(mut st.regs, rd)
+        }
+        return
+    }
+    if m == "jmpl" {
+        let parts = ops.split(",")
+        if parts.len() >= 2 && st.pending.active {
+            let expr = parts[0].trim()
+            let target = swm_sparc_lead_reg(expr)
+            if target == st.pending.loaded_reg {
+                if swm_build_table(
+                    img,
+                    insn.addr,
+                    st.pending.table_addr,
+                    st.pending.entry_size,
+                    st.bound,
+                    st.pending.mode,
+                ) is .Some(t) {
+                    out.push(t)
+                }
+            }
+        }
+        st.pending.active = false
+        return
+    }
+    if m == "call" || m == "retl" || m == "ret" || m == "return" || m == "nop"
+        || (insn.target is .Some(_) && m.starts_with("b")) {
+        st.pending.active = false
+        if m == "nop" {
+            return
+        }
+        return
+    }
+    // Generic dest clobber: SPARC ALU ops write their last operand.
+    if !ops.is_empty() && !ops.contains("[") && !m.starts_with("st") {
+        let parts = ops.split(",")
+        if parts.len() >= 1 {
+            let last = parts[parts.len() - 1].trim()
+            if swm_sparc_lead_reg(last) == last && last.starts_with("%") {
+                swm_clear_reg(mut st.regs, last)
+            }
+        }
+    }
+}
+
+priv fn swm_sparc_lead_reg(s: str) -> str {
+    let t = s.trim()
+    if !t.starts_with("%") {
+        return ""
+    }
+    let plus = t.find("+") ?? 9999
+    let minus = t.find("-") ?? 9999
+    let end = if plus < minus { plus } else { minus }
+    if end >= t.len() {
+        t.clone()
+    } else {
+        t[0..end].trim().clone()
+    }
+}
+
+/// Parses a SPARC address expression `%base`, `%base+%idx`, `%base+0xN`, or `%base-0xN`.
+priv fn swm_sparc_mem(expr: str) -> Option<(str, i64, bool, str)> {
+    let t = expr.trim()
+    let base = swm_sparc_lead_reg(t)
+    if base.is_empty() {
+        return .None
+    }
+    if base.len() == t.len() {
+        return .Some((base, 0, false, ""))
+    }
+    let rest = t[base.len()..].trim()
+    if rest.is_empty() {
+        return .Some((base, 0, false, ""))
+    }
+    let sign = rest.byte(0)
+    if sign != '+' && sign != '-' {
+        return .None
+    }
+    let tail = rest[1..].trim()
+    if tail.starts_with("%") {
+        if sign == '-' {
+            return .None
+        }
+        return .Some((base, 0, true, tail.clone()))
+    }
+    let .Some(raw) = swm_parse_int(tail) else { return .None }
+    let disp = if sign == '-' {
+        if raw == std.i64.MIN {
+            return .None
+        }
+        0 - raw
+    } else {
+        raw
+    }
+    .Some((base, disp, false, ""))
+}
