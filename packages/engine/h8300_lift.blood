@@ -1,0 +1,2128 @@
+/// Renesas H8/300H → ESIL lifter: turns one decoded `Instruction` from `h8300.blood`
+/// into a comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic; unsupported, illegal (`???`), malformed or oversized instructions return
+/// `.None` (never traps).
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - 32-bit registers `er0`..`er7` (writes masked with `0xffffffff`). Their low 16 bits
+///   are the 16-bit aliases `r0`..`r7` (`rNh` = bits 8-15, `rNl` = bits 0-7); their high
+///   16 bits are the 16-bit aliases `e0`..`e7`. `er7` is also the stack pointer `sp`.
+///   Every write updates all aliases and every 32-bit write updates the byte/word views;
+///   seed the width you read directly (e.g. `r0` for `add.w`, `er0` for `add.l`,
+///   `r0h`/`r0l` for byte ops).
+/// - `sp` holds the 32-bit stack pointer (alias of `er7`). The stack grows down and is
+///   full-descending; `push.w`/`push.l` decrement by 2/4 then store big-endian.
+/// - `pc` holds the 32-bit byte program counter. Branch targets come from the decoder's
+///   absolute target (or an `@erN` register). Branches first set `pc` to the fallthrough
+///   address, then conditionally overwrite it. Calls push a 4-byte big-endian return
+///   address; `rte` pops PC (4 bytes) then a 16-bit CCR word.
+/// - `ccr` holds the condition code register with standard H8/300 flags in the low byte:
+///   `I=0x80`, `UI=0x40`, `H=0x20`, `U=0x10`, `N=0x08`, `Z=0x04`, `V=0x02`, `C=0x01`.
+///   `exr` is modelled as a separate 16-bit extension register used by `ldc`/`stc`/
+///   `andc`/`orc`/`xorc`. Unwritten registers read 0.
+/// - Memory is flat byte-addressed via il.blood cells and big-endian for words/longs.
+///   Effective addresses support `@erN`, `@erN+`, `@-erN`, `@(disp,erN)` and `@$abs`.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop`, `sleep` → `Some("")`.
+/// - `mov.b/w/l` (register/immediate/memory forms), `movfpe`, `movtpe`, `push.w/l`,
+///   `pop.w/l`, `ldc.b/w`, `stc.b/w`.
+/// - `add`/`sub`/`cmp`/`and`/`or`/`xor` `.b/.w/.l`, `inc`/`dec`/`neg`/`not`/`extu`/`exts`,
+///   `mulxu.b/w`, `divxu.b/w`.
+/// - Shifts/rotates `.b/.w/.l`: `shll`, `shal`, `shlr`, `shar`, `rotl`, `rotxl`, `rotr`,
+///   `rotxr`.
+/// - Bit ops (bit immediate/register, register and memory targets): `bset`, `bnot`,
+///   `bclr`, `btst`, `bst`, `bist`, `bor`, `bior`, `bxor`, `bixor`, `band`, `biand`, `bld`,
+///   `bild`.
+/// - `bra`, `brn`, `bcc`-style conditional branches (`bhi`, `bls`, `bcc`, `bcs`, `bne`,
+///   `beq`, `bvc`, `bvs`, `bpl`, `bmi`, `bge`, `blt`, `bgt`, `ble`), `bsr`, `jmp`/`jsr`
+///   (absolute and `@erN`), `rts`, `rte`, `andc`, `orc`, `xorc`.
+///
+/// Not lifted (`.None`): `addx`/`subx`/`adds`/`subs`/`daa`/`das`, `mulxs`/`divxs`,
+/// `eepmov`, `trapa`, `bpt`, `jmp`/`jsr @@aa:8`, `???`, unknown mnemonics and malformed
+/// operand text.
+///
+/// Scratch registers `__e` (effective address), `__a`/`__b`/`__x`/`__y` (operands),
+/// `__r`/`__t` (results/temporaries), `__v`/`__c`/`__ci` (flag temporaries) stay in the
+/// resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const W403_H_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const W403_H_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const W403_H_MAX_OPERAND: u64 = 64
+/// Longest hex literal digits accepted.
+priv const W403_H_MAX_DIGITS: u64 = 16
+
+priv const W403_H_C: u64 = 0x01
+priv const W403_H_V: u64 = 0x02
+priv const W403_H_Z: u64 = 0x04
+priv const W403_H_N: u64 = 0x08
+priv const W403_H_H: u64 = 0x20
+
+@derive(Copy, Eq)
+priv enum W403HKind {
+    RegB
+    RegW
+    RegL
+    Ctrl
+    Imm
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum W403HMem {
+    Ind
+    PostInc
+    PreDec
+    Disp
+    Abs
+    Vec
+}
+
+/// One parsed H8/300H operand.
+priv struct W403HOp {
+    kind: W403HKind
+    idx: u64
+    /// RegB half: 0 = high byte (`rNh`), 1 = low byte (`rNl`).
+    half: u64
+    /// RegW is `eN` (true) or `rN` (false).
+    is_e: bool
+    /// RegL is `sp` (true) or `erN` (false).
+    is_sp: bool
+    name: str
+    imm: u64
+    disp_neg: bool
+    disp_mag: u64
+    mem: W403HMem
+    base: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn w403_h_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn w403_h_hex(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `name, value, =`.
+priv fn w403_h_set(out: str, name: str, value: str) -> str {
+    let b = w403_h_add(out, name)
+    b = w403_h_add(b, value)
+    w403_h_add(b, "=")
+}
+
+/// Emits `name = value & mask`.
+priv fn w403_h_set_mask(out: str, name: str, value: str, mask: u64) -> str {
+    let b = w403_h_add(out, name)
+    b = w403_h_add(b, value)
+    b = w403_h_add(b, w403_h_hex(mask))
+    b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+/// Emits `name = (value >> shift) & mask`.
+priv fn w403_h_set_shr_mask(out: str, name: str, value: str, shift: u64, mask: u64) -> str {
+    let b = w403_h_add(out, name)
+    b = w403_h_add(b, value)
+    if shift != 0 {
+        b = w403_h_add(b, w403_h_hex(shift))
+        b = w403_h_add(b, ">>")
+    }
+    b = w403_h_add(b, w403_h_hex(mask))
+    b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+/// Emits `dst = (lhs op rhs) & mask`.
+priv fn w403_h_binop(out: str, dst: str, lhs: str, rhs: str, op: str, mask: u64) -> str {
+    let b = w403_h_add(out, dst)
+    b = w403_h_add(b, lhs)
+    b = w403_h_add(b, rhs)
+    b = w403_h_add(b, op)
+    b = w403_h_add(b, w403_h_hex(mask))
+    b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+priv fn w403_h_mk(kind: W403HKind, idx: u64, half: u64, is_e: bool, is_sp: bool,
+    name: str, imm: u64, disp_neg: bool, disp_mag: u64, mem: W403HMem, base: u64) -> W403HOp {
+    W403HOp {
+        kind,
+        idx,
+        half,
+        is_e,
+        is_sp,
+        name: name.clone(),
+        imm,
+        disp_neg,
+        disp_mag,
+        mem,
+        base,
+    }
+}
+
+priv fn w403_h_hex_nibble(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn w403_h_parse_hex(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > W403_H_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..text.len() {
+        let .Some(d) = w403_h_hex_nibble(text.byte(i)) else { return .None }
+        if val > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        val = (val << 4) | d
+    }
+    .Some(val)
+}
+
+priv fn w403_h_parse_idx(text: str) -> Option<u64> {
+    if text.len() != 1 {
+        return .None
+    }
+    let .Some(v) = w403_h_hex_nibble(text.byte(0)) else { return .None }
+    if v > 7 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Splits operand text on top-level commas (parentheses group) into at most two parts.
+priv fn w403_h_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > W403_H_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+    }
+    if depth != 0 || out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn w403_h_parse_op(text: str) -> Option<W403HOp> {
+    let n = text.len()
+    if n == 0 || n > W403_H_MAX_OPERAND {
+        return .None
+    }
+    if text.byte(0) == '#' {
+        if n < 3 || text.byte(1) != '$' {
+            return .None
+        }
+        let .Some(v) = w403_h_parse_hex(text[2..]) else { return .None }
+        return .Some(w403_h_mk(.Imm, 0, 0, false, false, "", v, false, 0, .Ind, 0))
+    }
+    if text.byte(0) == '@' {
+        if n >= 3 && text.byte(1) == '@' && text.byte(2) == '$' {
+            let .Some(v) = w403_h_parse_hex(text[3..]) else { return .None }
+            if v > 0xff {
+                return .None
+            }
+            return .Some(w403_h_mk(.Mem, 0, 0, false, false, "", v, false, 0, .Vec, 0))
+        }
+        if n >= 2 && text.byte(1) == '$' {
+            let .Some(v) = w403_h_parse_hex(text[2..]) else { return .None }
+            if v > 0xffffffff {
+                return .None
+            }
+            return .Some(w403_h_mk(.Mem, 0, 0, false, false, "", v, false, 0, .Abs, 0))
+        }
+        if text.starts_with("@-er") {
+            if n != 5 {
+                return .None
+            }
+            let .Some(idx) = w403_h_parse_idx(text[4..]) else { return .None }
+            return .Some(w403_h_mk(.Mem, 0, 0, false, false, "", 0, false, 0, .PreDec, idx))
+        }
+        if text.starts_with("@er") {
+            if n != 4 && n != 5 {
+                return .None
+            }
+            let .Some(idx) = w403_h_parse_idx(text[3..4]) else { return .None }
+            if n == 4 {
+                return .Some(w403_h_mk(.Mem, 0, 0, false, false, "", 0, false, 0, .Ind, idx))
+            }
+            if text.byte(4) == '+' {
+                return .Some(w403_h_mk(.Mem, 0, 0, false, false, "", 0, false, 0, .PostInc, idx))
+            }
+            return .None
+        }
+        if n >= 4 && text.byte(1) == '(' && text.byte(n - 1) == ')' {
+            let inner = text[2..n - 1].trim().clone()
+            let comma_idx: u64 = 0
+            let comma_count: u64 = 0
+            for i in 0..inner.len() {
+                if inner.byte(i) == ',' {
+                    comma_count += 1
+                    comma_idx = i
+                }
+            }
+            if comma_count != 1 {
+                return .None
+            }
+            let left = inner[0..comma_idx].trim().clone()
+            let right = inner[comma_idx + 1..].trim().clone()
+            if right.len() != 3 || right.byte(0) != 'e' || right.byte(1) != 'r' {
+                return .None
+            }
+            let .Some(base) = w403_h_parse_idx(right[2..3]) else { return .None }
+            if left.is_empty() {
+                return .None
+            }
+            let neg = left.byte(0) == '-'
+            let mag_text = if neg {
+                left[1..].clone()
+            } else {
+                left.clone()
+            }
+            if mag_text.len() < 2 || mag_text.byte(0) != '$' {
+                return .None
+            }
+            let .Some(mag) = w403_h_parse_hex(mag_text[1..]) else { return .None }
+            if mag > 0xffffffff {
+                return .None
+            }
+            return .Some(w403_h_mk(.Mem, 0, 0, false, false, "", 0, neg, mag, .Disp, base))
+        }
+        return .None
+    }
+    if text == "ccr" || text == "exr" {
+        return .Some(w403_h_mk(.Ctrl, 0, 0, false, false, text, 0, false, 0, .Ind, 0))
+    }
+    if text == "sp" {
+        return .Some(w403_h_mk(.RegL, 7, 0, false, true, "sp", 0, false, 0, .Ind, 0))
+    }
+    if text.starts_with("er") && n == 3 {
+        let .Some(idx) = w403_h_parse_idx(text[2..3]) else { return .None }
+        return .Some(w403_h_mk(.RegL, idx, 0, false, false, "er${idx}", 0, false, 0, .Ind, 0))
+    }
+    if text.starts_with("e") && n == 2 {
+        let .Some(idx) = w403_h_parse_idx(text[1..2]) else { return .None }
+        return .Some(w403_h_mk(.RegW, idx, 0, true, false, "e${idx}", 0, false, 0, .Ind, 0))
+    }
+    if text.starts_with("r") {
+        if n == 2 {
+            let .Some(idx) = w403_h_parse_idx(text[1..2]) else { return .None }
+            return .Some(w403_h_mk(.RegW, idx, 0, false, false, "r${idx}", 0, false, 0, .Ind, 0))
+        }
+        if n == 3 && (text.byte(2) == 'h' || text.byte(2) == 'l') {
+            let .Some(idx) = w403_h_parse_idx(text[1..2]) else { return .None }
+            let half: u64 = if text.byte(2) == 'h' { 0 } else { 1 }
+            let name = if half == 0 { "r${idx}h" } else { "r${idx}l" }
+            return .Some(w403_h_mk(.RegB, idx, half, false, false, name, 0, false, 0, .Ind, 0))
+        }
+    }
+    .None
+}
+
+priv fn w403_h_mask(size: u64) -> u64 {
+    if size == 1 {
+        0xff
+    } else if size == 2 {
+        0xffff
+    } else {
+        0xffffffff
+    }
+}
+
+priv fn w403_h_sign_bit(size: u64) -> u64 {
+    if size == 1 {
+        0x80
+    } else if size == 2 {
+        0x8000
+    } else {
+        0x80000000
+    }
+}
+
+priv fn w403_h_top_shift(size: u64) -> u64 {
+    if size == 1 {
+        7
+    } else if size == 2 {
+        15
+    } else {
+        31
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Register alias synchronization.
+// ---------------------------------------------------------------------------------------------
+
+priv fn w403_h_set_regb(out: str, idx: u64, half: u64, src: str) -> str {
+    // Current 16-bit word from whichever alias was seeded/written.
+    let b = w403_h_read_regw(out, idx, false, "__w0")
+    let b = if half == 0 {
+        // __w0 = ((__w0 & 0x00ff) | ((src & 0xff) << 8)) & 0xffff
+        let c = w403_h_add(b, "__w0")
+        let c = w403_h_add(c, "__w0")
+        let c = w403_h_add(c, "0x00ff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, src)
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "8")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else {
+        // __w0 = ((__w0 & 0xff00) | (src & 0xff)) & 0xffff
+        let c = w403_h_add(b, "__w0")
+        let c = w403_h_add(c, "__w0")
+        let c = w403_h_add(c, "0xff00")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, src)
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    }
+    let b = w403_h_set_shr_mask(b, "r${idx}h", "__w0", 8, 0xff)
+    let b = w403_h_set_mask(b, "r${idx}l", "__w0", 0xff)
+    let b = w403_h_set_mask(b, "r${idx}", "__w0", 0xffff)
+    // Preserve the upper 16 bits from a combined read of erN.
+    let b = w403_h_read_regl(b, idx, false, "__w1")
+    let b = w403_h_add(b, "er${idx}")
+    let b = w403_h_add(b, "__w1")
+    let b = w403_h_add(b, "0xffff0000")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "__w0")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "=")
+    let b = w403_h_set_shr_mask(b, "e${idx}", "er${idx}", 16, 0xffff)
+    if idx == 7 {
+        return w403_h_set(b, "sp", "er7")
+    }
+    b
+}
+
+priv fn w403_h_set_regw(out: str, idx: u64, is_e: bool, src: str) -> str {
+    let b = w403_h_read_regl(out, idx, false, "__w0")
+    let b = if is_e {
+        // __w1 = ((__w0 & 0xffff) | ((src & 0xffff) << 16)) & 0xffffffff
+        let c = w403_h_add(b, "__w1")
+        let c = w403_h_add(c, "__w0")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, src)
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "16")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xffffffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else {
+        // __w1 = ((__w0 & 0xffff0000) | (src & 0xffff)) & 0xffffffff
+        let c = w403_h_add(b, "__w1")
+        let c = w403_h_add(c, "__w0")
+        let c = w403_h_add(c, "0xffff0000")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, src)
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xffffffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    }
+    let b = w403_h_set_mask(b, "er${idx}", "__w1", 0xffffffff)
+    let b = w403_h_set_shr_mask(b, "e${idx}", "__w1", 16, 0xffff)
+    let b = w403_h_set_mask(b, "r${idx}", "__w1", 0xffff)
+    let b = w403_h_set_shr_mask(b, "r${idx}h", "__w1", 8, 0xff)
+    let b = w403_h_set_mask(b, "r${idx}l", "__w1", 0xff)
+    if idx == 7 {
+        return w403_h_set(b, "sp", "er7")
+    }
+    b
+}
+
+priv fn w403_h_set_regl(out: str, idx: u64, is_sp: bool, src: str) -> str {
+    if is_sp {
+        let b = w403_h_set_mask(out, "sp", src, 0xffffffff)
+        let b = w403_h_set(b, "er7", "sp")
+        let b = w403_h_set_shr_mask(b, "e7", "sp", 16, 0xffff)
+        let b = w403_h_set_mask(b, "r7", "sp", 0xffff)
+        let b = w403_h_set_shr_mask(b, "r7h", "sp", 8, 0xff)
+        return w403_h_set_mask(b, "r7l", "sp", 0xff)
+    }
+    let b = w403_h_set_mask(out, "er${idx}", src, 0xffffffff)
+    let b = w403_h_set_shr_mask(b, "e${idx}", src, 16, 0xffff)
+    let b = w403_h_set_mask(b, "r${idx}", src, 0xffff)
+    let b = w403_h_set_shr_mask(b, "r${idx}h", src, 8, 0xff)
+    let b = w403_h_set_mask(b, "r${idx}l", src, 0xff)
+    if idx == 7 {
+        return w403_h_set(b, "sp", "er7")
+    }
+    b
+}
+
+/// Reads a byte alias from whichever consistent alias view was seeded.
+priv fn w403_h_read_regb(out: str, idx: u64, half: u64, dst: str) -> str {
+    let b = w403_h_add(out, dst)
+    if half == 0 {
+        let b = w403_h_add(b, "r${idx}h")
+        let b = w403_h_add(b, "r${idx}")
+        let b = w403_h_add(b, "8")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, "0xff")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "er${idx}")
+        let b = w403_h_add(b, "8")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, "0xff")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "|")
+        let b = if idx == 7 {
+            let c = w403_h_add(b, "sp")
+            let c = w403_h_add(c, "8")
+            let c = w403_h_add(c, ">>")
+            let c = w403_h_add(c, "0xff")
+            let c = w403_h_add(c, "&")
+            w403_h_add(c, "|")
+        } else {
+            b
+        }
+        let b = w403_h_add(b, "0xff")
+        let b = w403_h_add(b, "&")
+        return w403_h_add(b, "=")
+    }
+    let b = w403_h_add(b, "r${idx}l")
+    let b = w403_h_add(b, "r${idx}")
+    let b = w403_h_add(b, "0xff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "er${idx}")
+    let b = w403_h_add(b, "0xff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = if idx == 7 {
+        let c = w403_h_add(b, "sp")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "|")
+    } else {
+        b
+    }
+    let b = w403_h_add(b, "0xff")
+    let b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+/// Reads a word alias combining consistent views of rN/eN/erN and byte aliases.
+priv fn w403_h_read_regw(out: str, idx: u64, is_e: bool, dst: str) -> str {
+    let b = w403_h_add(out, dst)
+    if is_e {
+        let b = w403_h_add(b, "e${idx}")
+        let b = w403_h_add(b, "er${idx}")
+        let b = w403_h_add(b, "16")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, "0xffff")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "|")
+        let b = if idx == 7 {
+            let c = w403_h_add(b, "sp")
+            let c = w403_h_add(c, "16")
+            let c = w403_h_add(c, ">>")
+            let c = w403_h_add(c, "0xffff")
+            let c = w403_h_add(c, "&")
+            w403_h_add(c, "|")
+        } else {
+            b
+        }
+        let b = w403_h_add(b, "0xffff")
+        let b = w403_h_add(b, "&")
+        return w403_h_add(b, "=")
+    }
+    let b = w403_h_add(b, "r${idx}")
+    let b = w403_h_add(b, "er${idx}")
+    let b = w403_h_add(b, "0xffff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "r${idx}h")
+    let b = w403_h_add(b, "8")
+    let b = w403_h_add(b, "<<")
+    let b = w403_h_add(b, "r${idx}l")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "|")
+    let b = if idx == 7 {
+        let c = w403_h_add(b, "sp")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "|")
+    } else {
+        b
+    }
+    let b = w403_h_add(b, "0xffff")
+    let b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+/// Reads a long alias combining consistent views of erN/eN/rN and byte aliases.
+priv fn w403_h_read_regl(out: str, idx: u64, is_sp: bool, dst: str) -> str {
+    let b = w403_h_add(out, dst)
+    if is_sp {
+        let b = w403_h_add(b, "sp")
+        let b = w403_h_add(b, "er7")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "e7")
+        let b = w403_h_add(b, "16")
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, "r7")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "r7h")
+        let b = w403_h_add(b, "8")
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, "r7l")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "0xffffffff")
+        let b = w403_h_add(b, "&")
+        return w403_h_add(b, "=")
+    }
+    let b = w403_h_add(b, "er${idx}")
+    let b = w403_h_add(b, "e${idx}")
+    let b = w403_h_add(b, "16")
+    let b = w403_h_add(b, "<<")
+    let b = w403_h_add(b, "r${idx}")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "r${idx}h")
+    let b = w403_h_add(b, "8")
+    let b = w403_h_add(b, "<<")
+    let b = w403_h_add(b, "r${idx}l")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "|")
+    let b = if idx == 7 {
+        let c = w403_h_add(b, "sp")
+        w403_h_add(c, "|")
+    } else {
+        b
+    }
+    let b = w403_h_add(b, "0xffffffff")
+    let b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flags.
+// ---------------------------------------------------------------------------------------------
+
+priv fn w403_h_flag_from_v(out: str, mask: u64) -> str {
+    let b = w403_h_add(out, "ccr")
+    let b = w403_h_add(b, "ccr")
+    let b = w403_h_add(b, w403_h_hex(0xffff ^ mask))
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, w403_h_hex(mask))
+    let b = w403_h_add(b, "*")
+    let b = w403_h_add(b, "|")
+    w403_h_add(b, "=")
+}
+
+priv fn w403_h_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = w403_h_add(out, "ccr")
+    let b = w403_h_add(b, "ccr")
+    if set {
+        let c = w403_h_add(b, w403_h_hex(mask))
+        let c = w403_h_add(c, "|")
+        w403_h_add(c, "=")
+    } else {
+        let c = w403_h_add(b, w403_h_hex(0xffff ^ mask))
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    }
+}
+
+/// Sets N and Z in `ccr` from `result` for the given operand size.
+priv fn w403_h_set_nz(out: str, result: str, size: u64) -> str {
+    let b = w403_h_set_shr_mask(out, "__v", result, w403_h_top_shift(size), 1)
+    let b = w403_h_flag_from_v(b, W403_H_N)
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, result)
+    let b = w403_h_add(b, w403_h_hex(w403_h_mask(size)))
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "0")
+    let b = w403_h_add(b, "==")
+    let b = w403_h_add(b, "=")
+    w403_h_flag_from_v(b, W403_H_Z)
+}
+
+priv fn w403_h_sync_carry(out: str) -> str {
+    let b = w403_h_add(out, "ccr")
+    let b = w403_h_add(b, "1")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "?{")
+    let b = w403_h_add(b, "0")
+    let b = w403_h_add(b, "1")
+    let b = w403_h_add(b, "-")
+    let b = w403_h_add(b, "pop")
+    w403_h_add(b, "}")
+}
+
+priv fn w403_h_sync_zero(out: str, reg: str) -> str {
+    let b = w403_h_add(out, reg)
+    let b = w403_h_add(b, reg)
+    w403_h_add(b, "=")
+}
+
+/// Pushes a 0/1 boolean for `(ccr & mask) != 0` (or `== 0` when `want_set` is false).
+priv fn w403_h_bit_bool(out: str, mask: u64, want_set: bool) -> str {
+    let b = w403_h_add(out, "ccr")
+    let b = w403_h_add(b, w403_h_hex(mask))
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "0")
+    let b = w403_h_add(b, if want_set { "!=" } else { "==" })
+    b
+}
+
+priv fn w403_h_cond(out: str, m: str) -> Option<str> {
+    if m == "bhi" {
+        let b = w403_h_bit_bool(out, W403_H_C, false)
+        let b = w403_h_bit_bool(b, W403_H_Z, false)
+        return .Some(w403_h_add(b, "&"))
+    }
+    if m == "bls" {
+        let b = w403_h_bit_bool(out, W403_H_C, true)
+        let b = w403_h_bit_bool(b, W403_H_Z, true)
+        return .Some(w403_h_add(b, "|"))
+    }
+    if m == "bcc" {
+        return .Some(w403_h_bit_bool(out, W403_H_C, false))
+    }
+    if m == "bcs" {
+        return .Some(w403_h_bit_bool(out, W403_H_C, true))
+    }
+    if m == "bne" {
+        return .Some(w403_h_bit_bool(out, W403_H_Z, false))
+    }
+    if m == "beq" {
+        return .Some(w403_h_bit_bool(out, W403_H_Z, true))
+    }
+    if m == "bvc" {
+        return .Some(w403_h_bit_bool(out, W403_H_V, false))
+    }
+    if m == "bvs" {
+        return .Some(w403_h_bit_bool(out, W403_H_V, true))
+    }
+    if m == "bpl" {
+        return .Some(w403_h_bit_bool(out, W403_H_N, false))
+    }
+    if m == "bmi" {
+        return .Some(w403_h_bit_bool(out, W403_H_N, true))
+    }
+    if m == "bge" {
+        let b = w403_h_bit_bool(out, W403_H_N, true)
+        let b = w403_h_bit_bool(b, W403_H_V, true)
+        return .Some(w403_h_add(b, "=="))
+    }
+    if m == "blt" {
+        let b = w403_h_bit_bool(out, W403_H_N, true)
+        let b = w403_h_bit_bool(b, W403_H_V, true)
+        return .Some(w403_h_add(b, "!="))
+    }
+    if m == "bgt" {
+        let b = w403_h_bit_bool(out, W403_H_Z, false)
+        let b = w403_h_bit_bool(b, W403_H_N, true)
+        let b = w403_h_bit_bool(b, W403_H_V, true)
+        let b = w403_h_add(b, "==")
+        return .Some(w403_h_add(b, "&"))
+    }
+    if m == "ble" {
+        let b = w403_h_bit_bool(out, W403_H_Z, true)
+        let b = w403_h_bit_bool(b, W403_H_N, true)
+        let b = w403_h_bit_bool(b, W403_H_V, true)
+        let b = w403_h_add(b, "!=")
+        return .Some(w403_h_add(b, "|"))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Effective addresses and memory.
+// ---------------------------------------------------------------------------------------------
+
+priv fn w403_h_inc_e(out: str) -> str {
+    let b = w403_h_add(out, "__e")
+    let b = w403_h_add(b, "__e")
+    let b = w403_h_add(b, "1")
+    let b = w403_h_add(b, "+")
+    let b = w403_h_add(b, "0xffffffff")
+    let b = w403_h_add(b, "&")
+    w403_h_add(b, "=")
+}
+
+priv fn w403_h_emit_ea(out: str, op: W403HOp, size: u64) -> Option<str> {
+    if op.kind != .Mem {
+        return .None
+    }
+    if op.mem is .Vec {
+        return .None
+    }
+    if op.mem is .Abs {
+        return .Some(w403_h_set_mask(out, "__e", w403_h_hex(op.imm), 0xffffffff))
+    }
+    if op.mem is .Ind || op.mem is .PostInc {
+        return .Some(w403_h_read_regl(out, op.base, false, "__e"))
+    }
+    if op.mem is .PreDec {
+        let b = w403_h_read_regl(out, op.base, false, "__ea")
+        let b = w403_h_binop(b, "__eb", "__ea", w403_h_hex(size), "-", 0xffffffff)
+        let b = w403_h_set_regl(b, op.base, false, "__eb")
+        return .Some(w403_h_set(b, "__e", "__eb"))
+    }
+    // Disp
+    let b = w403_h_read_regl(out, op.base, false, "__ea")
+    let b = if op.disp_neg {
+        w403_h_binop(b, "__eb", "__ea", w403_h_hex(op.disp_mag), "-", 0xffffffff)
+    } else {
+        w403_h_binop(b, "__eb", "__ea", w403_h_hex(op.disp_mag), "+", 0xffffffff)
+    }
+    return .Some(w403_h_set(b, "__e", "__eb"))
+}
+
+priv fn w403_h_postinc(out: str, op: W403HOp, size: u64) -> str {
+    if op.kind is .Mem && op.mem is .PostInc {
+        let b = w403_h_read_regl(out, op.base, false, "__ea")
+        let b = w403_h_binop(b, "__eb", "__ea", w403_h_hex(size), "+", 0xffffffff)
+        return w403_h_set_regl(b, op.base, false, "__eb")
+    }
+    out.clone()
+}
+
+/// Loads big-endian memory of width `size` at `__e` into `dst`.
+priv fn w403_h_mem_load(out: str, size: u64, dst: str) -> str {
+    let b = w403_h_set_mask(out, dst, "[__e]", 0xff)
+    if size == 1 {
+        return b
+    }
+    let b = w403_h_inc_e(b)
+    let b = w403_h_add(b, dst)
+    let b = w403_h_add(b, dst)
+    let b = w403_h_add(b, "8")
+    let b = w403_h_add(b, "<<")
+    let b = w403_h_add(b, "[__e]")
+    let b = w403_h_add(b, "0xff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "=")
+    if size == 2 {
+        let c = w403_h_add(b, dst)
+        let c = w403_h_add(c, dst)
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        return w403_h_add(c, "=")
+    }
+    // size == 4: two more bytes
+    let b = w403_h_inc_e(b)
+    let b = w403_h_add(b, dst)
+    let b = w403_h_add(b, dst)
+    let b = w403_h_add(b, "8")
+    let b = w403_h_add(b, "<<")
+    let b = w403_h_add(b, "[__e]")
+    let b = w403_h_add(b, "0xff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "=")
+    let b = w403_h_inc_e(b)
+    let b = w403_h_add(b, dst)
+    let b = w403_h_add(b, dst)
+    let b = w403_h_add(b, "8")
+    let b = w403_h_add(b, "<<")
+    let b = w403_h_add(b, "[__e]")
+    let b = w403_h_add(b, "0xff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "=")
+    w403_h_set_mask(b, dst, dst, 0xffffffff)
+}
+
+/// Stores big-endian `src` of width `size` at `__e`.
+priv fn w403_h_mem_store(out: str, size: u64, src: str) -> str {
+    if size == 1 {
+        let b = w403_h_add(out, src)
+        return w403_h_add(b, "=[__e]")
+    }
+    if size == 2 {
+        let b = w403_h_set_shr_mask(out, "__t", src, 8, 0xff)
+        let b = w403_h_add(b, "__t")
+        let b = w403_h_add(b, "=[__e]")
+        let b = w403_h_inc_e(b)
+        let b = w403_h_set_mask(b, "__t", src, 0xff)
+        let b = w403_h_add(b, "__t")
+        return w403_h_add(b, "=[__e]")
+    }
+    let b = w403_h_set_shr_mask(out, "__t", src, 24, 0xff)
+    let b = w403_h_add(b, "__t")
+    let b = w403_h_add(b, "=[__e]")
+    let b = w403_h_inc_e(b)
+    let b = w403_h_set_shr_mask(b, "__t", src, 16, 0xff)
+    let b = w403_h_add(b, "__t")
+    let b = w403_h_add(b, "=[__e]")
+    let b = w403_h_inc_e(b)
+    let b = w403_h_set_shr_mask(b, "__t", src, 8, 0xff)
+    let b = w403_h_add(b, "__t")
+    let b = w403_h_add(b, "=[__e]")
+    let b = w403_h_inc_e(b)
+    let b = w403_h_set_mask(b, "__t", src, 0xff)
+    let b = w403_h_add(b, "__t")
+    w403_h_add(b, "=[__e]")
+}
+
+/// Reads an operand of width `size` into `dst` (masked), applying post-increment after loads.
+priv fn w403_h_read_op(out: str, op: W403HOp, size: u64, dst: str) -> Option<str> {
+    let mask = w403_h_mask(size)
+    if op.kind is .Imm {
+        if op.imm > mask {
+            return .None
+        }
+        return .Some(w403_h_set_mask(out, dst, w403_h_hex(op.imm), mask))
+    }
+    if op.kind is .RegB {
+        if size != 1 {
+            return .None
+        }
+        return .Some(w403_h_read_regb(out, op.idx, op.half, dst))
+    }
+    if op.kind is .RegW {
+        if size != 2 {
+            return .None
+        }
+        return .Some(w403_h_read_regw(out, op.idx, op.is_e, dst))
+    }
+    if op.kind is .RegL {
+        if size != 4 {
+            return .None
+        }
+        return .Some(w403_h_read_regl(out, op.idx, op.is_sp, dst))
+    }
+    if op.kind is .Ctrl {
+        return .Some(w403_h_set_mask(out, dst, op.name, mask))
+    }
+    if op.kind is .Mem {
+        let .Some(b) = w403_h_emit_ea(out, op, size) else { return .None }
+        let b = w403_h_mem_load(b, size, dst)
+        return .Some(w403_h_postinc(b, op, size))
+    }
+    .None
+}
+
+/// Writes token `src` of width `size` to an operand (register/control/memory).
+priv fn w403_h_write_op(out: str, op: W403HOp, size: u64, src: str) -> Option<str> {
+    if op.kind is .RegB {
+        if size != 1 {
+            return .None
+        }
+        return .Some(w403_h_set_regb(out, op.idx, op.half, src))
+    }
+    if op.kind is .RegW {
+        if size != 2 {
+            return .None
+        }
+        return .Some(w403_h_set_regw(out, op.idx, op.is_e, src))
+    }
+    if op.kind is .RegL {
+        if size != 4 {
+            return .None
+        }
+        return .Some(w403_h_set_regl(out, op.idx, op.is_sp, src))
+    }
+    if op.kind is .Ctrl {
+        return .Some(w403_h_set_mask(out, op.name, src, w403_h_mask(size)))
+    }
+    if op.kind is .Mem {
+        let .Some(b) = w403_h_emit_ea(out, op, size) else { return .None }
+        let b = w403_h_mem_store(b, size, src)
+        return .Some(w403_h_postinc(b, op, size))
+    }
+    .None
+}
+
+priv fn w403_h_is_reg(op: W403HOp) -> bool {
+    op.kind is .RegB || op.kind is .RegW || op.kind is .RegL
+}
+
+priv fn w403_h_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffffffff)
+}
+
+priv fn w403_h_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffffffff {
+            return .None
+        }
+        return .Some(t)
+    }
+    let raw = w403_h_split_ops(insn.operands)?
+    if raw.len() != 1 {
+        return .None
+    }
+    let text = raw[0].clone()
+    if text.starts_with("@@$") {
+        return .None
+    }
+    if text.starts_with("@$") {
+        let .Some(v) = w403_h_parse_hex(text[2..]) else { return .None }
+        if v > 0xffffffff {
+            return .None
+        }
+        return .Some(v)
+    }
+    if text.starts_with("$") {
+        let .Some(v) = w403_h_parse_hex(text[1..]) else { return .None }
+        if v > 0xffffffff {
+            return .None
+        }
+        return .Some(v)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU, shifts, mul/div.
+// ---------------------------------------------------------------------------------------------
+
+/// Shared add/sub/cmp core. `is_sub` false = add, true = sub/cmp.
+priv fn w403_h_lift_addsub(out: str, size: u64, src: W403HOp, dst: W403HOp,
+    is_sub: bool, write_back: bool) -> Option<str> {
+    if !w403_h_is_reg(dst) {
+        return .None
+    }
+    let m = w403_h_mask(size)
+    let sbit = w403_h_sign_bit(size)
+    let b = w403_h_read_op(out, dst, size, "__a")?
+    let b = w403_h_read_op(b, src, size, "__b")?
+    if !is_sub {
+        // __t = __a + __b; __r = __t & mask
+        let b = w403_h_add(b, "__t")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "__b")
+        let b = w403_h_add(b, "+")
+        let b = w403_h_add(b, "=")
+        let b = w403_h_set_mask(b, "__r", "__t", m)
+        // C = __t > mask
+        let b = w403_h_add(b, "__v")
+        let b = w403_h_add(b, "__t")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, ">")
+        let b = w403_h_add(b, "=")
+        let b = w403_h_flag_from_v(b, W403_H_C)
+        // H = ((__a & 0xf) + (__b & 0xf)) > 0xf
+        let b = w403_h_add(b, "__v")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "0xf")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "__b")
+        let b = w403_h_add(b, "0xf")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "+")
+        let b = w403_h_add(b, "0xf")
+        let b = w403_h_add(b, ">")
+        let b = w403_h_add(b, "=")
+        let b = w403_h_flag_from_v(b, W403_H_H)
+        // V = ((__a ^ __r) & (__b ^ __r) & sbit) != 0
+        let b = w403_h_add(b, "__v")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "^")
+        let b = w403_h_add(b, "__b")
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "^")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, w403_h_hex(sbit))
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "0")
+        let b = w403_h_add(b, "!=")
+        let b = w403_h_add(b, "=")
+        let b = w403_h_flag_from_v(b, W403_H_V)
+        let b = w403_h_set_nz(b, "__r", size)
+        let b = if write_back {
+            let .Some(b2) = w403_h_write_op(b, dst, size, "__r") else { return .None }
+            b2
+        } else {
+            b
+        }
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    // sub/cmp
+    let b = w403_h_binop(b, "__r", "__a", "__b", "-", m)
+    // C = __a < __b
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, "__a")
+    let b = w403_h_add(b, "__b")
+    let b = w403_h_add(b, "<")
+    let b = w403_h_add(b, "=")
+    let b = w403_h_flag_from_v(b, W403_H_C)
+    // H = (__a & 0xf) < (__b & 0xf)
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, "__a")
+    let b = w403_h_add(b, "0xf")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "__b")
+    let b = w403_h_add(b, "0xf")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "<")
+    let b = w403_h_add(b, "=")
+    let b = w403_h_flag_from_v(b, W403_H_H)
+    // V = ((__a ^ __b) & (__a ^ __r) & sbit) != 0
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, "__a")
+    let b = w403_h_add(b, "__b")
+    let b = w403_h_add(b, "^")
+    let b = w403_h_add(b, "__a")
+    let b = w403_h_add(b, "__r")
+    let b = w403_h_add(b, "^")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, w403_h_hex(sbit))
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "0")
+    let b = w403_h_add(b, "!=")
+    let b = w403_h_add(b, "=")
+    let b = w403_h_flag_from_v(b, W403_H_V)
+    let b = w403_h_set_nz(b, "__r", size)
+    let b = if write_back {
+        let .Some(b2) = w403_h_write_op(b, dst, size, "__r") else { return .None }
+        b2
+    } else {
+        b
+    }
+    let b = w403_h_sync_carry(b)
+    .Some(w403_h_sync_zero(b, "__r"))
+}
+
+priv fn w403_h_lift_logic(out: str, op_tok: str, size: u64, src: W403HOp,
+    dst: W403HOp) -> Option<str> {
+    if !w403_h_is_reg(dst) {
+        return .None
+    }
+    let m = w403_h_mask(size)
+    let b = w403_h_read_op(out, dst, size, "__a")?
+    let b = w403_h_read_op(b, src, size, "__b")?
+    let b = w403_h_binop(b, "__r", "__a", "__b", op_tok, m)
+    let .Some(b2) = w403_h_write_op(b, dst, size, "__r") else { return .None }
+    let b = w403_h_set_nz(b2, "__r", size)
+    let b = w403_h_flag_const(b, W403_H_V, false)
+    let b = w403_h_sync_carry(b)
+    .Some(w403_h_sync_zero(b, "__r"))
+}
+
+priv fn w403_h_lift_incdec(out: str, size: u64, amount: u64, dec: bool,
+    dst: W403HOp) -> Option<str> {
+    if !w403_h_is_reg(dst) {
+        return .None
+    }
+    let m = w403_h_mask(size)
+    let sbit = w403_h_sign_bit(size)
+    let b = w403_h_read_op(out, dst, size, "__a")?
+    let b = if dec {
+        w403_h_binop(b, "__r", "__a", w403_h_hex(amount & m), "-", m)
+    } else {
+        w403_h_binop(b, "__r", "__a", w403_h_hex(amount & m), "+", m)
+    }
+    let .Some(b2) = w403_h_write_op(b, dst, size, "__r") else { return .None }
+    let b = b2
+    // V from signed overflow.
+    let b = if dec {
+        // ((__a ^ __b) & (__a ^ __r) & sbit) != 0
+        let c = w403_h_add(b, "__v")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, w403_h_hex(amount & m))
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, w403_h_hex(sbit))
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "0")
+        let c = w403_h_add(c, "!=")
+        w403_h_add(c, "=")
+    } else {
+        // ((__a ^ __r) & (amount ^ __r) & sbit) != 0
+        let c = w403_h_add(b, "__v")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, w403_h_hex(amount & m))
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, w403_h_hex(sbit))
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "0")
+        let c = w403_h_add(c, "!=")
+        w403_h_add(c, "=")
+    }
+    let b = w403_h_flag_from_v(b, W403_H_V)
+    let b = w403_h_set_nz(b, "__r", size)
+    let b = w403_h_sync_carry(b)
+    .Some(w403_h_sync_zero(b, "__r"))
+}
+
+priv fn w403_h_lift_unary(out: str, size: u64, op: W403HOp, kind: u64) -> Option<str> {
+    if !w403_h_is_reg(op) {
+        return .None
+    }
+    let m = w403_h_mask(size)
+    let b = w403_h_read_op(out, op, size, "__a")?
+    if kind == 0 {
+        // neg: __r = (0 - __a) & mask
+        let b = w403_h_binop(b, "__r", "0", "__a", "-", m)
+        let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+        let b = b2
+        // C = __a != 0
+        let b = w403_h_add(b, "__v")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "0")
+        let b = w403_h_add(b, "!=")
+        let b = w403_h_add(b, "=")
+        let b = w403_h_flag_from_v(b, W403_H_C)
+        // V = __a == sign bit
+        let b = w403_h_add(b, "__v")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, w403_h_hex(w403_h_sign_bit(size)))
+        let b = w403_h_add(b, "==")
+        let b = w403_h_add(b, "=")
+        let b = w403_h_flag_from_v(b, W403_H_V)
+        let b = w403_h_set_nz(b, "__r", size)
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    if kind == 1 {
+        // not: __r = __a ^ mask
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "^")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "=")
+        let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+        let b = w403_h_set_nz(b2, "__r", size)
+        let b = w403_h_flag_const(b, W403_H_V, false)
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    if kind == 2 {
+        // extu.w: low byte zero-extended to word (operand is 16-bit)
+        let b = w403_h_set_mask(b, "__r", "__a", 0xff)
+        let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+        let b = w403_h_set_nz(b2, "__r", size)
+        let b = w403_h_flag_const(b, W403_H_V, false)
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    if kind == 3 {
+        // exts.w: sign-extend low byte to word
+        let b = w403_h_set_mask(b, "__t", "__a", 0xff)
+        let b = w403_h_set_shr_mask(b, "__c", "__a", 7, 1)
+        // __r = (__t | ((0 - __c) & 0xff00)) & 0xffff
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__t")
+        let b = w403_h_add(b, "0")
+        let b = w403_h_add(b, "__c")
+        let b = w403_h_add(b, "-")
+        let b = w403_h_add(b, "0xff00")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "0xffff")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "=")
+        let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+        let b = w403_h_set_nz(b2, "__r", size)
+        let b = w403_h_flag_const(b, W403_H_V, false)
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    if kind == 4 {
+        // extu.l: low word zero-extended to long
+        let b = w403_h_set_mask(b, "__r", "__a", 0xffff)
+        let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+        let b = w403_h_set_nz(b2, "__r", size)
+        let b = w403_h_flag_const(b, W403_H_V, false)
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    // exts.l: sign-extend low word to long
+    let b = w403_h_set_mask(b, "__t", "__a", 0xffff)
+    let b = w403_h_set_shr_mask(b, "__c", "__a", 15, 1)
+    let b = w403_h_add(b, "__r")
+    let b = w403_h_add(b, "__t")
+    let b = w403_h_add(b, "0")
+    let b = w403_h_add(b, "__c")
+    let b = w403_h_add(b, "-")
+    let b = w403_h_add(b, "0xffff0000")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "|")
+    let b = w403_h_add(b, "0xffffffff")
+    let b = w403_h_add(b, "&")
+    let b = w403_h_add(b, "=")
+    let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+    let b = w403_h_set_nz(b2, "__r", size)
+    let b = w403_h_flag_const(b, W403_H_V, false)
+    let b = w403_h_sync_carry(b)
+    .Some(w403_h_sync_zero(b, "__r"))
+}
+
+priv fn w403_h_lift_muldiv(out: str, m: str, src_size: u64, src: W403HOp,
+    dst: W403HOp) -> Option<str> {
+    if !w403_h_is_reg(dst) {
+        return .None
+    }
+    let dst_size: u64 = if src_size == 1 { 2 } else { 4 }
+    let b = w403_h_read_op(out, src, src_size, "__a")?
+    let b = w403_h_read_op(b, dst, dst_size, "__b")?
+    if m.starts_with("mulxu") {
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "__b")
+        let b = w403_h_add(b, "*")
+        let b = w403_h_add(b, w403_h_hex(w403_h_mask(dst_size)))
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "=")
+        let .Some(b2) = w403_h_write_op(b, dst, dst_size, "__r") else { return .None }
+        let b = w403_h_set_nz(b2, "__r", dst_size)
+        let b = w403_h_sync_carry(b)
+        return .Some(w403_h_sync_zero(b, "__r"))
+    }
+    // divxu: guard division by zero by producing 0.
+    let b = w403_h_set(b, "__r", "0")
+    let b = w403_h_add(b, "__a")
+    let b = w403_h_add(b, "0")
+    let b = w403_h_add(b, "!=")
+    let b = w403_h_add(b, "?{")
+    let b = if src_size == 1 {
+        // quotient low byte, remainder high byte
+        let c = w403_h_add(b, "__t")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "/")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__q")
+        let c = w403_h_add(c, "__t")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__t")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "%")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "__t")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "8")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "__q")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else {
+        // quotient low word, remainder high word
+        let c = w403_h_add(b, "__t")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "/")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__q")
+        let c = w403_h_add(c, "__t")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__t")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "%")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "__t")
+        let c = w403_h_add(c, "0xffff")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "16")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "__q")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xffffffff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    }
+    let b = w403_h_add(b, "}")
+    let .Some(b2) = w403_h_write_op(b, dst, dst_size, "__r") else { return .None }
+    let b = w403_h_set_nz(b2, "__r", dst_size)
+    let b = w403_h_sync_carry(b)
+    .Some(w403_h_sync_zero(b, "__r"))
+}
+
+/// Shifts/rotates: kind 0 shll/shal, 1 shlr, 2 shar, 3 rotl, 4 rotxl, 5 rotr, 6 rotxr.
+priv fn w403_h_lift_shift(out: str, size: u64, kind: u64, op: W403HOp) -> Option<str> {
+    if !w403_h_is_reg(op) {
+        return .None
+    }
+    let m = w403_h_mask(size)
+    let top = w403_h_top_shift(size)
+    let sbit = w403_h_sign_bit(size)
+    let b = w403_h_read_op(out, op, size, "__a")?
+    let b = if kind == 0 {
+        let b = w403_h_set_shr_mask(b, "__c", "__a", top, 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    } else if kind == 1 {
+        let b = w403_h_set_mask(b, "__c", "__a", 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    } else if kind == 2 {
+        let b = w403_h_set_mask(b, "__c", "__a", 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, w403_h_hex(sbit))
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    } else if kind == 3 {
+        let b = w403_h_set_shr_mask(b, "__c", "__a", top, 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, "__c")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    } else if kind == 4 {
+        let b = w403_h_set_shr_mask(b, "__c", "__a", top, 1)
+        let b = w403_h_set_mask(b, "__ci", "ccr", 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, "__ci")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    } else if kind == 5 {
+        let b = w403_h_set_mask(b, "__c", "__a", 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, "__c")
+        let b = w403_h_add(b, w403_h_hex(top))
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    } else {
+        let b = w403_h_set_mask(b, "__c", "__a", 1)
+        let b = w403_h_set_mask(b, "__ci", "ccr", 1)
+        let b = w403_h_add(b, "__r")
+        let b = w403_h_add(b, "__a")
+        let b = w403_h_add(b, "1")
+        let b = w403_h_add(b, ">>")
+        let b = w403_h_add(b, "__ci")
+        let b = w403_h_add(b, w403_h_hex(top))
+        let b = w403_h_add(b, "<<")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, w403_h_hex(m))
+        let b = w403_h_add(b, "&")
+        w403_h_add(b, "=")
+    }
+    let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+    let b = b2
+    let b = w403_h_set_nz(b, "__r", size)
+    let b = w403_h_set(b, "__v", "__c")
+    let b = w403_h_flag_from_v(b, W403_H_C)
+    let b = w403_h_set_shr_mask(b, "__v", "__r", top, 1)
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, "__v")
+    let b = w403_h_add(b, "__c")
+    let b = w403_h_add(b, "!=")
+    let b = w403_h_add(b, "=")
+    let b = w403_h_flag_from_v(b, W403_H_V)
+    let b = w403_h_sync_carry(b)
+    .Some(w403_h_sync_zero(b, "__r"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bit operations.
+// ---------------------------------------------------------------------------------------------
+
+priv fn w403_h_lift_bit(out: str, m: str, size_unused: u64, src: W403HOp,
+    dst: W403HOp) -> Option<str> {
+    // Bit number into __b (0..7).
+    let b = out.clone()
+    let b = if src.kind is .Imm {
+        if src.imm > 7 {
+            return .None
+        }
+        w403_h_set(b, "__b", w403_h_hex(src.imm))
+    } else if src.kind is .RegB {
+        let c = w403_h_read_regb(b, src.idx, src.half, "__b")
+        w403_h_set_mask(c, "__b", "__b", 7)
+    } else {
+        return .None
+    }
+    // Read target byte into __a.
+    let target_mem = dst.kind is .Mem
+    let b = if dst.kind is .RegB {
+        w403_h_read_regb(b, dst.idx, dst.half, "__a")
+    } else if target_mem {
+        let .Some(c) = w403_h_emit_ea(b, dst, 1) else { return .None }
+        w403_h_set_mask(c, "__a", "[__e]", 0xff)
+    } else {
+        return .None
+    }
+    let writes = m == "bset" || m == "bclr" || m == "bnot" || m == "bld" || m == "bild"
+    let c_changed = m == "bst" || m == "bist" || m == "bor" || m == "bior" || m == "bxor"
+        || m == "bixor" || m == "band" || m == "biand"
+    let b = if m == "bset" {
+        let c = w403_h_add(b, "__r")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else if m == "bclr" {
+        let c = w403_h_add(b, "__m")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__m")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else if m == "bnot" {
+        let c = w403_h_add(b, "__r")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else if m == "btst" {
+        // Z = ((__a >> __b) & 1) == 0
+        let c = w403_h_add(b, "__v")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, ">>")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "0")
+        let c = w403_h_add(c, "==")
+        let c = w403_h_add(c, "=")
+        w403_h_flag_from_v(c, W403_H_Z)
+    } else if m == "bld" || m == "bild" {
+        let c = w403_h_add(b, "__m")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, "<<")
+        let c = w403_h_add(c, "=")
+        let c = w403_h_set_mask(c, "__c", "ccr", 1)
+        if m == "bild" {
+            let d = w403_h_add(c, "__c")
+            let d = w403_h_add(d, "__c")
+            let d = w403_h_add(d, "1")
+            let d = w403_h_add(d, "^")
+            c = w403_h_add(d, "=")
+        }
+        let c = w403_h_add(c, "__r")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__m")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "^")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "__m")
+        let c = w403_h_add(c, "__c")
+        let c = w403_h_add(c, "*")
+        let c = w403_h_add(c, "|")
+        let c = w403_h_add(c, "0xff")
+        let c = w403_h_add(c, "&")
+        w403_h_add(c, "=")
+    } else if m == "bst" || m == "bist" {
+        let c = w403_h_add(b, "__v")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, ">>")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "=")
+        if m == "bist" {
+            let d = w403_h_add(c, "__v")
+            let d = w403_h_add(d, "__v")
+            let d = w403_h_add(d, "1")
+            let d = w403_h_add(d, "^")
+            c = w403_h_add(d, "=")
+        }
+        w403_h_flag_from_v(c, W403_H_C)
+    } else {
+        // band/bor/bxor (+ inverted variants)
+        let c = w403_h_add(b, "__v")
+        let c = w403_h_add(c, "__a")
+        let c = w403_h_add(c, "__b")
+        let c = w403_h_add(c, ">>")
+        let c = w403_h_add(c, "1")
+        let c = w403_h_add(c, "&")
+        let c = w403_h_add(c, "=")
+        let inverted = m == "biand" || m == "bior" || m == "bixor"
+        let c = if inverted {
+            let d = w403_h_add(c, "__v")
+            let d = w403_h_add(d, "__v")
+            let d = w403_h_add(d, "1")
+            let d = w403_h_add(d, "^")
+            w403_h_add(d, "=")
+        } else {
+            c
+        }
+        let c = w403_h_set_mask(c, "__c", "ccr", 1)
+        let op = if m == "band" || m == "biand" {
+            "&"
+        } else if m == "bor" || m == "bior" {
+            "|"
+        } else {
+            "^"
+        }
+        let c = w403_h_add(c, "__c")
+        let c = w403_h_add(c, "__c")
+        let c = w403_h_add(c, "__v")
+        let c = w403_h_add(c, op)
+        let c = w403_h_add(c, "=")
+        let c = w403_h_set(c, "__v", "__c")
+        w403_h_flag_from_v(c, W403_H_C)
+    }
+    let res = b
+    let b = if writes {
+        if dst.kind is .RegB {
+            let .Some(c) = w403_h_write_op(res, dst, 1, "__r") else { return .None }
+            c
+        } else {
+            let c = w403_h_mem_store(res, 1, "__r")
+            w403_h_postinc(c, dst, 1)
+        }
+    } else if target_mem {
+        w403_h_postinc(res, dst, 1)
+    } else {
+        res
+    }
+    let b = if c_changed || m == "btst" || writes {
+        w403_h_sync_carry(b)
+    } else {
+        b
+    }
+    if m == "btst" {
+        return .Some(b)
+    }
+    .Some(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Control transfers and system.
+// ---------------------------------------------------------------------------------------------
+
+priv fn w403_h_push32(out: str, val: str) -> str {
+    let b = w403_h_read_regl(out, 7, true, "__y")
+    let b = w403_h_binop(b, "__x", "__y", "4", "-", 0xffffffff)
+    let b = w403_h_set_regl(b, 7, true, "__x")
+    let b = w403_h_set(b, "__e", "__x")
+    w403_h_mem_store(b, 4, val)
+}
+
+priv fn w403_h_pop32(out: str, dst: str) -> str {
+    let b = w403_h_read_regl(out, 7, true, "__y")
+    let b = w403_h_set(b, "__e", "__y")
+    let b = w403_h_mem_load(b, 4, dst)
+    let b = w403_h_binop(b, "__x", "__y", "4", "+", 0xffffffff)
+    w403_h_set_regl(b, 7, true, "__x")
+}
+
+priv fn w403_h_lift_ldc_stc(out: str, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(op0) = w403_h_parse_op(raw[0]) else { return .None }
+    let .Some(op1) = w403_h_parse_op(raw[1]) else { return .None }
+    if m == "ldc.b" {
+        if op1.kind != .Ctrl {
+            return .None
+        }
+        let b = w403_h_read_op(out, op0, 1, "__r")?
+        let b = w403_h_set_mask(b, op1.name, "__r", 0xff)
+        if op1.name == "ccr" {
+            let b = w403_h_sync_carry(b)
+            return .Some(w403_h_sync_zero(b, "__r"))
+        }
+        return .Some(b)
+    }
+    if m == "stc.b" {
+        if op0.kind != .Ctrl {
+            return .None
+        }
+        let b = w403_h_set_mask(out, "__r", op0.name, 0xff)
+        return w403_h_write_op(b, op1, 1, "__r")
+    }
+    if m == "ldc.w" {
+        if op1.kind != .Ctrl {
+            return .None
+        }
+        let b = w403_h_read_op(out, op0, 2, "__r")?
+        let b = w403_h_set_mask(b, op1.name, "__r", 0xffff)
+        if op1.name == "ccr" {
+            let b = w403_h_sync_carry(b)
+            return .Some(w403_h_sync_zero(b, "__r"))
+        }
+        return .Some(b)
+    }
+    // stc.w
+    if op0.kind != .Ctrl {
+        return .None
+    }
+    let b = w403_h_set_mask(out, "__r", op0.name, 0xffff)
+    w403_h_write_op(b, op1, 2, "__r")
+}
+
+priv fn w403_h_lift_branch(insn: Instruction, m: str, raw: [str]) -> Option<str> {
+    if m == "bra" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = w403_h_target(insn) else { return .None }
+        return .Some(w403_h_set_mask("", "pc", w403_h_hex(t), 0xffffffff))
+    }
+    if m == "brn" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(next) = w403_h_next_addr(insn) else { return .None }
+        return .Some(w403_h_set_mask("", "pc", w403_h_hex(next), 0xffffffff))
+    }
+    if m == "bsr" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = w403_h_target(insn) else { return .None }
+        let .Some(next) = w403_h_next_addr(insn) else { return .None }
+        let b = w403_h_set_mask("", "__r", w403_h_hex(next), 0xffffffff)
+        let b = w403_h_push32(b, "__r")
+        return .Some(w403_h_set_mask(b, "pc", w403_h_hex(t), 0xffffffff))
+    }
+    if m == "jmp" || m == "jsr" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(op) = w403_h_parse_op(raw[0]) else { return .None }
+        if op.kind is .Mem && op.mem is .Ind {
+            if m == "jmp" {
+                let b = w403_h_read_regl("", op.base, false, "__r")
+                return .Some(w403_h_set_mask(b, "pc", "__r", 0xffffffff))
+            }
+            let .Some(next) = w403_h_next_addr(insn) else { return .None }
+            let b = w403_h_read_regl("", op.base, false, "__a")
+            let b = w403_h_set_mask(b, "__r", w403_h_hex(next), 0xffffffff)
+            let b = w403_h_push32(b, "__r")
+            let b = w403_h_set_mask(b, "pc", "__a", 0xffffffff)
+            return .Some(b)
+        }
+        if op.kind is .Mem && op.mem is .Vec {
+            return .None
+        }
+        let .Some(t) = w403_h_target(insn) else { return .None }
+        if m == "jmp" {
+            return .Some(w403_h_set_mask("", "pc", w403_h_hex(t), 0xffffffff))
+        }
+        let .Some(next) = w403_h_next_addr(insn) else { return .None }
+        let b = w403_h_set_mask("", "__r", w403_h_hex(next), 0xffffffff)
+        let b = w403_h_push32(b, "__r")
+        return .Some(w403_h_set_mask(b, "pc", w403_h_hex(t), 0xffffffff))
+    }
+    if m == "rts" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_h_pop32("", "__r")
+        return .Some(w403_h_set_mask(b, "pc", "__r", 0xffffffff))
+    }
+    if m == "rte" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_h_pop32("", "__r")
+        let b = w403_h_set_mask(b, "pc", "__r", 0xffffffff)
+        // Pop the 16-bit CCR word that follows the return PC.
+        let b = w403_h_read_regl(b, 7, true, "__y")
+        let b = w403_h_set(b, "__e", "__y")
+        let b = w403_h_mem_load(b, 2, "__r")
+        let b = w403_h_binop(b, "__x", "__y", "2", "+", 0xffffffff)
+        let b = w403_h_set_regl(b, 7, true, "__x")
+        let b = w403_h_set_mask(b, "ccr", "__r", 0xffff)
+        return .Some(w403_h_sync_carry(b))
+    }
+    let .Some(cond) = w403_h_cond("", m) else { return .None }
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(t) = w403_h_target(insn) else { return .None }
+    let .Some(next) = w403_h_next_addr(insn) else { return .None }
+    let b = w403_h_set_mask("", "pc", w403_h_hex(next), 0xffffffff)
+    let b = w403_h_add(b, cond)
+    let b = w403_h_add(b, "?{")
+    let b = w403_h_set_mask(b, "pc", w403_h_hex(t), 0xffffffff)
+    .Some(w403_h_add(b, "}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------------------------
+
+/// Lifts one decoded H8/300H instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_h8300(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > W403_H_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > W403_H_MAX_TEXT {
+        return .None
+    }
+    let raw = w403_h_split_ops(insn.operands)?
+    if m == "nop" || m == "sleep" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "mov.b" || m == "mov.w" || m == "mov.l" || m == "movfpe" || m == "movtpe" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let size: u64 = if m == "mov.b" || m == "movfpe" || m == "movtpe" {
+            1
+        } else if m == "mov.w" {
+            2
+        } else {
+            4
+        }
+        let .Some(src) = w403_h_parse_op(raw[0]) else { return .None }
+        let .Some(dst) = w403_h_parse_op(raw[1]) else { return .None }
+        let b = w403_h_read_op("", src, size, "__r")?
+        let .Some(b2) = w403_h_write_op(b, dst, size, "__r") else { return .None }
+        return .Some(w403_h_sync_zero(b2, "__r"))
+    }
+    if m == "push.w" || m == "push.l" || m == "pop.w" || m == "pop.l" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let size: u64 = if m == "push.w" || m == "pop.w" { 2 } else { 4 }
+        let .Some(op) = w403_h_parse_op(raw[0]) else { return .None }
+        if m == "push.w" || m == "push.l" {
+            let b = w403_h_read_op("", op, size, "__r")?
+            let b = w403_h_read_regl(b, 7, true, "__y")
+            let b = w403_h_binop(b, "__x", "__y", w403_h_hex(size), "-", 0xffffffff)
+            let b = w403_h_set_regl(b, 7, true, "__x")
+            let b = w403_h_set(b, "__e", "__x")
+            let b = w403_h_mem_store(b, size, "__r")
+            return .Some(w403_h_sync_zero(b, "__r"))
+        }
+        let b = w403_h_read_regl("", 7, true, "__y")
+        let b = w403_h_set(b, "__e", "__y")
+        let b = w403_h_mem_load(b, size, "__r")
+        let b = w403_h_binop(b, "__x", "__y", w403_h_hex(size), "+", 0xffffffff)
+        let b = w403_h_set_regl(b, 7, true, "__x")
+        let .Some(b2) = w403_h_write_op(b, op, size, "__r") else { return .None }
+        return .Some(w403_h_sync_zero(b2, "__r"))
+    }
+    if m == "add.b" || m == "add.w" || m == "add.l" || m == "sub.b" || m == "sub.w"
+        || m == "sub.l" || m == "cmp.b" || m == "cmp.w" || m == "cmp.l" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let size: u64 = if m.ends_with(".b") {
+            1
+        } else if m.ends_with(".w") {
+            2
+        } else {
+            4
+        }
+        let .Some(src) = w403_h_parse_op(raw[0]) else { return .None }
+        let .Some(dst) = w403_h_parse_op(raw[1]) else { return .None }
+        let is_sub = m.starts_with("sub") || m.starts_with("cmp")
+        let write_back = !m.starts_with("cmp")
+        return w403_h_lift_addsub("", size, src, dst, is_sub, write_back)
+    }
+    if m == "and.b" || m == "and.w" || m == "and.l" || m == "or.b" || m == "or.w"
+        || m == "or.l" || m == "xor.b" || m == "xor.w" || m == "xor.l" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let size: u64 = if m.ends_with(".b") {
+            1
+        } else if m.ends_with(".w") {
+            2
+        } else {
+            4
+        }
+        let op_tok = if m.starts_with("and") {
+            "&"
+        } else if m.starts_with("or") {
+            "|"
+        } else {
+            "^"
+        }
+        let .Some(src) = w403_h_parse_op(raw[0]) else { return .None }
+        let .Some(dst) = w403_h_parse_op(raw[1]) else { return .None }
+        return w403_h_lift_logic("", op_tok, size, src, dst)
+    }
+    if m == "inc.b" || m == "inc.w" || m == "inc.l" || m == "dec.b" || m == "dec.w"
+        || m == "dec.l" {
+        let size: u64 = if m.ends_with(".b") {
+            1
+        } else if m.ends_with(".w") {
+            2
+        } else {
+            4
+        }
+        let amount: u64 = 1
+        let dst_text = ""
+        if raw.len() == 1 {
+            dst_text = raw[0].clone()
+        } else if raw.len() == 2 {
+            let .Some(imm) = w403_h_parse_op(raw[0]) else { return .None }
+            if imm.kind != .Imm {
+                return .None
+            }
+            amount = imm.imm
+            dst_text = raw[1].clone()
+        } else {
+            return .None
+        }
+        let .Some(dst) = w403_h_parse_op(dst_text) else { return .None }
+        return w403_h_lift_incdec("", size, amount, m.starts_with("dec"), dst)
+    }
+    if m == "neg.b" || m == "neg.w" || m == "neg.l" || m == "not.b" || m == "not.w"
+        || m == "not.l" || m == "extu.w" || m == "extu.l" || m == "exts.w" || m == "exts.l" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let size: u64 = if m.ends_with(".b") {
+            1
+        } else if m.ends_with(".w") {
+            2
+        } else {
+            4
+        }
+        let .Some(op) = w403_h_parse_op(raw[0]) else { return .None }
+        let kind: u64 = if m.starts_with("neg") {
+            0
+        } else if m.starts_with("not") {
+            1
+        } else if m == "extu.w" {
+            2
+        } else if m == "exts.w" {
+            3
+        } else if m == "extu.l" {
+            4
+        } else {
+            5
+        }
+        return w403_h_lift_unary("", size, op, kind)
+    }
+    if m == "mulxu.b" || m == "mulxu.w" || m == "divxu.b" || m == "divxu.w" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let size: u64 = if m.ends_with(".b") { 1 } else { 2 }
+        let .Some(src) = w403_h_parse_op(raw[0]) else { return .None }
+        let .Some(dst) = w403_h_parse_op(raw[1]) else { return .None }
+        return w403_h_lift_muldiv("", m, size, src, dst)
+    }
+    if m == "shll.b" || m == "shll.w" || m == "shll.l" || m == "shal.b" || m == "shal.w"
+        || m == "shal.l" || m == "shlr.b" || m == "shlr.w" || m == "shlr.l" || m == "shar.b"
+        || m == "shar.w" || m == "shar.l" || m == "rotl.b" || m == "rotl.w" || m == "rotl.l"
+        || m == "rotxl.b" || m == "rotxl.w" || m == "rotxl.l" || m == "rotr.b" || m == "rotr.w"
+        || m == "rotr.l" || m == "rotxr.b" || m == "rotxr.w" || m == "rotxr.l" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let size: u64 = if m.ends_with(".b") {
+            1
+        } else if m.ends_with(".w") {
+            2
+        } else {
+            4
+        }
+        let kind: u64 = if m.starts_with("shll") || m.starts_with("shal") {
+            0
+        } else if m.starts_with("shlr") {
+            1
+        } else if m.starts_with("shar") {
+            2
+        } else if m.starts_with("rotxl") {
+            4
+        } else if m.starts_with("rotl") {
+            3
+        } else if m.starts_with("rotxr") {
+            6
+        } else {
+            5
+        }
+        let .Some(op) = w403_h_parse_op(raw[0]) else { return .None }
+        return w403_h_lift_shift("", size, kind, op)
+    }
+    if m == "bset" || m == "bnot" || m == "bclr" || m == "btst" || m == "bst"
+        || m == "bist" || m == "bor" || m == "bior" || m == "bxor" || m == "bixor"
+        || m == "band" || m == "biand" || m == "bld" || m == "bild" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(src) = w403_h_parse_op(raw[0]) else { return .None }
+        let .Some(dst) = w403_h_parse_op(raw[1]) else { return .None }
+        return w403_h_lift_bit("", m, 1, src, dst)
+    }
+    if m == "andc" || m == "orc" || m == "xorc" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(imm) = w403_h_parse_op(raw[0]) else { return .None }
+        if imm.kind != .Imm || imm.imm > 0xff {
+            return .None
+        }
+        let .Some(dst) = w403_h_parse_op(raw[1]) else { return .None }
+        if dst.kind != .Ctrl {
+            return .None
+        }
+        let op = if m == "andc" {
+            "&"
+        } else if m == "orc" {
+            "|"
+        } else {
+            "^"
+        }
+        let b = w403_h_add("", dst.name)
+        let b = w403_h_add(b, dst.name)
+        let b = w403_h_add(b, "0xff00")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, dst.name)
+        let b = w403_h_add(b, w403_h_hex(imm.imm))
+        let b = w403_h_add(b, op)
+        let b = w403_h_add(b, "0xff")
+        let b = w403_h_add(b, "&")
+        let b = w403_h_add(b, "|")
+        let b = w403_h_add(b, "=")
+        if dst.name == "ccr" {
+            return .Some(w403_h_sync_carry(b))
+        }
+        return .Some(b)
+    }
+    if m == "ldc.b" || m == "stc.b" || m == "ldc.w" || m == "stc.w" {
+        return w403_h_lift_ldc_stc("", m, raw)
+    }
+    if m == "bra" || m == "brn" || m == "bsr" || m == "jmp" || m == "jsr" || m == "rts"
+        || m == "rte" {
+        return w403_h_lift_branch(insn, m, raw)
+    }
+    if w403_h_cond("", m) is .Some(_) {
+        return w403_h_lift_branch(insn, m, raw)
+    }
+    .None
+}
+
+/// Decodes and lifts one big-endian H8/300H instruction at `addr` from `img` (`.None` when
+/// undecodable or unsupported). Uses `read_upto` so truncated input is `.None`, not a trap.
+pub fn lift_h8300_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 10) else { return .None }
+    let .Some(insn) = decode_h8300(buf.view_of(), addr) else { return .None }
+    lift_h8300(insn)
+}

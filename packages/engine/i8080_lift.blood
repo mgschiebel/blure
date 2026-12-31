@@ -1,0 +1,1399 @@
+/// Intel 8080 → ESIL lifter: turns one decoded `Instruction` from `i8080.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic; unsupported, illegal (`???`), malformed or oversized instructions return
+/// `.None` (never traps).
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `a`, `b`, `c`, `d`, `e`, `h`, `l` hold 8-bit values (writes are masked with `0xff`).
+/// - `sp` and `pc` hold 16-bit values (masked with `0xffff`).
+/// - 16-bit pairs are computed from the 8-bit registers: `bc = (b << 8) | c`,
+///   `de = (d << 8) | e`, `hl = (h << 8) | l`; `psw = (a << 8) | f`.
+/// - `f` holds the flags byte: `S=0x80`, `Z=0x40`, `AC=0x10`, `P=0x04`, `CY=0x01`.
+///   `P` is even parity. Unwritten registers read 0.
+/// - Memory is flat byte-addressed via il.blood cells (little-endian `lhld`/`shld`/`call`).
+///   The stack is full-descending: a push decrements `sp` then stores the high byte and
+///   decrements again for the low byte, so `sp` points at the low byte; a pop loads low
+///   then high.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` → `Some("")`; `ei`/`di`/`hlt` → `Some("")` (the VM has no interrupt/halt state).
+/// - `mvi`, `mov`, `lda`, `sta`, `ldax`, `stax`, `lhld`, `shld`, `lxi`, `xchg`, `xthl`,
+///   `sphl`, `pchl`, `push`, `pop`, `inr`, `dcr`, `inx`, `dcx`, `dad`.
+/// - `add`/`adc`/`sub`/`sbb`/`ana`/`xra`/`ora`/`cmp` and `adi`/`aci`/`sui`/`sbi`/`ani`/
+///   `xri`/`ori`/`cpi` (S/Z/AC/P/CY updated; logical ops clear CY and AC except `ana`,
+///   which sets AC from bit 3 of `a | operand`).
+/// - `rlc`/`rrc`/`ral`/`rar` (only CY changes), `cma`, `stc`, `cmc`, and `daa`
+///   (approximate BCD correction using AC/CY and nibble > 9 tests).
+/// - `jmp`/`call`/`ret`/`rst` and all `jnz`/`jz`/`jnc`/`jc`/`jpo`/`jpe`/`jp`/`jm`,
+///   `cnz`/`cz`/`cnc`/`cc`/`cpo`/`cpe`/`cp`/`cm` and
+///   `rnz`/`rz`/`rnc`/`rc`/`rpo`/`rpe`/`rp`/`rm`. Branches first set `pc` to the
+///   fallthrough address, then conditionally overwrite it with the decoded target.
+///
+/// Not lifted (`.None`): `in`/`out` (I/O ports are not modelled), `???`, unknown mnemonics,
+/// and malformed operand text.
+///
+/// Scratch registers `__e` (effective address), `__x`/`__y` (operands), `__r` (result),
+/// `__t` (wide/temporary), `__v`/`__ci`/`__c`/`__adj` (flag temporaries) stay in the
+/// resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const W403_I8_MAX_MNEMONIC: u64 = 8
+/// Longest full operand text accepted.
+priv const W403_I8_MAX_TEXT: u64 = 64
+/// Longest single operand accepted.
+priv const W403_I8_MAX_OPERAND: u64 = 32
+/// Longest hex literal digits accepted.
+priv const W403_I8_MAX_DIGITS: u64 = 16
+
+priv const W403_I8_S: u64 = 0x80
+priv const W403_I8_Z: u64 = 0x40
+priv const W403_I8_AC: u64 = 0x10
+priv const W403_I8_P: u64 = 0x04
+priv const W403_I8_CY: u64 = 0x01
+
+@derive(Copy, Eq)
+priv enum W403I8Kind {
+    R8
+    Imm
+}
+
+/// One parsed 8080 operand: an 8-bit register/memory slot or an immediate/address.
+@derive(Copy)
+priv struct W403I8Op {
+    kind: W403I8Kind
+    /// Register index matching the decoder (`b=0, c=1, d=2, e=3, h=4, l=5, m=6, a=7`).
+    reg: u64
+    imm: u64
+}
+
+@derive(Copy, Eq)
+priv enum W403I8Pair {
+    Bc
+    De
+    Hl
+    Sp
+    Psw
+}
+
+@derive(Copy)
+priv struct W403I8Cond {
+    mask: u64
+    invert: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn w403_i8_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn w403_i8_hex(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `name, value, =`.
+priv fn w403_i8_set(out: str, name: str, value: str) -> str {
+    let b = w403_i8_add(out, name)
+    b = w403_i8_add(b, value)
+    w403_i8_add(b, "=")
+}
+
+/// Emits `name = value & mask`.
+priv fn w403_i8_set_mask(out: str, name: str, value: str, mask: u64) -> str {
+    let b = w403_i8_add(out, name)
+    b = w403_i8_add(b, value)
+    b = w403_i8_add(b, w403_i8_hex(mask))
+    b = w403_i8_add(b, "&")
+    w403_i8_add(b, "=")
+}
+
+/// Emits `name = (value >> shift) & mask`.
+priv fn w403_i8_set_shr_mask(out: str, name: str, value: str, shift: u64, mask: u64) -> str {
+    let b = w403_i8_add(out, name)
+    b = w403_i8_add(b, value)
+    if shift != 0 {
+        b = w403_i8_add(b, w403_i8_hex(shift))
+        b = w403_i8_add(b, ">>")
+    }
+    b = w403_i8_add(b, w403_i8_hex(mask))
+    b = w403_i8_add(b, "&")
+    w403_i8_add(b, "=")
+}
+
+/// Emits `dst = lhs op rhs & mask`.
+priv fn w403_i8_binop(out: str, dst: str, lhs: str, rhs: str, op: str, mask: u64) -> str {
+    let b = w403_i8_add(out, dst)
+    b = w403_i8_add(b, lhs)
+    b = w403_i8_add(b, rhs)
+    b = w403_i8_add(b, op)
+    b = w403_i8_add(b, w403_i8_hex(mask))
+    b = w403_i8_add(b, "&")
+    w403_i8_add(b, "=")
+}
+
+priv fn w403_i8_hex_nibble(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn w403_i8_parse_digits(text: str, base: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > W403_I8_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let d: Option<u64> = if base == 16 {
+            w403_i8_hex_nibble(c)
+        } else if c >= '0' && c <= '9' {
+            .Some((c - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+    }
+    .Some(val)
+}
+
+/// Parses `0xhex`, `$hex` or decimal; `.None` on empty, bad digits or overflow.
+priv fn w403_i8_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > W403_I8_MAX_DIGITS + 2 {
+        return .None
+    }
+    if text.byte(0) == '$' {
+        return w403_i8_parse_digits(text[1..], 16)
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return w403_i8_parse_digits(text[2..], 16)
+    }
+    w403_i8_parse_digits(text, 10)
+}
+
+/// Splits operand text on commas into at most two trimmed parts.
+priv fn w403_i8_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > W403_I8_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn w403_i8_reg_index(text: str) -> Option<u64> {
+    if text == "b" {
+        .Some(0)
+    } else if text == "c" {
+        .Some(1)
+    } else if text == "d" {
+        .Some(2)
+    } else if text == "e" {
+        .Some(3)
+    } else if text == "h" {
+        .Some(4)
+    } else if text == "l" {
+        .Some(5)
+    } else if text == "m" {
+        .Some(6)
+    } else if text == "a" {
+        .Some(7)
+    } else {
+        .None
+    }
+}
+
+priv fn w403_i8_r8_name(idx: u64) -> str {
+    if idx == 0 {
+        "b"
+    } else if idx == 1 {
+        "c"
+    } else if idx == 2 {
+        "d"
+    } else if idx == 3 {
+        "e"
+    } else if idx == 4 {
+        "h"
+    } else if idx == 5 {
+        "l"
+    } else if idx == 6 {
+        "m"
+    } else {
+        "a"
+    }
+}
+
+priv fn w403_i8_parse_op(text: str) -> Option<W403I8Op> {
+    if text.is_empty() || text.len() > W403_I8_MAX_OPERAND {
+        return .None
+    }
+    let maybe_reg = w403_i8_reg_index(text)
+    if maybe_reg is .Some(_) {
+        let .Some(reg) = maybe_reg else { return .None }
+        return .Some(W403I8Op { kind: .R8, reg, imm: 0 })
+    }
+    let .Some(v) = w403_i8_parse_num(text) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(W403I8Op { kind: .Imm, reg: 0, imm: v })
+}
+
+priv fn w403_i8_parse_pair(text: str) -> Option<W403I8Pair> {
+    if text == "bc" {
+        .Some(.Bc)
+    } else if text == "de" {
+        .Some(.De)
+    } else if text == "hl" {
+        .Some(.Hl)
+    } else if text == "sp" {
+        .Some(.Sp)
+    } else if text == "psw" {
+        .Some(.Psw)
+    } else {
+        .None
+    }
+}
+
+/// Computes a register pair/PSW value into `dst`.
+priv fn w403_i8_pair_to(out: str, pair: W403I8Pair, dst: str) -> str {
+    let b = out.clone()
+    if pair is .Sp {
+        return w403_i8_set(b, dst, "sp")
+    }
+    if pair is .Psw {
+        let c = w403_i8_add(b, dst)
+        let c = w403_i8_add(c, "a")
+        let c = w403_i8_add(c, "8")
+        let c = w403_i8_add(c, "<<")
+        let c = w403_i8_add(c, "f")
+        let c = w403_i8_add(c, "0xff")
+        let c = w403_i8_add(c, "&")
+        let c = w403_i8_add(c, "|")
+        let c = w403_i8_add(c, "0xffff")
+        let c = w403_i8_add(c, "&")
+        return w403_i8_add(c, "=")
+    }
+    let hi = if pair is .Bc {
+        "b"
+    } else if pair is .De {
+        "d"
+    } else {
+        "h"
+    }
+    let lo = if pair is .Bc {
+        "c"
+    } else if pair is .De {
+        "e"
+    } else {
+        "l"
+    }
+    let c = w403_i8_add(b, dst)
+    let c = w403_i8_add(c, hi)
+    let c = w403_i8_add(c, "8")
+    let c = w403_i8_add(c, "<<")
+    let c = w403_i8_add(c, lo)
+    let c = w403_i8_add(c, "|")
+    let c = w403_i8_add(c, "0xffff")
+    let c = w403_i8_add(c, "&")
+    w403_i8_add(c, "=")
+}
+
+/// Writes a 16-bit pair value from `src` (a register or literal token).
+priv fn w403_i8_set_pair(out: str, pair: W403I8Pair, src: str) -> str {
+    if pair is .Sp {
+        return w403_i8_set_mask(out, "sp", src, 0xffff)
+    }
+    let hi = if pair is .Bc {
+        "b"
+    } else if pair is .De {
+        "d"
+    } else {
+        "h"
+    }
+    let lo = if pair is .Bc {
+        "c"
+    } else if pair is .De {
+        "e"
+    } else {
+        "l"
+    }
+    let b = w403_i8_set_mask(out, lo, src, 0xff)
+    w403_i8_set_shr_mask(b, hi, src, 8, 0xff)
+}
+
+/// Emits `__e = (h << 8) | l`.
+priv fn w403_i8_hl_ea(out: str) -> str {
+    let b = w403_i8_add(out, "__e")
+    let b = w403_i8_add(b, "h")
+    let b = w403_i8_add(b, "8")
+    let b = w403_i8_add(b, "<<")
+    let b = w403_i8_add(b, "l")
+    let b = w403_i8_add(b, "|")
+    let b = w403_i8_add(b, "0xffff")
+    let b = w403_i8_add(b, "&")
+    w403_i8_add(b, "=")
+}
+
+/// Reads an 8-bit operand (register, `m`, or immediate) into `dst` masked to `0xff`.
+priv fn w403_i8_read_op(out: str, op: W403I8Op, dst: str) -> Option<str> {
+    if op.kind is .R8 {
+        if op.reg == 6 {
+            let b = w403_i8_hl_ea(out)
+            let b = w403_i8_add(b, dst)
+            let b = w403_i8_add(b, "[__e]")
+            let b = w403_i8_add(b, "0xff")
+            let b = w403_i8_add(b, "&")
+            return .Some(w403_i8_add(b, "="))
+        }
+        let name = w403_i8_r8_name(op.reg)
+        return .Some(w403_i8_set_mask(out, dst, name, 0xff))
+    }
+    if op.imm > 0xff {
+        return .None
+    }
+    .Some(w403_i8_set(out, dst, w403_i8_hex(op.imm)))
+}
+
+/// Writes the byte in token `src` to an operand (register or `m`).
+priv fn w403_i8_write_op(out: str, op: W403I8Op, src: str) -> Option<str> {
+    if op.kind is .R8 {
+        if op.reg == 6 {
+            let b = w403_i8_hl_ea(out)
+            let b = w403_i8_add(b, src)
+            return .Some(w403_i8_add(b, "=[__e]"))
+        }
+        let name = w403_i8_r8_name(op.reg)
+        return .Some(w403_i8_set_mask(out, name, src, 0xff))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flags and stack helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Sets flag bit `mask` in `f` from the 0/1 boolean in `__v`, preserving other bits.
+priv fn w403_i8_flag_from_v(out: str, mask: u64) -> str {
+    let b = w403_i8_add(out, "f")
+    let b = w403_i8_add(b, "f")
+    let b = w403_i8_add(b, w403_i8_hex(0xff ^ mask))
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, w403_i8_hex(mask))
+    let b = w403_i8_add(b, "*")
+    let b = w403_i8_add(b, "|")
+    w403_i8_add(b, "=")
+}
+
+priv fn w403_i8_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = w403_i8_add(out, "f")
+    let b = w403_i8_add(b, "f")
+    if set {
+        let c = w403_i8_add(b, w403_i8_hex(mask))
+        let c = w403_i8_add(c, "|")
+        w403_i8_add(c, "=")
+    } else {
+        let c = w403_i8_add(b, w403_i8_hex(0xff ^ mask))
+        let c = w403_i8_add(c, "&")
+        w403_i8_add(c, "=")
+    }
+}
+
+/// Updates S, Z and even parity P in `f` from the low byte of `reg`.
+priv fn w403_i8_set_szp(out: str, reg: str) -> str {
+    // S = (reg >> 7) & 1
+    let b = w403_i8_set_shr_mask(out, "__v", reg, 7, 1)
+    let b = w403_i8_flag_from_v(b, W403_I8_S)
+    // Z = ((reg & 0xff) == 0)
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, reg)
+    let b = w403_i8_add(b, "0xff")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "0")
+    let b = w403_i8_add(b, "==")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_flag_from_v(b, W403_I8_Z)
+    // Parity: fold bits into __v bit 0, then invert for even parity.
+    let b = w403_i8_set_mask(b, "__v", reg, 0xff)
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "4")
+    let b = w403_i8_add(b, ">>")
+    let b = w403_i8_add(b, "^")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "2")
+    let b = w403_i8_add(b, ">>")
+    let b = w403_i8_add(b, "^")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, ">>")
+    let b = w403_i8_add(b, "^")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "^")
+    let b = w403_i8_add(b, "=")
+    w403_i8_flag_from_v(b, W403_I8_P)
+}
+
+/// Mirrors `f` bit 0 into the VM carry boolean (and clears it when CY is clear).
+priv fn w403_i8_sync_carry(out: str) -> str {
+    let b = w403_i8_add(out, "f")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "?{")
+    let b = w403_i8_add(b, "0")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "-")
+    let b = w403_i8_add(b, "pop")
+    w403_i8_add(b, "}")
+}
+
+priv fn w403_i8_sync_zero(out: str, reg: str) -> str {
+    let b = w403_i8_add(out, reg)
+    let b = w403_i8_add(b, reg)
+    w403_i8_add(b, "=")
+}
+
+priv fn w403_i8_sp_dec(out: str) -> str {
+    let b = w403_i8_add(out, "sp")
+    let b = w403_i8_add(b, "sp")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "-")
+    let b = w403_i8_add(b, "0xffff")
+    let b = w403_i8_add(b, "&")
+    w403_i8_add(b, "=")
+}
+
+priv fn w403_i8_sp_inc(out: str) -> str {
+    let b = w403_i8_add(out, "sp")
+    let b = w403_i8_add(b, "sp")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "+")
+    let b = w403_i8_add(b, "0xffff")
+    let b = w403_i8_add(b, "&")
+    w403_i8_add(b, "=")
+}
+
+/// Pushes a 16-bit value high byte then low byte.
+priv fn w403_i8_push16(out: str, val: str) -> str {
+    let b = w403_i8_set_shr_mask(out, "__x", val, 8, 0xff)
+    let b = w403_i8_sp_dec(b)
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "=[sp]")
+    let b = w403_i8_set_mask(b, "__x", val, 0xff)
+    let b = w403_i8_sp_dec(b)
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "=[sp]")
+    b
+}
+
+/// Pops a 16-bit value (little-endian stack layout) into `dst`.
+priv fn w403_i8_pop16(out: str, dst: str) -> str {
+    let b = w403_i8_set(out, "__x", "[sp]")
+    let b = w403_i8_sp_inc(b)
+    let b = w403_i8_set(b, "__t", "[sp]")
+    let b = w403_i8_sp_inc(b)
+    let c = w403_i8_add(b, dst)
+    let c = w403_i8_add(c, "__t")
+    let c = w403_i8_add(c, "8")
+    let c = w403_i8_add(c, "<<")
+    let c = w403_i8_add(c, "__x")
+    let c = w403_i8_add(c, "|")
+    let c = w403_i8_add(c, "0xffff")
+    let c = w403_i8_add(c, "&")
+    w403_i8_add(c, "=")
+}
+
+/// Lifts an 8-bit ALU instruction on `a` with `rhs`.
+/// `kind`: 0 add, 1 adc, 2 sub, 3 sbb, 4 ana, 5 xra, 6 ora, 7 cmp.
+priv fn w403_i8_lift_alu(out: str, kind: u64, rhs: W403I8Op) -> Option<str> {
+    let b = w403_i8_set_mask(out, "__x", "a", 0xff)
+    let .Some(b2) = w403_i8_read_op(b, rhs, "__y") else { return .None }
+    let b = b2
+    if kind == 4 || kind == 5 || kind == 6 {
+        let op = if kind == 4 {
+            "&"
+        } else if kind == 5 {
+            "^"
+        } else {
+            "|"
+        }
+        let b = w403_i8_binop(b, "__r", "__x", "__y", op, 0xff)
+        let b = w403_i8_flag_const(b, W403_I8_CY, false)
+        let b = if kind == 4 {
+            let c = w403_i8_add(b, "__v")
+            let c = w403_i8_add(c, "__x")
+            let c = w403_i8_add(c, "__y")
+            let c = w403_i8_add(c, "|")
+            let c = w403_i8_add(c, "3")
+            let c = w403_i8_add(c, ">>")
+            let c = w403_i8_add(c, "1")
+            let c = w403_i8_add(c, "&")
+            let c = w403_i8_add(c, "=")
+            w403_i8_flag_from_v(c, W403_I8_AC)
+        } else {
+            w403_i8_flag_const(b, W403_I8_AC, false)
+        }
+        let b = w403_i8_set_szp(b, "__r")
+        let b = w403_i8_set(b, "a", "__r")
+        let b = w403_i8_sync_carry(b)
+        return .Some(w403_i8_sync_zero(b, "a"))
+    }
+    // Arithmetic: compute carry-in into __ci.
+    let b = w403_i8_add(b, "__ci")
+    let b = if kind == 1 || kind == 3 {
+        let c = w403_i8_add(b, "f")
+        let c = w403_i8_add(c, "1")
+        let c = w403_i8_add(c, "&")
+        c
+    } else {
+        w403_i8_add(b, "0")
+    }
+    let b = w403_i8_add(b, "=")
+    if kind == 0 || kind == 1 {
+        // __t = __x + __y + __ci
+        let b = w403_i8_add(b, "__t")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "__y")
+        let b = w403_i8_add(b, "+")
+        let b = if kind == 1 {
+            let c = w403_i8_add(b, "__ci")
+            w403_i8_add(c, "+")
+        } else {
+            b
+        }
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_set_mask(b, "__r", "__t", 0xff)
+        // CY = __t > 0xff
+        let b = w403_i8_add(b, "__v")
+        let b = w403_i8_add(b, "__t")
+        let b = w403_i8_add(b, "0xff")
+        let b = w403_i8_add(b, ">")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_flag_from_v(b, W403_I8_CY)
+        // AC = ((__x & 0xf) + (__y & 0xf) + __ci) > 0xf
+        let b = w403_i8_add(b, "__v")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "0xf")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "__y")
+        let b = w403_i8_add(b, "0xf")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "+")
+        let b = if kind == 1 {
+            let c = w403_i8_add(b, "__ci")
+            w403_i8_add(c, "+")
+        } else {
+            b
+        }
+        let b = w403_i8_add(b, "0xf")
+        let b = w403_i8_add(b, ">")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_flag_from_v(b, W403_I8_AC)
+        let b = w403_i8_set_szp(b, "__r")
+        let b = w403_i8_set(b, "a", "__r")
+        let b = w403_i8_sync_carry(b)
+        return .Some(w403_i8_sync_zero(b, "a"))
+    }
+    // sub/sbb/cmp: __t = __y + __ci; __r = (__x - __t) & 0xff
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "__y")
+    let b = w403_i8_add(b, "__ci")
+    let b = w403_i8_add(b, "+")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_binop(b, "__r", "__x", "__t", "-", 0xff)
+    // CY = __x < __t
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "<")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_flag_from_v(b, W403_I8_CY)
+    // AC = (__x & 0xf) < ((__y & 0xf) + __ci)
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "0xf")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "__y")
+    let b = w403_i8_add(b, "0xf")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "__ci")
+    let b = w403_i8_add(b, "+")
+    let b = w403_i8_add(b, "<")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_flag_from_v(b, W403_I8_AC)
+    let b = w403_i8_set_szp(b, "__r")
+    if kind != 7 {
+        let b = w403_i8_set(b, "a", "__r")
+        let b = w403_i8_sync_carry(b)
+        return .Some(w403_i8_sync_zero(b, "a"))
+    }
+    let b = w403_i8_sync_carry(b)
+    .Some(w403_i8_sync_zero(b, "__r"))
+}
+
+/// Lifts `daa` (approximate BCD adjust using AC/CY and nibble > 9 tests).
+priv fn w403_i8_lift_daa() -> str {
+    let b = w403_i8_set_mask("", "__x", "a", 0xff)
+    let b = w403_i8_set(b, "__r", "__x")
+    // low condition = ((__x & 0xf) > 9) | ((f & 0x10) != 0)
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "0xf")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "9")
+    let b = w403_i8_add(b, ">")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "f")
+    let b = w403_i8_add(b, "0x10")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "0")
+    let b = w403_i8_add(b, "!=")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "|")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_set(b, "__c", "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "?{")
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "6")
+    let b = w403_i8_add(b, "+")
+    let b = w403_i8_add(b, "0xff")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "}")
+    let b = w403_i8_set(b, "__adj", "0")
+    // high condition = ((__r >> 4) > 9) | ((f & 1) != 0)
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "4")
+    let b = w403_i8_add(b, ">>")
+    let b = w403_i8_add(b, "9")
+    let b = w403_i8_add(b, ">")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "f")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "0")
+    let b = w403_i8_add(b, "!=")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "|")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "?{")
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "0x60")
+    let b = w403_i8_add(b, "+")
+    let b = w403_i8_add(b, "0xff")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__adj")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "}")
+    // AC = low adjustment flag
+    let b = w403_i8_set(b, "__v", "__c")
+    let b = w403_i8_flag_from_v(b, W403_I8_AC)
+    // new CY = ((f & 1) != 0) | __adj
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "f")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "0")
+    let b = w403_i8_add(b, "!=")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "__adj")
+    let b = w403_i8_add(b, "|")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_flag_from_v(b, W403_I8_CY)
+    let b = w403_i8_set_szp(b, "__r")
+    let b = w403_i8_set(b, "a", "__r")
+    let b = w403_i8_sync_carry(b)
+    w403_i8_sync_zero(b, "a")
+}
+
+/// Lifts an accumulator rotate: kind 0 rlc, 1 rrc, 2 ral, 3 rar.
+priv fn w403_i8_lift_rot(kind: u64) -> str {
+    let b = w403_i8_set_mask("", "__x", "a", 0xff)
+    if kind == 0 {
+        let b = w403_i8_set_shr_mask(b, "__v", "__x", 7, 1)
+        let b = w403_i8_flag_from_v(b, W403_I8_CY)
+        let b = w403_i8_add(b, "__r")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, "<<")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "7")
+        let b = w403_i8_add(b, ">>")
+        let b = w403_i8_add(b, "|")
+        let b = w403_i8_add(b, "0xff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_set(b, "a", "__r")
+        let b = w403_i8_sync_carry(b)
+        return w403_i8_sync_zero(b, "a")
+    }
+    if kind == 1 {
+        let b = w403_i8_set_mask(b, "__v", "__x", 1)
+        let b = w403_i8_flag_from_v(b, W403_I8_CY)
+        let b = w403_i8_add(b, "__r")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, ">>")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "7")
+        let b = w403_i8_add(b, "<<")
+        let b = w403_i8_add(b, "|")
+        let b = w403_i8_add(b, "0xff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_set(b, "a", "__r")
+        let b = w403_i8_sync_carry(b)
+        return w403_i8_sync_zero(b, "a")
+    }
+    if kind == 2 {
+        let b = w403_i8_set_shr_mask(b, "__v", "__x", 7, 1)
+        let b = w403_i8_set_mask(b, "__ci", "f", 1)
+        let b = w403_i8_add(b, "__r")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, "<<")
+        let b = w403_i8_add(b, "__ci")
+        let b = w403_i8_add(b, "|")
+        let b = w403_i8_add(b, "0xff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_set(b, "a", "__r")
+        let b = w403_i8_flag_from_v(b, W403_I8_CY)
+        let b = w403_i8_sync_carry(b)
+        return w403_i8_sync_zero(b, "a")
+    }
+    // rar
+    let b = w403_i8_set_mask(b, "__v", "__x", 1)
+    let b = w403_i8_set_mask(b, "__ci", "f", 1)
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, ">>")
+    let b = w403_i8_add(b, "__ci")
+    let b = w403_i8_add(b, "7")
+    let b = w403_i8_add(b, "<<")
+    let b = w403_i8_add(b, "|")
+    let b = w403_i8_add(b, "0xff")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_set(b, "a", "__r")
+    let b = w403_i8_flag_from_v(b, W403_I8_CY)
+    let b = w403_i8_sync_carry(b)
+    w403_i8_sync_zero(b, "a")
+}
+
+/// Lifts `inr`/`dcr` on a register or `m` (preserves CY).
+priv fn w403_i8_lift_incdec(out: str, op: W403I8Op, dec: bool) -> Option<str> {
+    let b = w403_i8_read_op(out, op, "__x")?
+    let b = w403_i8_add(b, "__r")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "1")
+    let b = w403_i8_add(b, if dec { "-" } else { "+" })
+    let b = w403_i8_add(b, "0xff")
+    let b = w403_i8_add(b, "&")
+    let b = w403_i8_add(b, "=")
+    let .Some(b2) = w403_i8_write_op(b, op, "__r") else { return .None }
+    let b = b2
+    // AC = dec ? (__x & 0xf) < 1 : ((__x & 0xf) + 1) > 0xf
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "0xf")
+    let b = w403_i8_add(b, "&")
+    let b = if dec {
+        let c = w403_i8_add(b, "1")
+        let c = w403_i8_add(c, "<")
+        c
+    } else {
+        let c = w403_i8_add(b, "1")
+        let c = w403_i8_add(c, "+")
+        let c = w403_i8_add(c, "0xf")
+        w403_i8_add(c, ">")
+    }
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_flag_from_v(b, W403_I8_AC)
+    let b = w403_i8_set_szp(b, "__r")
+    let b = w403_i8_sync_carry(b)
+    .Some(w403_i8_sync_zero(b, "__r"))
+}
+
+/// Lifts `dad` (16-bit add to HL, only CY changes).
+priv fn w403_i8_lift_dad(out: str, pair: W403I8Pair) -> Option<str> {
+    if pair is .Psw {
+        return .None
+    }
+    let b = w403_i8_pair_to(out, .Hl, "__x")
+    let b = w403_i8_pair_to(b, pair, "__y")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "__x")
+    let b = w403_i8_add(b, "__y")
+    let b = w403_i8_add(b, "+")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_add(b, "__v")
+    let b = w403_i8_add(b, "__t")
+    let b = w403_i8_add(b, "0xffff")
+    let b = w403_i8_add(b, ">")
+    let b = w403_i8_add(b, "=")
+    let b = w403_i8_flag_from_v(b, W403_I8_CY)
+    let b = w403_i8_set_mask(b, "__r", "__t", 0xffff)
+    let b = w403_i8_set_pair(b, .Hl, "__r")
+    .Some(w403_i8_sync_carry(b))
+}
+
+priv fn w403_i8_cc(cc: str) -> Option<W403I8Cond> {
+    if cc == "nz" {
+        .Some(W403I8Cond { mask: W403_I8_Z, invert: true })
+    } else if cc == "z" {
+        .Some(W403I8Cond { mask: W403_I8_Z, invert: false })
+    } else if cc == "nc" {
+        .Some(W403I8Cond { mask: W403_I8_CY, invert: true })
+    } else if cc == "c" {
+        .Some(W403I8Cond { mask: W403_I8_CY, invert: false })
+    } else if cc == "po" {
+        .Some(W403I8Cond { mask: W403_I8_P, invert: true })
+    } else if cc == "pe" {
+        .Some(W403I8Cond { mask: W403_I8_P, invert: false })
+    } else if cc == "p" {
+        .Some(W403I8Cond { mask: W403_I8_S, invert: true })
+    } else if cc == "m" {
+        .Some(W403I8Cond { mask: W403_I8_S, invert: false })
+    } else {
+        .None
+    }
+}
+
+/// Appends truthy condition tokens for an 8080 condition code.
+priv fn w403_i8_cond(out: str, cc: str) -> Option<str> {
+    let .Some(c) = w403_i8_cc(cc) else { return .None }
+    let b = w403_i8_add(out, "f")
+    let b = w403_i8_add(b, w403_i8_hex(c.mask))
+    let b = w403_i8_add(b, "&")
+    if c.invert {
+        .Some(w403_i8_add(b, "!"))
+    } else {
+        .Some(b)
+    }
+}
+
+priv fn w403_i8_ret_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffff)
+}
+
+priv fn w403_i8_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffff {
+            return .None
+        }
+        return .Some(t)
+    }
+    let raw = w403_i8_split_ops(insn.operands)?
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(v) = w403_i8_parse_num(raw[0]) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Lifts one decoded Intel 8080 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_i8080(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > W403_I8_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > W403_I8_MAX_TEXT {
+        return .None
+    }
+    let raw = w403_i8_split_ops(insn.operands)?
+    if m == "nop" || m == "hlt" || m == "ei" || m == "di" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "in" || m == "out" {
+        return .None
+    }
+    if m == "mov" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = w403_i8_parse_op(raw[0]) else { return .None }
+        let .Some(src) = w403_i8_parse_op(raw[1]) else { return .None }
+        if dst.kind != .R8 || src.kind != .R8 {
+            return .None
+        }
+        let b = w403_i8_read_op("", src, "__x")?
+        let b = w403_i8_write_op(b, dst, "__x")?
+        return .Some(w403_i8_sync_zero(b, "__x"))
+    }
+    if m == "mvi" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = w403_i8_parse_op(raw[0]) else { return .None }
+        let .Some(src) = w403_i8_parse_op(raw[1]) else { return .None }
+        if dst.kind != .R8 || src.kind != .Imm || src.imm > 0xff {
+            return .None
+        }
+        let b = w403_i8_set("", "__x", w403_i8_hex(src.imm))
+        let b = w403_i8_write_op(b, dst, "__x")?
+        return .Some(w403_i8_sync_zero(b, "__x"))
+    }
+    if m == "lxi" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(pair) = w403_i8_parse_pair(raw[0]) else { return .None }
+        if pair is .Psw {
+            return .None
+        }
+        let .Some(v) = w403_i8_parse_num(raw[1]) else { return .None }
+        if v > 0xffff {
+            return .None
+        }
+        return .Some(w403_i8_set_pair("", pair, w403_i8_hex(v)))
+    }
+    if m == "lda" || m == "sta" || m == "lhld" || m == "shld" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(addr) = w403_i8_parse_num(raw[0]) else { return .None }
+        if addr > 0xffff {
+            return .None
+        }
+        let b = w403_i8_set("", "__e", w403_i8_hex(addr))
+        if m == "lda" {
+            let b = w403_i8_set_mask(b, "a", "[__e]", 0xff)
+            return .Some(w403_i8_sync_zero(b, "a"))
+        }
+        if m == "sta" {
+            let b = w403_i8_add(b, "a")
+            return .Some(w403_i8_add(b, "=[__e]"))
+        }
+        if m == "lhld" {
+            let b = w403_i8_set_mask(b, "l", "[__e]", 0xff)
+            let b = w403_i8_add(b, "__e")
+            let b = w403_i8_add(b, "__e")
+            let b = w403_i8_add(b, "1")
+            let b = w403_i8_add(b, "+")
+            let b = w403_i8_add(b, "0xffff")
+            let b = w403_i8_add(b, "&")
+            let b = w403_i8_add(b, "=")
+            return .Some(w403_i8_set_mask(b, "h", "[__e]", 0xff))
+        }
+        // shld
+        let b = w403_i8_add(b, "l")
+        let b = w403_i8_add(b, "=[__e]")
+        let b = w403_i8_add(b, "__e")
+        let b = w403_i8_add(b, "__e")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, "+")
+        let b = w403_i8_add(b, "0xffff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_add(b, "h")
+        return .Some(w403_i8_add(b, "=[__e]"))
+    }
+    if m == "ldax" || m == "stax" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let pair: W403I8Pair = if raw[0] == "b" {
+            .Bc
+        } else if raw[0] == "d" {
+            .De
+        } else {
+            return .None
+        }
+        let b = w403_i8_pair_to("", pair, "__e")
+        if m == "ldax" {
+            let b = w403_i8_set_mask(b, "a", "[__e]", 0xff)
+            return .Some(w403_i8_sync_zero(b, "a"))
+        }
+        let b = w403_i8_add(b, "a")
+        return .Some(w403_i8_add(b, "=[__e]"))
+    }
+    if m == "inx" || m == "dcx" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(pair) = w403_i8_parse_pair(raw[0]) else { return .None }
+        if pair is .Psw {
+            return .None
+        }
+        let b = w403_i8_pair_to("", pair, "__x")
+        let b = w403_i8_add(b, "__r")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, if m == "dcx" { "-" } else { "+" })
+        let b = w403_i8_add(b, "0xffff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        return .Some(w403_i8_set_pair(b, pair, "__r"))
+    }
+    if m == "dad" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(pair) = w403_i8_parse_pair(raw[0]) else { return .None }
+        return w403_i8_lift_dad("", pair)
+    }
+    if m == "inr" || m == "dcr" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(op) = w403_i8_parse_op(raw[0]) else { return .None }
+        if op.kind != .R8 {
+            return .None
+        }
+        return w403_i8_lift_incdec("", op, m == "dcr")
+    }
+    if m == "add" || m == "adc" || m == "sub" || m == "sbb" || m == "ana" || m == "xra"
+        || m == "ora" || m == "cmp" {
+        let kind: u64 = if m == "add" {
+            0
+        } else if m == "adc" {
+            1
+        } else if m == "sub" {
+            2
+        } else if m == "sbb" {
+            3
+        } else if m == "ana" {
+            4
+        } else if m == "xra" {
+            5
+        } else if m == "ora" {
+            6
+        } else {
+            7
+        }
+        let rhs_text = ""
+        if kind == 0 || kind == 1 || kind == 3 {
+            if raw.len() != 2 || raw[0] != "a" {
+                return .None
+            }
+            rhs_text = raw[1].clone()
+        } else if raw.len() == 1 {
+            rhs_text = raw[0].clone()
+        } else if raw.len() == 2 && raw[0] == "a" {
+            rhs_text = raw[1].clone()
+        } else {
+            return .None
+        }
+        let .Some(rhs) = w403_i8_parse_op(rhs_text) else { return .None }
+        if rhs.kind != .R8 {
+            return .None
+        }
+        return w403_i8_lift_alu("", kind, rhs)
+    }
+    if m == "adi" || m == "aci" || m == "sui" || m == "sbi" || m == "ani" || m == "xri"
+        || m == "ori" || m == "cpi" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(imm) = w403_i8_parse_op(raw[0]) else { return .None }
+        if imm.kind != .Imm || imm.imm > 0xff {
+            return .None
+        }
+        let kind: u64 = if m == "adi" {
+            0
+        } else if m == "aci" {
+            1
+        } else if m == "sui" {
+            2
+        } else if m == "sbi" {
+            3
+        } else if m == "ani" {
+            4
+        } else if m == "xri" {
+            5
+        } else if m == "ori" {
+            6
+        } else {
+            7
+        }
+        return w403_i8_lift_alu("", kind, imm)
+    }
+    if m == "cma" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_add("", "__r")
+        let b = w403_i8_add(b, "a")
+        let b = w403_i8_add(b, "0xff")
+        let b = w403_i8_add(b, "^")
+        let b = w403_i8_add(b, "0xff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_set(b, "a", "__r")
+        return .Some(w403_i8_sync_zero(b, "a"))
+    }
+    if m == "stc" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_flag_const("", W403_I8_CY, true)
+        return .Some(w403_i8_sync_carry(b))
+    }
+    if m == "cmc" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_add("", "f")
+        let b = w403_i8_add(b, "f")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, "^")
+        let b = w403_i8_add(b, "=")
+        return .Some(w403_i8_sync_carry(b))
+    }
+    if m == "daa" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(w403_i8_lift_daa())
+    }
+    if m == "rlc" || m == "rrc" || m == "ral" || m == "rar" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let kind: u64 = if m == "rlc" {
+            0
+        } else if m == "rrc" {
+            1
+        } else if m == "ral" {
+            2
+        } else {
+            3
+        }
+        return .Some(w403_i8_lift_rot(kind))
+    }
+    if m == "xchg" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_pair_to("", .De, "__x")
+        let b = w403_i8_pair_to(b, .Hl, "__y")
+        let b = w403_i8_set_pair(b, .De, "__y")
+        return .Some(w403_i8_set_pair(b, .Hl, "__x"))
+    }
+    if m == "xthl" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_pair_to("", .Hl, "__r")
+        let b = w403_i8_set(b, "__x", "[sp]")
+        let b = w403_i8_add(b, "__e")
+        let b = w403_i8_add(b, "sp")
+        let b = w403_i8_add(b, "1")
+        let b = w403_i8_add(b, "+")
+        let b = w403_i8_add(b, "0xffff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        let b = w403_i8_set(b, "__y", "[__e]")
+        let b = w403_i8_set_mask(b, "__t", "__r", 0xff)
+        let b = w403_i8_add(b, "__t")
+        let b = w403_i8_add(b, "=[sp]")
+        let b = w403_i8_set_shr_mask(b, "__t", "__r", 8, 0xff)
+        let b = w403_i8_add(b, "__t")
+        let b = w403_i8_add(b, "=[__e]")
+        let b = w403_i8_add(b, "__r")
+        let b = w403_i8_add(b, "__y")
+        let b = w403_i8_add(b, "8")
+        let b = w403_i8_add(b, "<<")
+        let b = w403_i8_add(b, "__x")
+        let b = w403_i8_add(b, "|")
+        let b = w403_i8_add(b, "0xffff")
+        let b = w403_i8_add(b, "&")
+        let b = w403_i8_add(b, "=")
+        return .Some(w403_i8_set_pair(b, .Hl, "__r"))
+    }
+    if m == "sphl" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_pair_to("", .Hl, "__r")
+        return .Some(w403_i8_set_mask(b, "sp", "__r", 0xffff))
+    }
+    if m == "pchl" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = w403_i8_pair_to("", .Hl, "__r")
+        return .Some(w403_i8_set_mask(b, "pc", "__r", 0xffff))
+    }
+    if m == "push" || m == "pop" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(pair) = w403_i8_parse_pair(raw[0]) else { return .None }
+        if m == "push" {
+            let b = w403_i8_pair_to("", pair, "__r")
+            return .Some(w403_i8_push16(b, "__r"))
+        }
+        let b = w403_i8_pop16("", "__r")
+        if pair is .Psw {
+            let b = w403_i8_set_shr_mask(b, "a", "__r", 8, 0xff)
+            let b = w403_i8_set_mask(b, "f", "__r", 0xff)
+            let b = w403_i8_sync_carry(b)
+            return .Some(w403_i8_sync_zero(b, "a"))
+        }
+        return .Some(w403_i8_set_pair(b, pair, "__r"))
+    }
+    if m == "jmp" || m == "call" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = w403_i8_target(insn) else { return .None }
+        if m == "jmp" {
+            return .Some(w403_i8_set_mask("", "pc", w403_i8_hex(t), 0xffff))
+        }
+        let .Some(ret) = w403_i8_ret_addr(insn) else { return .None }
+        let b = w403_i8_push16("", w403_i8_hex(ret))
+        let b = w403_i8_set_mask(b, "pc", w403_i8_hex(t), 0xffff)
+        return .Some(b)
+    }
+    if m == "ret" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(w403_i8_pop16("", "pc"))
+    }
+    if m == "rst" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = w403_i8_target(insn) else { return .None }
+        if t > 0x38 || (t & 7) != 0 {
+            return .None
+        }
+        let .Some(ret) = w403_i8_ret_addr(insn) else { return .None }
+        let b = w403_i8_push16("", w403_i8_hex(ret))
+        return .Some(w403_i8_set_mask(b, "pc", w403_i8_hex(t), 0xffff))
+    }
+    if m.len() >= 2 {
+        let first = m.byte(0)
+        let suffix = m[1..].clone()
+        let cond_ok = w403_i8_cc(suffix) is .Some(_)
+        if cond_ok && first == 'j' {
+            if raw.len() != 1 {
+                return .None
+            }
+            let .Some(t) = w403_i8_target(insn) else { return .None }
+            let .Some(next) = w403_i8_ret_addr(insn) else { return .None }
+            let b = w403_i8_set_mask("", "pc", w403_i8_hex(next), 0xffff)
+            let .Some(b2) = w403_i8_cond(b, suffix) else { return .None }
+            let b = w403_i8_add(b2, "?{")
+            let b = w403_i8_set_mask(b, "pc", w403_i8_hex(t), 0xffff)
+            return .Some(w403_i8_add(b, "}"))
+        }
+        if cond_ok && first == 'c' {
+            if raw.len() != 1 {
+                return .None
+            }
+            let .Some(t) = w403_i8_target(insn) else { return .None }
+            let .Some(next) = w403_i8_ret_addr(insn) else { return .None }
+            let b = w403_i8_set_mask("", "pc", w403_i8_hex(next), 0xffff)
+            let .Some(b2) = w403_i8_cond(b, suffix) else { return .None }
+            let b = w403_i8_add(b2, "?{")
+            let b = w403_i8_push16(b, w403_i8_hex(next))
+            let b = w403_i8_set_mask(b, "pc", w403_i8_hex(t), 0xffff)
+            return .Some(w403_i8_add(b, "}"))
+        }
+        if cond_ok && first == 'r' {
+            if raw.len() != 0 {
+                return .None
+            }
+            let .Some(next) = w403_i8_ret_addr(insn) else { return .None }
+            let b = w403_i8_set_mask("", "pc", w403_i8_hex(next), 0xffff)
+            let .Some(b2) = w403_i8_cond(b, suffix) else { return .None }
+            let b = w403_i8_add(b2, "?{")
+            let b = w403_i8_pop16(b, "pc")
+            return .Some(w403_i8_add(b, "}"))
+        }
+    }
+    .None
+}
+
+/// Decodes and lifts one Intel 8080 instruction at `addr` from `img` (`.None` when
+/// undecodable or unsupported). Uses `read_upto` so truncated input is `.None`, not a trap.
+pub fn lift_i8080_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let .Some(insn) = decode_i8080(buf.view_of(), addr) else { return .None }
+    lift_i8080(insn)
+}
