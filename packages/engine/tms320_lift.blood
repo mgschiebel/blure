@@ -1,0 +1,3817 @@
+/// TI TMS320C54x -> ESIL lifter: turns one decoded `Instruction` from `tms320.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported (`???`),
+/// malformed, truncated or oversized input returns `.None` and nothing traps.
+///
+/// Decoded-operand conventions:
+/// - `pc` is byte-addressed, matching `Instruction.addr`/`target` and decoder fallthrough
+///   `addr + size`. Encoded branch targets (already scaled by 2 by the decoder) are loaded
+///   directly into `pc`. Accumulator branches/calls take the low 16 bits of the accumulator as
+///   a program-memory word address, so `pc = (acc & 0xffff) * 2` (far variants use 23 bits).
+///   Fallthrough is `addr + size` (checked for u64 overflow).
+/// - Data memory is word-addressed with 16-bit words. The ESIL byte memory maps data word `w`
+///   to little-endian byte cells `2*w` (low byte) and `2*w + 1` (high byte). Program-memory
+///   operands (`pmad` in MACP/MACD/MVPD/MVDP) use the same word map, i.e. data and program
+///   spaces alias in `IlState.memory` (no separate Harvard program memory).
+/// - Direct `@0xNN` uses DP when ST1.CPL=0 (`((ST0 & 0x1ff) << 7) | NN`) and SP when CPL=1
+///   (`(SP + NN) & 0xffff`). Indirect *ARx modes update ARx by word steps; modes 4/7/8/9/10/11
+///   (bit-reversed and circular) are approximated as linear +/-1 or +/-AR0 updates (BK and
+///   reverse-carry are not modeled). `*ARx+0` / `*ARx-0` add/subtract AR0; `*ARx(lk)` and
+///   `*+ARx(lk)` apply the 16-bit offset modulo 0x10000. MMR indirect operands (`*arN` in
+///   LDM/STLM) are approximated as page-0 word `address = AR & 0x7f` in memory (upper AR bits
+///   cleared); named MMR operands access the register model below.
+///
+/// Register model (`IlState.regs`):
+/// - `a`/`b` are 40-bit accumulators stored masked with `0xffffffffff` (bits 39..32 guard,
+///   31..16 high, 15..0 low). `al`/`ah`/`ag` and `bl`/`bh`/`bg` are views onto the corresponding
+///   slices of `a`/`b` for MMR access; they are not stored as separate registers.
+/// - `t`, `trn`, `ar0`-`ar7`, `sp`, `bk`, `brc`, `rsa`, `rea`, `pmst`, `xpc`, `m1f`, `imr`,
+///   `ifr`, `st0`, `st1`, `bio` (modeled external BIO input, default 0) are 16-bit masked
+///   except that `st0`/`st1` are kept 16-bit. `rc` is the modeled single-repeat counter.
+/// - ST0 fields: ARP bits 15..13, TC 0x1000, C 0x0800, OVA 0x0400, OVB 0x0200, DP bits 8..0.
+///   ST1 fields: BRAF 0x8000, CPL 0x4000, XF 0x2000, HM 0x1000, INTM 0x0800, OVM 0x0200,
+///   SXM 0x0100, C16 0x0080, FRCT 0x0040, CMPT 0x0020, ASM bits 4..0. `dp`/`arp`/`asm` are
+///   bitfields of ST0/ST1 accessed by LD/SSBX/RSBX; ASM and TS are signed shift counts
+///   (5-bit ASM from ST1, 6-bit TS from `T & 0x3f`).
+/// - Accumulator arithmetic is 40-bit two's complement; C is the carry/borrow across bit 31
+///   (32nd bit position) with C=1 for carry/no-borrow and C=0 for borrow; OVA/OVB are sticky
+///   overflow flags set when the 40-bit result does not sign-extend bit 31 or overflows 40 bits.
+///   OVM saturation is not applied automatically (SAT can be used explicitly); the ADD/SUB
+///   16-bit-shift exceptions for C are not modeled (normal C update is used). FRCT shifts
+///   multiplier results left by one. Multiplier/MAC operands are signed 16-bit except MPYU
+///   (unsigned T and Smem) and MACSU (unsigned Xmem, signed Ymem); MPYA/SQUR A use the signed
+///   17-bit A(32..16) field. Rounding suffixes (`mpyr`, `macr`, `masr`) add 0x8000 and clear
+///   bits 15..0; rounding of MAC/MAS is applied after accumulation and its flags reflect the
+///   unrounded accumulated result. `abs`/`neg`/`sat`/`max`/`min` follow the C54x flags where
+///   tested (NEG/MAX/MIN use normal C update; MAX/MIN set C=0 when A is selected and C=1 when
+///   B is selected; ABS clears C on negative inputs and sets OV on overflow; SAT saturates to
+///   32-bit signed range and sets OV when saturated; RND adds 0x8000 and clears bits 15..0).
+///   `cmpl` is the one's-complement instruction decoded as `cmpl`; comparisons are the
+///   `cmps`/`cmpm`/`cmpr` family, which update TC.
+/// - `bit`/`bitf`/`bitt` copy the tested bit/field result into TC (bit position is
+///   `15 - bitc` / `15 - T(3..0)`; BITF sets TC when `(Smem & mask) != 0`). `ssbx`/`rsbx`
+///   named bits target ST0/ST1 as named; numeric decoded bit names map 0..8 and 13..15 to
+///   ST0 (DP/ARP fields) and 10 to ST1 (ST1 ASM bits 0..4 are ambiguous in the decoder text
+///   and therefore map to ST0 bit numbers). Combined conditions (`tc, c`, `nc, nbio`, ...)
+///   are ANDed; accumulator conditions compare the 40-bit accumulator with zero.
+/// - SFTA/SFTL/SFTC/ROL/ROR/ROLTC follow the C54x bit layouts; SFTL operates on bits 31..0 and
+///   clears guard bits; SFTA shifts the 40-bit accumulator and sign-fills right shifts when
+///   SXM=1. Carry for left shifts is bit (32 - SHIFT) (last bit out of the 32-bit accumulator),
+///   for right shifts bit (|SHIFT| - 1). ROL/ROR/ROLTC rotate only bits 31..0 through C/TC and
+///   clear guard bits; SFTC shifts the low 32 bits left when bits 31 and 30 match (TC=0),
+///   otherwise leaves the accumulator unchanged and sets TC=1.
+/// - Stack convention: `sp` is a 16-bit data word address; push decrements `sp` by one word and
+///   stores a word at the new `sp`; pop reads at `sp` then increments by one word. Calls and
+///   interrupts push the 16-bit word return address `(fallthrough >> 1) & 0xffff`; returns load
+///   `pc = popped_word << 1`. Far-PC upper bits are not saved (XPC is updated on far branches
+///   but not restored on far returns). Delayed (`*d`) instructions lift like non-delayed ones
+///   (no delay-slot fusion). BANZ tests the old ARx for post-modification modes, then applies
+///   the address modification.
+/// - `intr #k`/`trap #k` push the return word and branch to the vector address
+///   `((pmst & 0xff80) << 1) + k*8`; `intr` sets INTM (IFR clearing is not modeled), `trap`
+///   leaves INTM unchanged. `reset` loads `pc` with the fixed reset-vector byte address 0x1ff00
+///   (word 0xFF80) and leaves other state unchanged; `idle` and `nop` lift to empty ESIL.
+/// - `xc n, cond` evaluates `cond` into scratch `__xc` (0/1) and stores `n` in `__xc_n`; it does
+///   not skip or fuse later instructions. `rpt`/`rptz` update `rc` (and `rptz` clears its
+///   accumulator) without unrolling the repeated instruction.
+///
+/// Scratch registers (`__a`, `__b`, `__r`, `__t`, `__v`, `__c`, `__ci`, `__n`, `__m`, `__s`,
+/// `__p`, `__q`, `__w`, `__w2`, `__ea`, `__ea2`, `__ba`, `__lo`, `__hi`, `__xc`, `__xc_n`) stay
+/// in the resulting `IlState.regs`. Every expression consumes its operands and stays inside
+/// `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const TMS_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const TMS_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const TMS_MAX_OPERAND: u64 = 48
+/// Maximum comma-separated operand/condition fields accepted.
+priv const TMS_MAX_OPS: u64 = 6
+
+priv const TMS_ACC_MASK: u64 = 0xffffffffff
+priv const TMS_ACC_SIGN: u64 = 0x8000000000
+priv const TMS_ST0_TC: u64 = 0x1000
+priv const TMS_ST0_C: u64 = 0x0800
+priv const TMS_ST0_OVA: u64 = 0x0400
+priv const TMS_ST0_OVB: u64 = 0x0200
+priv const TMS_ST0_DP: u64 = 0x01ff
+priv const TMS_ST0_ARP: u64 = 0xe000
+priv const TMS_ST1_ASM: u64 = 0x001f
+priv const TMS_ST1_FRCT: u64 = 0x0040
+priv const TMS_ST1_SXM: u64 = 0x0100
+priv const TMS_ST1_INTM: u64 = 0x0800
+priv const TMS_ST1_CPL: u64 = 0x4000
+
+@derive(Copy, Eq)
+priv enum TmsSmemKind {
+    Direct
+    Ind
+    Abs
+}
+
+@derive(Copy)
+priv struct TmsSmem {
+    kind: TmsSmemKind
+    ar: u64
+    mode: u64
+    lk: u64
+}
+
+@derive(Copy, Eq)
+priv enum TmsShiftKind {
+    Imm
+    Asm
+    Ts
+}
+
+@derive(Copy)
+priv struct TmsShift {
+    kind: TmsShiftKind
+    value: i64
+}
+
+priv fn tms_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn tms_hex(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn tms_set(out: str, dst: str, val: str) -> str {
+    let b = tms_add(out, dst)
+    let b = tms_add(b, val)
+    tms_add(b, "=")
+}
+
+priv fn tms_set_imm(out: str, dst: str, v: u64) -> str {
+    tms_set(out, dst, tms_hex(v))
+}
+
+priv fn tms_copy_mask(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = tms_add(out, dst)
+    let b = tms_add(b, src)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_read_reg16(out: str, dst: str, name: str) -> str {
+    tms_copy_mask(out, dst, name, 0xffff)
+}
+
+priv fn tms_write_reg16(out: str, name: str, src: str) -> str {
+    tms_copy_mask(out, name, src, 0xffff)
+}
+
+priv fn tms_read_acc(out: str, dst: str, acc: str) -> str {
+    tms_copy_mask(out, dst, acc, TMS_ACC_MASK)
+}
+
+priv fn tms_write_acc(out: str, acc: str, src: str) -> str {
+    tms_copy_mask(out, acc, src, TMS_ACC_MASK)
+}
+
+priv fn tms_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn tms_parse_hex(text: str) -> Option<u64> {
+    let n = text.len()
+    if n == 0 || n > 16 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        if val > (std.u64.MAX - nib.to_u64()) / 16 {
+            return .None
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn tms_parse_hex_prefixed(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '0' || (text.byte(1) != 'x' && text.byte(1) != 'X') {
+        return .None
+    }
+    tms_parse_hex(text[2..text.len()])
+}
+
+priv fn tms_parse_dec_u64(text: str, maxv: u64) -> Option<u64> {
+    let n = text.len()
+    if n == 0 || n > 6 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if !tms_is_digit(c) {
+            return .None
+        }
+        let dig = (c - '0').to_u64()
+        if val > (std.u64.MAX - dig) / 10 {
+            return .None
+        }
+        val = val * 10 + dig
+        i += 1
+    }
+    if val > maxv {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses optional `-` plus 1..6 decimal digits into i64.
+priv fn tms_parse_dec_i64(text: str) -> Option<i64> {
+    let n = text.len()
+    if n == 0 || n > 7 {
+        return .None
+    }
+    let neg = text.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= n {
+        return .None
+    }
+    let .Some(mag) = tms_parse_dec_u64(text[start..n], 0xffffff) else { return .None }
+    if neg {
+        return .Some(0 - mag.to_i64())
+    }
+    .Some(mag.to_i64())
+}
+
+/// Parses decoder immediates `#0x...` / `#-0x...` into i64.
+priv fn tms_parse_imm(text: str) -> Option<i64> {
+    if text.len() < 4 || text.byte(0) != '#' {
+        return .None
+    }
+    let neg = text.len() >= 5 && text.byte(1) == '-' && text.byte(2) == '0'
+        && (text.byte(3) == 'x' || text.byte(3) == 'X')
+    if neg {
+        let .Some(mag) = tms_parse_hex(text[4..text.len()]) else { return .None }
+        if mag > 0xffffffff {
+            return .None
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    if text.len() < 3 || text.byte(1) != '0' || (text.byte(2) != 'x' && text.byte(2) != 'X') {
+        return .None
+    }
+    let .Some(mag) = tms_parse_hex(text[3..text.len()]) else { return .None }
+    if mag > 0xffffffff {
+        return .None
+    }
+    .Some(mag.to_i64())
+}
+
+/// Low `bits` bits of a signed i64 two's-complement value.
+priv fn tms_i64_bits(v: i64, bits: u64) -> u64 {
+    let one: u64 = 1
+    let full = one << bits
+    let mask = full - 1
+    if v < 0 {
+        let mag = (0 - v).to_u64()
+        return (full - (mag & mask)) & mask
+    }
+    v.to_u64() & mask
+}
+
+priv fn tms_is_acc(text: str) -> bool {
+    text == "a" || text == "b"
+}
+
+
+priv fn tms_parse_smem(raw: str) -> Option<TmsSmem> {
+    let text = raw.trim().clone()
+    let n = text.len()
+    if n == 0 || n > TMS_MAX_OPERAND {
+        return .None
+    }
+    if text.byte(0) == '@' {
+        if n < 4 || !text.starts_with("@0x") && !text.starts_with("@0X") {
+            return .None
+        }
+        let .Some(v) = tms_parse_hex(text[3..n]) else { return .None }
+        if v > 0x7f {
+            return .None
+        }
+        return .Some(TmsSmem { kind: .Direct, ar: 0, mode: 0, lk: v })
+    }
+    if text.byte(0) != '*' {
+        return .None
+    }
+    if text.starts_with("*+ar") {
+        if n < 5 {
+            return .None
+        }
+        let b = text.byte(4)
+        if b < '0' || b > '7' {
+            return .None
+        }
+        let ar = (b - '0').to_u64()
+        if n == 5 {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 3, lk: 0 })
+        }
+        if text.byte(5) != '(' {
+            return .None
+        }
+        if text.byte(n - 1) == ')' {
+            if n >= 7 && text.byte(n - 2) == '%' {
+                let .Some(lk) = tms_parse_hex_prefixed(text[6..n - 2]) else { return .None }
+                if lk > 0xffff {
+                    return .None
+                }
+                return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 14, lk: lk })
+            }
+            let .Some(lk) = tms_parse_hex_prefixed(text[6..n - 1]) else { return .None }
+            if lk > 0xffff {
+                return .None
+            }
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 13, lk: lk })
+        }
+        return .None
+    }
+    if text.starts_with("*ar") {
+        if n < 4 {
+            return .None
+        }
+        let b = text.byte(3)
+        if b < '0' || b > '7' {
+            return .None
+        }
+        let ar = (b - '0').to_u64()
+        if n == 4 {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 0, lk: 0 })
+        }
+        let rest = text[4..n]
+        if rest == "-" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 1, lk: 0 })
+        }
+        if rest == "+" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 2, lk: 0 })
+        }
+        if rest == "-0B" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 4, lk: 0 })
+        }
+        if rest == "-0" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 5, lk: 0 })
+        }
+        if rest == "+0" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 6, lk: 0 })
+        }
+        if rest == "+0B" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 7, lk: 0 })
+        }
+        if rest == "-%" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 8, lk: 0 })
+        }
+        if rest == "-0%" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 9, lk: 0 })
+        }
+        if rest == "+%" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 10, lk: 0 })
+        }
+        if rest == "+0%" {
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 11, lk: 0 })
+        }
+        if rest.len() >= 3 && rest.byte(0) == '(' && rest.byte(rest.len() - 1) == ')' {
+            let .Some(lk) = tms_parse_hex_prefixed(rest[1..rest.len() - 1]) else { return .None }
+            if lk > 0xffff {
+                return .None
+            }
+            return .Some(TmsSmem { kind: .Ind, ar: ar, mode: 12, lk: lk })
+        }
+        return .None
+    }
+    if text.starts_with("*(") && text.byte(n - 1) == ')' && n >= 5 {
+        let .Some(lk) = tms_parse_hex_prefixed(text[2..n - 1]) else { return .None }
+        if lk > 0xffff {
+            return .None
+        }
+        return .Some(TmsSmem { kind: .Abs, ar: 0, mode: 15, lk: lk })
+    }
+    .None
+}
+
+priv fn tms_is_smem_text(raw: str) -> bool {
+    let text = raw.trim()
+    text.len() > 0 && (text.byte(0) == '@' || text.byte(0) == '*')
+}
+
+priv fn tms_parse_shift(raw: str) -> Option<TmsShift> {
+    let text = raw.trim().clone()
+    if text == "asm" {
+        return .Some(TmsShift { kind: .Asm, value: 0 })
+    }
+    if text == "ts" {
+        return .Some(TmsShift { kind: .Ts, value: 0 })
+    }
+    let .Some(v) = tms_parse_dec_i64(text) else { return .None }
+    if v < -63 || v > 63 {
+        return .None
+    }
+    .Some(TmsShift { kind: .Imm, value: v })
+}
+
+priv fn tms_parse_ar_name(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text.len() != 3 || !text.starts_with("ar") {
+        return .None
+    }
+    let b = text.byte(2)
+    if b < '0' || b > '7' {
+        return .None
+    }
+    .Some((b - '0').to_u64())
+}
+
+priv fn tms_parse_mmr_name(raw: str) -> Option<str> {
+    let text = raw.trim().clone()
+    let n = text.len()
+    if n == 0 || n > TMS_MAX_OPERAND {
+        return .None
+    }
+    if text == "imr" || text == "ifr" || text == "st0" || text == "st1" || text == "al"
+        || text == "ah" || text == "ag" || text == "bl" || text == "bh" || text == "bg"
+        || text == "t" || text == "trn" || text == "sp" || text == "bk" || text == "brc"
+        || text == "rsa" || text == "rea" || text == "pmst" || text == "xpc" || text == "m1f" {
+        return .Some(text)
+    }
+    if n == 3 && text.starts_with("ar") {
+        let b = text.byte(2)
+        if b >= '0' && b <= '7' {
+            return .Some(text)
+        }
+    }
+    if text.starts_with("mmr(0x") && text.byte(n - 1) == ')' {
+        let .Some(v) = tms_parse_hex(text[6..n - 1]) else { return .None }
+        if v > 0x7f {
+            return .None
+        }
+        return .Some("mmr_${v}")
+    }
+    .None
+}
+
+/// Splits operand text on commas into trimmed non-empty fields.
+priv fn tms_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > TMS_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > TMS_MAX_OPERAND {
+                return .None
+            }
+            if out.len() >= TMS_MAX_OPS {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > TMS_MAX_OPERAND {
+        return .None
+    }
+    if out.len() >= TMS_MAX_OPS {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status, register, and memory helpers.
+// ---------------------------------------------------------------------------------------------
+
+priv fn tms_set_st0_flag_const(out: str, mask: u64, bit: bool) -> str {
+    let b = tms_add(out, "st0")
+    let b = tms_add(b, "st0")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = if bit {
+        let c = tms_add(b, tms_hex(mask))
+        tms_add(c, "|")
+    } else {
+        b
+    }
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_set_st1_flag_const(out: str, mask: u64, bit: bool) -> str {
+    let b = tms_add(out, "st1")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = if bit {
+        let c = tms_add(b, tms_hex(mask))
+        tms_add(c, "|")
+    } else {
+        b
+    }
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// Sets a ST0 flag bit from a 0/1 scratch register.
+priv fn tms_set_st0_flag(out: str, mask: u64, tmp: str) -> str {
+    let b = tms_add(out, "st0")
+    let b = tms_add(b, "st0")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, tmp)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// Sets a ST1 flag bit from a 0/1 scratch register.
+priv fn tms_set_st1_flag(out: str, mask: u64, tmp: str) -> str {
+    let b = tms_add(out, "st1")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, tmp)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// ORs a 0/1 scratch value into a ST0 bit (sticky overflow flags).
+priv fn tms_or_st0_flag(out: str, mask: u64, tmp: str) -> str {
+    let b = tms_add(out, "st0")
+    let b = tms_add(b, "st0")
+    let b = tms_add(b, tmp)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_set_st0_field_const(out: str, mask: u64, value: u64) -> str {
+    let b = tms_add(out, "st0")
+    let b = tms_add(b, "st0")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, tms_hex(value & mask))
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_set_st0_field(out: str, mask: u64, val_reg: str) -> str {
+    let b = tms_add(out, "st0")
+    let b = tms_add(b, "st0")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, val_reg)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_set_st1_field(out: str, mask: u64, val_reg: str) -> str {
+    let b = tms_add(out, "st1")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, val_reg)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_clear_st0_flag_const(out: str, mask: u64) -> str {
+    tms_set_st0_flag_const(out, mask, false)
+}
+
+priv fn tms_clear_st1_flag_const(out: str, mask: u64) -> str {
+    tms_set_st1_flag_const(out, mask, false)
+}
+
+/// Extends a 16-bit raw value in `src` to 40 bits using the SXM bit (sign if set, else zero).
+/// `dst` may be the same register as `src`.
+priv fn tms_extend_sxm(out: str, dst: str, src: str) -> str {
+    let b = tms_add(out, "__v")
+    let b = tms_add(b, src)
+    let b = tms_add(b, "15")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, "8")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, dst)
+    let b = tms_add(b, src)
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, "0xffffff0000")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_zero_extend16(out: str, dst: str, src: str) -> str {
+    tms_copy_mask(out, dst, src, 0xffff)
+}
+
+/// Loads a 16-bit little-endian data word at word address in `ea_reg` into `dst`.
+priv fn tms_load_word_ea(out: str, ea_reg: str, dst: str) -> str {
+    let b = tms_start_ba(out, ea_reg)
+    let b = tms_add(b, "__lo")
+    let b = tms_add(b, "[__ba]")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__ba")
+    let b = tms_add(b, "__ba")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "+")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__hi")
+    let b = tms_add(b, "[__ba]")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, dst)
+    let b = tms_add(b, "__hi")
+    let b = tms_add(b, "8")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, "__lo")
+    let b = tms_add(b, "|")
+    tms_add(b, "=")
+}
+
+priv fn tms_start_ba(out: str, ea_reg: str) -> str {
+    let b = tms_add(out, "__ba")
+    let b = tms_add(b, ea_reg)
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "<<")
+    tms_add(b, "=")
+}
+
+/// Stores a 16-bit little-endian data word from `src` at word address in `ea_reg`.
+priv fn tms_store_word_ea(out: str, ea_reg: str, src: str) -> str {
+    let b = tms_add(out, "__lo")
+    let b = tms_add(b, src)
+    let b = tms_add(b, "0xff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__hi")
+    let b = tms_add(b, src)
+    let b = tms_add(b, "8")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "0xff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_start_ba(b, ea_reg)
+    let b = tms_add(b, "__lo")
+    let b = tms_add(b, "=[__ba]")
+    let b = tms_add(b, "__ba")
+    let b = tms_add(b, "__ba")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "+")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__hi")
+    tms_add(b, "=[__ba]")
+}
+
+/// Emits the 16-bit word effective address of `sm` into `ea_reg` and applies AR updates.
+priv fn tms_emit_smem_ea(out: str, sm: TmsSmem, ea_reg: str) -> str {
+    let b = out.clone()
+    if sm.kind is .Direct {
+        let off = sm.lk & 0x7f
+        b = tms_add(b, "st1")
+        b = tms_add(b, tms_hex(TMS_ST1_CPL))
+        b = tms_add(b, "&")
+        b = tms_add(b, "?{")
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, "sp")
+        b = tms_add(b, tms_hex(off))
+        b = tms_add(b, "+")
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+        b = tms_add(b, "}")
+        b = tms_add(b, "st1")
+        b = tms_add(b, tms_hex(TMS_ST1_CPL))
+        b = tms_add(b, "&")
+        b = tms_add(b, "!")
+        b = tms_add(b, "?{")
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, "st0")
+        b = tms_add(b, "0x1ff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "7")
+        b = tms_add(b, "<<")
+        b = tms_add(b, tms_hex(off))
+        b = tms_add(b, "|")
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+        return tms_add(b, "}")
+    }
+    if sm.kind is .Abs || sm.mode == 15 {
+        return tms_set_imm(b, ea_reg, sm.lk & 0xffff)
+    }
+    let ar = "ar${sm.ar}"
+    let mode = sm.mode
+    if mode == 0 {
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    if mode == 1 || mode == 8 {
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+        return tms_ar_add_const(b, ar, 1, false)
+    }
+    if mode == 2 || mode == 10 {
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+        return tms_ar_add_const(b, ar, 1, true)
+    }
+    if mode == 3 {
+        b = tms_ar_add_const(b, ar, 1, true)
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    if mode == 4 || mode == 5 || mode == 9 {
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+        return tms_ar_add_ar0(b, ar, false)
+    }
+    if mode == 6 || mode == 7 || mode == 11 {
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+        return tms_ar_add_ar0(b, ar, true)
+    }
+    if mode == 12 {
+        b = tms_add(b, ea_reg)
+        b = tms_add(b, ar)
+        b = tms_add(b, tms_hex(sm.lk))
+        b = tms_add(b, "+")
+        b = tms_add(b, "0xffff")
+        b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    // Modes 13 and 14: pre-add the offset and update the AR.
+    b = tms_ar_add_const(b, ar, sm.lk, true)
+    b = tms_add(b, ea_reg)
+    b = tms_add(b, ar)
+    b = tms_add(b, "0xffff")
+    b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_ar_add_const(out: str, ar: str, delta: u64, add: bool) -> str {
+    let b = tms_add(out, ar)
+    let b = tms_add(b, ar)
+    let b = tms_add(b, tms_hex(delta))
+    let b = if add {
+        tms_add(b, "+")
+    } else {
+        tms_add(b, "-")
+    }
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_ar_add_ar0(out: str, ar: str, add: bool) -> str {
+    let b = tms_add(out, ar)
+    let b = tms_add(b, ar)
+    let b = tms_add(b, "ar0")
+    let b = if add {
+        tms_add(b, "+")
+    } else {
+        tms_add(b, "-")
+    }
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// Emits an MMR memory effective address (indirect page-0 approximation).
+priv fn tms_emit_mmr_smem_ea(out: str, sm: TmsSmem, ea_reg: str) -> str {
+    let b = tms_emit_smem_ea(out, sm, ea_reg)
+    if sm.kind is .Ind {
+        let ar = "ar${sm.ar}"
+        b = tms_add(b, ar)
+        b = tms_add(b, ar)
+        b = tms_add(b, "0x7f")
+        b = tms_add(b, "&")
+        b = tms_add(b, "=")
+    }
+    let b = tms_add(b, ea_reg)
+    let b = tms_add(b, ea_reg)
+    let b = tms_add(b, "0x7f")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// Reads a data word from an MMR operand (named MMR or indirect *arN) into `dst`.
+priv fn tms_read_mmr_op(out: str, dst: str, raw: str) -> Option<str> {
+    let text = raw.trim()
+    if text.len() > 0 && text.byte(0) == '*' {
+        let .Some(sm) = tms_parse_smem(text) else { return .None }
+        let b = tms_emit_mmr_smem_ea(out, sm, "__ea")
+        return .Some(tms_load_word_ea(b, "__ea", dst))
+    }
+    let .Some(name) = tms_parse_mmr_name(text) else { return .None }
+    .Some(tms_read_mmr(out, dst, name))
+}
+
+/// Reads a named MMR/accumulator slice into `dst` (16-bit).
+priv fn tms_read_mmr(out: str, dst: str, name: str) -> str {
+    if name == "al" {
+        return tms_copy_mask(out, dst, "a", 0xffff)
+    }
+    if name == "ah" {
+        let b = tms_add(out, dst)
+        let b = tms_add(b, "a")
+        let b = tms_add(b, "16")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    if name == "ag" {
+        let b = tms_add(out, dst)
+        let b = tms_add(b, "a")
+        let b = tms_add(b, "32")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0xff")
+        let b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    if name == "bl" {
+        return tms_copy_mask(out, dst, "b", 0xffff)
+    }
+    if name == "bh" {
+        let b = tms_add(out, dst)
+        let b = tms_add(b, "b")
+        let b = tms_add(b, "16")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    if name == "bg" {
+        let b = tms_add(out, dst)
+        let b = tms_add(b, "b")
+        let b = tms_add(b, "32")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0xff")
+        let b = tms_add(b, "&")
+        return tms_add(b, "=")
+    }
+    tms_copy_mask(out, dst, name, 0xffff)
+}
+
+/// Writes `src` (16-bit) to a named MMR/accumulator slice.
+priv fn tms_write_mmr(out: str, name: str, src: str) -> str {
+    if name == "al" {
+        return tms_mmr_set_slice(out, "a", 0xffffff0000, src, 0xffff, 0)
+    }
+    if name == "ah" {
+        return tms_mmr_set_slice(out, "a", 0xff0000ffff, src, 0xffff, 16)
+    }
+    if name == "ag" {
+        return tms_mmr_set_slice(out, "a", 0xffffffff, src, 0xff, 32)
+    }
+    if name == "bl" {
+        return tms_mmr_set_slice(out, "b", 0xffffff0000, src, 0xffff, 0)
+    }
+    if name == "bh" {
+        return tms_mmr_set_slice(out, "b", 0xff0000ffff, src, 0xffff, 16)
+    }
+    if name == "bg" {
+        return tms_mmr_set_slice(out, "b", 0xffffffff, src, 0xff, 32)
+    }
+    tms_write_reg16(out, name, src)
+}
+
+priv fn tms_mmr_set_slice(out: str, acc: str, keep_mask: u64, src: str, src_mask: u64, shift: u64) -> str {
+    let b = tms_add(out, acc)
+    let b = tms_add(b, acc)
+    let b = tms_add(b, tms_hex(keep_mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, src)
+    let b = tms_add(b, tms_hex(src_mask))
+    let b = tms_add(b, "&")
+    if shift != 0 {
+        let c = tms_add(b, tms_hex(shift))
+        b = tms_add(c, "<<")
+    }
+    let b = tms_add(b, "|")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// Writes `src` (16-bit) to an MMR operand (named MMR or indirect *arN memory).
+priv fn tms_write_mmr_op(out: str, raw: str, src: str) -> Option<str> {
+    let text = raw.trim()
+    if text.len() > 0 && text.byte(0) == '*' {
+        let .Some(sm) = tms_parse_smem(text) else { return .None }
+        let b = tms_emit_mmr_smem_ea(out, sm, "__ea")
+        return .Some(tms_store_word_ea(b, "__ea", src))
+    }
+    let .Some(name) = tms_parse_mmr_name(text) else { return .None }
+    .Some(tms_write_mmr(out, name, src))
+}
+
+/// Reads a 16-bit word from Smem text into `dst` (with AR side effects).
+priv fn tms_read_smem(out: str, raw: str, dst: str) -> Option<str> {
+    let .Some(sm) = tms_parse_smem(raw) else { return .None }
+    let b = tms_emit_smem_ea(out, sm, "__ea")
+    .Some(tms_load_word_ea(b, "__ea", dst))
+}
+
+/// Reads Smem and sign/zero-extends according to SXM into `dst` (40-bit).
+priv fn tms_read_smem_ext(out: str, raw: str, dst: str) -> Option<str> {
+    let .Some(sm) = tms_parse_smem(raw) else { return .None }
+    let b = tms_emit_smem_ea(out, sm, "__ea")
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    .Some(tms_extend_sxm(b, dst, "__w"))
+}
+
+priv fn tms_load_imm16(out: str, raw: str, dst: str) -> Option<str> {
+    let .Some(v) = tms_parse_imm(raw) else { return .None }
+    let bits = tms_i64_bits(v, 16)
+    .Some(tms_set_imm(out, dst, bits))
+}
+
+priv fn tms_load_imm_ext(out: str, raw: str, dst: str) -> Option<str> {
+    let b = tms_load_imm16(out, raw, "__w")?
+    .Some(tms_extend_sxm(b, dst, "__w"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arithmetic, flags, shift, and multiply helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Emits an atomic-like 40-bit add/sub into `__r` from lhs/rhs scratch registers.
+/// carry_mode: 0 = none, 1 = +C (ADDC), 2 = -~C (SUBB).
+priv fn tms_emit_addsub(
+    out: str,
+    lhs: str,
+    rhs: str,
+    is_sub: bool,
+    carry_mode: u64,
+    set_c: bool,
+    set_ov: bool,
+    acc: str,
+) -> str {
+    let b = out.clone()
+    if carry_mode == 1 {
+        let c = tms_add(b, "__ci")
+        let c = tms_add(c, "st0")
+        let c = tms_add(c, "0x800")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "0")
+        let c = tms_add(c, "!=")
+        b = tms_add(c, "=")
+    } else if carry_mode == 2 {
+        let c = tms_add(b, "__ci")
+        let c = tms_add(c, "st0")
+        let c = tms_add(c, "0x800")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "0")
+        let c = tms_add(c, "==")
+        b = tms_add(c, "=")
+    } else {
+        b = tms_set_imm(b, "__ci", 0)
+    }
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, lhs)
+    let b = tms_add(b, rhs)
+    let b = tms_add(b, if is_sub { "-" } else { "+" })
+    let b = tms_add(b, "__ci")
+    let b = tms_add(b, if is_sub { "-" } else { "+" })
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let mut_b = tms_add(b, "=")
+    if set_c {
+        if is_sub {
+            let c = tms_add(mut_b, "__t")
+            let c = tms_add(c, rhs)
+            let c = tms_add(c, "0xffffffff")
+            let c = tms_add(c, "&")
+            let c = tms_add(c, "__ci")
+            let c = tms_add(c, "+")
+            let c = tms_add(c, "=")
+            let c = tms_add(c, "__c")
+            let c = tms_add(c, lhs)
+            let c = tms_add(c, "0xffffffff")
+            let c = tms_add(c, "&")
+            let c = tms_add(c, "__t")
+            let c = tms_add(c, ">=")
+            mut_b = tms_add(c, "=")
+        } else {
+            let c = tms_add(mut_b, "__t")
+            let c = tms_add(c, lhs)
+            let c = tms_add(c, "0xffffffff")
+            let c = tms_add(c, "&")
+            let c = tms_add(c, rhs)
+            let c = tms_add(c, "0xffffffff")
+            let c = tms_add(c, "&")
+            let c = tms_add(c, "+")
+            let c = tms_add(c, "__ci")
+            let c = tms_add(c, "+")
+            let c = tms_add(c, "=")
+            let c = tms_add(c, "__c")
+            let c = tms_add(c, "__t")
+            let c = tms_add(c, "0xffffffff")
+            let c = tms_add(c, ">")
+            mut_b = tms_add(c, "=")
+        }
+        mut_b = tms_set_st0_flag(mut_b, TMS_ST0_C, "__c")
+    }
+    if set_ov {
+        // __v = guard bits mismatch sign extension of bit 31.
+        let c = tms_add(mut_b, "__v")
+        let c = tms_add(c, "__r")
+        let c = tms_add(c, "32")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "0xff")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "__r")
+        let c = tms_add(c, "31")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "0xff")
+        let c = tms_add(c, "*")
+        let c = tms_add(c, "!=")
+        mut_b = tms_add(c, "=")
+        // Sign-bit overflow (signed 40-bit).
+        let c = tms_add(mut_b, "__s")
+        let c = tms_add(c, lhs)
+        let c = tms_add(c, "39")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, "__m")
+        let c = tms_add(c, rhs)
+        let c = tms_add(c, "39")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "__r")
+        let c = tms_add(c, "39")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        mut_b = tms_add(c, "=")
+        let c = tms_add(mut_b, "__s")
+        let c = tms_add(c, "__s")
+        let c = tms_add(c, "__m")
+        let c = if is_sub {
+            tms_add(c, "!=")
+        } else {
+            tms_add(c, "==")
+        }
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "__s")
+        let c = tms_add(c, "!=")
+        let c = tms_add(c, "&")
+        mut_b = tms_add(c, "=")
+        let c = tms_add(mut_b, "__v")
+        let c = tms_add(c, "__v")
+        let c = tms_add(c, "__s")
+        let c = tms_add(c, "|")
+        mut_b = tms_add(c, "=")
+        let ov_mask = if acc == "a" { TMS_ST0_OVA } else { TMS_ST0_OVB }
+        mut_b = tms_or_st0_flag(mut_b, ov_mask, "__v")
+    }
+    mut_b
+}
+
+priv fn tms_emit_logic(out: str, lhs: str, rhs: str, op: u64) -> str {
+    let op_tok = if op == 0 { "&" } else if op == 1 { "|" } else { "^" }
+    let b = tms_add(out, "__r")
+    let b = tms_add(b, lhs)
+    let b = tms_add(b, rhs)
+    let b = tms_add(b, op_tok)
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+/// Sets OVdst/OVsrc sticky if `reg`'s guard bits do not sign-extend bit 31.
+priv fn tms_ov_from_guard(out: str, reg: str, acc: str) -> str {
+    let b = tms_add(out, "__v")
+    let b = tms_add(b, reg)
+    let b = tms_add(b, "32")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "0xff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, reg)
+    let b = tms_add(b, "31")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "0xff")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "!=")
+    let b = tms_add(b, "=")
+    let ov_mask = if acc == "a" { TMS_ST0_OVA } else { TMS_ST0_OVB }
+    tms_or_st0_flag(b, ov_mask, "__v")
+}
+
+priv fn tms_emit_shift_const(
+    out: str,
+    dst: str,
+    src: str,
+    sh: i64,
+    mode: u64,
+    update_c: bool,
+) -> str {
+    // mode: 0 = arithmetic/ALU 40-bit, 1 = SFTL 32-bit logical, 2 = SFTA 40-bit.
+    let b = out.clone()
+    if mode == 1 {
+        let b = tms_copy_mask(b, "__s", src, 0xffffffff)
+        if sh == 0 {
+            let b = tms_copy_mask(b, dst, "__s", 0xffffffff)
+            if update_c {
+                return tms_set_st0_flag_const(b, TMS_ST0_C, false)
+            }
+            return b
+        }
+        if sh > 0 {
+            let n = sh.to_u64()
+            let b = if n >= 32 {
+                tms_set(b, dst, "0")
+            } else {
+                let c = tms_add(b, dst)
+                let c = tms_add(c, "__s")
+                let c = tms_add(c, tms_hex(n))
+                let c = tms_add(c, "<<")
+                let c = tms_add(c, "0xffffffff")
+                let c = tms_add(c, "&")
+                tms_add(c, "=")
+            }
+            if update_c {
+                if n <= 32 {
+                    let bit = 32 - n
+                    let c = tms_add(b, "__c")
+                    let c = tms_add(c, "__s")
+                    let c = tms_add(c, tms_hex(bit))
+                    let c = tms_add(c, ">>")
+                    let c = tms_add(c, "1")
+                    let c = tms_add(c, "&")
+                    let c = tms_add(c, "=")
+                    return tms_set_st0_flag(c, TMS_ST0_C, "__c")
+                }
+                return tms_set_st0_flag_const(b, TMS_ST0_C, false)
+            }
+            return b
+        }
+        let n = (0 - sh).to_u64()
+        let b = if n >= 32 {
+            tms_set(b, dst, "0")
+        } else {
+            let c = tms_add(b, dst)
+            let c = tms_add(c, "__s")
+            let c = tms_add(c, tms_hex(n))
+            let c = tms_add(c, ">>")
+            let c = tms_add(c, "0xffffffff")
+            let c = tms_add(c, "&")
+            tms_add(c, "=")
+        }
+        if update_c {
+            if n <= 32 {
+                let bit = n - 1
+                let c = tms_add(b, "__c")
+                let c = tms_add(c, "__s")
+                let c = tms_add(c, tms_hex(bit))
+                let c = tms_add(c, ">>")
+                let c = tms_add(c, "1")
+                let c = tms_add(c, "&")
+                let c = tms_add(c, "=")
+                return tms_set_st0_flag(c, TMS_ST0_C, "__c")
+            }
+            return tms_set_st0_flag_const(b, TMS_ST0_C, false)
+        }
+        return b
+    }
+    // 40-bit arithmetic shift (mode 0 or 2).
+    if sh == 0 {
+        let b = tms_copy_mask(b, dst, src, TMS_ACC_MASK)
+        if update_c {
+            return tms_set_st0_flag_const(b, TMS_ST0_C, false)
+        }
+        return b
+    }
+    if sh > 0 {
+        let n = sh.to_u64()
+        let b = if n >= 40 {
+            tms_set(b, dst, "0")
+        } else {
+            let c = tms_add(b, dst)
+            let c = tms_add(c, src)
+            let c = tms_add(c, tms_hex(n))
+            let c = tms_add(c, "<<")
+            let c = tms_add(c, tms_hex(TMS_ACC_MASK))
+            let c = tms_add(c, "&")
+            tms_add(c, "=")
+        }
+        if update_c {
+            if n <= 32 {
+                let bit = 32 - n
+                let c = tms_copy_mask(b, "__s", src, 0xffffffff)
+                let c = tms_add(c, "__c")
+                let c = tms_add(c, "__s")
+                let c = tms_add(c, tms_hex(bit))
+                let c = tms_add(c, ">>")
+                let c = tms_add(c, "1")
+                let c = tms_add(c, "&")
+                let c = tms_add(c, "=")
+                return tms_set_st0_flag(c, TMS_ST0_C, "__c")
+            }
+            return tms_set_st0_flag_const(b, TMS_ST0_C, false)
+        }
+        return b
+    }
+    let n = (0 - sh).to_u64()
+    let b = if n >= 40 {
+        // Sign fill only when SXM=1.
+        let c = tms_add(b, "__v")
+        let c = tms_add(c, src)
+        let c = tms_add(c, "39")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "st1")
+        let c = tms_add(c, "8")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "*")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, dst)
+        let c = tms_add(c, "__v")
+        let c = tms_add(c, tms_hex(TMS_ACC_MASK))
+        let c = tms_add(c, "*")
+        let c = tms_add(c, tms_hex(TMS_ACC_MASK))
+        let c = tms_add(c, "&")
+        tms_add(c, "=")
+    } else {
+        let fill: u64 = TMS_ACC_MASK ^ ((1 << (40 - n)) - 1)
+        let c = tms_add(b, "__v")
+        let c = tms_add(c, src)
+        let c = tms_add(c, "39")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "st1")
+        let c = tms_add(c, "8")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "*")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, dst)
+        let c = tms_add(c, src)
+        let c = tms_add(c, tms_hex(n))
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "__v")
+        let c = tms_add(c, tms_hex(fill))
+        let c = tms_add(c, "*")
+        let c = tms_add(c, "|")
+        let c = tms_add(c, tms_hex(TMS_ACC_MASK))
+        let c = tms_add(c, "&")
+        tms_add(c, "=")
+    }
+    if update_c {
+        if n <= 40 {
+            let bit = n - 1
+            let c = tms_add(b, "__c")
+            let c = tms_add(c, src)
+            let c = tms_add(c, tms_hex(bit))
+            let c = tms_add(c, ">>")
+            let c = tms_add(c, "1")
+            let c = tms_add(c, "&")
+            let c = tms_add(c, "=")
+            return tms_set_st0_flag(c, TMS_ST0_C, "__c")
+        }
+        return tms_set_st0_flag_const(b, TMS_ST0_C, false)
+    }
+    b
+}
+
+priv fn tms_emit_shift_dynamic(
+    out: str,
+    dst: str,
+    src: str,
+    sh: TmsShift,
+    mode: u64,
+    update_c: bool,
+) -> str {
+    let b = out.clone()
+    if sh.kind is .Asm {
+        let c = tms_copy_mask(b, "__n", "st1", TMS_ST1_ASM)
+        let c = tms_add(c, "__m")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "0x10")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, "__m")
+        let c = tms_add(c, "?{")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "0x20")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "-")
+        let c = tms_add(c, "0x1f")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        b = tms_add(c, "}")
+    } else {
+        let c = tms_copy_mask(b, "__n", "t", 0x3f)
+        let c = tms_add(c, "__m")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "0x20")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, "__m")
+        let c = tms_add(c, "?{")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "0x40")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "-")
+        let c = tms_add(c, "0x3f")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        b = tms_add(c, "}")
+    }
+    if mode == 1 {
+        let b = tms_copy_mask(b, "__s", src, 0xffffffff)
+        if update_c {
+            b = tms_set_imm(b, "__c", 0)
+        }
+        let b = tms_add(b, "__m")
+        let b = tms_add(b, "?{")
+        let b = tms_add(b, dst)
+        let b = tms_add(b, "__s")
+        let b = tms_add(b, "__n")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0xffffffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = if update_c {
+            let c = tms_add(b, "__v")
+            let c = tms_add(c, "__n")
+            let c = tms_add(c, "1")
+            let c = tms_add(c, "-")
+            let c = tms_add(c, "=")
+            let c = tms_add(c, "__c")
+            let c = tms_add(c, "__s")
+            let c = tms_add(c, "__v")
+            let c = tms_add(c, ">>")
+            let c = tms_add(c, "1")
+            let c = tms_add(c, "&")
+            tms_add(c, "=")
+        } else {
+            b
+        }
+        let b = tms_add(b, "}")
+        let b = tms_add(b, "__m")
+        let b = tms_add(b, "!")
+        let b = tms_add(b, "?{")
+        let b = tms_add(b, dst)
+        let b = tms_add(b, "__s")
+        let b = tms_add(b, "__n")
+        let b = tms_add(b, "<<")
+        let b = tms_add(b, "0xffffffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = if update_c {
+            let c = tms_add(b, "__v")
+            let c = tms_add(c, "0x20")
+            let c = tms_add(c, "__n")
+            let c = tms_add(c, "-")
+            let c = tms_add(c, "=")
+            let c = tms_add(c, "__c")
+            let c = tms_add(c, "__s")
+            let c = tms_add(c, "__v")
+            let c = tms_add(c, ">>")
+            let c = tms_add(c, "1")
+            let c = tms_add(c, "&")
+            tms_add(c, "=")
+        } else {
+            b
+        }
+        let b = tms_add(b, "}")
+        if update_c {
+            return tms_set_st0_flag(b, TMS_ST0_C, "__c")
+        }
+        return b
+    }
+    let b = tms_add(b, "__m")
+    let b = tms_add(b, "?{")
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, src)
+    let b = tms_add(b, "39")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, "8")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__t")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "0x28")
+    let b = tms_add(b, "__n")
+    let b = tms_add(b, "-")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, dst)
+    let b = tms_add(b, src)
+    let b = tms_add(b, "__n")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, "__t")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = if update_c {
+        let c = tms_add(b, "__v")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "-")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, "__c")
+        let c = tms_add(c, src)
+        let c = tms_add(c, "__v")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        tms_add(c, "=")
+    } else {
+        b
+    }
+    let b = tms_add(b, "}")
+    let b = tms_add(b, "__m")
+    let b = tms_add(b, "!")
+    let b = tms_add(b, "?{")
+    let b = tms_add(b, dst)
+    let b = tms_add(b, src)
+    let b = tms_add(b, "__n")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = if update_c {
+        let c = tms_copy_mask(b, "__s", src, 0xffffffff)
+        let c = tms_add(c, "__v")
+        let c = tms_add(c, "0x20")
+        let c = tms_add(c, "__n")
+        let c = tms_add(c, "-")
+        let c = tms_add(c, "=")
+        let c = tms_add(c, "__c")
+        let c = tms_add(c, "__s")
+        let c = tms_add(c, "__v")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "&")
+        tms_add(c, "=")
+    } else {
+        b
+    }
+    let b = tms_add(b, "}")
+    if update_c {
+        return tms_set_st0_flag(b, TMS_ST0_C, "__c")
+    }
+    b
+}
+
+priv fn tms_emit_shift(
+    out: str,
+    dst: str,
+    src: str,
+    sh: TmsShift,
+    mode: u64,
+    update_c: bool,
+) -> str {
+    if sh.kind is .Imm {
+        return tms_emit_shift_const(out, dst, src, sh.value, mode, update_c)
+    }
+    tms_emit_shift_dynamic(out, dst, src, sh, mode, update_c)
+}
+
+/// Prepares a signed 16-bit value from `raw` into 64-bit two's complement in `dst`.
+priv fn tms_prep_signed16(out: str, dst: str, raw: str) -> str {
+    let b = tms_add(out, dst)
+    let b = tms_add(b, raw)
+    let b = tms_add(b, "0x8000")
+    let b = tms_add(b, "^")
+    let b = tms_add(b, "0x8000")
+    let b = tms_add(b, "-")
+    tms_add(b, "=")
+}
+
+priv fn tms_prep_unsigned16(out: str, dst: str, raw: str) -> str {
+    tms_copy_mask(out, dst, raw, 0xffff)
+}
+
+/// Multiplies extended values in `__p` and `__q`, applies FRCT, optional round, into `dst`.
+priv fn tms_mul_pq(out: str, dst: str, round: bool) -> str {
+    let b = tms_add(out, dst)
+    let b = tms_add(b, "__p")
+    let b = tms_add(b, "__q")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, "6")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, dst)
+    let b = tms_add(b, dst)
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    if round {
+        let b = tms_add(b, dst)
+        let b = tms_add(b, dst)
+        let b = tms_add(b, "0x8000")
+        let b = tms_add(b, "+")
+        let b = tms_add(b, "0xffffff0000")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        return b
+    }
+    b
+}
+
+priv fn tms_emit_cond(out: str, raw: [str], start: u64) -> Option<str> {
+    if start >= raw.len() {
+        return .None
+    }
+    let b = out.clone()
+    let i = start
+    while i < raw.len() {
+        let term = raw[i].trim()
+        if term == "unc" {
+            b = tms_add(b, "1")
+        } else if term == "tc" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x1000")
+            b = tms_add(b, "&")
+            b = tms_add(b, "??")
+        } else if term == "ntc" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x1000")
+            b = tms_add(b, "&")
+            b = tms_add(b, "!")
+        } else if term == "c" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x800")
+            b = tms_add(b, "&")
+            b = tms_add(b, "??")
+        } else if term == "nc" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x800")
+            b = tms_add(b, "&")
+            b = tms_add(b, "!")
+        } else if term == "bio" {
+            b = tms_add(b, "bio")
+            b = tms_add(b, "??")
+        } else if term == "nbio" {
+            b = tms_add(b, "bio")
+            b = tms_add(b, "!")
+        } else if term == "aov" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x400")
+            b = tms_add(b, "&")
+            b = tms_add(b, "??")
+        } else if term == "anov" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x400")
+            b = tms_add(b, "&")
+            b = tms_add(b, "!")
+        } else if term == "bov" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x200")
+            b = tms_add(b, "&")
+            b = tms_add(b, "??")
+        } else if term == "bnov" {
+            b = tms_add(b, "st0")
+            b = tms_add(b, "0x200")
+            b = tms_add(b, "&")
+            b = tms_add(b, "!")
+        } else if term == "aeq" {
+            b = tms_add(b, "a")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+        } else if term == "aneq" {
+            b = tms_add(b, "a")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+        } else if term == "ageq" {
+            b = tms_add(b, "a")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+        } else if term == "agt" {
+            b = tms_add(b, "a")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+            b = tms_add(b, "a")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+            b = tms_add(b, "&")
+        } else if term == "alt" {
+            b = tms_add(b, "a")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+        } else if term == "aleq" {
+            b = tms_add(b, "a")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+            b = tms_add(b, "a")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+            b = tms_add(b, "|")
+        } else if term == "beq" {
+            b = tms_add(b, "b")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+        } else if term == "bneq" {
+            b = tms_add(b, "b")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+        } else if term == "bgeq" {
+            b = tms_add(b, "b")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+        } else if term == "bgt" {
+            b = tms_add(b, "b")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+            b = tms_add(b, "b")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+            b = tms_add(b, "&")
+        } else if term == "blt" {
+            b = tms_add(b, "b")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+        } else if term == "bleq" {
+            b = tms_add(b, "b")
+            b = tms_add(b, "0")
+            b = tms_add(b, "==")
+            b = tms_add(b, "b")
+            b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+            b = tms_add(b, "&")
+            b = tms_add(b, "0")
+            b = tms_add(b, "!=")
+            b = tms_add(b, "|")
+        } else {
+            return .None
+        }
+        if i > start {
+            b = tms_add(b, "&")
+        }
+        i += 1
+    }
+    .Some(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Branch, call, return, stack, and condition helpers.
+// ---------------------------------------------------------------------------------------------
+
+priv fn tms_target(insn: Instruction, raw_first: str) -> Option<u64> {
+    let text = raw_first.trim()
+    let .Some(opv) = tms_parse_hex_prefixed(text) else { return .None }
+    if opv > 0xffffff {
+        return .None
+    }
+    if insn.target is .Some(t) {
+        let .Some(tval) = insn.target else { return .None }
+        if tval > 0xffffff {
+            return .None
+        }
+        return .Some(tval)
+    }
+    .Some(opv)
+}
+
+priv fn tms_fallthrough(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some(insn.addr + insn.size)
+}
+
+priv fn tms_set_pc(out: str, target: u64) -> str {
+    tms_set_imm(out, "pc", target)
+}
+
+priv fn tms_set_far_xpc(out: str, target: u64) -> str {
+    let xpc = (target >> 17) & 0x7f
+    tms_set_imm(out, "xpc", xpc)
+}
+
+priv fn tms_push_imm_word(out: str, val: u64) -> str {
+    let b = out.clone()
+    let b = tms_add(b, "sp")
+    let b = tms_add(b, "sp")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "-")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__ea")
+    let b = tms_add(b, "sp")
+    let b = tms_add(b, "=")
+    let b = tms_set_imm(b, "__r", val & 0xffff)
+    tms_store_word_ea(b, "__ea", "__r")
+}
+
+
+priv fn tms_pop_word(out: str, dst: str) -> str {
+    let b = out.clone()
+    let b = tms_add(b, "__ea")
+    let b = tms_add(b, "sp")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_load_word_ea(b, "__ea", dst)
+    let b = tms_add(b, "sp")
+    let b = tms_add(b, "sp")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "+")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_lift_cond_branch(insn: Instruction, raw: [str], is_call: bool) -> Option<str> {
+    if raw.len() < 2 {
+        return .None
+    }
+    let target = tms_target(insn, raw[0])?
+    let next = tms_fallthrough(insn)?
+    let b = tms_set_pc("", next)
+    let b = tms_emit_cond(b, raw, 1)?
+    let b = tms_add(b, "?{")
+    let b = if is_call {
+        let c = tms_push_imm_word(b, (next >> 1) & 0xffff)
+        tms_set_pc(c, target)
+    } else {
+        tms_set_pc(b, target)
+    }
+    .Some(tms_add(b, "}"))
+}
+
+priv fn tms_lift_branch(insn: Instruction, raw: [str], far: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let target = tms_target(insn, raw[0])?
+    let b = tms_set_pc("", target)
+    if far {
+        let b = tms_set_far_xpc(b, target)
+        return .Some(b)
+    }
+    .Some(b)
+}
+
+priv fn tms_lift_call(insn: Instruction, raw: [str], far: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let target = tms_target(insn, raw[0])?
+    let next = tms_fallthrough(insn)?
+    let ret = (next >> 1) & 0xffff
+    let b = tms_push_imm_word("", ret)
+    let b = tms_set_pc(b, target)
+    if far {
+        let b = tms_set_far_xpc(b, target)
+        return .Some(b)
+    }
+    .Some(b)
+}
+
+priv fn tms_lift_acc_branch(raw: [str], far: bool, is_call: bool, insn: Instruction) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let acc = raw[0].trim()
+    if !tms_is_acc(acc) {
+        return .None
+    }
+    let b = if is_call {
+        let next = tms_fallthrough(insn)?
+        tms_push_imm_word("", (next >> 1) & 0xffff)
+    } else {
+        ""
+    }
+    let mask: u64 = if far { 0x7fffff } else { 0xffff }
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, acc)
+    let b = tms_add(b, tms_hex(mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "pc")
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, "=")
+    if far {
+        let b = tms_add(b, "xpc")
+        let b = tms_add(b, acc)
+        let b = tms_add(b, "16")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0x7f")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        return .Some(b)
+    }
+    .Some(b)
+}
+
+priv fn tms_lift_ret(out: str, clear_intm: bool) -> str {
+    let b = tms_pop_word(out, "__r")
+    let b = tms_add(b, "pc")
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, "=")
+    if clear_intm {
+        return tms_clear_st1_flag_const(b, TMS_ST1_INTM)
+    }
+    b
+}
+
+priv fn tms_lift_cond_ret(insn: Instruction, raw: [str]) -> Option<str> {
+    let next = tms_fallthrough(insn)?
+    let b = tms_set_pc("", next)
+    let b = tms_emit_cond(b, raw, 0)?
+    let b = tms_add(b, "?{")
+    let b = tms_pop_word(b, "__r")
+    let b = tms_add(b, "pc")
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, "=")
+    .Some(tms_add(b, "}"))
+}
+
+priv fn tms_lift_banz(insn: Instruction, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let target = tms_target(insn, raw[0])?
+    let next = tms_fallthrough(insn)?
+    let .Some(sm) = tms_parse_smem(raw[1]) else { return .None }
+    if !(sm.kind is .Ind) {
+        return .None
+    }
+    let ar = "ar${sm.ar}"
+    let b = tms_set_pc("", next)
+    if sm.mode == 3 || sm.mode == 13 || sm.mode == 14 {
+        // Pre-modification: update AR first, then test the new AR value.
+        b = tms_emit_smem_ea(b, sm, "__ea")
+        b = tms_add(b, ar)
+        b = tms_add(b, "0")
+        b = tms_add(b, "!=")
+    } else {
+        b = tms_add(b, ar)
+        b = tms_add(b, "0")
+        b = tms_add(b, "!=")
+        b = tms_emit_smem_ea(b, sm, "__ea")
+    }
+    let b = tms_add(b, "?{")
+    let b = tms_set_pc(b, target)
+    .Some(tms_add(b, "}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU instruction lifting (add/sub/and/or/xor and carry/borrow variants).
+// ---------------------------------------------------------------------------------------------
+
+priv fn tms_lift_alu_generic(m: str, raw: [str]) -> Option<str> {
+    let nops = raw.len()
+    if nops == 0 || nops > 4 {
+        return .None
+    }
+    let is_sub = m == "sub"
+    let is_logic = m == "and" || m == "or" || m == "xor"
+    let first = raw[0].trim()
+    let first_is_acc = tms_is_acc(first)
+    let first_is_imm = first.len() > 0 && first.byte(0) == '#'
+    let first_is_smem = tms_is_smem_text(first)
+    if !first_is_acc && !first_is_imm && !first_is_smem {
+        return .None
+    }
+    // Form classification: src_side=0 means dst = src_old OP (rhs), dst_side=1 means
+    // dst = dst_old OP (src_shifted), dual=2 handles Xmem/Ymem.
+    let dst_acc = ""
+    let rhs_kind: u64 = 0 // 0 none, 1 smem, 2 imm, 3 acc
+    let rhs_text = ""
+    let rhs_shift = TmsShift { kind: .Imm, value: 0 }
+    let dst_side = false
+    let dual = false
+    let src_acc = ""
+
+    if first_is_acc {
+        if nops == 1 {
+            src_acc = first.clone()
+            dst_acc = first.clone()
+            rhs_kind = 3
+            rhs_text = first.clone()
+            dst_side = true
+        } else if nops == 2 {
+            let second = raw[1].trim()
+            if tms_is_acc(second) {
+                src_acc = first.clone()
+                dst_acc = second.clone()
+                rhs_kind = 3
+                rhs_text = first.clone()
+                dst_side = true
+            } else {
+                let .Some(sh) = tms_parse_shift(second) else { return .None }
+                src_acc = first.clone()
+                dst_acc = first.clone()
+                rhs_kind = 3
+                rhs_text = first.clone()
+                rhs_shift = sh
+                dst_side = true
+            }
+        } else if nops == 3 {
+            let second = raw[1].trim()
+            if tms_is_acc(second) {
+                return .None
+            }
+            let .Some(sh) = tms_parse_shift(second) else { return .None }
+            if !tms_is_acc(raw[2].trim()) {
+                return .None
+            }
+            src_acc = first.clone()
+            dst_acc = raw[2].trim().clone()
+            rhs_kind = 3
+            rhs_text = first.clone()
+            rhs_shift = sh
+            dst_side = true
+        } else {
+            return .None
+        }
+    } else if first_is_smem {
+        if nops == 2 {
+            if !tms_is_acc(raw[1].trim()) {
+                return .None
+            }
+            dst_acc = raw[1].trim().clone()
+            src_acc = dst_acc.clone()
+            rhs_kind = 1
+            rhs_text = first.clone()
+        } else if nops == 3 {
+            let second = raw[1].trim()
+            if tms_is_acc(second) {
+                if !tms_is_acc(raw[2].trim()) {
+                    return .None
+                }
+                src_acc = second.clone()
+                dst_acc = raw[2].trim().clone()
+                rhs_kind = 1
+                rhs_text = first.clone()
+            } else if tms_is_smem_text(second) {
+                if is_logic {
+                    return .None
+                }
+                if !tms_is_acc(raw[2].trim()) {
+                    return .None
+                }
+                dual = true
+                dst_acc = raw[2].trim().clone()
+                rhs_text = second.clone()
+            } else {
+                let .Some(sh) = tms_parse_shift(second) else { return .None }
+                if !tms_is_acc(raw[2].trim()) {
+                    return .None
+                }
+                src_acc = raw[2].trim().clone()
+                dst_acc = src_acc.clone()
+                rhs_kind = 1
+                rhs_text = first.clone()
+                rhs_shift = sh
+            }
+        } else {
+            let second = raw[1].trim()
+            let .Some(sh) = tms_parse_shift(second) else { return .None }
+            if !tms_is_acc(raw[2].trim()) || !tms_is_acc(raw[3].trim()) {
+                return .None
+            }
+            src_acc = raw[2].trim().clone()
+            dst_acc = raw[3].trim().clone()
+            rhs_kind = 1
+            rhs_text = first.clone()
+            rhs_shift = sh
+        }
+    } else if first_is_imm {
+        if nops < 2 {
+            return .None
+        }
+        let second = raw[1].trim()
+        if tms_is_acc(second) {
+            if nops == 2 {
+                src_acc = second.clone()
+                dst_acc = second.clone()
+            } else if nops == 3 && tms_is_acc(raw[2].trim()) {
+                src_acc = second.clone()
+                dst_acc = raw[2].trim().clone()
+            } else {
+                return .None
+            }
+            rhs_kind = 2
+            rhs_text = first.clone()
+        } else {
+            let .Some(sh) = tms_parse_shift(second) else { return .None }
+            if nops == 3 {
+                if !tms_is_acc(raw[2].trim()) {
+                    return .None
+                }
+                src_acc = raw[2].trim().clone()
+                dst_acc = src_acc.clone()
+            } else if nops == 4 {
+                if !tms_is_acc(raw[2].trim()) || !tms_is_acc(raw[3].trim()) {
+                    return .None
+                }
+                src_acc = raw[2].trim().clone()
+                dst_acc = raw[3].trim().clone()
+            } else {
+                return .None
+            }
+            rhs_kind = 2
+            rhs_text = first.clone()
+            rhs_shift = sh
+        }
+    }
+    let b = ""
+    if dual {
+        if is_logic || !tms_is_acc(dst_acc) {
+            return .None
+        }
+        let .Some(smx) = tms_parse_smem(first) else { return .None }
+        b = tms_emit_smem_ea(b, smx, "__ea")
+        b = tms_load_word_ea(b, "__ea", "__w")
+        b = tms_extend_sxm(b, "__a", "__w")
+        b = tms_emit_shift_const(b, "__a", "__a", 16, 0, false)
+        let .Some(smy) = tms_parse_smem(rhs_text) else { return .None }
+        b = tms_emit_smem_ea(b, smy, "__ea")
+        b = tms_load_word_ea(b, "__ea", "__w")
+        b = tms_extend_sxm(b, "__b", "__w")
+        b = tms_emit_shift_const(b, "__b", "__b", 16, 0, false)
+        if is_sub {
+            b = tms_emit_addsub(b, "__a", "__b", true, 0, true, true, dst_acc)
+        } else {
+            b = tms_emit_addsub(b, "__a", "__b", false, 0, true, true, dst_acc)
+        }
+        if is_logic {
+            return .None
+        }
+        let b = tms_write_acc(b, dst_acc, "__r")
+        return .Some(b)
+    }
+    if dst_side {
+        // dst = dst_old OP (src << shift)
+        b = tms_read_acc(b, "__a", dst_acc)
+        b = tms_read_acc(b, "__b", src_acc)
+        b = tms_emit_shift(b, "__b", "__b", rhs_shift, 0, false)
+    } else {
+        // dst = src_old OP rhs
+        b = tms_read_acc(b, "__a", src_acc)
+        if rhs_kind == 1 {
+            b = tms_read_smem_ext(b, rhs_text, "__b")?
+        } else if rhs_kind == 2 {
+            b = tms_load_imm_ext(b, rhs_text, "__b")?
+        } else {
+            return .None
+        }
+        b = tms_emit_shift(b, "__b", "__b", rhs_shift, 0, false)
+    }
+    if is_logic {
+        let op: u64 = if m == "and" { 0 } else if m == "or" { 1 } else { 2 }
+        b = tms_emit_logic(b, "__a", "__b", op)
+        let b = tms_write_acc(b, dst_acc, "__r")
+        return .Some(b)
+    }
+    b = tms_emit_addsub(b, "__a", "__b", is_sub, 0, true, true, dst_acc)
+    let b = tms_write_acc(b, dst_acc, "__r")
+    .Some(b)
+}
+
+priv fn tms_lift_addc_subb(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let dst = raw[1].trim()
+    if !tms_is_acc(dst) {
+        return .None
+    }
+    let is_sub = m == "subb" || m == "subs" || m == "subc"
+    let b = tms_read_acc("", "__a", dst)
+    if m == "subc" {
+        let b = tms_read_smem_ext(b, raw[0], "__b")?
+        b = tms_emit_shift_const(b, "__b", "__b", 15, 0, false)
+        // diff = src - (Smem << 15)
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "__b")
+        let b = tms_add(b, "-")
+        let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_ov_from_guard(b, "__p", dst)
+        let b = tms_add(b, "__r")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "<<")
+        let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_copy_mask(b, "__c", "__p", TMS_ACC_SIGN)
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "0")
+        let b = tms_add(b, "==")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "?{")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "<<")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "|")
+        let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__r")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "}")
+        let b = tms_set_st0_flag_const(b, TMS_ST0_C, false)
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "?{")
+        let c = tms_set_st0_flag_const(b, TMS_ST0_C, true)
+        let b = tms_add(c, "}")
+        let b = tms_ov_from_guard(b, "__r", dst)
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(b)
+    }
+    if m == "subb" {
+        b = tms_read_smem_ext(b, raw[0], "__b")?
+        // SUBB suppresses sign extension (zero-extend Smem).
+        b = tms_zero_extend16(b, "__b", "__w")
+        b = tms_emit_addsub(b, "__a", "__b", true, 2, true, true, dst)
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(b)
+    }
+    if m == "adds" || m == "subs" {
+        b = tms_read_smem(b, raw[0], "__w")?
+        b = tms_zero_extend16(b, "__b", "__w")
+    } else {
+        b = tms_read_smem_ext(b, raw[0], "__b")?
+    }
+    let carry_mode: u64 = if m == "addc" { 1 } else { 0 }
+    b = tms_emit_addsub(b, "__a", "__b", is_sub, carry_mode, true, true, dst)
+    let b = tms_write_acc(b, dst, "__r")
+    .Some(b)
+}
+
+priv fn tms_lift_mem_arith(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(immv) = tms_parse_imm(raw[0].trim()) else { return .None }
+    let immok = tms_i64_bits(immv, 16)
+    let .Some(sm) = tms_parse_smem(raw[1].trim()) else { return .None }
+    let b = tms_emit_smem_ea("", sm, "__ea")
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, "__w")
+    if m == "andm" {
+        let b = tms_add(b, tms_hex(immok))
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        return .Some(tms_store_word_ea(b, "__ea", "__r"))
+    }
+    if m == "orm" {
+        let b = tms_add(b, tms_hex(immok))
+        let b = tms_add(b, "|")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        return .Some(tms_store_word_ea(b, "__ea", "__r"))
+    }
+    if m == "xorm" {
+        let b = tms_add(b, tms_hex(immok))
+        let b = tms_add(b, "^")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        return .Some(tms_store_word_ea(b, "__ea", "__r"))
+    }
+    let b = tms_add(b, tms_hex(immok))
+    let b = tms_add(b, "+")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    .Some(tms_store_word_ea(b, "__ea", "__r"))
+}
+
+priv fn tms_set_st1_field_const(out: str, mask: u64, value: u64) -> str {
+    let b = tms_add(out, "st1")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, tms_hex(0xffff ^ mask))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, tms_hex(value & mask))
+    let b = tms_add(b, "|")
+    let b = tms_add(b, "0xffff")
+    let b = tms_add(b, "&")
+    tms_add(b, "=")
+}
+
+priv fn tms_lift_ld(raw: [str]) -> Option<str> {
+    let nops = raw.len()
+    if nops < 2 || nops > 3 {
+        return .None
+    }
+    let a = raw[0].trim()
+    let b = raw[1].trim()
+    let a_acc = tms_is_acc(a)
+    let b_acc = tms_is_acc(b)
+    let a_imm = a.len() > 0 && a.byte(0) == '#'
+    let a_smem = tms_is_smem_text(a)
+    if nops == 2 {
+        if b == "t" && a_smem {
+            let b1 = tms_read_smem("", a, "__w")?
+            return .Some(tms_write_reg16(b1, "t", "__w"))
+        }
+        if b == "asm" && a_smem {
+            let b1 = tms_read_smem("", a, "__w")?
+            return .Some(tms_set_st1_field(b1, TMS_ST1_ASM, "__w"))
+        }
+        if b == "dp" && a_smem {
+            let b1 = tms_read_smem("", a, "__w")?
+            return .Some(tms_set_st0_field(b1, TMS_ST0_DP, "__w"))
+        }
+        if b == "arp" && a_imm {
+            let .Some(v) = tms_parse_imm(a) else { return .None }
+            let bits = tms_i64_bits(v, 3)
+            return .Some(tms_set_st0_field_const("", TMS_ST0_ARP, bits << 13))
+        }
+        if b == "asm" && a_imm {
+            let .Some(v) = tms_parse_imm(a) else { return .None }
+            let bits = tms_i64_bits(v, 5)
+            return .Some(tms_set_st1_field_const("", TMS_ST1_ASM, bits))
+        }
+        if b == "dp" && a_imm {
+            let .Some(v) = tms_parse_imm(a) else { return .None }
+            let bits = tms_i64_bits(v, 9)
+            return .Some(tms_set_st0_field_const("", TMS_ST0_DP, bits))
+        }
+        if b_acc {
+            if a_imm {
+                let b1 = tms_load_imm_ext("", a, "__a")?
+                return .Some(tms_write_acc(b1, b, "__a"))
+            }
+            if a_smem {
+                let b1 = tms_read_smem_ext("", a, "__a")?
+                return .Some(tms_write_acc(b1, b, "__a"))
+            }
+            if a_acc {
+                let b1 = tms_read_acc("", "__a", a)
+                return .Some(tms_write_acc(b1, b, "__a"))
+            }
+        }
+        return .None
+    }
+    // Three operands: source, shift, accumulator destination.
+    let c = raw[2].trim()
+    if !tms_is_acc(c) {
+        return .None
+    }
+    let .Some(sh) = tms_parse_shift(b) else { return .None }
+    let b1 = ""
+    if a_smem {
+        b1 = tms_read_smem_ext("", a, "__a")?
+    } else if a_imm {
+        b1 = tms_load_imm_ext("", a, "__a")?
+    } else if a_acc {
+        b1 = tms_read_acc("", "__a", a)
+    } else {
+        return .None
+    }
+    b1 = tms_emit_shift(b1, "__r", "__a", sh, 0, false)
+    let b1 = tms_write_acc(b1, c, "__r")
+    .Some(b1)
+}
+
+priv fn tms_lift_st(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let src = raw[0].trim()
+    let .Some(sm) = tms_parse_smem(raw[1].trim()) else { return .None }
+    let b = ""
+    if src == "t" || src == "trn" {
+        b = tms_read_reg16(b, "__w", src)
+    } else if src.len() > 0 && src.byte(0) == '#' {
+        let b2 = tms_load_imm16(b, src, "__w")?
+        b = b2
+    } else {
+        return .None
+    }
+    let b = tms_emit_smem_ea(b, sm, "__ea")
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_stl_sth(m: str, raw: [str]) -> Option<str> {
+    if raw.len() < 2 || raw.len() > 3 {
+        return .None
+    }
+    let acc = raw[0].trim()
+    if !tms_is_acc(acc) {
+        return .None
+    }
+    let sh = TmsShift { kind: .Imm, value: 0 }
+    let smem_text = raw[1].trim().clone()
+    if raw.len() == 3 {
+        let .Some(s) = tms_parse_shift(raw[1].trim()) else { return .None }
+        sh = s
+    }
+    let dest_text = if raw.len() == 3 { raw[2].trim().clone() } else { smem_text }
+    let .Some(sm) = tms_parse_smem(dest_text) else { return .None }
+    let b = tms_read_acc("", "__a", acc)
+    let b = if sh.kind is .Imm && sh.value == 0 {
+        b
+    } else {
+        tms_emit_shift(b, "__r", "__a", sh, 0, false)
+    }
+    let src_reg = if sh.kind is .Imm && sh.value == 0 { "__a" } else { "__r" }
+    let b = if m == "stl" {
+        tms_copy_mask(b, "__w", src_reg, 0xffff)
+    } else {
+        let c = tms_add(b, "__w")
+        let c = tms_add(c, src_reg)
+        let c = tms_add(c, "16")
+        let c = tms_add(c, ">>")
+        let c = tms_add(c, "0xffff")
+        let c = tms_add(c, "&")
+        tms_add(c, "=")
+    }
+    let b = tms_emit_smem_ea(b, sm, "__ea")
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_ldu(raw: [str]) -> Option<str> {
+    if raw.len() != 2 || !tms_is_acc(raw[1].trim()) {
+        return .None
+    }
+    let dst = raw[1].trim()
+    let b = tms_read_smem("", raw[0].trim(), "__w")?
+    let b = tms_zero_extend16(b, "__a", "__w")
+    .Some(tms_write_acc(b, dst, "__a"))
+}
+
+priv fn tms_lift_ldr(raw: [str]) -> Option<str> {
+    if raw.len() != 2 || !tms_is_acc(raw[1].trim()) {
+        return .None
+    }
+    let dst = raw[1].trim()
+    let b = tms_read_smem("", raw[0].trim(), "__w")?
+    let b = tms_extend_sxm(b, "__a", "__w")
+    let b = tms_emit_shift_const(b, "__r", "__a", 16, 0, false)
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, "__r")
+    let b = tms_add(b, "0x8000")
+    let b = tms_add(b, "|")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    .Some(tms_write_acc(b, dst, "__r"))
+}
+
+priv fn tms_lift_ldm(raw: [str]) -> Option<str> {
+    if raw.len() != 2 || !tms_is_acc(raw[1].trim()) {
+        return .None
+    }
+    let dst = raw[1].trim()
+    let b = tms_read_mmr_op("", "__w", raw[0].trim())?
+    let b = tms_zero_extend16(b, "__a", "__w")
+    .Some(tms_write_acc(b, dst, "__a"))
+}
+
+priv fn tms_lift_stlm(raw: [str]) -> Option<str> {
+    if raw.len() != 2 || !tms_is_acc(raw[0].trim()) {
+        return .None
+    }
+    let acc = raw[0].trim()
+    let b = tms_read_acc("", "__a", acc)
+    let b = tms_copy_mask(b, "__w", "__a", 0xffff)
+    tms_write_mmr_op(b, raw[1].trim(), "__w")
+}
+
+priv fn tms_lift_stm(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let b = tms_load_imm16("", raw[0].trim(), "__w")?
+    let .Some(name) = tms_parse_mmr_name(raw[1].trim()) else { return .None }
+    .Some(tms_write_mmr(b, name, "__w"))
+}
+
+priv fn tms_parse_hex_operand(raw: str) -> Option<u64> {
+    let .Some(v) = tms_parse_hex_prefixed(raw.trim()) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn tms_lift_mvdm(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let dmad = tms_parse_hex_operand(raw[0])?
+    let .Some(name) = tms_parse_mmr_name(raw[1].trim()) else { return .None }
+    let b = tms_set_imm("", "__ea", dmad)
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    .Some(tms_write_mmr(b, name, "__w"))
+}
+
+priv fn tms_lift_mvmd(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(name) = tms_parse_mmr_name(raw[0].trim()) else { return .None }
+    let dmad = tms_parse_hex_operand(raw[1])?
+    let b = tms_read_mmr("", "__w", name)
+    let b = tms_set_imm(b, "__ea", dmad)
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_mvdk(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+    let dmad = tms_parse_hex_operand(raw[1])?
+    let b = tms_emit_smem_ea("", sm, "__ea")
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = tms_set_imm(b, "__ea", dmad)
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_mvkd(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let dmad = tms_parse_hex_operand(raw[0])?
+    let .Some(sm) = tms_parse_smem(raw[1].trim()) else { return .None }
+    let b = tms_set_imm("", "__ea", dmad)
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = tms_emit_smem_ea(b, sm, "__ea")
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_mvdd(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(sx) = tms_parse_smem(raw[0].trim()) else { return .None }
+    let .Some(sy) = tms_parse_smem(raw[1].trim()) else { return .None }
+    let b = tms_emit_smem_ea("", sx, "__ea")
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = tms_emit_smem_ea(b, sy, "__ea")
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_mvmm(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(nx) = tms_parse_mmr_name(raw[0].trim()) else { return .None }
+    let .Some(ny) = tms_parse_mmr_name(raw[1].trim()) else { return .None }
+    let b = tms_read_mmr("", "__w", nx)
+    .Some(tms_write_mmr(b, ny, "__w"))
+}
+
+priv fn tms_lift_mvpd(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let pmad = tms_parse_hex_operand(raw[0])?
+    let .Some(sm) = tms_parse_smem(raw[1].trim()) else { return .None }
+    let b = tms_set_imm("", "__ea", pmad)
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = tms_emit_smem_ea(b, sm, "__ea")
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+priv fn tms_lift_mvdp(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+    let pmad = tms_parse_hex_operand(raw[1])?
+    let b = tms_emit_smem_ea("", sm, "__ea")
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = tms_set_imm(b, "__ea", pmad)
+    .Some(tms_store_word_ea(b, "__ea", "__w"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multiply, MAC, square and LMS lifting.
+// ---------------------------------------------------------------------------------------------
+
+priv fn tms_prep_signed17_a(out: str, dst: str) -> str {
+    let b = tms_add(out, dst)
+    let b = tms_add(b, "a")
+    let b = tms_add(b, "16")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "0x1ffff")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "0x10000")
+    let b = tms_add(b, "^")
+    let b = tms_add(b, "0x10000")
+    let b = tms_add(b, "-")
+    tms_add(b, "=")
+}
+
+priv fn tms_write_t_raw(out: str, raw_reg: str) -> str {
+    tms_write_reg16(out, "t", raw_reg)
+}
+
+priv fn tms_t_read_raw(out: str, dst: str) -> str {
+    tms_read_reg16(out, dst, "t")
+}
+
+priv fn tms_lift_mpya(raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let op = raw[0].trim()
+    if tms_is_smem_text(op) {
+        let b = tms_read_smem("", op, "__w")?
+        let b = tms_prep_signed17_a(b, "__p")
+        let b = tms_prep_signed16(b, "__q", "__w")
+        let b = tms_mul_pq(b, "__r", false)
+        let b = tms_ov_from_guard(b, "__r", "b")
+        let b = tms_write_acc(b, "b", "__r")
+        return .Some(tms_write_t_raw(b, "__w"))
+    }
+    if tms_is_acc(op) {
+        let b = tms_prep_signed17_a("", "__p")
+        let b = tms_t_read_raw(b, "__w")
+        let b = tms_prep_signed16(b, "__q", "__w")
+        let b = tms_mul_pq(b, "__r", false)
+        let b = tms_ov_from_guard(b, "__r", op)
+        return .Some(tms_write_acc(b, op, "__r"))
+    }
+    .None
+}
+
+priv fn tms_lift_squr_family(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let dst = raw[1].trim()
+    if !tms_is_acc(dst) {
+        return .None
+    }
+    if raw[0].trim() == "a" {
+        if m != "squr" {
+            return .None
+        }
+        let b = tms_prep_signed17_a("", "__p")
+        let b = tms_set(b, "__q", "__p")
+        let b = tms_mul_pq(b, "__r", false)
+        let b = tms_ov_from_guard(b, "__r", dst)
+        return .Some(tms_write_acc(b, dst, "__r"))
+    }
+    if m == "squr" {
+        let b = tms_read_smem("", raw[0].trim(), "__w")?
+        let b = tms_prep_signed16(b, "__p", "__w")
+        let b = tms_set(b, "__q", "__p")
+        let b = tms_mul_pq(b, "__r", false)
+        let b = tms_ov_from_guard(b, "__r", dst)
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(tms_write_t_raw(b, "__w"))
+    }
+    // squra/squrs: src = src +/- Smem*Smem, T = Smem.
+    let b = tms_read_smem("", raw[0].trim(), "__w")?
+    let b = tms_prep_signed16(b, "__p", "__w")
+    let b = tms_set(b, "__q", "__p")
+    let b = tms_mul_pq(b, "__r", false)
+    let b = tms_copy_mask(b, "__b", "__r", TMS_ACC_MASK)
+    let b = tms_read_acc(b, "__a", dst)
+    let b = tms_emit_addsub(b, "__a", "__b", m == "squrs", 0, false, true, dst)
+    let b = tms_write_acc(b, dst, "__r")
+    .Some(tms_write_t_raw(b, "__w"))
+}
+
+priv fn tms_lift_mpy(m: str, raw: [str]) -> Option<str> {
+    let nops = raw.len()
+    if nops < 2 || nops > 3 {
+        return .None
+    }
+    let round = m == "mpyr"
+    let unsigned = m == "mpyu"
+    if nops == 2 {
+        let a = raw[0].trim()
+        let dst = raw[1].trim()
+        if !tms_is_acc(dst) {
+            return .None
+        }
+        if a.len() > 0 && a.byte(0) == '#' {
+            let b = tms_t_read_raw("", "__w")
+            let b = tms_prep_signed16(b, "__p", "__w")
+            let b = tms_load_imm16(b, a, "__w2")?
+            let b = tms_prep_signed16(b, "__q", "__w2")
+            let b = tms_mul_pq(b, "__r", round)
+            let b = tms_ov_from_guard(b, "__r", dst)
+            return .Some(tms_write_acc(b, dst, "__r"))
+        }
+        if tms_is_smem_text(a) {
+            let b = tms_read_smem("", a, "__w")?
+            let b = tms_t_read_raw(b, "__w2")
+            if unsigned {
+                let b = tms_prep_unsigned16(b, "__p", "__w2")
+                let b = tms_prep_unsigned16(b, "__q", "__w")
+                let b = tms_mul_pq(b, "__r", round)
+                let b = tms_ov_from_guard(b, "__r", dst)
+                return .Some(tms_write_acc(b, dst, "__r"))
+            }
+            let b = tms_prep_signed16(b, "__p", "__w2")
+            let b = tms_prep_signed16(b, "__q", "__w")
+            let b = tms_mul_pq(b, "__r", round)
+            let b = tms_ov_from_guard(b, "__r", dst)
+            return .Some(tms_write_acc(b, dst, "__r"))
+        }
+        return .None
+    }
+    // Three operands: Smem,#lk,dst or Xmem,Ymem,dst.
+    let dst = raw[2].trim()
+    if !tms_is_acc(dst) {
+        return .None
+    }
+    if tms_is_smem_text(raw[0].trim()) && raw[1].trim().len() > 0 && raw[1].trim().byte(0) == '#' {
+        let b = tms_read_smem("", raw[0].trim(), "__w")?
+        let b = tms_prep_signed16(b, "__p", "__w")
+        let b = tms_load_imm16(b, raw[1].trim(), "__w2")?
+        let b = tms_prep_signed16(b, "__q", "__w2")
+        let b = tms_mul_pq(b, "__r", round)
+        let b = tms_ov_from_guard(b, "__r", dst)
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(tms_write_t_raw(b, "__w"))
+    }
+    if tms_is_smem_text(raw[0].trim()) && tms_is_smem_text(raw[1].trim()) {
+        let b = tms_read_smem("", raw[0].trim(), "__w")?
+        let b = tms_read_smem(b, raw[1].trim(), "__w2")?
+        if unsigned {
+            let b = tms_prep_unsigned16(b, "__p", "__w")
+            let b = tms_prep_unsigned16(b, "__q", "__w2")
+            let b = tms_mul_pq(b, "__r", round)
+            let b = tms_ov_from_guard(b, "__r", dst)
+            let b = tms_write_acc(b, dst, "__r")
+            return .Some(tms_write_t_raw(b, "__w"))
+        }
+        let b = tms_prep_signed16(b, "__p", "__w")
+        let b = tms_prep_signed16(b, "__q", "__w2")
+        let b = tms_mul_pq(b, "__r", round)
+        let b = tms_ov_from_guard(b, "__r", dst)
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(tms_write_t_raw(b, "__w"))
+    }
+    .None
+}
+
+priv fn tms_lift_mac(m: str, raw: [str]) -> Option<str> {
+    let nops = raw.len()
+    if nops < 2 || nops > 4 {
+        return .None
+    }
+    let is_sub = m == "mas" || m == "masr"
+    let round = m == "macr" || m == "masr"
+    let src_acc = ""
+    let dst_acc = ""
+    let prod_kind: u64 = 0 // 1 = T * Smem, 2 = T * #lk, 3 = Smem * #lk, 4 = Xmem * Ymem
+    let p0 = raw[0].trim()
+    let p0_imm = p0.len() > 0 && p0.byte(0) == '#'
+    let p0_smem = tms_is_smem_text(p0)
+    if nops == 2 {
+        dst_acc = raw[1].trim().clone()
+        if !tms_is_acc(dst_acc) {
+            return .None
+        }
+        src_acc = dst_acc.clone()
+        if p0_imm {
+            prod_kind = 2
+        } else if p0_smem {
+            prod_kind = 1
+        } else {
+            return .None
+        }
+    } else if nops == 3 {
+        let p1 = raw[1].trim()
+        let p2 = raw[2].trim()
+        if p0_imm {
+            // MAC #lk, src[, dst]
+            if !tms_is_acc(p1) {
+                return .None
+            }
+            src_acc = p1.clone()
+            if tms_is_acc(p2) {
+                dst_acc = p2.clone()
+                prod_kind = 2
+            } else {
+                return .None
+            }
+        } else if p0_smem && tms_is_acc(p2) && tms_is_acc(p1) {
+            // Not emitted by the decoder; reject.
+            return .None
+        } else if p0_smem && tms_is_acc(p1) && tms_is_acc(p2) {
+            return .None
+        } else if p0_smem && p1.len() > 0 && p1.byte(0) == '#' && tms_is_acc(p2) {
+            // MAC Smem, #lk, src (dst = src)
+            prod_kind = 3
+            src_acc = p2.clone()
+            dst_acc = p2.clone()
+        } else if p0_smem && tms_is_smem_text(p1) && tms_is_acc(p2) {
+            // MAC Xmem, Ymem, src
+            prod_kind = 4
+            src_acc = p2.clone()
+            dst_acc = p2.clone()
+        } else if tms_is_acc(p0) && tms_is_acc(p1) && tms_is_acc(p2) {
+            return .None
+        } else {
+            return .None
+        }
+    } else {
+        // 4 operands: Smem,#lk,src,dst or Xmem,Ymem,src,dst.
+        let p1 = raw[1].trim()
+        let src = raw[2].trim()
+        let dst = raw[3].trim()
+        if !tms_is_acc(src) || !tms_is_acc(dst) {
+            return .None
+        }
+        src_acc = src.clone()
+        dst_acc = dst.clone()
+        if p0_smem && p1.len() > 0 && p1.byte(0) == '#' {
+            prod_kind = 3
+        } else if p0_smem && tms_is_smem_text(p1) {
+            prod_kind = 4
+        } else {
+            return .None
+        }
+    }
+    let b = ""
+    if prod_kind == 1 {
+        let b1 = tms_read_smem(b, p0, "__w")?
+        let b1 = tms_prep_signed16(b1, "__q", "__w")
+        let b1 = tms_t_read_raw(b1, "__w2")
+        let b1 = tms_prep_signed16(b1, "__p", "__w2")
+        .Some(tms_lift_mac_finish(b1, src_acc, dst_acc, is_sub, round))
+    } else if prod_kind == 2 {
+        let .Some(iv) = tms_parse_imm(p0) else { return .None }
+        let bits = tms_i64_bits(iv, 16)
+        let b1 = tms_t_read_raw("", "__w")
+        let b1 = tms_prep_signed16(b1, "__p", "__w")
+        let b1 = tms_set_imm(b1, "__w2", bits)
+        let b1 = tms_prep_signed16(b1, "__q", "__w2")
+        .Some(tms_lift_mac_finish(b1, src_acc, dst_acc, is_sub, round))
+    } else if prod_kind == 3 {
+        let b1 = tms_read_smem("", p0, "__w")?
+        let b1 = tms_prep_signed16(b1, "__p", "__w")
+        let b1 = tms_load_imm16(b1, raw[1].trim(), "__w2")?
+        let b1 = tms_prep_signed16(b1, "__q", "__w2")
+        let b1 = tms_lift_mac_finish(b1, src_acc, dst_acc, is_sub, round)
+        .Some(tms_write_t_raw(b1, "__w"))
+    } else if prod_kind == 4 {
+        let b1 = tms_read_smem("", p0, "__w")?
+        let b1 = tms_read_smem(b1, raw[1].trim(), "__w2")?
+        let b1 = tms_prep_signed16(b1, "__p", "__w")
+        let b1 = tms_prep_signed16(b1, "__q", "__w2")
+        let b1 = tms_lift_mac_finish(b1, src_acc, dst_acc, is_sub, round)
+        .Some(tms_write_t_raw(b1, "__w"))
+    } else {
+        return .None
+    }
+}
+
+priv fn tms_lift_mac_finish(
+    out: str,
+    src_acc: str,
+    dst_acc: str,
+    is_sub: bool,
+    round: bool,
+) -> str {
+    let b = tms_copy_mask(out, "__a", src_acc, TMS_ACC_MASK)
+    let b = tms_add(b, "__p")
+    let b = tms_add(b, "__p")
+    let b = tms_add(b, "__q")
+    let b = tms_add(b, "*")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    // Apply FRCT to the product in __p.
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, "st1")
+    let b = tms_add(b, "6")
+    let b = tms_add(b, ">>")
+    let b = tms_add(b, "1")
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_add(b, "__p")
+    let b = tms_add(b, "__p")
+    let b = tms_add(b, "__v")
+    let b = tms_add(b, "<<")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_set(b, "__b", "__p")
+    let b = tms_emit_addsub(b, "__a", "__b", is_sub, 0, false, true, dst_acc)
+    let b = if round {
+        let c = tms_add(b, "__r")
+        let c = tms_add(c, "__r")
+        let c = tms_add(c, "0x8000")
+        let c = tms_add(c, "+")
+        let c = tms_add(c, "0xffffff0000")
+        let c = tms_add(c, "&")
+        tms_add(c, "=")
+    } else {
+        b
+    }
+    tms_write_acc(b, dst_acc, "__r")
+}
+
+priv fn tms_lift_macsu(raw: [str]) -> Option<str> {
+    if raw.len() != 3 {
+        return .None
+    }
+    let dst = raw[2].trim()
+    if !tms_is_acc(dst) {
+        return .None
+    }
+    let b = tms_read_smem("", raw[0].trim(), "__w")?
+    let b = tms_read_smem(b, raw[1].trim(), "__w2")?
+    let b = tms_prep_unsigned16(b, "__p", "__w")
+    let b = tms_prep_signed16(b, "__q", "__w2")
+    let b = tms_lift_mac_finish(b, dst, dst, false, false)
+    .Some(tms_write_t_raw(b, "__w"))
+}
+
+priv fn tms_lift_macp(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 3 {
+        return .None
+    }
+    let dst = raw[2].trim()
+    if !tms_is_acc(dst) {
+        return .None
+    }
+    let pmad = tms_parse_hex_operand(raw[1])?
+    let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+    let b = tms_emit_smem_ea("", sm, "__ea")
+    let b = tms_load_word_ea(b, "__ea", "__w")
+    let b = if m == "macd" {
+        // Delay-memory write: (Smem + 1) = Smem.
+        let c = tms_add(b, "__ea2")
+        let c = tms_add(c, "__ea")
+        let c = tms_add(c, "1")
+        let c = tms_add(c, "+")
+        let c = tms_add(c, "0xffff")
+        let c = tms_add(c, "&")
+        let c = tms_add(c, "=")
+        tms_store_word_ea(c, "__ea2", "__w")
+    } else {
+        b
+    }
+    let b = tms_set_imm(b, "__ea", pmad)
+    let b = tms_load_word_ea(b, "__ea", "__w2")
+    let b = tms_prep_signed16(b, "__p", "__w")
+    let b = tms_prep_signed16(b, "__q", "__w2")
+    let b = tms_lift_mac_finish(b, dst, dst, false, false)
+    .Some(tms_write_t_raw(b, "__w"))
+}
+
+priv fn tms_lift_lms(raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let b = tms_read_smem("", raw[0].trim(), "__w")?
+    let b = tms_read_smem(b, raw[1].trim(), "__w2")?
+    // A = A + (Xmem << 16) + 0x8000
+    let b = tms_read_acc(b, "__a", "a")
+    let b = tms_extend_sxm(b, "__b", "__w")
+    let b = tms_emit_shift_const(b, "__b", "__b", 16, 0, false)
+    let b = tms_add(b, "__b")
+    let b = tms_add(b, "__b")
+    let b = tms_add(b, "0x8000")
+    let b = tms_add(b, "+")
+    let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+    let b = tms_add(b, "&")
+    let b = tms_add(b, "=")
+    let b = tms_emit_addsub(b, "__a", "__b", false, 0, true, true, "a")
+    let b = tms_write_acc(b, "a", "__r")
+    // B = B + Xmem * Ymem
+    let b = tms_read_acc(b, "__a", "b")
+    let b = tms_prep_signed16(b, "__p", "__w")
+    let b = tms_prep_signed16(b, "__q", "__w2")
+    let b = tms_mul_pq(b, "__r", false)
+    let b = tms_copy_mask(b, "__b", "__r", TMS_ACC_MASK)
+    let b = tms_emit_addsub(b, "__a", "__b", false, 0, false, true, "b")
+    .Some(tms_write_acc(b, "b", "__r"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unary, shift, rotate, compare, and test instructions.
+// ---------------------------------------------------------------------------------------------
+
+priv fn tms_lift_unary(m: str, raw: [str]) -> Option<str> {
+    let nops = raw.len()
+    if m == "abs" || m == "sat" || m == "rol" || m == "ror" || m == "roltc" || m == "sftc" {
+        if nops != 1 || !tms_is_acc(raw[0].trim()) {
+            return .None
+        }
+        let acc = raw[0].trim()
+        if m == "abs" {
+            let b = tms_read_acc("", "__a", acc)
+            let b = tms_set(b, "__r", "__a")
+            let b = tms_copy_mask(b, "__c", "__a", TMS_ACC_SIGN)
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "?{")
+            let b = tms_add(b, "__r")
+            let b = tms_add(b, "0")
+            let b = tms_add(b, "__a")
+            let b = tms_add(b, "-")
+            let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "}")
+            let b = tms_ov_from_guard(b, "__r", acc)
+            // Clear C for negative inputs (subtraction from zero borrows); positive leaves C.
+            let b = tms_copy_mask(b, "__c", "__a", TMS_ACC_SIGN)
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "?{")
+            let b = tms_clear_st0_flag_const(b, TMS_ST0_C)
+            let b = tms_add(b, "}")
+            let b = tms_write_acc(b, acc, "__r")
+            return .Some(b)
+        }
+        if m == "sat" {
+            let b = tms_read_acc("", "__a", acc)
+            let b = tms_add(b, "__t")
+            let b = tms_add(b, "__a")
+            let b = tms_add(b, "31")
+            let b = tms_add(b, ">>")
+            let b = tms_add(b, "0x1ff")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "__v")
+            let b = tms_add(b, "__t")
+            let b = tms_add(b, "0")
+            let b = tms_add(b, "!=")
+            let b = tms_add(b, "__t")
+            let b = tms_add(b, "0x1ff")
+            let b = tms_add(b, "!=")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_set(b, "__r", "__a")
+            let b = tms_add(b, "__v")
+            let b = tms_add(b, "?{")
+            let b = tms_copy_mask(b, "__c", "__a", TMS_ACC_SIGN)
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "?{")
+            let b = tms_set_imm(b, "__r", 0xff80000000)
+            let b = tms_add(b, "}")
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "!")
+            let b = tms_add(b, "?{")
+            let b = tms_set_imm(b, "__r", 0x007fffffff)
+            let b = tms_add(b, "}")
+            let b = tms_add(b, "}")
+            let ov_mask = if acc == "a" { TMS_ST0_OVA } else { TMS_ST0_OVB }
+            let b = tms_or_st0_flag(b, ov_mask, "__v")
+            let b = tms_write_acc(b, acc, "__r")
+            return .Some(b)
+        }
+        if m == "rol" || m == "roltc" {
+            let b = tms_read_acc("", "__a", acc)
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "st0")
+            let b = tms_add(b, "0x800")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "0")
+            let b = tms_add(b, "!=")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "__n")
+            let b = tms_add(b, "st0")
+            let b = tms_add(b, "0x1000")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "0")
+            let b = tms_add(b, "!=")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "__v")
+            let b = tms_add(b, "__a")
+            let b = tms_add(b, "31")
+            let b = tms_add(b, ">>")
+            let b = tms_add(b, "1")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "__r")
+            let b = tms_add(b, "__a")
+            let b = tms_add(b, "1")
+            let b = tms_add(b, "<<")
+            let b = tms_add(b, "0xffffffff")
+            let b = tms_add(b, "&")
+            if m == "rol" {
+                b = tms_add(b, "__c")
+            } else {
+                b = tms_add(b, "__n")
+            }
+            let b = tms_add(b, "|")
+            let b = tms_add(b, "0xffffffff")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_set_st0_flag(b, TMS_ST0_C, "__v")
+            let b = tms_write_acc(b, acc, "__r")
+            return .Some(b)
+        }
+        if m == "ror" {
+            let b = tms_read_acc("", "__a", acc)
+            let b = tms_copy_mask(b, "__s", "__a", 0xffffffff)
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "st0")
+            let b = tms_add(b, "0x800")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "0")
+            let b = tms_add(b, "!=")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "__v")
+            let b = tms_add(b, "__s")
+            let b = tms_add(b, "1")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_add(b, "__r")
+            let b = tms_add(b, "__s")
+            let b = tms_add(b, "1")
+            let b = tms_add(b, ">>")
+            let b = tms_add(b, "__c")
+            let b = tms_add(b, "31")
+            let b = tms_add(b, "<<")
+            let b = tms_add(b, "|")
+            let b = tms_add(b, "0xffffffff")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_set_st0_flag(b, TMS_ST0_C, "__v")
+            let b = tms_write_acc(b, acc, "__r")
+            return .Some(b)
+        }
+        // sftc
+        let b = tms_read_acc("", "__a", acc)
+        let b = tms_copy_mask(b, "__s", "__a", 0x80000000)
+        let b = tms_add(b, "__t")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "30")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "__s")
+        let b = tms_add(b, "31")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "__t")
+        let b = tms_add(b, "==")
+        let b = tms_add(b, "=")
+        let b = tms_set(b, "__r", "__a")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "?{")
+        let b = tms_add(b, "__r")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "0xff00000000")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "<<")
+        let b = tms_add(b, "0xffffffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "|")
+        let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "}")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "!")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        let b = tms_write_acc(b, acc, "__r")
+        return .Some(b)
+    }
+    if m == "neg" || m == "cmpl" || m == "rnd" {
+        if nops < 1 || nops > 2 || !tms_is_acc(raw[0].trim()) {
+            return .None
+        }
+        let src = raw[0].trim()
+        let dst = if nops == 2 {
+            if !tms_is_acc(raw[1].trim()) {
+                return .None
+            }
+            raw[1].trim().clone()
+        } else {
+            src.clone()
+        }
+        let b = tms_read_acc("", "__b", src)
+        if m == "cmpl" {
+            let b = tms_add(b, "__r")
+            let b = tms_add(b, "__b")
+            let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+            let b = tms_add(b, "^")
+            let b = tms_add(b, tms_hex(TMS_ACC_MASK))
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_write_acc(b, dst, "__r")
+            return .Some(b)
+        }
+        if m == "rnd" {
+            let b = tms_add(b, "__r")
+            let b = tms_add(b, "__b")
+            let b = tms_add(b, "0x8000")
+            let b = tms_add(b, "+")
+            let b = tms_add(b, "0xffffff0000")
+            let b = tms_add(b, "&")
+            let b = tms_add(b, "=")
+            let b = tms_write_acc(b, dst, "__r")
+            return .Some(b)
+        }
+        let b = tms_set_imm(b, "__a", 0)
+        let b = tms_emit_addsub(b, "__a", "__b", true, 0, true, true, dst)
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(b)
+    }
+    if m == "max" || m == "min" {
+        if nops != 1 || !tms_is_acc(raw[0].trim()) {
+            return .None
+        }
+        let dst = raw[0].trim()
+        let b = tms_read_acc("", "__a", "a")
+        let b = tms_read_acc(b, "__b", "b")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+        let b = tms_add(b, "^")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__q")
+        let b = tms_add(b, "__b")
+        let b = tms_add(b, tms_hex(TMS_ACC_SIGN))
+        let b = tms_add(b, "^")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "__q")
+        let b = tms_add(b, if m == "max" { ">" } else { "<" })
+        let b = tms_add(b, "=")
+        let b = tms_set(b, "__r", "__b")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "?{")
+        let b = tms_add(b, "__r")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "}")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "!")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_C, "__c")
+        let b = tms_write_acc(b, dst, "__r")
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn tms_lift_sft(m: str, raw: [str]) -> Option<str> {
+    if raw.len() < 2 || raw.len() > 3 {
+        return .None
+    }
+    let src = raw[0].trim()
+    if !tms_is_acc(src) {
+        return .None
+    }
+    let .Some(sh) = tms_parse_shift(raw[1].trim()) else { return .None }
+    let dst = if raw.len() == 3 {
+        if !tms_is_acc(raw[2].trim()) {
+            return .None
+        }
+        raw[2].trim().clone()
+    } else {
+        src.clone()
+    }
+    let mode: u64 = if m == "sftl" { 1 } else { 2 }
+    let b = tms_read_acc("", "__a", src)
+    let b = tms_emit_shift(b, "__r", "__a", sh, mode, true)
+    let b = if m == "sfta" {
+        tms_ov_from_guard(b, "__r", dst)
+    } else {
+        b
+    }
+    let b = tms_write_acc(b, dst, "__r")
+    .Some(b)
+}
+
+priv fn tms_lift_test(m: str, raw: [str]) -> Option<str> {
+    if m == "cmps" {
+        if raw.len() != 2 || !tms_is_acc(raw[0].trim()) {
+            return .None
+        }
+        let src = raw[0].trim()
+        let .Some(sm) = tms_parse_smem(raw[1].trim()) else { return .None }
+        let b = tms_read_acc("", "__a", src)
+        let b = tms_copy_mask(b, "__p", "__a", 0xffff)
+        let b = tms_copy_mask(b, "__q", "__a", 0xffff)
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "__a")
+        let b = tms_add(b, "16")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__t")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "0x8000")
+        let b = tms_add(b, "^")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__n")
+        let b = tms_add(b, "__q")
+        let b = tms_add(b, "0x8000")
+        let b = tms_add(b, "^")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "__t")
+        let b = tms_add(b, "__n")
+        let b = tms_add(b, ">")
+        let b = tms_add(b, "=")
+        let b = tms_set(b, "__r", "__q")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "?{")
+        let b = tms_add(b, "__r")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "}")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__v")
+        let b = tms_add(b, "!")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        let b = tms_add(b, "trn")
+        let b = tms_add(b, "trn")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "<<")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "|")
+        let b = tms_add(b, "0xffff")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_emit_smem_ea(b, sm, "__ea")
+        let b = tms_store_word_ea(b, "__ea", "__r")
+        return .Some(b)
+    }
+    if m == "cmpm" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+        let b = tms_emit_smem_ea("", sm, "__ea")
+        let b = tms_load_word_ea(b, "__ea", "__w")
+        let .Some(iv) = tms_parse_imm(raw[1].trim()) else { return .None }
+        let bits = tms_i64_bits(iv, 16)
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__w")
+        let b = tms_add(b, tms_hex(bits))
+        let b = tms_add(b, "==")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        return .Some(b)
+    }
+    if m == "cmpr" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let cc = raw[0].trim()
+        let .Some(arx) = tms_parse_ar_name(raw[1].trim()) else { return .None }
+        let arname = "ar${arx}"
+        let b = tms_copy_mask("", "__p", arname, 0xffff)
+        let b = tms_copy_mask(b, "__q", "ar0", 0xffff)
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__p")
+        let b = tms_add(b, "__q")
+        if cc == "eq" {
+            b = tms_add(b, "==")
+        } else if cc == "lt" {
+            b = tms_add(b, "<")
+        } else if cc == "gt" {
+            b = tms_add(b, ">")
+        } else if cc == "neq" {
+            b = tms_add(b, "!=")
+        } else {
+            return .None
+        }
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        return .Some(b)
+    }
+    if m == "bit" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+        let .Some(iv) = tms_parse_imm(raw[1].trim()) else { return .None }
+        if iv < 0 || iv > 15 {
+            return .None
+        }
+        let bitpos = 15 - iv.to_u64()
+        let b = tms_emit_smem_ea("", sm, "__ea")
+        let b = tms_load_word_ea(b, "__ea", "__w")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__w")
+        let b = tms_add(b, tms_hex(bitpos))
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        return .Some(b)
+    }
+    if m == "bitf" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+        let .Some(iv) = tms_parse_imm(raw[1].trim()) else { return .None }
+        let bits = tms_i64_bits(iv, 16)
+        let b = tms_emit_smem_ea("", sm, "__ea")
+        let b = tms_load_word_ea(b, "__ea", "__w")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__w")
+        let b = tms_add(b, tms_hex(bits))
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "0")
+        let b = tms_add(b, "!=")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        return .Some(b)
+    }
+    if m == "bitt" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(sm) = tms_parse_smem(raw[0].trim()) else { return .None }
+        let b = tms_emit_smem_ea("", sm, "__ea")
+        let b = tms_load_word_ea(b, "__ea", "__w")
+        let b = tms_add(b, "__n")
+        let b = tms_add(b, "t")
+        let b = tms_add(b, "15")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "15")
+        let b = tms_add(b, "^")
+        let b = tms_add(b, "=")
+        let b = tms_add(b, "__c")
+        let b = tms_add(b, "__w")
+        let b = tms_add(b, "__n")
+        let b = tms_add(b, ">>")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "=")
+        let b = tms_set_st0_flag(b, TMS_ST0_TC, "__c")
+        return .Some(b)
+    }
+    .None
+}
+
+@derive(Copy)
+struct TmsBit {
+    st1: bool
+    mask: u64
+}
+
+priv fn tms_status_bit(raw: str) -> Option<TmsBit> {
+    let text = raw.trim()
+    if text == "ovb" {
+        return .Some(TmsBit { st1: false, mask: 0x0200 })
+    }
+    if text == "ova" {
+        return .Some(TmsBit { st1: false, mask: 0x0400 })
+    }
+    if text == "c" {
+        return .Some(TmsBit { st1: false, mask: 0x0800 })
+    }
+    if text == "tc" {
+        return .Some(TmsBit { st1: false, mask: 0x1000 })
+    }
+    if text == "cmpt" {
+        return .Some(TmsBit { st1: true, mask: 0x0020 })
+    }
+    if text == "frct" {
+        return .Some(TmsBit { st1: true, mask: 0x0040 })
+    }
+    if text == "c16" {
+        return .Some(TmsBit { st1: true, mask: 0x0080 })
+    }
+    if text == "sxm" {
+        return .Some(TmsBit { st1: true, mask: 0x0100 })
+    }
+    if text == "ovm" {
+        return .Some(TmsBit { st1: true, mask: 0x0200 })
+    }
+    if text == "intm" {
+        return .Some(TmsBit { st1: true, mask: 0x0800 })
+    }
+    if text == "hm" {
+        return .Some(TmsBit { st1: true, mask: 0x1000 })
+    }
+    if text == "xf" {
+        return .Some(TmsBit { st1: true, mask: 0x2000 })
+    }
+    if text == "cpl" {
+        return .Some(TmsBit { st1: true, mask: 0x4000 })
+    }
+    if text == "braf" {
+        return .Some(TmsBit { st1: true, mask: 0x8000 })
+    }
+    let .Some(b) = tms_parse_dec_u64(text, 15) else { return .None }
+    if b == 10 {
+        return .Some(TmsBit { st1: true, mask: 1 << b })
+    }
+    if b <= 8 || b >= 13 {
+        return .Some(TmsBit { st1: false, mask: 1 << b })
+    }
+    .None
+}
+
+priv fn tms_lift_status(m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(bit) = tms_status_bit(raw[0].trim()) else { return .None }
+    let set = m == "ssbx"
+    if bit.st1 {
+        .Some(tms_set_st1_flag_const("", bit.mask, set))
+    } else {
+        .Some(tms_set_st0_flag_const("", bit.mask, set))
+    }
+}
+
+priv fn tms_lift_system(m: str, insn: Instruction, raw: [str]) -> Option<str> {
+    if m == "nop" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "idle" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(n) = tms_parse_dec_u64(raw[0].trim(), 3) else { return .None }
+        if n < 1 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "reset" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(tms_set_imm("", "pc", 0x1ff00))
+    }
+    if m == "intr" || m == "trap" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(iv) = tms_parse_imm(raw[0].trim()) else { return .None }
+        if iv < 0 || iv > 31 {
+            return .None
+        }
+        let n = iv.to_u64()
+        let next = tms_fallthrough(insn)?
+        let b = tms_push_imm_word("", (next >> 1) & 0xffff)
+        let b = if m == "intr" {
+            tms_set_st1_flag_const(b, TMS_ST1_INTM, true)
+        } else {
+            b
+        }
+        let b = tms_add(b, "pc")
+        let b = tms_add(b, "pmst")
+        let b = tms_add(b, "0xff80")
+        let b = tms_add(b, "&")
+        let b = tms_add(b, "1")
+        let b = tms_add(b, "<<")
+        let b = tms_add(b, tms_hex(n * 8))
+        let b = tms_add(b, "+")
+        let b = tms_add(b, "=")
+        return .Some(b)
+    }
+    if m == "ssbx" || m == "rsbx" {
+        return tms_lift_status(m, raw)
+    }
+    if m == "xc" {
+        if raw.len() < 2 {
+            return .None
+        }
+        let .Some(n) = tms_parse_dec_u64(raw[0].trim(), 2) else { return .None }
+        if n != 1 && n != 2 {
+            return .None
+        }
+        let b = tms_add("", "__xc")
+        let b = tms_emit_cond(b, raw, 1)?
+        let b = tms_add(b, "=")
+        return .Some(tms_set_imm(b, "__xc_n", n))
+    }
+    if m == "rpt" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let a = raw[0].trim()
+        if a.len() > 0 && a.byte(0) == '#' {
+            let .Some(iv) = tms_parse_imm(a) else { return .None }
+            return .Some(tms_set_imm("", "rc", tms_i64_bits(iv, 16)))
+        }
+        let b = tms_read_smem("", a, "__w")?
+        return .Some(tms_write_reg16(b, "rc", "__w"))
+    }
+    if m == "rptz" {
+        if raw.len() != 2 || !tms_is_acc(raw[0].trim()) {
+            return .None
+        }
+        let acc = raw[0].trim()
+        let .Some(iv) = tms_parse_imm(raw[1].trim()) else { return .None }
+        let b = tms_set_imm("", "__r", 0)
+        let b = tms_write_acc(b, acc, "__r")
+        return .Some(tms_set_imm(b, "rc", tms_i64_bits(iv, 16)))
+    }
+    .None
+}
+
+/// Lifts one decoded TMS320C54x instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed/oversized instructions (never traps).
+pub fn lift_tms320(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > TMS_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > TMS_MAX_TEXT || insn.size > 8 {
+        return .None
+    }
+    if m == "???" {
+        return .None
+    }
+    let raw = tms_split_ops(insn.operands)?
+    if m == "nop" || m == "idle" || m == "reset" || m == "intr" || m == "trap"
+        || m == "ssbx" || m == "rsbx" || m == "xc" || m == "rpt" || m == "rptz" {
+        return tms_lift_system(m, insn, raw)
+    }
+    if m == "add" || m == "sub" || m == "and" || m == "or" || m == "xor" {
+        return tms_lift_alu_generic(m, raw)
+    }
+    if m == "addc" || m == "subb" || m == "adds" || m == "subs" || m == "subc" {
+        return tms_lift_addc_subb(m, raw)
+    }
+    if m == "addm" || m == "andm" || m == "orm" || m == "xorm" {
+        return tms_lift_mem_arith(m, raw)
+    }
+    if m == "ld" {
+        return tms_lift_ld(raw)
+    }
+    if m == "st" {
+        return tms_lift_st(raw)
+    }
+    if m == "stl" || m == "sth" {
+        return tms_lift_stl_sth(m, raw)
+    }
+    if m == "ldu" {
+        return tms_lift_ldu(raw)
+    }
+    if m == "ldr" {
+        return tms_lift_ldr(raw)
+    }
+    if m == "ldm" {
+        return tms_lift_ldm(raw)
+    }
+    if m == "stlm" {
+        return tms_lift_stlm(raw)
+    }
+    if m == "stm" {
+        return tms_lift_stm(raw)
+    }
+    if m == "mvdm" {
+        return tms_lift_mvdm(raw)
+    }
+    if m == "mvmd" {
+        return tms_lift_mvmd(raw)
+    }
+    if m == "mvdk" {
+        return tms_lift_mvdk(raw)
+    }
+    if m == "mvkd" {
+        return tms_lift_mvkd(raw)
+    }
+    if m == "mvdd" {
+        return tms_lift_mvdd(raw)
+    }
+    if m == "mvmm" {
+        return tms_lift_mvmm(raw)
+    }
+    if m == "mvpd" {
+        return tms_lift_mvpd(raw)
+    }
+    if m == "mvdp" {
+        return tms_lift_mvdp(raw)
+    }
+    if m == "lms" {
+        return tms_lift_lms(raw)
+    }
+    if m == "mpya" {
+        return tms_lift_mpya(raw)
+    }
+    if m == "squr" || m == "squra" || m == "squrs" {
+        return tms_lift_squr_family(m, raw)
+    }
+    if m == "mpy" || m == "mpyr" || m == "mpyu" {
+        return tms_lift_mpy(m, raw)
+    }
+    if m == "mac" || m == "macr" || m == "mas" || m == "masr" {
+        return tms_lift_mac(m, raw)
+    }
+    if m == "macsu" {
+        return tms_lift_macsu(raw)
+    }
+    if m == "macp" || m == "macd" {
+        return tms_lift_macp(m, raw)
+    }
+    if m == "sftl" || m == "sfta" {
+        return tms_lift_sft(m, raw)
+    }
+    if m == "abs" || m == "neg" || m == "cmpl" || m == "rnd" || m == "sat" || m == "max"
+        || m == "min" || m == "rol" || m == "ror" || m == "roltc" || m == "sftc" {
+        return tms_lift_unary(m, raw)
+    }
+    if m == "cmps" || m == "cmpm" || m == "cmpr" || m == "bit" || m == "bitf" || m == "bitt" {
+        return tms_lift_test(m, raw)
+    }
+    if m == "b" || m == "bd" {
+        return tms_lift_branch(insn, raw, false)
+    }
+    if m == "fb" || m == "fbd" {
+        return tms_lift_branch(insn, raw, true)
+    }
+    if m == "bc" || m == "bcd" {
+        return tms_lift_cond_branch(insn, raw, false)
+    }
+    if m == "cc" || m == "ccd" {
+        return tms_lift_cond_branch(insn, raw, true)
+    }
+    if m == "call" || m == "calld" {
+        return tms_lift_call(insn, raw, false)
+    }
+    if m == "fcall" || m == "fcalld" {
+        return tms_lift_call(insn, raw, true)
+    }
+    if m == "bacc" || m == "baccd" {
+        return tms_lift_acc_branch(raw, false, false, insn)
+    }
+    if m == "fbacc" || m == "fbaccd" {
+        return tms_lift_acc_branch(raw, true, false, insn)
+    }
+    if m == "cala" || m == "calad" {
+        return tms_lift_acc_branch(raw, false, true, insn)
+    }
+    if m == "fcala" || m == "fcalad" {
+        return tms_lift_acc_branch(raw, true, true, insn)
+    }
+    if m == "banz" || m == "banzd" {
+        return tms_lift_banz(insn, raw)
+    }
+    if m == "ret" || m == "retd" || m == "retf" || m == "retfd" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(tms_lift_ret("", false))
+    }
+    if m == "rete" || m == "reted" || m == "frete" || m == "freted" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(tms_lift_ret("", true))
+    }
+    if m == "rc" || m == "rcd" {
+        return tms_lift_cond_ret(insn, raw)
+    }
+    .None
+}
+
+/// Decodes and lifts one TMS320C54x instruction at `addr` from `img` (`.None` when
+/// undecodable, truncated, unsupported, or malformed).
+pub fn lift_tms320_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 8) else { return .None }
+    let .Some(insn) = decode_tms320(buf.view_of(), addr) else { return .None }
+    lift_tms320(insn)
+}
