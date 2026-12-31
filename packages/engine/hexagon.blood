@@ -1,0 +1,436 @@
+/// Pure-Blood Qualcomm Hexagon (classic 32-bit little-endian packet) disassembler subset.
+///
+/// Hexagon instructions are fixed 32-bit little-endian words inside packets. Bits 15:14 of
+/// every 32-bit word are the packet parse bits, not instruction bits. `decode_hexagon` decodes
+/// exactly one 32-bit word per call (four input bytes, `size = 4`) and masks the parse bits
+/// before matching:
+/// - `01` / `10` / `11`: decoded as a normal 32-bit instruction. `10` is the packet-level
+///   `:endloop0` / `:endloop1` annotation (on the first/second word of a packet); packet
+///   framing is intentionally not emitted as separate instructions here.
+/// - `00`: duplex instruction or constant extender; not decoded and reported as `???`.
+///
+/// Inputs shorter than 4 bytes return `.None`. Any unrecognised or malformed 32-bit word
+/// decodes as a 4-byte `???` instruction whose operand is the full raw word as `0x`-prefixed
+/// eight-digit lowercase hex (`??? 0x12345678`), so linear disassembly always advances by 4
+/// without trapping.
+///
+/// Covered classic C-class subset:
+/// - System/flow: `nop`, `brkpt`, `trap0`, `jumpr` (with `ret` printed for `jumpr r31`),
+///   `jump`, `call`, conditional `jump`/`call` (`if (pN)`), `loop0`, `loop1`.
+/// - Moves/immediate: `mov`, `movi` (`Rd = #s16`), `add` immediate (`Rd = add(Rs, #s16)`),
+///   `and`/`or` immediate (`#s10`), compare immediate (`#s10`), shift immediate (`#u5`).
+/// - Register ALU: `add`, `sub`, `and`, `or`, `xor`, `asl`, `lsr`, `asr`, `lsl`, `mul`
+///   (Hexagon `mpy` encoding), `mux`, `cmpeq`/`cmpgt`/`cmpgtu` (`cmp.eq`/`cmp.gt`/`cmp.gtu`).
+/// - Data: loads `memb`/`memub`/`memh`/`memuh`/`memw`/`memd` and stores
+///   `memb`/`memh`/`memw`/`memd` with signed scaled displacements and `rN:rN-1` register
+///   pairs for `memd`.
+///
+/// Formatting: lowercase mnemonics; registers `r0`-`r31`, predicates `p0`-`p3`; immediates,
+/// displacements and absolute targets as lowercase `0x` hex (`-0x...` for negative signed
+/// values). Syntax is `mnemonic dest, src...`:
+/// - ALU: `add rD, rS, rT` or `add rD, rS, 0ximm`.
+/// - Compare: `cmpeq pD, rS, rT` / `cmpeq pD, rS, 0ximm`.
+/// - Mux: `mux rD, pN, rS, rT`; shift: `asl rD, rS, 0xsh` or `asl rD, rS, rT`.
+/// - Loads: `memw rD, (rB, 0xdisp)`; stores: `memw rT, (rB, 0xdisp)`; `memd` uses pair
+///   `rN:rN-1` (`r1:0`) and scale 8, with `memd`/`memw` scale 4, `memh` scale 2, `memb` scale 1.
+/// - Conditional flow: `jump p0, 0xtarget` / `call !p1, 0xtarget`.
+/// - `loop0 0xtarget, 0xcount` / `loop1 0xtarget, 0xcount` (start = `addr + sext7(field) * 4`).
+///
+/// Branch targets are computed with the Hexagon PC-relative base equal to the instruction
+/// address (`addr`), sign-extended from the encoding field (23-bit for `jump`/`call`, 16-bit
+/// for conditional flow, 7-bit for loops). Positive targets are printed and stored in
+/// `Instruction.target`; targets below zero print `-0x...` and store `.None`.
+namespace engine
+
+priv fn hexagon_hex_pad(v: u64, digits: u64) -> str {
+    let s = hex_u64(v)
+    let out = ""
+    let n = s.len()
+    let pad: u64 = if n < digits { digits - n } else { 0 }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn hexagon_reg(n: u64) -> str {
+    "r${n & 0x1F}"
+}
+
+priv fn hexagon_pred(n: u64) -> str {
+    "p${n & 0x3}"
+}
+
+priv fn hexagon_pair(n: u64) -> str {
+    let even = n & 0x1E
+    "r${even + 1}:${even}"
+}
+
+priv fn hexagon_hex(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn hexagon_signed(v: i64) -> str {
+    if v < 0 {
+        let mag = (0 - (v + 1)).to_u64() + 1
+        "-0x${hex_u64(mag)}"
+    } else {
+        "0x${hex_u64(v.to_u64())}"
+    }
+}
+
+priv fn hexagon_sext(raw: u64, bits: u64) -> i64 {
+    let one: u64 = 1
+    let sign = one << (bits - 1)
+    let full = one << bits
+    let masked = raw & (full - 1)
+    if (masked & sign) != 0 {
+        let mag = (full - masked).to_i64()
+        0 - mag
+    } else {
+        masked.to_i64()
+    }
+}
+
+priv fn hexagon_target(addr: u64, delta: i64) -> (str, Option<u64>) {
+    let t = addr.to_i64() + delta
+    if t < 0 {
+        let mag = (0 - (t + 1)).to_u64() + 1
+        ("-0x${hex_u64(mag)}", .None)
+    } else {
+        let tu = t.to_u64()
+        ("0x${hex_u64(tu)}", .Some(tu))
+    }
+}
+
+priv fn hexagon_make(bytes: [u8], addr: u64, mnemonic: str, operands: str, target: Option<u64>) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let bs = std.slice.to_vec(bytes[0..4])
+    .Some(Instruction {
+        addr,
+        size: 4,
+        bytes: bs,
+        mnemonic: mnemonic.clone(),
+        operands: operands.clone(),
+        target,
+    })
+}
+
+priv fn hexagon_unknown(bytes: [u8], addr: u64, w: u64) -> Option<Instruction> {
+    let ops = "0x"
+    ops.push(hexagon_hex_pad(w & 0xFFFFFFFF, 8))
+    hexagon_make(bytes, addr, "???", ops, .None)
+}
+
+/// Decodes one classic 32-bit little-endian Hexagon instruction from the first 4 bytes.
+/// Returns `.None` for inputs shorter than 4 bytes; unknown words decode as `???`.
+pub fn decode_hexagon(bytes: [u8], addr: u64) -> Option<Instruction> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let w = bytes[0].to_u64() |
+        (bytes[1].to_u64() << 8) |
+        (bytes[2].to_u64() << 16) |
+        (bytes[3].to_u64() << 24)
+    let parse = (w >> 14) & 0x3
+    if parse == 0 {
+        return hexagon_unknown(bytes, addr, w)
+    }
+    let m = w & 0xFFFF3FFF
+
+    if m == 0x7F000000 {
+        return hexagon_make(bytes, addr, "nop", "", .None)
+    }
+    if m == 0x6C200000 {
+        return hexagon_make(bytes, addr, "brkpt", "", .None)
+    }
+
+    // trap0: imm bits 0..2 at word bits 2..4, bits 3..7 at word bits 8..12.
+    if (m >> 24) == 0x54 &&
+        ((m >> 21) & 0x7) == 0 &&
+        ((m >> 13) & 0x1) == 0 &&
+        ((m >> 5) & 0x7) == 0 &&
+        (m & 0x3) == 0 {
+        let imm = ((m >> 2) & 0x7) | (((m >> 8) & 0x1F) << 3)
+        return hexagon_make(bytes, addr, "trap0", hexagon_hex(imm), .None)
+    }
+
+    // jumpr Rt (register-indirect); jumpr r31 prints as the common ret pseudo alias.
+    if (m >> 21) == 0x294 && (m & 0x3FFF) == 0 {
+        let rt = (m >> 16) & 0x1F
+        if rt == 31 {
+            return hexagon_make(bytes, addr, "ret", "", .None)
+        }
+        return hexagon_make(bytes, addr, "jumpr", hexagon_reg(rt), .None)
+    }
+
+    // mov Rd, Rs
+    if (m >> 21) == 0x383 && (m & 0x3FE0) == 0 {
+        let rd = m & 0x1F
+        let rs = (m >> 16) & 0x1F
+        let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}"
+        return hexagon_make(bytes, addr, "mov", ops, .None)
+    }
+
+    // Unconditional jump / call: 23-bit signed halfword offset (field bit 0 must be 0).
+    let top7 = (m >> 25) & 0x7F
+    if top7 == 0x2C || top7 == 0x2D {
+        let field = (m & 0x3FFF) | (((m >> 16) & 0x1FF) << 14)
+        if (field & 1) == 0 {
+            let (tstr, target) = hexagon_target(addr, hexagon_sext(field, 23) * 2)
+            let mn = if top7 == 0x2D { "call" } else { "jump" }
+            return hexagon_make(bytes, addr, mn, tstr, target)
+        }
+    }
+
+    // Conditional jump / call: predicate bits 9:8, negation bit 21, 16-bit signed halfword offset.
+    if top7 == 0x2E && ((m >> 10) & 0x7) == 0 && (m & 1) == 0 {
+        let field = (m & 0xFF) |
+            (((m >> 13) & 0x1) << 8) |
+            (((m >> 16) & 0x1F) << 9) |
+            (((m >> 22) & 0x3) << 14)
+        let (tstr, target) = hexagon_target(addr, hexagon_sext(field, 16) * 2)
+        let pred = (m >> 8) & 0x3
+        let cond = if ((m >> 21) & 0x1) != 0 { "!" } else { "" }
+        let ops = "${cond}${hexagon_pred(pred)}, ${tstr}"
+        let mn = if ((m >> 24) & 0x1) != 0 { "call" } else { "jump" }
+        return hexagon_make(bytes, addr, mn, ops, target)
+    }
+
+    // Hardware loop start: loop0/loop1 with 7-bit signed word offset and 10-bit count.
+    if (m >> 24) == 0x69 &&
+        ((m >> 22) & 0x3) == 0 &&
+        ((m >> 13) & 0x1) == 0 &&
+        ((m >> 2) & 0x1) == 0 {
+        let count = (m & 0x3) |
+            (((m >> 5) & 0x7) << 2) |
+            (((m >> 16) & 0x1F) << 5)
+        let field = ((m >> 3) & 0x3) | (((m >> 8) & 0x1F) << 2)
+        let (tstr, target) = hexagon_target(addr, hexagon_sext(field, 7) * 4)
+        let ops = "${tstr}, ${hexagon_hex(count)}"
+        let mn = if ((m >> 21) & 0x1) != 0 { "loop1" } else { "loop0" }
+        return hexagon_make(bytes, addr, mn, ops, target)
+    }
+
+    // movi Rd, #s16: imm bits 0..8 at 13:5, 9..13 at 20:16, 14..15 at 23:22.
+    if (m >> 24) == 0x78 && ((m >> 21) & 0x1) == 0 {
+        let rd = m & 0x1F
+        let raw = ((m >> 5) & 0x1FF) |
+            (((m >> 16) & 0x1F) << 9) |
+            (((m >> 22) & 0x3) << 14)
+        let imm = hexagon_sext(raw, 16)
+        let ops = "${hexagon_reg(rd)}, ${hexagon_signed(imm)}"
+        return hexagon_make(bytes, addr, "movi", ops, .None)
+    }
+
+    // add Rd, Rs, #s16: top nibble 0xB, imm bits 0..8 at 13:5, 9..15 at 27:21.
+    if (m >> 28) == 0xB {
+        let rd = m & 0x1F
+        let rs = (m >> 16) & 0x1F
+        let raw = ((m >> 5) & 0x1FF) | (((m >> 21) & 0x7F) << 9)
+        let imm = hexagon_sext(raw, 16)
+        let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_signed(imm)}"
+        return hexagon_make(bytes, addr, "add", ops, .None)
+    }
+
+    // and / or Rd, Rs, #s10: bit 22 must be 0, bit 23 selects or, bit 21 is imm bit 9.
+    if (m >> 24) == 0x76 && ((m >> 22) & 0x1) == 0 {
+        let rd = m & 0x1F
+        let rs = (m >> 16) & 0x1F
+        let raw = ((m >> 5) & 0x1FF) | (((m >> 21) & 0x1) << 9)
+        let imm = hexagon_sext(raw, 10)
+        let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_signed(imm)}"
+        let mn = if ((m >> 23) & 0x1) != 0 { "or" } else { "and" }
+        return hexagon_make(bytes, addr, mn, ops, .None)
+    }
+
+    // cmpeq / cmpgt / cmpgtu pD, Rs, #s10 (negation bit 4 must be clear).
+    if (m >> 24) == 0x75 && (m & 0x1C) == 0 {
+        let sel = (m >> 22) & 0x3
+        if sel == 0 || sel == 1 || sel == 2 {
+            let mn = if sel == 0 { "cmpeq" } else if sel == 1 { "cmpgt" } else { "cmpgtu" }
+            let pd = m & 0x3
+            let rs = (m >> 16) & 0x1F
+            let raw = ((m >> 5) & 0x1FF) | (((m >> 21) & 0x1) << 9)
+            let imm = hexagon_sext(raw, 10)
+            let ops = "${hexagon_pred(pd)}, ${hexagon_reg(rs)}, ${hexagon_signed(imm)}"
+            return hexagon_make(bytes, addr, mn, ops, .None)
+        }
+    }
+
+    // Immediate shifts: type bits 6:5 (0 asr, 1 lsr, 2 asl), imm5 bits 12:8.
+    if (m >> 24) == 0x8C && ((m >> 21) & 0x7) == 0 && (m & 0x2080) == 0 {
+        let t = (m >> 5) & 0x3
+        if t < 3 {
+            let mn = if t == 2 { "asl" } else if t == 1 { "lsr" } else { "asr" }
+            let rd = m & 0x1F
+            let rs = (m >> 16) & 0x1F
+            let sh = (m >> 8) & 0x1F
+            let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_hex(sh)}"
+            return hexagon_make(bytes, addr, mn, ops, .None)
+        }
+    }
+
+    // add / sub register forms (top byte 0xF3, selector 0 add / 1 sub; sub swaps rs/rt fields).
+    if (m >> 24) == 0xF3 && ((m >> 21) & 0x7) < 2 && (m & 0x20E0) == 0 {
+        let sel = (m >> 21) & 0x7
+        let rd = m & 0x1F
+        if sel == 0 {
+            let rs = (m >> 16) & 0x1F
+            let rt = (m >> 8) & 0x1F
+            let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+            return hexagon_make(bytes, addr, "add", ops, .None)
+        }
+        let rs = (m >> 8) & 0x1F
+        let rt = (m >> 16) & 0x1F
+        let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+        return hexagon_make(bytes, addr, "sub", ops, .None)
+    }
+
+    // and / or / xor register forms (top byte 0xF1, selector 0 and / 1 or / 3 xor).
+    if (m >> 24) == 0xF1 && (m & 0x20E0) == 0 {
+        let sel = (m >> 21) & 0x7
+        if sel == 0 || sel == 1 || sel == 3 {
+            let mn = if sel == 0 { "and" } else if sel == 1 { "or" } else { "xor" }
+            let rd = m & 0x1F
+            let rs = (m >> 16) & 0x1F
+            let rt = (m >> 8) & 0x1F
+            let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+            return hexagon_make(bytes, addr, mn, ops, .None)
+        }
+    }
+
+    // cmpeq / cmpgt / cmpgtu pD, Rs, Rt (top byte 0xF2, selector 0 eq / 2 gt / 3 gtu).
+    if (m >> 24) == 0xF2 && (m & 0x20FC) == 0 {
+        let sel = (m >> 21) & 0x7
+        if sel == 0 || sel == 2 || sel == 3 {
+            let mn = if sel == 0 { "cmpeq" } else if sel == 2 { "cmpgt" } else { "cmpgtu" }
+            let pd = m & 0x3
+            let rs = (m >> 16) & 0x1F
+            let rt = (m >> 8) & 0x1F
+            let ops = "${hexagon_pred(pd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+            return hexagon_make(bytes, addr, mn, ops, .None)
+        }
+    }
+
+    // mux rD, pN, rS, rT (top byte 0xF4; predicate bits 6:5 of word).
+    if (m >> 24) == 0xF4 && ((m >> 21) & 0x7) == 0 && (m & 0x2080) == 0 {
+        let rd = m & 0x1F
+        let pd = (m >> 5) & 0x3
+        let rs = (m >> 16) & 0x1F
+        let rt = (m >> 8) & 0x1F
+        let ops = "${hexagon_reg(rd)}, ${hexagon_pred(pd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+        return hexagon_make(bytes, addr, "mux", ops, .None)
+    }
+
+    // mul (Hexagon mpy): top byte 0xED, selector 0, bit 5 of word set for mpy.
+    if (m >> 24) == 0xED && ((m >> 21) & 0x7) == 0 && (m & 0x20E0) == 0x20 {
+        let rd = m & 0x1F
+        let rs = (m >> 16) & 0x1F
+        let rt = (m >> 8) & 0x1F
+        let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+        return hexagon_make(bytes, addr, "mul", ops, .None)
+    }
+
+    // Register shifts: top byte 0xC6, selector 2; type bits 7:6 (0 asr, 1 lsr, 2 asl, 3 lsl).
+    if (m >> 24) == 0xC6 && ((m >> 21) & 0x7) == 2 && (m & 0x2020) == 0 {
+        let t = (m >> 6) & 0x3
+        let mn = if t == 2 { "asl" } else if t == 1 { "lsr" } else if t == 3 { "lsl" } else { "asr" }
+        let rd = m & 0x1F
+        let rs = (m >> 16) & 0x1F
+        let rt = (m >> 8) & 0x1F
+        let ops = "${hexagon_reg(rd)}, ${hexagon_reg(rs)}, ${hexagon_reg(rt)}"
+        return hexagon_make(bytes, addr, mn, ops, .None)
+    }
+
+    // Loads: top byte 0x9x (bit 24 set), selector bits 23:21, disp field bits 13:5 and 26:25.
+    if (m & 0xF9000000) == 0x91000000 {
+        let sel = (m >> 21) & 0x7
+        if sel == 0 || sel == 1 || sel == 2 || sel == 3 || sel == 4 || sel == 6 {
+            let mn = if sel == 0 {
+                "memb"
+            } else if sel == 1 {
+                "memub"
+            } else if sel == 2 {
+                "memh"
+            } else if sel == 3 {
+                "memuh"
+            } else if sel == 4 {
+                "memw"
+            } else {
+                "memd"
+            }
+            let scale: u64 = if sel == 6 {
+                8
+            } else if sel >= 4 {
+                4
+            } else if sel >= 2 {
+                2
+            } else {
+                1
+            }
+            let raw = ((m >> 5) & 0x1FF) | (((m >> 25) & 0x3) << 9)
+            let disp = hexagon_sext(raw, 11) * scale.to_i64()
+            let rs = (m >> 16) & 0x1F
+            let rd = if sel == 6 { hexagon_pair(m & 0x1F) } else { hexagon_reg(m & 0x1F) }
+            let ops = "${rd}, (${hexagon_reg(rs)}, ${hexagon_signed(disp)})"
+            return hexagon_make(bytes, addr, mn, ops, .None)
+        }
+    }
+
+    // Stores: top byte 0xAx (bit 24 set), selector bits 23:21, disp bits 7:0, 13, 26:25.
+    if (m & 0xF9000000) == 0xA1000000 {
+        let sel = (m >> 21) & 0x7
+        if sel == 0 || sel == 2 || sel == 4 || sel == 6 {
+            let mn = if sel == 0 {
+                "memb"
+            } else if sel == 2 {
+                "memh"
+            } else if sel == 4 {
+                "memw"
+            } else {
+                "memd"
+            }
+            let scale: u64 = if sel == 6 {
+                8
+            } else if sel == 4 {
+                4
+            } else if sel == 2 {
+                2
+            } else {
+                1
+            }
+            let raw = (m & 0xFF) |
+                (((m >> 13) & 0x1) << 8) |
+                (((m >> 25) & 0x3) << 9)
+            let disp = hexagon_sext(raw, 11) * scale.to_i64()
+            let rs = (m >> 16) & 0x1F
+            let rt = if sel == 6 { hexagon_pair((m >> 8) & 0x1F) } else { hexagon_reg((m >> 8) & 0x1F) }
+            let ops = "${rt}, (${hexagon_reg(rs)}, ${hexagon_signed(disp)})"
+            return hexagon_make(bytes, addr, mn, ops, .None)
+        }
+    }
+
+    hexagon_unknown(bytes, addr, w)
+}
+
+/// Disassembles up to `count` classic 32-bit little-endian Hexagon instructions from `img`
+/// starting at `addr`, bounded by `Image.read_upto`; stops on truncation or section end.
+pub fn disassemble_hexagon(img: Image, addr: u64, count: u64) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let cur = addr
+    let done: u64 = 0
+    while done < count {
+        let .Some(buf) = img.read_upto(cur, 4) else { break }
+        let .Some(insn) = decode_hexagon(buf.view_of(), cur) else { break }
+        out.push(insn)
+        cur = cur.wrapping_add(4)
+        done += 1
+    }
+    out
+}
