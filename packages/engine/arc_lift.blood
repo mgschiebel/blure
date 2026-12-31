@@ -1,0 +1,1456 @@
+/// Synopsys ARC (ARCompact/ARCv2 EM, little-endian) → ESIL lifter: turns one decoded
+/// `Instruction` from `arc.blood` into a comma-separated expression that `engine.eval_esil`
+/// (il.blood) can run. Pure and deterministic: the same instruction always gives the same
+/// string. Unsupported mnemonics, `???`, malformed or oversized operand text return `.None`
+/// before any unbounded scan.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `r0`-`r25`, `gp` (r26), `fp` (r27), `sp` (r28), `ilink1` (r29), `ilink2` (r30),
+///   `blink` (r31), `r32`-`r59`, `lp_count` (r60), `reserved` (r61), `limm` (r62), and
+///   `pc` (r63 / decoder `pcl`) are the decoder names; numeric aliases `r26`..`r63` map to
+///   the same canonical names. Every value-producing lift masks its 32-bit result with
+///   `0xffffffff`, so general registers and `pc` hold 32-bit values.
+/// - `status32` holds the ARC STATUS32 flag bits: V `0x100`, C `0x200`, N `0x400`,
+///   Z `0x800` (the other bits are preserved when flags are written). `cmp`/`tst`/`btst`
+///   always update flags; 32-bit ALU/logic/shift/mul/div/neg/abs/not forms update N/Z/C/V
+///   only with the `.f` suffix, while 16-bit compact ALU forms (decoder size 2) update them
+///   as the short encoding does. `mov` updates flags only when `.f` is present.
+///   `neg`/`abs`/`not` and 16-bit compact `asl`/`lsr`/`asr` forms use the single-source
+///   operand convention (`dest = op(src)`); 32-bit SOP 0x04/0x2F shift forms and 16-bit
+///   single-bit shift encodings (0x1B/0x1C/0x1D) also use `dest = op(src)`.
+///   Subtraction and `cmp` set C as a borrow (ARC convention: C = lhs < rhs), and the
+///   condition aliases `cs`/`lo` test C=1 while `cc`/`hs` test C=0.
+///
+/// Control flow:
+/// - `pc` is a plain ESIL register written by control-flow lifts. Conditional branches,
+///   conditional jumps and conditional `lp` first set `pc` to the fallthrough address
+///   (`addr + size`, masked to 32 bits) and overwrite it with the decoded target when the
+///   condition holds. `bl`/`bl<cc>` and `jl`/`jl<cc>` write `addr + size` to `blink` (no
+///   stack slot is used); `ret`, `jeq`/`jne [blink]` and `j [blink]` load `pc` from
+///   `blink`. `lp` sets `lp_start` to the fallthrough address and `lp_end` to the target;
+///   a conditional `lp` branches to the target when the condition is false and otherwise
+///   sets up the loop and falls through. Register-indirect `j`/`jl` targets read the
+///   bracketed register (masked to 32 bits).
+///
+/// Memory is byte-addressed little-endian; `.b`/`.w`/`.d` select 1/2/4-byte accesses and
+/// `.x` / compact `wx` sign-extend 8/16-bit loads to 32 bits. `.aw` pre-increments the base
+/// (`base = base + offset`, access at that address), `.ab` accesses at the old base then
+/// writes back `base = base + offset`, and `.as` scales a register/immediate offset by the
+/// access size without writeback (byte `.as` is rejected as undefined).
+///
+/// Scratch registers `__ea` (effective address), `__nb` (post-increment base), `__val`
+/// (memory value), `__a`, `__b`, `__n`, `__r`, `__t`, `__v` are written by lifts and stay
+/// in the resulting `IlState.regs`. Lifted expressions stay inside `MAX_IL_STEPS` and
+/// `MAX_IL_TOKEN`; division/remainder by zero yields 0 instead of raising an IL error.
+/// Traps/system instructions (`brk`, `swi`, `trap`, `rtie`, `sleep`), `???`, unknown
+/// mnemonics and unsupported condition codes (ARC extension `nj`/`nm`/`nt`/`cNN`) return
+/// `.None`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const ACL_MAX_MNEMONIC: u64 = 24
+/// Longest operand text accepted; longer text is rejected before scanning.
+priv const ACL_MAX_TEXT: u64 = 128
+/// Longest single operand/part accepted.
+priv const ACL_MAX_PART: u64 = 96
+/// Most top-level comma-separated operands accepted.
+priv const ACL_MAX_PARTS: u64 = 3
+/// Longest numeric literal accepted.
+priv const ACL_MAX_NUM: u64 = 24
+/// Largest signed memory displacement accepted.
+priv const ACL_MAX_DISP: u64 = 0x7fffffff
+priv const ACL_MASK32: u64 = 0xffffffff
+
+/// ARC STATUS32 flag bits.
+priv const ACL_V: u64 = 0x100
+priv const ACL_C: u64 = 0x200
+priv const ACL_N: u64 = 0x400
+priv const ACL_Z: u64 = 0x800
+
+@derive(Copy, Eq)
+priv enum AclKind {
+    Reg
+    Imm
+    Mem
+}
+
+/// One parsed operand: a register, an immediate (64-bit two's-complement token value), or a
+/// memory reference (`[base]`, `[base, disp]`, `[base, index]`).
+priv struct AclOp {
+    kind: AclKind
+    reg: str
+    imm: u64
+    base: str
+    has_off: bool
+    off_is_reg: bool
+    off_reg: str
+    disp: i64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn acl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn acl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Two's-complement token for a signed 64-bit value.
+priv fn acl_i64_tok(v: i64) -> str {
+    if v < 0 {
+        let mag = (0 - (v + 1)).to_u64() + 1
+        return acl_imm_tok((std.u64.MAX - mag) + 1)
+    }
+    acl_imm_tok(v.to_u64())
+}
+
+priv fn acl_neg_raw(mag: u64) -> u64 {
+    if mag == 0 {
+        0
+    } else {
+        (std.u64.MAX - mag) + 1
+    }
+}
+
+priv fn acl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn acl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > ACL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if acl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses an unsigned `0x`/decimal literal.
+priv fn acl_parse_unsigned(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > ACL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return acl_parse_digits(text[2..], 16)
+    }
+    acl_parse_digits(text, 10)
+}
+
+/// Parses an optionally `-` prefixed literal into a 64-bit two's-complement token value.
+priv fn acl_parse_imm_token(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > ACL_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > ACL_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = acl_parse_unsigned(t) else { return .None }
+    if neg {
+        return .Some(acl_neg_raw(mag))
+    }
+    .Some(mag)
+}
+
+/// Parses an optionally `-` prefixed memory displacement (magnitude capped at 2^31-1).
+priv fn acl_parse_disp(text: str) -> Option<i64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > ACL_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    if neg {
+        t = t[1..].trim().clone()
+        if t.is_empty() || t.len() > ACL_MAX_NUM {
+            return .None
+        }
+    }
+    let .Some(mag) = acl_parse_unsigned(t) else { return .None }
+    if mag > ACL_MAX_DISP {
+        return .None
+    }
+    let m = mag.to_i64()
+    if neg {
+        return .Some(0 - m)
+    }
+    .Some(m)
+}
+
+/// Canonical ESIL register name for a decoder register index 0..63.
+priv fn acl_reg_alias(idx: u64) -> str {
+    if idx < 26 {
+        "r${idx}"
+    } else if idx == 26 {
+        "gp"
+    } else if idx == 27 {
+        "fp"
+    } else if idx == 28 {
+        "sp"
+    } else if idx == 29 {
+        "ilink1"
+    } else if idx == 30 {
+        "ilink2"
+    } else if idx == 31 {
+        "blink"
+    } else if idx < 60 {
+        "r${idx}"
+    } else if idx == 60 {
+        "lp_count"
+    } else if idx == 61 {
+        "reserved"
+    } else if idx == 62 {
+        "limm"
+    } else {
+        "pc"
+    }
+}
+
+/// Maps decoder register names (and numeric r0..r63 aliases) to canonical ESIL names.
+priv fn acl_parse_reg(text: str) -> Option<str> {
+    if text == "gp" {
+        return .Some("gp")
+    }
+    if text == "fp" {
+        return .Some("fp")
+    }
+    if text == "sp" {
+        return .Some("sp")
+    }
+    if text == "ilink" || text == "ilink1" {
+        return .Some("ilink1")
+    }
+    if text == "ilink2" {
+        return .Some("ilink2")
+    }
+    if text == "blink" {
+        return .Some("blink")
+    }
+    if text == "lp_count" {
+        return .Some("lp_count")
+    }
+    if text == "reserved" {
+        return .Some("reserved")
+    }
+    if text == "limm" {
+        return .Some("limm")
+    }
+    if text == "pcl" || text == "pc" {
+        return .Some("pc")
+    }
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(idx) = acl_parse_digits(text[1..], 10) else { return .None }
+    if idx > 63 {
+        return .None
+    }
+    .Some(acl_reg_alias(idx))
+}
+
+/// Splits top-level comma-separated operands (brackets group their contents).
+priv fn acl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > ACL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= ACL_MAX_PARTS {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= ACL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Splits a mnemonic on `.` into up to four non-empty parts.
+priv fn acl_split_dots(text: str) -> Option<Vec<str>> {
+    if text.is_empty() || text.len() > ACL_MAX_MNEMONIC {
+        return .None
+    }
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '.' {
+            if i == start || out.len() >= 4 {
+                return .None
+            }
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start >= text.len() || out.len() >= 4 {
+        return .None
+    }
+    out.push(text[start..text.len()].trim().clone())
+    .Some(out)
+}
+
+/// Parses `[base]`, `[base, disp]` or `[base, index]`.
+priv fn acl_parse_mem(text: str) -> Option<AclOp> {
+    if text.len() < 3 || text.len() > ACL_MAX_PART {
+        return .None
+    }
+    if text.byte(0) != '[' || text.byte(text.len() - 1) != ']' {
+        return .None
+    }
+    let inner = text[1..text.len() - 1].trim().clone()
+    if inner.is_empty() {
+        return .None
+    }
+    let cut: u64 = inner.len()
+    let found = false
+    let i: u64 = 0
+    while i < inner.len() && !found {
+        if inner.byte(i) == ',' {
+            cut = i
+            found = true
+        }
+        i += 1
+    }
+    let base_text = inner[0..cut].trim().clone()
+    let .Some(base) = acl_parse_reg(base_text) else { return .None }
+    if !found {
+        return .Some(AclOp {
+            kind: .Mem,
+            reg: "",
+            imm: 0,
+            base: base,
+            has_off: false,
+            off_is_reg: false,
+            off_reg: "",
+            disp: 0,
+        })
+    }
+    let off_text = inner[cut + 1..inner.len()].trim().clone()
+    if off_text.is_empty() {
+        return .None
+    }
+    let j: u64 = 0
+    while j < off_text.len() {
+        if off_text.byte(j) == ',' {
+            return .None
+        }
+        j += 1
+    }
+    let maybe_reg = acl_parse_reg(off_text)
+    if maybe_reg is .Some(_) {
+        let .Some(off) = maybe_reg else { return .None }
+        return .Some(AclOp {
+            kind: .Mem,
+            reg: "",
+            imm: 0,
+            base: base,
+            has_off: true,
+            off_is_reg: true,
+            off_reg: off,
+            disp: 0,
+        })
+    }
+    let .Some(disp) = acl_parse_disp(off_text) else { return .None }
+    .Some(AclOp {
+        kind: .Mem,
+        reg: "",
+        imm: 0,
+        base: base,
+        has_off: true,
+        off_is_reg: false,
+        off_reg: "",
+        disp: disp,
+    })
+}
+
+/// Parses one operand: memory, then register, then immediate.
+priv fn acl_parse_op(text: str) -> Option<AclOp> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > ACL_MAX_PART {
+        return .None
+    }
+    if t.byte(0) == '[' {
+        return acl_parse_mem(t)
+    }
+    let maybe_reg = acl_parse_reg(t)
+    if maybe_reg is .Some(_) {
+        let .Some(r) = maybe_reg else { return .None }
+        return .Some(AclOp {
+            kind: .Reg,
+            reg: r,
+            imm: 0,
+            base: "",
+            has_off: false,
+            off_is_reg: false,
+            off_reg: "",
+            disp: 0,
+        })
+    }
+    let .Some(v) = acl_parse_imm_token(t) else { return .None }
+    .Some(AclOp {
+        kind: .Imm,
+        reg: "",
+        imm: v,
+        base: "",
+        has_off: false,
+        off_is_reg: false,
+        off_reg: "",
+        disp: 0,
+    })
+}
+
+/// Destination register name, or `""` for the decoder's `0` null destination; `.None` for
+/// anything that cannot be assigned.
+priv fn acl_dest(text: str) -> Option<str> {
+    let .Some(o) = acl_parse_op(text) else { return .None }
+    if o.kind is .Reg {
+        return .Some(o.reg.clone())
+    }
+    if o.kind is .Imm && o.imm == 0 {
+        return .Some("")
+    }
+    .None
+}
+
+/// Token that reads an operand's value: a register name or an immediate literal.
+priv fn acl_value_tok(text: str) -> Option<str> {
+    let .Some(o) = acl_parse_op(text) else { return .None }
+    if o.kind is .Reg {
+        return .Some(o.reg.clone())
+    }
+    if o.kind is .Imm {
+        return .Some(acl_imm_tok(o.imm))
+    }
+    .None
+}
+
+/// Appends `<name>,<expr>,=` (expr may itself contain commas).
+priv fn acl_assign(out: str, name: str, expr: str) -> str {
+    let b = acl_add(out, name)
+    b = acl_add(b, expr)
+    acl_add(b, "=")
+}
+
+/// Appends `<name>,<value>,0xffffffff,&,=`.
+priv fn acl_load32(out: str, name: str, value: str) -> str {
+    acl_assign(out, name, "${value},${acl_imm_tok(ACL_MASK32)},&")
+}
+
+/// Appends tokens that assign `dst` (skip when empty/null destination).
+priv fn acl_write_dst(out: str, dst: str, src: str) -> str {
+    if dst.is_empty() {
+        return out.clone()
+    }
+    acl_assign(out, dst, src)
+}
+
+/// Appends `status32 = (status32 & ~mask) | (__v * mask)`.
+priv fn acl_flag_from_v(out: str, mask: u64) -> str {
+    let b = acl_add(out, "status32")
+    b = acl_add(b, "status32")
+    b = acl_add(b, acl_imm_tok(ACL_MASK32 ^ mask))
+    b = acl_add(b, "&")
+    b = acl_add(b, "__v")
+    b = acl_add(b, acl_imm_tok(mask))
+    b = acl_add(b, "*")
+    b = acl_add(b, "|")
+    acl_add(b, "=")
+}
+
+/// Appends `__v = <expr>`.
+priv fn acl_set_v(out: str, expr: str) -> str {
+    acl_assign(out, "__v", expr)
+}
+
+/// Sets or clears one STATUS32 bit directly.
+priv fn acl_flag_const(out: str, mask: u64, value: bool) -> str {
+    let b = acl_add(out, "status32")
+    b = acl_add(b, "status32")
+    if value {
+        b = acl_add(b, acl_imm_tok(mask))
+        b = acl_add(b, "|")
+    } else {
+        b = acl_add(b, acl_imm_tok(ACL_MASK32 ^ mask))
+        b = acl_add(b, "&")
+    }
+    acl_add(b, "=")
+}
+
+/// Updates N and Z (preserving C and V) from the 32-bit scratch register `src`.
+priv fn acl_nz(out: str, src: str) -> str {
+    let b = acl_add(out, "__v")
+    b = acl_add(b, src)
+    b = acl_add(b, "31")
+    b = acl_add(b, ">>")
+    b = acl_add(b, "1")
+    b = acl_add(b, "&")
+    b = acl_add(b, "=")
+    b = acl_flag_from_v(b, ACL_N)
+    b = acl_add(b, "__v")
+    b = acl_add(b, src)
+    b = acl_add(b, "0")
+    b = acl_add(b, "==")
+    b = acl_add(b, "=")
+    acl_flag_from_v(b, ACL_Z)
+}
+
+/// Canonical condition name, including the decoder's arc spelling aliases.
+priv fn acl_cond_name(text: str) -> Option<str> {
+    if text == "eq" || text == "z" {
+        .Some("eq")
+    } else if text == "ne" || text == "nz" {
+        .Some("ne")
+    } else if text == "pl" || text == "p" {
+        .Some("pl")
+    } else if text == "mi" || text == "n" {
+        .Some("mi")
+    } else if text == "cs" || text == "c" || text == "lo" {
+        .Some("cs")
+    } else if text == "cc" || text == "nc" || text == "hs" {
+        .Some("cc")
+    } else if text == "vs" || text == "v" {
+        .Some("vs")
+    } else if text == "vc" || text == "nv" {
+        .Some("vc")
+    } else if text == "gt" {
+        .Some("gt")
+    } else if text == "ge" {
+        .Some("ge")
+    } else if text == "lt" {
+        .Some("lt")
+    } else if text == "le" {
+        .Some("le")
+    } else if text == "hi" {
+        .Some("hi")
+    } else if text == "ls" {
+        .Some("ls")
+    } else if text == "pnz" {
+        .Some("pnz")
+    } else {
+        .None
+    }
+}
+
+/// ESIL token sequence pushing 0/1 for a canonical condition code.
+priv fn acl_cond_expr(cond: str) -> Option<str> {
+    if cond == "eq" {
+        .Some("status32,0x800,&,0,!=")
+    } else if cond == "ne" {
+        .Some("status32,0x800,&,0,==")
+    } else if cond == "pl" {
+        .Some("status32,0x400,&,0,==")
+    } else if cond == "mi" {
+        .Some("status32,0x400,&,0,!=")
+    } else if cond == "cs" {
+        .Some("status32,0x200,&,0,!=")
+    } else if cond == "cc" {
+        .Some("status32,0x200,&,0,==")
+    } else if cond == "vs" {
+        .Some("status32,0x100,&,0,!=")
+    } else if cond == "vc" {
+        .Some("status32,0x100,&,0,==")
+    } else if cond == "gt" {
+        .Some("status32,0x800,&,0,==,status32,0x400,&,0,!=,status32,0x100,&,0,!=,==,&")
+    } else if cond == "ge" {
+        .Some("status32,0x400,&,0,!=,status32,0x100,&,0,!=,==")
+    } else if cond == "lt" {
+        .Some("status32,0x400,&,0,!=,status32,0x100,&,0,!=,!=")
+    } else if cond == "le" {
+        .Some("status32,0x800,&,0,!=,status32,0x400,&,0,!=,status32,0x100,&,0,!=,!=,|")
+    } else if cond == "hi" {
+        .Some("status32,0x200,&,0,==,status32,0x800,&,0,==,&")
+    } else if cond == "ls" {
+        .Some("status32,0x200,&,0,!=,status32,0x800,&,0,!=,|")
+    } else if cond == "pnz" {
+        .Some("status32,0x400,&,0,==,status32,0x800,&,0,==,&")
+    } else {
+        .None
+    }
+}
+
+/// Wraps a token body in a conditional `?{ ... }` block when `cond` is non-empty.
+priv fn acl_wrap_cond(body: str, cond: str) -> Option<str> {
+    if cond.is_empty() {
+        return .Some(body.clone())
+    }
+    let .Some(ce) = acl_cond_expr(cond) else { return .None }
+    let b = acl_add(ce, "?{")
+    b = acl_add(b, body)
+    .Some(acl_add(b, "}"))
+}
+
+/// Shared binary ALU/logic/mul/div/rem core.
+priv fn acl_bin_body(base: str, set_flags: bool, dst: str, lhs: str, rhs: str) -> Option<str> {
+    let b = acl_load32("", "__a", lhs)
+    b = acl_load32(b, "__b", rhs)
+    if base == "add" {
+        b = acl_assign(b, "__t", "__a,__b,+")
+        b = acl_assign(b, "__r", "__t,0xffffffff,&")
+    } else if base == "sub" {
+        b = acl_assign(b, "__r", "__a,__b,-,0xffffffff,&")
+    } else if base == "and" {
+        b = acl_assign(b, "__r", "__a,__b,&,0xffffffff,&")
+    } else if base == "or" {
+        b = acl_assign(b, "__r", "__a,__b,|,0xffffffff,&")
+    } else if base == "bic" {
+        b = acl_assign(b, "__t", "__b,0xffffffff,^")
+        b = acl_assign(b, "__r", "__a,__t,&,0xffffffff,&")
+    } else if base == "xor" {
+        b = acl_assign(b, "__r", "__a,__b,^,0xffffffff,&")
+    } else if base == "mpy" || base == "mpyu" {
+        b = acl_assign(b, "__r", "__a,__b,*,0xffffffff,&")
+    } else if base == "div" || base == "rem" {
+        b = acl_assign(b, "__r", "0")
+        let op_tok = if base == "div" { "/" } else { "%" }
+        let blk = "__r,__a,__b,${op_tok},0xffffffff,&,="
+        b = acl_add(b, "__b,0,!=")
+        b = acl_add(b, "?{")
+        b = acl_add(b, blk)
+        b = acl_add(b, "}")
+    } else {
+        return .None
+    }
+    if set_flags {
+        if base == "add" {
+            b = acl_set_v(b, "__t,0xffffffff,>")
+            b = acl_flag_from_v(b, ACL_C)
+            b = acl_set_v(b, "__a,__b,^,0xffffffff,^,__a,__r,^,&,0x80000000,&,0,!=")
+            b = acl_flag_from_v(b, ACL_V)
+            b = acl_nz(b, "__r")
+        } else if base == "sub" {
+            b = acl_set_v(b, "__a,__b,<")
+            b = acl_flag_from_v(b, ACL_C)
+            b = acl_set_v(b, "__a,__b,^,__a,__r,^,&,0x80000000,&,0,!=")
+            b = acl_flag_from_v(b, ACL_V)
+            b = acl_nz(b, "__r")
+        } else {
+            b = acl_flag_const(b, ACL_C, false)
+            b = acl_flag_const(b, ACL_V, false)
+            b = acl_nz(b, "__r")
+        }
+    }
+    b = acl_write_dst(b, dst, "__r")
+    .Some(b)
+}
+
+/// Single-source unary ops: `abs`, `not`, `neg`.
+priv fn acl_unary_body(base: str, dst: str, src: str, set_flags: bool) -> Option<str> {
+    let b = acl_load32("", "__a", src)
+    if base == "abs" {
+        b = acl_assign(b, "__r", "__a")
+        b = acl_add(b, "__a,0x80000000,&")
+        b = acl_add(b, "?{")
+        b = acl_add(b, "__r,0,__a,-,0xffffffff,&,=")
+        b = acl_add(b, "}")
+        if set_flags {
+            b = acl_flag_const(b, ACL_C, false)
+            b = acl_set_v(b, "__a,0x80000000,==")
+            b = acl_flag_from_v(b, ACL_V)
+            b = acl_nz(b, "__r")
+        }
+    } else if base == "not" {
+        b = acl_assign(b, "__r", "__a,0xffffffff,^,0xffffffff,&")
+        if set_flags {
+            b = acl_flag_const(b, ACL_C, false)
+            b = acl_flag_const(b, ACL_V, false)
+            b = acl_nz(b, "__r")
+        }
+    } else if base == "neg" {
+        b = acl_assign(b, "__r", "0,__a,-,0xffffffff,&")
+        if set_flags {
+            b = acl_set_v(b, "__a,0,!=")
+            b = acl_flag_from_v(b, ACL_C)
+            b = acl_set_v(b, "__a,0x80000000,==")
+            b = acl_flag_from_v(b, ACL_V)
+            b = acl_nz(b, "__r")
+        }
+    } else {
+        return .None
+    }
+    b = acl_write_dst(b, dst, "__r")
+    .Some(b)
+}
+
+/// Shift/rotate core: `asl`, `lsr`, `asr`, `ror`, and single-bit `rol` (RLC).
+priv fn acl_shift_body(base: str, set_flags: bool, dst: str, lhs: str, amt: str) -> Option<str> {
+    let b = acl_load32("", "__a", lhs)
+    if base == "rol" {
+        b = acl_assign(b, "__t", "status32,0x200,&,0,!=")
+        b = acl_assign(b, "__r", "__a,1,<<,__t,|,0xffffffff,&")
+    } else {
+        b = acl_assign(b, "__n", "${amt},0x1f,&")
+        if base == "asl" {
+            b = acl_assign(b, "__r", "__a,__n,<<,0xffffffff,&")
+        } else if base == "lsr" {
+            b = acl_assign(b, "__r", "__a,__n,>>,0xffffffff,&")
+        } else if base == "asr" {
+            b = acl_assign(b, "__t", "__a,31,>>")
+            b = acl_assign(b, "__r", "__a,__n,>>,__t,0xffffffff,0x20,__n,-,<<,*,|,0xffffffff,&")
+        } else if base == "ror" {
+            b = acl_assign(b, "__r", "__a,__n,>>,__a,0x20,__n,-,<<,|,0xffffffff,&")
+        } else {
+            return .None
+        }
+    }
+    if set_flags {
+        if base == "asl" {
+            b = acl_set_v(b, "__a,0x20,__n,-,>>,1,&")
+            b = acl_flag_from_v(b, ACL_C)
+            b = acl_set_v(b, "__a,__r,^,31,>>,1,&")
+            b = acl_flag_from_v(b, ACL_V)
+            b = acl_nz(b, "__r")
+        } else if base == "rol" {
+            b = acl_set_v(b, "__a,31,>>,1,&")
+            b = acl_flag_from_v(b, ACL_C)
+            b = acl_flag_const(b, ACL_V, false)
+            b = acl_nz(b, "__r")
+        } else {
+            b = acl_set_v(b, "__a,__n,1,-,>>,1,&")
+            b = acl_flag_from_v(b, ACL_C)
+            b = acl_flag_const(b, ACL_V, false)
+            b = acl_nz(b, "__r")
+        }
+    }
+    b = acl_write_dst(b, dst, "__r")
+    .Some(b)
+}
+
+/// `bclr` destination result body (no flag update).
+priv fn acl_bclr_body(dst: str, lhs: str, rhs: str) -> Option<str> {
+    let b = acl_load32("", "__a", lhs)
+    b = acl_assign(b, "__n", "${rhs},0x1f,&")
+    b = acl_assign(b, "__t", "1,__n,<<")
+    b = acl_assign(b, "__r", "__a,__t,0xffffffff,^,&,0xffffffff,&")
+    b = acl_write_dst(b, dst, "__r")
+    .Some(b)
+}
+
+/// `btst` flag body from `lhs & (1 << (rhs & 31))`.
+priv fn acl_btst_body(lhs: str, rhs: str) -> Option<str> {
+    let b = acl_load32("", "__a", lhs)
+    b = acl_assign(b, "__n", "${rhs},0x1f,&")
+    b = acl_assign(b, "__t", "1,__n,<<")
+    b = acl_assign(b, "__r", "__a,__t,&,0xffffffff,&")
+    .Some(acl_nz(b, "__r"))
+}
+
+/// `mov` core: 32-bit truncation, optional `.f` N/Z update, assignment/null discard.
+priv fn acl_mov_body(dst: str, src: str, set_flags: bool) -> str {
+    let b = acl_load32("", "__r", src)
+    if set_flags {
+        b = acl_nz(b, "__r")
+    }
+    acl_write_dst(b, dst, "__r")
+}
+
+/// True when a two-operand shift mnemonic is the single-source encoding.
+priv fn acl_single_shift(insn: Instruction, base: str) -> bool {
+    if base == "rol" {
+        return true
+    }
+    if base != "asl" && base != "asr" && base != "lsr" && base != "ror" {
+        return false
+    }
+    if insn.size == 2 && insn.bytes.len() >= 2 {
+        let w = insn.bytes[0].to_u64() | (insn.bytes[1].to_u64() << 8)
+        let pat = w & 0xF81F
+        if pat == 0x781B || pat == 0x781C || pat == 0x781D {
+            return true
+        }
+    }
+    if insn.size == 4 && insn.bytes.len() >= 4 {
+        let w0 = insn.bytes[0].to_u64() | (insn.bytes[1].to_u64() << 8)
+        let w1 = insn.bytes[2].to_u64() | (insn.bytes[3].to_u64() << 8)
+        let w = (w0 << 16) | w1
+        let major = (w >> 27) & 0x1F
+        let sub8 = (w >> 16) & 0xFF
+        if major == 0x04 && (sub8 == 0x2F || sub8 == 0x6F) {
+            return true
+        }
+    }
+    false
+}
+
+/// Next sequential address, masked to 32 bits. `.None` on u64 overflow.
+priv fn acl_next_addr(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & ACL_MASK32)
+}
+
+/// Absolute branch target from `Instruction.target` or an immediate operand.
+priv fn acl_branch_target(insn: Instruction, text: str) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & ACL_MASK32)
+    }
+    let .Some(o) = acl_parse_op(text) else { return .None }
+    if o.kind != .Imm {
+        return .None
+    }
+    .Some(o.imm & ACL_MASK32)
+}
+
+/// Lifts branches (`b`, `beq`..., `bl`, `bleq`..., `br`).
+priv fn acl_lift_branch(insn: Instruction, raw: [str], link: bool, cond: str) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(target) = acl_branch_target(insn, raw[0]) else { return .None }
+    let .Some(next) = acl_next_addr(insn) else { return .None }
+    let take: str = ""
+    if link {
+        take = acl_assign("", "blink", acl_imm_tok(next))
+        take = acl_assign(take, "pc", acl_imm_tok(target))
+    } else {
+        take = acl_assign("", "pc", acl_imm_tok(target))
+    }
+    if cond.is_empty() {
+        return .Some(take)
+    }
+    let .Some(ce) = acl_cond_expr(cond) else { return .None }
+    let b = acl_assign("", "pc", acl_imm_tok(next))
+    b = acl_add(b, ce)
+    b = acl_add(b, "?{")
+    b = acl_add(b, take)
+    .Some(acl_add(b, "}"))
+}
+
+/// Lifts jumps (`j`, `jl`, conditional forms, `jlp` alias, `jeq`/`jne`).
+priv fn acl_lift_jump(insn: Instruction, raw: [str], link: bool, cond: str) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(o) = acl_parse_op(raw[0]) else { return .None }
+    let target_expr: str = ""
+    if o.kind is .Mem {
+        if o.has_off {
+            return .None
+        }
+        target_expr = "${o.base},0xffffffff,&"
+    } else if o.kind is .Imm {
+        let t: u64 = if insn.target is .Some(_) {
+            let .Some(tv) = insn.target else { return .None }
+            tv & ACL_MASK32
+        } else {
+            o.imm & ACL_MASK32
+        }
+        target_expr = acl_imm_tok(t)
+    } else {
+        return .None
+    }
+    let .Some(next) = acl_next_addr(insn) else { return .None }
+    let take: str = ""
+    if link {
+        take = acl_assign("", "blink", acl_imm_tok(next))
+        take = acl_assign(take, "pc", target_expr)
+    } else {
+        take = acl_assign("", "pc", target_expr)
+    }
+    if cond.is_empty() {
+        return .Some(take)
+    }
+    let .Some(ce) = acl_cond_expr(cond) else { return .None }
+    let b = acl_assign("", "pc", acl_imm_tok(next))
+    b = acl_add(b, ce)
+    b = acl_add(b, "?{")
+    b = acl_add(b, take)
+    .Some(acl_add(b, "}"))
+}
+
+/// Lifts `lp` / `lp<.cc>`: sets loop bounds on a true condition (or unconditionally), and
+/// branches to the loop end target when a conditional `lp` is false.
+priv fn acl_lift_lp(insn: Instruction, raw: [str], cond: str) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(target) = acl_branch_target(insn, raw[0]) else { return .None }
+    let .Some(next) = acl_next_addr(insn) else { return .None }
+    let set: str = acl_assign("", "lp_start", acl_imm_tok(next))
+    set = acl_assign(set, "lp_end", acl_imm_tok(target))
+    if cond.is_empty() {
+        set = acl_assign(set, "pc", acl_imm_tok(next))
+        return .Some(set)
+    }
+    let .Some(ce) = acl_cond_expr(cond) else { return .None }
+    let fall = acl_assign(set, "pc", acl_imm_tok(next))
+    let b = acl_assign("", "pc", acl_imm_tok(target))
+    b = acl_add(b, ce)
+    b = acl_add(b, "?{")
+    b = acl_add(b, fall)
+    .Some(acl_add(b, "}"))
+}
+
+/// Appends effective-address computation into `__ea` and address writeback for loads/stores.
+priv fn acl_emit_ea(out: str, mem: AclOp, wb: str, width: u64) -> Option<str> {
+    if wb != "" && wb != "aw" && wb != "ab" && wb != "as" {
+        return .None
+    }
+    if wb == "as" && width == 1 {
+        return .None
+    }
+    let b = out.clone()
+    let off: str = if mem.has_off {
+        if mem.off_is_reg {
+            mem.off_reg.clone()
+        } else {
+            acl_i64_tok(mem.disp)
+        }
+    } else {
+        "0x0"
+    }
+    let scaled: str = if wb == "as" {
+        let shift: u64 = if width == 4 {
+            2
+        } else if width == 2 {
+            1
+        } else {
+            0
+        }
+        if shift == 0 {
+            off
+        } else {
+            "${off},${acl_imm_tok(shift)},<<"
+        }
+    } else {
+        off
+    }
+    let base_expr = "${mem.base},0xffffffff,&"
+    if wb == "ab" {
+        b = acl_assign(b, "__ea", base_expr)
+        b = acl_assign(b, "__nb", "${base_expr},${scaled},+,0xffffffff,&")
+    } else {
+        b = acl_assign(b, "__ea", "${base_expr},${scaled},+,0xffffffff,&")
+        if wb == "aw" {
+            b = acl_assign(b, mem.base, "__ea")
+        }
+    }
+    .Some(b)
+}
+
+/// Lifts `ld*`/`st*` forms with width, sign-extension and writeback suffixes.
+priv fn acl_lift_mem(insn: Instruction, is_store: bool) -> Option<str> {
+    let parts = acl_split_dots(insn.mnemonic)?
+    let base_mn = parts[0].clone()
+    if is_store {
+        if base_mn != "st" {
+            return .None
+        }
+    } else {
+        if base_mn != "ld" {
+            return .None
+        }
+    }
+    let width: u64 = 4
+    let width_set = false
+    let signed_ext = false
+    let wb = ""
+    let i: u64 = 1
+    while i < parts.len() {
+        let tok = parts[i].clone()
+        if tok == "b" || tok == "w" || tok == "d" || tok == "bx" || tok == "wx" || tok == "dx" {
+            if width_set {
+                return .None
+            }
+            width_set = true
+            if tok == "b" {
+                width = 1
+            } else if tok == "w" {
+                width = 2
+            } else if tok == "d" {
+                width = 4
+            } else if tok == "bx" {
+                width = 1
+                signed_ext = true
+            } else if tok == "wx" {
+                width = 2
+                signed_ext = true
+            } else {
+                width = 4
+                signed_ext = true
+            }
+        } else if tok == "aw" || tok == "ab" || tok == "as" {
+            if wb != "" {
+                return .None
+            }
+            wb = tok
+        } else if tok == "di" {
+            // Cache bypass has no architectural state effect.
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if is_store && signed_ext {
+        return .None
+    }
+    let raw = acl_split_ops(insn.operands)?
+    if raw.len() != 2 {
+        return .None
+    }
+    if !is_store {
+        let .Some(dst) = acl_dest(raw[0]) else { return .None }
+        let .Some(mem) = acl_parse_op(raw[1]) else { return .None }
+        if mem.kind != .Mem {
+            return .None
+        }
+        let base = mem.base.clone()
+        let b = acl_emit_ea("", mem, wb, width)?
+        // Load little-endian bytes into __val.
+        b = acl_add(b, "__val")
+        b = acl_add(b, "[__ea]")
+        b = acl_add(b, "=")
+        let j: u64 = 1
+        while j < width {
+            b = acl_add(b, "__ea")
+            b = acl_add(b, "__ea")
+            b = acl_add(b, "0x1")
+            b = acl_add(b, "+")
+            b = acl_add(b, "=")
+            b = acl_assign(b, "__val", "__val,[__ea],${acl_imm_tok(j * 8)},<<,|")
+            j += 1
+        }
+        if signed_ext && width == 1 {
+            b = acl_assign(b, "__val", "__val,0x80,^,0x80,-,0xffffffff,&")
+        } else if signed_ext && width == 2 {
+            b = acl_assign(b, "__val", "__val,0x8000,^,0x8000,-,0xffffffff,&")
+        } else {
+            b = acl_assign(b, "__val", "__val,${acl_imm_tok(ACL_MASK32)},&")
+        }
+        if wb == "ab" {
+            b = acl_assign(b, base, "__nb")
+        }
+        if !dst.is_empty() {
+            b = acl_assign(b, dst, "__val")
+        }
+        return .Some(b)
+    }
+    let .Some(src) = acl_value_tok(raw[0]) else { return .None }
+    let .Some(mem) = acl_parse_op(raw[1]) else { return .None }
+    if mem.kind != .Mem {
+        return .None
+    }
+    let base = mem.base.clone()
+    let wmask: u64 = if width == 1 {
+        0xff
+    } else if width == 2 {
+        0xffff
+    } else {
+        ACL_MASK32
+    }
+    let b = acl_assign("", "__val", "${src},${acl_imm_tok(wmask)},&")
+    let b = acl_emit_ea(b, mem, wb, width)?
+    let j: u64 = 0
+    while j < width {
+        b = acl_add(b, "__val")
+        b = acl_add(b, "=[__ea]")
+        if j + 1 < width {
+            b = acl_add(b, "__ea")
+            b = acl_add(b, "__ea")
+            b = acl_add(b, "0x1")
+            b = acl_add(b, "+")
+            b = acl_add(b, "=")
+            b = acl_assign(b, "__val", "__val,0x8,>>")
+        }
+        j += 1
+    }
+    if wb == "ab" {
+        b = acl_assign(b, base, "__nb")
+    }
+    .Some(b)
+}
+
+/// Decoder branch/link mnemonic names (no dotted conditional suffix): `(link, cond)`.
+priv fn acl_branch_name(text: str) -> Option<(bool, str)> {
+    if text == "b" || text == "br" {
+        return .Some((false, ""))
+    }
+    if text == "bl" {
+        return .Some((true, ""))
+    }
+    if text == "beq" {
+        return .Some((false, "eq"))
+    }
+    if text == "bne" {
+        return .Some((false, "ne"))
+    }
+    if text == "bpl" {
+        return .Some((false, "pl"))
+    }
+    if text == "bmi" {
+        return .Some((false, "mi"))
+    }
+    if text == "bcs" {
+        return .Some((false, "cs"))
+    }
+    if text == "bcc" {
+        return .Some((false, "cc"))
+    }
+    if text == "bvs" {
+        return .Some((false, "vs"))
+    }
+    if text == "bvc" {
+        return .Some((false, "vc"))
+    }
+    if text == "bgt" {
+        return .Some((false, "gt"))
+    }
+    if text == "bge" {
+        return .Some((false, "ge"))
+    }
+    if text == "blt" {
+        return .Some((false, "lt"))
+    }
+    if text == "ble" {
+        return .Some((false, "le"))
+    }
+    if text == "bhi" {
+        return .Some((false, "hi"))
+    }
+    if text == "bls" {
+        return .Some((false, "ls"))
+    }
+    if text == "bhs" {
+        return .Some((false, "cc"))
+    }
+    if text == "blo" {
+        return .Some((false, "cs"))
+    }
+    if text == "bpnz" {
+        return .Some((false, "pnz"))
+    }
+    if text == "bleq" {
+        return .Some((true, "eq"))
+    }
+    if text == "blne" {
+        return .Some((true, "ne"))
+    }
+    if text == "blpl" {
+        return .Some((true, "pl"))
+    }
+    if text == "blmi" {
+        return .Some((true, "mi"))
+    }
+    if text == "blcs" {
+        return .Some((true, "cs"))
+    }
+    if text == "blcc" {
+        return .Some((true, "cc"))
+    }
+    if text == "blvs" {
+        return .Some((true, "vs"))
+    }
+    if text == "blvc" {
+        return .Some((true, "vc"))
+    }
+    if text == "blgt" {
+        return .Some((true, "gt"))
+    }
+    if text == "blge" {
+        return .Some((true, "ge"))
+    }
+    if text == "bllt" {
+        return .Some((true, "lt"))
+    }
+    if text == "blle" {
+        return .Some((true, "le"))
+    }
+    if text == "blhi" {
+        return .Some((true, "hi"))
+    }
+    if text == "blls" {
+        return .Some((true, "ls"))
+    }
+    if text == "blpnz" {
+        return .Some((true, "pnz"))
+    }
+    .None
+}
+
+/// Binary ALU wrapper around `acl_bin_body`.
+priv fn acl_lift_binary(insn: Instruction, raw: [str], base: str, cond: str, f_suffix: bool) -> Option<str> {
+    let set_flags = f_suffix || insn.size == 2
+    let dst: str = ""
+    let lhs: str = ""
+    let rhs: str = ""
+    if raw.len() == 3 {
+        let .Some(d) = acl_dest(raw[0]) else { return .None }
+        let .Some(l) = acl_value_tok(raw[1]) else { return .None }
+        let .Some(r) = acl_value_tok(raw[2]) else { return .None }
+        dst = d
+        lhs = l
+        rhs = r
+    } else if raw.len() == 2 {
+        let .Some(d) = acl_dest(raw[0]) else { return .None }
+        let .Some(l) = acl_value_tok(raw[0]) else { return .None }
+        let .Some(r) = acl_value_tok(raw[1]) else { return .None }
+        dst = d
+        lhs = l
+        rhs = r
+    } else {
+        return .None
+    }
+    let body = acl_bin_body(base, set_flags, dst, lhs, rhs)?
+    acl_wrap_cond(body, cond)
+}
+
+/// Lifts one decoded ARC instruction to an ESIL expression for `eval_esil`.
+/// Unsupported/illegal/malformed instructions return `.None` (never traps).
+pub fn lift_arc(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > ACL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > ACL_MAX_TEXT {
+        return .None
+    }
+    if m == "???" || m == "brk" || m == "swi" || m == "trap" || m == "rtie" || m == "sleep" {
+        return .None
+    }
+    if m == "nop" {
+        if insn.operands.is_empty() {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "ret" || m == "blink" {
+        if !insn.operands.is_empty() {
+            return .None
+        }
+        return .Some(acl_assign("", "pc", "blink,0xffffffff,&"))
+    }
+    if m == "ld" || m.starts_with("ld.") {
+        return acl_lift_mem(insn, false)
+    }
+    if m == "st" || m.starts_with("st.") {
+        return acl_lift_mem(insn, true)
+    }
+    let raw = acl_split_ops(insn.operands)?
+    let parts = acl_split_dots(m)?
+    let base = parts[0].clone()
+    let compact = insn.size == 2
+    // Control-flow forms with dotted condition suffixes.
+    if parts.len() >= 2 {
+        if base == "b" || base == "br" || base == "bl" || base == "j" || base == "jl"
+            || base == "jlp" || base == "lp" {
+            if parts.len() != 2 {
+                return .None
+            }
+            let .Some(cond) = acl_cond_name(parts[1]) else { return .None }
+            if base == "b" || base == "br" {
+                return acl_lift_branch(insn, raw, false, cond)
+            }
+            if base == "bl" {
+                return acl_lift_branch(insn, raw, true, cond)
+            }
+            if base == "lp" {
+                return acl_lift_lp(insn, raw, cond)
+            }
+            if base == "j" {
+                return acl_lift_jump(insn, raw, false, cond)
+            }
+            return acl_lift_jump(insn, raw, true, cond)
+        }
+    }
+    // Control-flow forms without dots.
+    if parts.len() == 1 {
+        if m == "jeq" {
+            return acl_lift_jump(insn, raw, false, "eq")
+        }
+        if m == "jne" {
+            return acl_lift_jump(insn, raw, false, "ne")
+        }
+        if m == "j" {
+            return acl_lift_jump(insn, raw, false, "")
+        }
+        if m == "jl" || m == "jlp" {
+            return acl_lift_jump(insn, raw, true, "")
+        }
+        if m == "lp" {
+            return acl_lift_lp(insn, raw, "")
+        }
+        let maybe_branch = acl_branch_name(m)
+        if maybe_branch is .Some(_) {
+            let .Some(br) = maybe_branch else { return .None }
+            return acl_lift_branch(insn, raw, br.0, br.1)
+        }
+    }
+    // ALU/logic/memory-misc mnemonics with optional `.cc` / `.f` suffixes.
+    let cond: str = ""
+    let f_suffix = false
+    if parts.len() == 1 {
+        // no suffix
+    } else if parts.len() == 2 {
+        if parts[1] == "f" {
+            f_suffix = true
+        } else {
+            let .Some(c) = acl_cond_name(parts[1]) else { return .None }
+            cond = c
+        }
+    } else if parts.len() == 3 {
+        let .Some(c) = acl_cond_name(parts[1]) else { return .None }
+        if parts[2] != "f" {
+            return .None
+        }
+        cond = c
+        f_suffix = true
+    } else {
+        return .None
+    }
+    if base == "add" || base == "sub" || base == "and" || base == "or" || base == "bic"
+        || base == "xor" || base == "mpy" || base == "mpyu" || base == "div" || base == "rem" {
+        return acl_lift_binary(insn, raw, base, cond, f_suffix)
+    }
+    if base == "cmp" || base == "tst" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(l) = acl_value_tok(raw[0]) else { return .None }
+        let .Some(r) = acl_value_tok(raw[1]) else { return .None }
+        let op = if base == "cmp" { "sub" } else { "and" }
+        let body = acl_bin_body(op, true, "", l, r)?
+        return acl_wrap_cond(body, cond)
+    }
+    if base == "mov" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(d) = acl_dest(raw[0]) else { return .None }
+        let .Some(s) = acl_value_tok(raw[1]) else { return .None }
+        let body = acl_mov_body(d, s, f_suffix)
+        return acl_wrap_cond(body, cond)
+    }
+    if base == "abs" || base == "not" || base == "neg" {
+        let dst: str = ""
+        let src: str = ""
+        if raw.len() == 2 {
+            let .Some(d) = acl_dest(raw[0]) else { return .None }
+            let .Some(s) = acl_value_tok(raw[1]) else { return .None }
+            dst = d
+            src = s
+        } else if raw.len() == 1 {
+            let .Some(d) = acl_dest(raw[0]) else { return .None }
+            let .Some(s) = acl_value_tok(raw[0]) else { return .None }
+            dst = d
+            src = s
+        } else {
+            return .None
+        }
+        let body = acl_unary_body(base, dst, src, f_suffix || compact)?
+        return acl_wrap_cond(body, cond)
+    }
+    if base == "asl" || base == "lsr" || base == "asr" || base == "ror" || base == "rol" {
+        let set_flags = f_suffix || compact
+        if base == "rol" && raw.len() != 2 {
+            return .None
+        }
+        let body: str = ""
+        if raw.len() == 3 {
+            let .Some(d) = acl_dest(raw[0]) else { return .None }
+            let .Some(l) = acl_value_tok(raw[1]) else { return .None }
+            let .Some(a) = acl_value_tok(raw[2]) else { return .None }
+            let .Some(x) = acl_shift_body(base, set_flags, d, l, a) else { return .None }
+            body = x
+        } else if raw.len() == 2 {
+            if acl_single_shift(insn, base) {
+                let .Some(d) = acl_dest(raw[0]) else { return .None }
+                let .Some(l) = acl_value_tok(raw[1]) else { return .None }
+                let .Some(x) = acl_shift_body(base, set_flags, d, l, "0x1") else { return .None }
+                body = x
+            } else {
+                let .Some(d) = acl_dest(raw[0]) else { return .None }
+                let .Some(l) = acl_value_tok(raw[0]) else { return .None }
+                let .Some(a) = acl_value_tok(raw[1]) else { return .None }
+                let .Some(x) = acl_shift_body(base, set_flags, d, l, a) else { return .None }
+                body = x
+            }
+        } else {
+            return .None
+        }
+        return acl_wrap_cond(body, cond)
+    }
+    if base == "bclr" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(d) = acl_dest(raw[0]) else { return .None }
+        let .Some(l) = acl_value_tok(raw[0]) else { return .None }
+        let .Some(r) = acl_value_tok(raw[1]) else { return .None }
+        let body = acl_bclr_body(d, l, r)?
+        return acl_wrap_cond(body, cond)
+    }
+    if base == "btst" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(l) = acl_value_tok(raw[0]) else { return .None }
+        let .Some(r) = acl_value_tok(raw[1]) else { return .None }
+        let body = acl_btst_body(l, r)?
+        return acl_wrap_cond(body, cond)
+    }
+    .None
+}
+
+/// Decodes and lifts one ARC instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_arc_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_arc(buf.view_of(), addr) else { return .None }
+    lift_arc(insn)
+}
