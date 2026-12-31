@@ -1,0 +1,1733 @@
+/// Motorola 6800 → ESIL lifter: turns one decoded `Instruction` from `m6800.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported, illegal
+/// (`???`), truncated or malformed instructions return `.None`; oversized mnemonic/operand text
+/// is rejected before scanning and no input can trap.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `a`, `b` hold 8-bit values (writes are masked with `0xff`); `d` is represented by the pair
+///   `a` (high byte) / `b` (low byte), matching the 6801 accumulator extensions.
+/// - `x`, `sp` and `pc` hold 16-bit values (masked with `0xffff`).
+/// - `cc` holds the condition-code register with standard 6800 bit positions: `H` `0x20`,
+///   `I` `0x10`, `N` `0x08`, `Z` `0x04`, `V` `0x02`, `C` `0x01`. Upper bits 7/6 are preserved
+///   and not forced to 1; `tap` loads `cc = a & 0xff`, `tpa` loads `a = cc & 0xff` (unused bits
+///   are not synthesized). The VM's own carry/zero/sign booleans are not authoritative 6800
+///   flags.
+/// - Memory is a flat 16-bit byte-addressed space; 16-bit values (`x`/`sp`/`d`, stack values)
+///   are big-endian: high byte at the lower address. Direct operands are zero-extended 8-bit
+///   addresses, indexed operands are `(x + offset) & 0xffff` with an unsigned 8-bit offset, and
+///   extended operands use the decoded 16-bit address. 16-bit memory accesses store/load the
+///   second byte at `(addr + 1) & 0xffff`.
+/// - The 6800 stack pointer points at the first free slot: pushes store at `sp` then
+///   post-decrement `sp`, pulls pre-increment `sp` then load. A 16-bit push stores the high byte
+///   at `sp - 1` and the low byte at `sp`, then `sp = (sp - 2) & 0xffff` (so the high byte is at
+///   `sp + 1`); a 16-bit pull loads high at `sp + 1` and low at `sp + 2`, then advances by 2.
+///   `tsx`/`txs` follow the 6800's offset convention (`x = (sp + 1) & 0xffff`,
+///   `sp = (x - 1) & 0xffff`).
+///
+/// Supported decoder mnemonics (aliases without the accumulator suffix are accepted for the
+/// A forms of loads/stores/ALU):
+/// - Loads/stores `ldaa`/`ldab`/`lda`/`ldb`, `ldx`, `lds`, `ldd`, `staa`/`stab`/`sta`/`stb`,
+///   `stx`, `sts`, `std` across immediate/direct/indexed/extended modes as decoded.
+/// - Transfers `tab`/`tba`, `tax`/`txa` (extension aliases), `tap`/`tpa`, `tsx`/`txs`.
+/// - ALU `adda`/`addb`/`add`, `adca`/`adcb`/`adc`, `suba`/`subb`/`sub`, `sbca`/`sbcb`/`sbc`,
+///   `cmpa`/`cmpb`/`cmp`, `anda`/`andb`/`and`, `oraa`/`orab`/`or`, `eora`/`eorb`/`xor`,
+///   `bita`/`bitb`/`bit`, `cpx`, `aba`, `sba`, `cba`, `inca`/`incb`/`inc`,
+///   `deca`/`decb`/`dec`, `nega`/`negb`/`neg`, `coma`/`comb`/`com`, `clra`/`clrb`/`clr`,
+///   `tsta`/`tstb`/`tst`, `mul`.
+/// - Shifts/rotates `asla`/`aslb`/`asl`, `lsra`/`lsrb`/`lsr`, `rora`/`rorb`/`ror`,
+///   `asra`/`asrb`/`asr`, `rola`/`rolb`/`rol` on A/B or indexed/extended memory.
+/// - Stack/register ops `psha`/`pula`, `pshb`/`pulb`, `pshx`/`pulx`, `abx`, `inx`/`dex`,
+///   `ins`/`des`, flag ops `clc`/`sec`/`cli`/`sei`/`clv`/`sev`, and `nop` (`Some("")`).
+/// - Branches `bra`, `brn`, `bhi`, `bls`, `bcc`, `bcs`, `bne`, `beq`, `bvc`, `bvs`, `bpl`,
+///   `bmi`, `bge`, `blt`, `bgt`, `ble`, `bsr`, `jsr`, `jmp`, `rts`, using decoder targets and
+///   fallthrough; conditional branches write `pc` to the 16-bit wrapped fallthrough first and
+///   then conditionally overwrite it with the target.
+///
+/// Not lifted (`.None`): `rti`, `wai`, `swi`, `daa`, `???`, empty/unknown mnemonics, malformed
+/// or oversized operand text, wrong-width immediates and unsupported addressing forms.
+///
+/// Scratch registers `__tmp0` (effective address/wide sum), `__tmp1` (operand/high byte),
+/// `__tmp2` (saved operand/address), `__tmp3` (flag boolean), `__tmp4` (result) are written by
+/// lifts and stay in the resulting `IlState.regs`. Every expression stays well inside
+/// `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const M68L_MAX_MNEMONIC: u64 = 9
+/// Longest operand text accepted; longer text is rejected before scanning.
+priv const M68L_MAX_TEXT: u64 = 32
+
+priv const M68L_CC_C: u64 = 0x01
+priv const M68L_CC_V: u64 = 0x02
+priv const M68L_CC_Z: u64 = 0x04
+priv const M68L_CC_N: u64 = 0x08
+priv const M68L_CC_I: u64 = 0x10
+priv const M68L_CC_H: u64 = 0x20
+
+@derive(Copy, Eq)
+priv enum M68lKind {
+    Imm8
+    Imm16
+    Dir
+    Idx
+    Ext
+}
+
+/// One parsed 6800 operand: addressing mode plus its literal value/offset.
+@derive(Copy)
+priv struct M68lOp {
+    kind: M68lKind
+    value: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn m68l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn m68l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `dst,value,=`.
+priv fn m68l_set(out: str, dst: str, value: str) -> str {
+    let b = m68l_add(out, dst)
+    b = m68l_add(b, value)
+    m68l_add(b, "=")
+}
+
+priv fn m68l_set_imm(out: str, dst: str, v: u64) -> str {
+    m68l_set(out, dst, m68l_imm(v))
+}
+
+/// Emits `dst,src,mask,&,=`.
+priv fn m68l_mask_into(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = m68l_add(out, dst)
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(mask))
+    b = m68l_add(b, "&")
+    m68l_add(b, "=")
+}
+
+/// Parses exactly `n` hexadecimal digits (no prefix) into a value.
+priv fn m68l_parse_hex_n(text: str, n: u64) -> Option<u64> {
+    if text.len() != n || n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses one operand in the exact textual forms `decode_m6800` emits.
+priv fn m68l_parse_op(text: str) -> Option<M68lOp> {
+    let n = text.len()
+    if n == 0 || n > M68L_MAX_TEXT {
+        return .None
+    }
+    let c = text.byte(0)
+    if c == '#' {
+        if n < 4 || text.byte(1) != '$' {
+            return .None
+        }
+        if n == 4 {
+            let .Some(v) = m68l_parse_hex_n(text[2..4], 2) else { return .None }
+            return .Some(M68lOp { kind: .Imm8, value: v })
+        }
+        if n == 6 {
+            let .Some(v) = m68l_parse_hex_n(text[2..6], 4) else { return .None }
+            return .Some(M68lOp { kind: .Imm16, value: v })
+        }
+        return .None
+    }
+    if c == ',' {
+        if n == 2 && text.byte(1) == 'x' {
+            return .Some(M68lOp { kind: .Idx, value: 0 })
+        }
+        return .None
+    }
+    if c == '$' {
+        if n == 3 {
+            let .Some(v) = m68l_parse_hex_n(text[1..3], 2) else { return .None }
+            return .Some(M68lOp { kind: .Dir, value: v })
+        }
+        if n == 5 {
+            if text.byte(3) == ',' && text.byte(4) == 'x' {
+                let .Some(v) = m68l_parse_hex_n(text[1..3], 2) else { return .None }
+                return .Some(M68lOp { kind: .Idx, value: v })
+            }
+            let .Some(v) = m68l_parse_hex_n(text[1..5], 4) else { return .None }
+            return .Some(M68lOp { kind: .Ext, value: v })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Parses a 16-bit branch/jump target in the decoder's `$xxxx` form.
+priv fn m68l_parse_target(text: str) -> Option<u64> {
+    if text.len() != 5 || text.byte(0) != '$' {
+        return .None
+    }
+    m68l_parse_hex_n(text[1..5], 4)
+}
+
+/// Emits tokens computing `op`'s 16-bit effective address into `__tmp0`.
+priv fn m68l_emit_addr(out: str, op: M68lOp) -> Option<str> {
+    let b = out.clone()
+    if op.kind is .Dir {
+        return .Some(m68l_set_imm(b, "__tmp0", op.value & 0xff))
+    }
+    if op.kind is .Ext {
+        return .Some(m68l_set_imm(b, "__tmp0", op.value & 0xffff))
+    }
+    if op.kind is .Idx {
+        b = m68l_add(b, "__tmp0")
+        b = m68l_add(b, "x")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(op.value & 0xff))
+        b = m68l_add(b, "+")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "="))
+    }
+    .None
+}
+
+/// Loads an 8-bit operand (immediate or memory) into scratch `dst` (masked to 8 bits).
+priv fn m68l_load8(out: str, op: M68lOp, dst: str) -> Option<str> {
+    if op.kind is .Imm8 {
+        return .Some(m68l_set_imm(out, dst, op.value & 0xff))
+    }
+    if op.kind is .Imm16 {
+        return .None
+    }
+    let b = m68l_emit_addr(out, op)?
+    .Some(m68l_mask_into(b, dst, "[__tmp0]", 0xff))
+}
+
+/// Loads a 16-bit big-endian operand into scratch `dst` (masked to 16 bits).
+priv fn m68l_load16(out: str, op: M68lOp, dst: str) -> Option<str> {
+    if op.kind is .Imm16 {
+        return .Some(m68l_set_imm(out, dst, op.value & 0xffff))
+    }
+    if op.kind is .Imm8 {
+        return .None
+    }
+    let b = m68l_emit_addr(out, op)?
+    // __tmp1 = high byte at [__tmp0]
+    b = m68l_mask_into(b, "__tmp1", "[__tmp0]", 0xff)
+    // __tmp2 = (__tmp0 + 1) & 0xffff
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    // dst = ((high << 8) | low) & 0xffff
+    b = m68l_add(b, dst)
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, m68l_imm(8))
+    b = m68l_add(b, "<<")
+    b = m68l_add(b, "[__tmp2]")
+    b = m68l_add(b, "|")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    .Some(m68l_add(b, "="))
+}
+
+/// Stores an 8-bit value token into an 8-bit memory operand.
+priv fn m68l_store8(out: str, op: M68lOp, src: str) -> Option<str> {
+    if op.kind is .Imm8 || op.kind is .Imm16 {
+        return .None
+    }
+    let b = m68l_emit_addr(out, op)?
+    b = m68l_add(b, src)
+    .Some(m68l_add(b, "=[__tmp0]"))
+}
+
+/// Stores a 16-bit big-endian value token into a 16-bit memory operand.
+priv fn m68l_store16(out: str, op: M68lOp, src: str) -> Option<str> {
+    if op.kind is .Imm8 || op.kind is .Imm16 {
+        return .None
+    }
+    let b = m68l_emit_addr(out, op)?
+    // __tmp1 = high byte; store at __tmp0.
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(8))
+    b = m68l_add(b, ">>")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "=[__tmp0]")
+    // __tmp2 = (__tmp0 + 1) & 0xffff; store low byte.
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_add(b, "__tmp1")
+    .Some(m68l_add(b, "=[__tmp2]"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Condition code helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// `cc = (cc & ~mask) | (__tmp3 * mask)`; `__tmp3` must hold a 0/1 boolean.
+priv fn m68l_flag_tmp3(out: str, mask: u64) -> str {
+    let b = m68l_add(out, "cc")
+    b = m68l_add(b, "cc")
+    b = m68l_add(b, m68l_imm(0xff ^ mask))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, m68l_imm(mask))
+    b = m68l_add(b, "*")
+    b = m68l_add(b, "|")
+    m68l_add(b, "=")
+}
+
+/// Sets or clears one condition-code bit.
+priv fn m68l_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = m68l_add(out, "cc")
+    b = m68l_add(b, "cc")
+    if set {
+        b = m68l_add(b, m68l_imm(mask))
+        b = m68l_add(b, "|")
+    } else {
+        b = m68l_add(b, m68l_imm(0xff ^ mask))
+        b = m68l_add(b, "&")
+    }
+    m68l_add(b, "=")
+}
+
+/// Updates N/Z in `cc` from the 8-bit value token `src`.
+priv fn m68l_nz8(out: str, src: str) -> str {
+    let b = out.clone()
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(0x80))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_N)
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "==")
+    b = m68l_add(b, "=")
+    m68l_flag_tmp3(b, M68L_CC_Z)
+}
+
+/// Updates N/Z in `cc` from the 16-bit value token `src`.
+priv fn m68l_nz16(out: str, src: str) -> str {
+    let b = out.clone()
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(0x8000))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_N)
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, src)
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "==")
+    b = m68l_add(b, "=")
+    m68l_flag_tmp3(b, M68L_CC_Z)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack helpers (store at sp then post-decrement; pre-increment then load).
+// ---------------------------------------------------------------------------------------------
+
+/// Pushes the low byte of scratch `val` onto the stack.
+priv fn m68l_push8(out: str, val: str) -> str {
+    let b = m68l_mask_into(out, "__tmp1", val, 0xff)
+    b = m68l_set(b, "__tmp0", "sp")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "=[__tmp0]")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "-")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    m68l_add(b, "=")
+}
+
+/// Pushes the 16-bit big-endian value in scratch `val` (high at sp-1, low at sp).
+priv fn m68l_push16(out: str, val: str) -> str {
+    let b = out.clone()
+    // __tmp0 = (sp - 1) & 0xffff; store high there.
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "-")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, val)
+    b = m68l_add(b, m68l_imm(8))
+    b = m68l_add(b, ">>")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "=[__tmp0]")
+    // store low at sp.
+    b = m68l_set(b, "__tmp2", "sp")
+    b = m68l_mask_into(b, "__tmp1", val, 0xff)
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "=[__tmp2]")
+    // sp = (sp - 2) & 0xffff
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(2))
+    b = m68l_add(b, "-")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    m68l_add(b, "=")
+}
+
+/// Pulls one byte into scratch `dst` (masked to 8 bits).
+priv fn m68l_pull8(out: str, dst: str) -> str {
+    let b = m68l_add(out, "sp")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_set(b, "__tmp0", "sp")
+    m68l_mask_into(b, dst, "[__tmp0]", 0xff)
+}
+
+/// Pulls a 16-bit big-endian value into scratch `dst`.
+priv fn m68l_pull16(out: str, dst: str) -> str {
+    let b = out.clone()
+    // __tmp0 = (sp + 1) & 0xffff; __tmp1 = high byte.
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_mask_into(b, "__tmp1", "[__tmp0]", 0xff)
+    // __tmp2 = (sp + 2) & 0xffff.
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(2))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    // dst = ((high << 8) | low) & 0xffff.
+    b = m68l_add(b, dst)
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, m68l_imm(8))
+    b = m68l_add(b, "<<")
+    b = m68l_add(b, "[__tmp2]")
+    b = m68l_add(b, "|")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    // sp = (sp + 2) & 0xffff
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(2))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    m68l_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Load/store/transfer instructions.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68l_lift_load8(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    let b = m68l_load8("", op, "__tmp4")?
+    let b = m68l_mask_into(b, reg_name, "__tmp4", 0xff)
+    let b = m68l_nz8(b, reg_name)
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_load16(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    let b = m68l_load16("", op, "__tmp4")?
+    let b = m68l_mask_into(b, reg_name, "__tmp4", 0xffff)
+    let b = m68l_nz16(b, reg_name)
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_load_d(insn: Instruction) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    let b = m68l_load16("", op, "__tmp4")?
+    // a = high byte, b = low byte.
+    let b = m68l_add(b, "a")
+    b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, m68l_imm(8))
+    b = m68l_add(b, ">>")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    let b = m68l_mask_into(b, "b", "__tmp4", 0xff)
+    let b = m68l_nz16(b, "__tmp4")
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_store8(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    m68l_store8("", op, reg_name)
+}
+
+priv fn m68l_lift_store16(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    m68l_store16("", op, reg_name)
+}
+
+priv fn m68l_lift_store_d(insn: Instruction) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    if op.kind is .Imm8 || op.kind is .Imm16 {
+        return .None
+    }
+    let b = m68l_emit_addr("", op)?
+    // Store a at [__tmp0].
+    b = m68l_add(b, "a")
+    b = m68l_add(b, "=[__tmp0]")
+    // __tmp2 = (__tmp0 + 1) & 0xffff; store b.
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_add(b, "b")
+    .Some(m68l_add(b, "=[__tmp2]"))
+}
+
+priv fn m68l_require_no_ops(insn: Instruction) -> bool {
+    insn.operands.is_empty()
+}
+
+priv fn m68l_lift_tab(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "b", "a", 0xff)
+    let b = m68l_nz8(b, "b")
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_tba(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "a", "b", 0xff)
+    let b = m68l_nz8(b, "a")
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_tax(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "__tmp4", "a", 0xff)
+    let b = m68l_mask_into(b, "x", "__tmp4", 0xffff)
+    let b = m68l_nz8(b, "__tmp4")
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_txa(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "a", "x", 0xff)
+    let b = m68l_nz8(b, "a")
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_tap(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    .Some(m68l_mask_into("", "cc", "a", 0xff))
+}
+
+priv fn m68l_lift_tpa(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    .Some(m68l_mask_into("", "a", "cc", 0xff))
+}
+
+priv fn m68l_lift_tsx(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    // 6800: X = SP + 1 (top-of-stack byte).
+    let b = m68l_add("", "x")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    .Some(m68l_add(b, "="))
+}
+
+priv fn m68l_lift_txs(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    // 6800: SP = X - 1.
+    let b = m68l_add("", "sp")
+    b = m68l_add(b, "x")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "-")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    .Some(m68l_add(b, "="))
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Computes an 8-bit addition with carry input in `__tmp5`: __tmp4 = result, flags H/N/Z/V/C.
+priv fn m68l_compute_add8(out: str) -> str {
+    let b = out.clone()
+    // __tmp0 = __tmp2 + __tmp1 + __tmp5
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, "__tmp5")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, "=")
+    // __tmp4 = __tmp0 & 0xff
+    b = m68l_mask_into(b, "__tmp4", "__tmp0", 0xff)
+    // C = __tmp0 > 0xff
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, ">")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_C)
+    // H = ((__tmp2 & 0xf) + (__tmp1 & 0xf) + __tmp5) > 0xf
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, m68l_imm(0x0f))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, m68l_imm(0x0f))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, "__tmp5")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0x0f))
+    b = m68l_add(b, ">")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_H)
+    // V = ((lhs ^ op ^ 0xff) & (lhs ^ res) & 0x80) != 0
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "^")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "^")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, "^")
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0x80))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_V)
+    m68l_nz8(b, "__tmp4")
+}
+
+/// Computes an 8-bit subtraction/compare with borrow input in `__tmp5`: flags H/N/Z/V/C.
+priv fn m68l_compute_sub8(out: str) -> str {
+    let b = out.clone()
+    // __tmp0 = __tmp1 + __tmp5 (subtrahend)
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "__tmp5")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, "=")
+    // __tmp4 = (__tmp2 - __tmp0) & 0xff
+    b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, "-")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    // C = __tmp2 < __tmp0 (borrow)
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, "<")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_C)
+    // H = (__tmp2 & 0xf) < ((__tmp1 & 0xf) + __tmp5)
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, m68l_imm(0x0f))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, m68l_imm(0x0f))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "__tmp5")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, "<")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_H)
+    // V = ((lhs ^ op) & (lhs ^ res) & 0x80) != 0
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, "^")
+    b = m68l_add(b, "__tmp2")
+    b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, "^")
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0x80))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_V)
+    m68l_nz8(b, "__tmp4")
+}
+
+/// Lifts add/adc/sub/sbc/cmp with operand in memory/immediate and destination accumulator.
+/// `kind`: 1 add, 2 adc, 3 sub, 4 sbc, 5 cmp.
+priv fn m68l_lift_addsub(insn: Instruction, reg_name: str, kind: u64) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    let b = m68l_load8("", op, "__tmp1")?
+    let b = m68l_mask_into(b, "__tmp2", reg_name, 0xff)
+    if kind == 2 || kind == 4 {
+        // __tmp5 = cc & 1; for sub borrow input = 1 - carry.
+        b = m68l_add(b, "__tmp5")
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, "&")
+        if kind == 4 {
+            // __tmp5 = 1 - (cc & 1)
+            b = m68l_add(b, m68l_imm(1))
+            b = m68l_add(b, "swap")
+            b = m68l_add(b, "-")
+        }
+        b = m68l_add(b, "=")
+        // Note: the swap/- sequence above computes 1 - carry correctly because the stack
+        // holds carry then 1; swap makes 1,carry and '-' computes 1-carry.
+    } else {
+        b = m68l_set_imm(b, "__tmp5", 0)
+    }
+    let b = if kind == 1 || kind == 2 {
+        m68l_compute_add8(b)
+    } else {
+        m68l_compute_sub8(b)
+    }
+    if kind == 5 {
+        return .Some(b)
+    }
+    let b = m68l_mask_into(b, reg_name, "__tmp4", 0xff)
+    .Some(b)
+}
+
+/// Lifts and/or/xor (kind 1 and, 2 or, 3 xor) and bit (kind 4) over 8-bit operand.
+priv fn m68l_lift_logic(insn: Instruction, reg_name: str, kind: u64) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    let b = m68l_load8("", op, "__tmp1")?
+    let b = m68l_mask_into(b, "__tmp2", reg_name, 0xff)
+    let b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, "__tmp2")
+    if kind == 1 {
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "&")
+    } else if kind == 2 {
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "|")
+    } else if kind == 3 {
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "^")
+    } else {
+        // bit: N/Z from (reg & op), V cleared, reg unchanged.
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "&")
+    }
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    if kind == 4 {
+        let b = m68l_nz8(b, "__tmp4")
+        return .Some(m68l_flag_const(b, M68L_CC_V, false))
+    }
+    let b = m68l_mask_into(b, reg_name, "__tmp4", 0xff)
+    let b = m68l_nz8(b, reg_name)
+    .Some(m68l_flag_const(b, M68L_CC_V, false))
+}
+
+priv fn m68l_lift_aba(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "__tmp1", "b", 0xff)
+    let b = m68l_mask_into(b, "__tmp2", "a", 0xff)
+    let b = m68l_set_imm(b, "__tmp5", 0)
+    let b = m68l_compute_add8(b)
+    .Some(m68l_mask_into(b, "a", "__tmp4", 0xff))
+}
+
+priv fn m68l_lift_sba(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "__tmp1", "b", 0xff)
+    let b = m68l_mask_into(b, "__tmp2", "a", 0xff)
+    let b = m68l_set_imm(b, "__tmp5", 0)
+    let b = m68l_compute_sub8(b)
+    .Some(m68l_mask_into(b, "a", "__tmp4", 0xff))
+}
+
+priv fn m68l_lift_cba(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_mask_into("", "__tmp1", "b", 0xff)
+    let b = m68l_mask_into(b, "__tmp2", "a", 0xff)
+    let b = m68l_set_imm(b, "__tmp5", 0)
+    .Some(m68l_compute_sub8(b))
+}
+
+/// Lifts inc/dec on A/B or memory. `dec`: true to decrement.
+priv fn m68l_lift_step8(insn: Instruction, reg_name: str, dec: bool) -> Option<str> {
+    let b: str = ""
+    if reg_name.is_empty() {
+        let op = m68l_parse_op(insn.operands)?
+        if op.kind is .Imm8 || op.kind is .Imm16 {
+            return .None
+        }
+        b = m68l_emit_addr("", op)?
+        b = m68l_mask_into(b, "__tmp1", "[__tmp0]", 0xff)
+    } else {
+        if !m68l_require_no_ops(insn) {
+            return .None
+        }
+        b = m68l_mask_into(b, "__tmp1", reg_name, 0xff)
+    }
+    // __tmp4 = (__tmp1 +/- 1) & 0xff
+    b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, m68l_imm(1))
+    if dec {
+        b = m68l_add(b, "-")
+    } else {
+        b = m68l_add(b, "+")
+    }
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    // V = overflow: inc 0x7f, dec 0x80.
+    let bound: u64 = if dec { 0x80 } else { 0x7f }
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp1")
+    b = m68l_add(b, m68l_imm(bound))
+    b = m68l_add(b, "==")
+    b = m68l_add(b, "=")
+    b = m68l_flag_tmp3(b, M68L_CC_V)
+    let b = m68l_nz8(b, "__tmp4")
+    if reg_name.is_empty() {
+        let b = m68l_add(b, "__tmp4")
+        return .Some(m68l_add(b, "=[__tmp0]"))
+    }
+    .Some(m68l_mask_into(b, reg_name, "__tmp4", 0xff))
+}
+
+/// Lifts neg/com/clr/tst on A/B or memory. `kind`: 1 neg, 2 com, 3 clr, 4 tst.
+priv fn m68l_lift_unary(insn: Instruction, reg_name: str, kind: u64) -> Option<str> {
+    let b: str = ""
+    let has_reg = !reg_name.is_empty()
+    if has_reg {
+        if !m68l_require_no_ops(insn) {
+            return .None
+        }
+        b = m68l_mask_into(b, "__tmp1", reg_name, 0xff)
+    } else {
+        let op = m68l_parse_op(insn.operands)?
+        if op.kind is .Imm8 || op.kind is .Imm16 {
+            return .None
+        }
+        b = m68l_emit_addr("", op)?
+        b = m68l_mask_into(b, "__tmp1", "[__tmp0]", 0xff)
+    }
+    if kind == 1 {
+        // neg: result = (0 - v) & 0xff; C = v != 0; V = v == 0x80; H = (v & 0xf) != 0.
+        b = m68l_add(b, "__tmp4")
+        b = m68l_add(b, m68l_imm(0))
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "-")
+        b = m68l_add(b, m68l_imm(0xff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(0))
+        b = m68l_add(b, "!=")
+        b = m68l_add(b, "=")
+        b = m68l_flag_tmp3(b, M68L_CC_C)
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(0x80))
+        b = m68l_add(b, "==")
+        b = m68l_add(b, "=")
+        b = m68l_flag_tmp3(b, M68L_CC_V)
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(0x0f))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(0))
+        b = m68l_add(b, "!=")
+        b = m68l_add(b, "=")
+        b = m68l_flag_tmp3(b, M68L_CC_H)
+        b = m68l_nz8(b, "__tmp4")
+    } else if kind == 2 {
+        // com: result = v ^ 0xff; C = 1; V = 0.
+        b = m68l_add(b, "__tmp4")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(0xff))
+        b = m68l_add(b, "^")
+        b = m68l_add(b, "=")
+        b = m68l_flag_const(b, M68L_CC_C, true)
+        b = m68l_flag_const(b, M68L_CC_V, false)
+        b = m68l_nz8(b, "__tmp4")
+    } else if kind == 3 {
+        // clr: result = 0; N=0, Z=1, V=0, C=0.
+        b = m68l_set_imm(b, "__tmp4", 0)
+        b = m68l_flag_const(b, M68L_CC_N, false)
+        b = m68l_flag_const(b, M68L_CC_Z, true)
+        b = m68l_flag_const(b, M68L_CC_V, false)
+        b = m68l_flag_const(b, M68L_CC_C, false)
+    } else {
+        // tst: N/Z from value, V=0, C=0.
+        b = m68l_flag_const(b, M68L_CC_V, false)
+        b = m68l_flag_const(b, M68L_CC_C, false)
+        b = m68l_nz8(b, "__tmp1")
+    }
+    if kind == 4 {
+        return .Some(b)
+    }
+    if has_reg {
+        let b = if kind == 3 {
+            m68l_set_imm(b, reg_name, 0)
+        } else {
+            m68l_mask_into(b, reg_name, "__tmp4", 0xff)
+        }
+        return .Some(b)
+    }
+    if kind == 3 {
+        let b = m68l_add(b, m68l_imm(0))
+        return .Some(m68l_add(b, "=[__tmp0]"))
+    }
+    let b = m68l_add(b, "__tmp4")
+    .Some(m68l_add(b, "=[__tmp0]"))
+}
+
+/// Lifts 8-bit shift/rotate. `kind`: 1 asl, 2 lsr, 3 rol, 4 ror, 5 asr.
+/// `reg_name` empty selects the memory operand; otherwise accumulator A/B.
+priv fn m68l_lift_shift(insn: Instruction, reg_name: str, kind: u64) -> Option<str> {
+    let b: str = ""
+    let has_reg = !reg_name.is_empty()
+    if has_reg {
+        if !m68l_require_no_ops(insn) {
+            return .None
+        }
+        b = m68l_mask_into(b, "__tmp1", reg_name, 0xff)
+    } else {
+        let op = m68l_parse_op(insn.operands)?
+        if op.kind is .Imm8 || op.kind is .Imm16 {
+            return .None
+        }
+        b = m68l_emit_addr("", op)?
+        b = m68l_mask_into(b, "__tmp1", "[__tmp0]", 0xff)
+    }
+    // Save carry into __tmp5 for rotates.
+    b = m68l_mask_into(b, "__tmp5", "cc", 1)
+    if kind == 1 || kind == 3 {
+        // result = ((v << 1) | old_carry_if_rol) & 0xff
+        b = m68l_add(b, "__tmp4")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, "<<")
+        if kind == 3 {
+            b = m68l_add(b, "__tmp5")
+            b = m68l_add(b, "|")
+        }
+        b = m68l_add(b, m68l_imm(0xff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+        // C = old bit 7.
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(7))
+        b = m68l_add(b, ">>")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+    } else if kind == 2 || kind == 4 || kind == 5 {
+        b = m68l_add(b, "__tmp4")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, ">>")
+        if kind == 4 {
+            b = m68l_add(b, "__tmp5")
+            b = m68l_add(b, m68l_imm(7))
+            b = m68l_add(b, "<<")
+            b = m68l_add(b, "|")
+        }
+        if kind == 5 {
+            b = m68l_add(b, "__tmp1")
+            b = m68l_add(b, m68l_imm(0x80))
+            b = m68l_add(b, "&")
+            b = m68l_add(b, "|")
+        }
+        b = m68l_add(b, m68l_imm(0xff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+        // C = old bit 0.
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+    } else {
+        return .None
+    }
+    b = m68l_flag_tmp3(b, M68L_CC_C)
+    let b = m68l_nz8(b, "__tmp4")
+    // V = N XOR C (after both updated).
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp4")
+    b = m68l_add(b, m68l_imm(0x80))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "cc")
+    b = m68l_add(b, m68l_imm(1))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "=")
+    let b = m68l_flag_tmp3(b, M68L_CC_V)
+    if has_reg {
+        return .Some(m68l_mask_into(b, reg_name, "__tmp4", 0xff))
+    }
+    let b = m68l_add(b, "__tmp4")
+    .Some(m68l_add(b, "=[__tmp0]"))
+}
+
+priv fn m68l_lift_mul(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_add("", "__tmp0")
+    b = m68l_add(b, "a")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "b")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "*")
+    b = m68l_add(b, "=")
+    // A = high byte, B = low byte.
+    b = m68l_add(b, "a")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, m68l_imm(8))
+    b = m68l_add(b, ">>")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "=")
+    b = m68l_mask_into(b, "b", "__tmp0", 0xff)
+    // C = bit 7 of the low product byte.
+    b = m68l_add(b, "__tmp3")
+    b = m68l_add(b, "__tmp0")
+    b = m68l_add(b, m68l_imm(0x80))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, m68l_imm(0))
+    b = m68l_add(b, "!=")
+    b = m68l_add(b, "=")
+    .Some(m68l_flag_tmp3(b, M68L_CC_C))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Branches and control flow.
+// ---------------------------------------------------------------------------------------------
+
+/// Appends branch-condition tokens for conditional 6800 branches.
+priv fn m68l_branch_cond(out: str, m: str) -> Option<str> {
+    let b = out.clone()
+    if m == "bhi" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(0x05))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "!"))
+    }
+    if m == "bls" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(0x05))
+        return .Some(m68l_add(b, "&"))
+    }
+    if m == "bcc" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_C))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "!"))
+    }
+    if m == "bcs" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_C))
+        return .Some(m68l_add(b, "&"))
+    }
+    if m == "bne" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_Z))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "!"))
+    }
+    if m == "beq" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_Z))
+        return .Some(m68l_add(b, "&"))
+    }
+    if m == "bvc" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_V))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "!"))
+    }
+    if m == "bvs" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_V))
+        return .Some(m68l_add(b, "&"))
+    }
+    if m == "bpl" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_N))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "!"))
+    }
+    if m == "bmi" {
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_N))
+        return .Some(m68l_add(b, "&"))
+    }
+    if m == "bge" || m == "blt" {
+        // (N >> 3) ^ (V >> 1) & 1
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(3))
+        b = m68l_add(b, ">>")
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, ">>")
+        b = m68l_add(b, "^")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, "&")
+        if m == "bge" {
+            return .Some(m68l_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    if m == "bgt" || m == "ble" {
+        // (Z != 0) | (N ^ V)
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(M68L_CC_Z))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(0))
+        b = m68l_add(b, "!=")
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(3))
+        b = m68l_add(b, ">>")
+        b = m68l_add(b, "cc")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, ">>")
+        b = m68l_add(b, "^")
+        b = m68l_add(b, m68l_imm(1))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "|")
+        if m == "bgt" {
+            return .Some(m68l_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+/// Resolves a branch target from operand text, preferring `.target` when present.
+priv fn m68l_lift_target(insn: Instruction) -> Option<u64> {
+    let .Some(parsed) = m68l_parse_target(insn.operands) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffff {
+            return .None
+        }
+        return .Some(t)
+    }
+    .Some(parsed)
+}
+
+priv fn m68l_fallthrough(insn: Instruction) -> u64 {
+    ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+}
+
+priv fn m68l_lift_branch(insn: Instruction, m: str) -> Option<str> {
+    let .Some(target) = m68l_lift_target(insn) else { return .None }
+    if m == "bra" {
+        return .Some(m68l_set_imm("", "pc", target & 0xffff))
+    }
+    let fall = m68l_fallthrough(insn)
+    if m == "brn" {
+        return .Some(m68l_set_imm("", "pc", fall))
+    }
+    let b = m68l_set_imm("", "pc", fall)
+    let b = m68l_branch_cond(b, m)?
+    b = m68l_add(b, "?{")
+    b = m68l_set_imm(b, "pc", target & 0xffff)
+    .Some(m68l_add(b, "}"))
+}
+
+priv fn m68l_lift_bsr(insn: Instruction) -> Option<str> {
+    let .Some(target) = m68l_lift_target(insn) else { return .None }
+    let ret = m68l_fallthrough(insn)
+    let b = m68l_set_imm("", "__tmp4", ret)
+    let b = m68l_push16(b, "__tmp4")
+    .Some(m68l_set_imm(b, "pc", target & 0xffff))
+}
+
+priv fn m68l_lift_jsr(insn: Instruction) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    if op.kind is .Ext {
+        let ret = m68l_fallthrough(insn)
+        let b = m68l_set_imm("", "__tmp4", ret)
+        let b = m68l_push16(b, "__tmp4")
+        return .Some(m68l_set_imm(b, "pc", op.value & 0xffff))
+    }
+    if op.kind is .Idx {
+        let ret = m68l_fallthrough(insn)
+        let b = m68l_set_imm("", "__tmp4", ret)
+        let b = m68l_push16(b, "__tmp4")
+        // pc = (x + offset) & 0xffff
+        b = m68l_add(b, "pc")
+        b = m68l_add(b, "x")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(op.value & 0xff))
+        b = m68l_add(b, "+")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "="))
+    }
+    .None
+}
+
+priv fn m68l_lift_jmp(insn: Instruction) -> Option<str> {
+    let op = m68l_parse_op(insn.operands)?
+    if op.kind is .Ext {
+        return .Some(m68l_set_imm("", "pc", op.value & 0xffff))
+    }
+    if op.kind is .Idx {
+        let b = m68l_add("", "pc")
+        b = m68l_add(b, "x")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(op.value & 0xff))
+        b = m68l_add(b, "+")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        return .Some(m68l_add(b, "="))
+    }
+    .None
+}
+
+priv fn m68l_lift_rts(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_pull16("", "__tmp4")
+    .Some(m68l_set(b, "pc", "__tmp4"))
+}
+
+priv fn m68l_lift_stack(insn: Instruction, kind: u64) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    if kind == 1 {
+        // psha / pshb
+        return .Some(m68l_push8("", "a"))
+    }
+    if kind == 2 {
+        return .Some(m68l_push8("", "b"))
+    }
+    if kind == 3 {
+        // pula
+        let b = m68l_pull8("", "a")
+        return .Some(m68l_mask_into(b, "a", "a", 0xff))
+    }
+    if kind == 4 {
+        // pulb
+        let b = m68l_pull8("", "b")
+        return .Some(m68l_mask_into(b, "b", "b", 0xff))
+    }
+    if kind == 5 {
+        // pshx
+        return .Some(m68l_push16("", "x"))
+    }
+    // pulx
+    let b = m68l_pull16("", "__tmp4")
+    .Some(m68l_mask_into(b, "x", "__tmp4", 0xffff))
+}
+
+priv fn m68l_lift_flag(insn: Instruction, mask: u64, set: bool) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    .Some(m68l_flag_const("", mask, set))
+}
+
+priv fn m68l_lift_abx(insn: Instruction) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68l_add("", "x")
+    b = m68l_add(b, "x")
+    b = m68l_add(b, "b")
+    b = m68l_add(b, m68l_imm(0xff))
+    b = m68l_add(b, "&")
+    b = m68l_add(b, "+")
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    .Some(m68l_add(b, "="))
+}
+
+priv fn m68l_lift_index_step(insn: Instruction, m: str) -> Option<str> {
+    if !m68l_require_no_ops(insn) {
+        return .None
+    }
+    if m == "inx" || m == "dex" {
+        let b = m68l_add("", "x")
+        b = m68l_add(b, "x")
+        b = m68l_add(b, m68l_imm(1))
+        if m == "dex" {
+            b = m68l_add(b, "-")
+        } else {
+            b = m68l_add(b, "+")
+        }
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+        // INX/DEX set Z only from the 16-bit result.
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "x")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(0))
+        b = m68l_add(b, "==")
+        b = m68l_add(b, "=")
+        return .Some(m68l_flag_tmp3(b, M68L_CC_Z))
+    }
+    // ins / des
+    let b = m68l_add("", "sp")
+    b = m68l_add(b, "sp")
+    b = m68l_add(b, m68l_imm(1))
+    if m == "des" {
+        b = m68l_add(b, "-")
+    } else {
+        b = m68l_add(b, "+")
+    }
+    b = m68l_add(b, m68l_imm(0xffff))
+    b = m68l_add(b, "&")
+    .Some(m68l_add(b, "="))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry points.
+// ---------------------------------------------------------------------------------------------
+
+/// Lifts one decoded 6800 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_m6800(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > M68L_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > M68L_MAX_TEXT {
+        return .None
+    }
+    if m == "nop" {
+        if m68l_require_no_ops(insn) {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "ldaa" || m == "lda" {
+        return m68l_lift_load8(insn, "a")
+    }
+    if m == "ldab" || m == "ldb" {
+        return m68l_lift_load8(insn, "b")
+    }
+    if m == "ldx" {
+        return m68l_lift_load16(insn, "x")
+    }
+    if m == "lds" {
+        return m68l_lift_load16(insn, "sp")
+    }
+    if m == "ldd" {
+        return m68l_lift_load_d(insn)
+    }
+    if m == "staa" || m == "sta" {
+        return m68l_lift_store8(insn, "a")
+    }
+    if m == "stab" || m == "stb" {
+        return m68l_lift_store8(insn, "b")
+    }
+    if m == "stx" {
+        return m68l_lift_store16(insn, "x")
+    }
+    if m == "sts" {
+        return m68l_lift_store16(insn, "sp")
+    }
+    if m == "std" {
+        return m68l_lift_store_d(insn)
+    }
+    if m == "tab" {
+        return m68l_lift_tab(insn)
+    }
+    if m == "tba" {
+        return m68l_lift_tba(insn)
+    }
+    if m == "tax" {
+        return m68l_lift_tax(insn)
+    }
+    if m == "txa" {
+        return m68l_lift_txa(insn)
+    }
+    if m == "tap" {
+        return m68l_lift_tap(insn)
+    }
+    if m == "tpa" {
+        return m68l_lift_tpa(insn)
+    }
+    if m == "tsx" {
+        return m68l_lift_tsx(insn)
+    }
+    if m == "txs" {
+        return m68l_lift_txs(insn)
+    }
+    if m == "adda" || m == "add" {
+        return m68l_lift_addsub(insn, "a", 1)
+    }
+    if m == "addb" {
+        return m68l_lift_addsub(insn, "b", 1)
+    }
+    if m == "adca" || m == "adc" {
+        return m68l_lift_addsub(insn, "a", 2)
+    }
+    if m == "adcb" {
+        return m68l_lift_addsub(insn, "b", 2)
+    }
+    if m == "suba" || m == "sub" {
+        return m68l_lift_addsub(insn, "a", 3)
+    }
+    if m == "subb" {
+        return m68l_lift_addsub(insn, "b", 3)
+    }
+    if m == "sbca" || m == "sbc" {
+        return m68l_lift_addsub(insn, "a", 4)
+    }
+    if m == "sbcb" {
+        return m68l_lift_addsub(insn, "b", 4)
+    }
+    if m == "cmpa" || m == "cmp" {
+        return m68l_lift_addsub(insn, "a", 5)
+    }
+    if m == "cmpb" {
+        return m68l_lift_addsub(insn, "b", 5)
+    }
+    if m == "cpx" {
+        let op = m68l_parse_op(insn.operands)?
+        let b = m68l_load16("", op, "__tmp1")?
+        let b = m68l_mask_into(b, "__tmp2", "x", 0xffff)
+        let b = m68l_set_imm(b, "__tmp5", 0)
+        // 16-bit compare using the 8-bit flag masks on the low/high? Use dedicated logic:
+        // __tmp0 = (__tmp2 - __tmp1) & 0xffff
+        b = m68l_add(b, "__tmp0")
+        b = m68l_add(b, "__tmp2")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "-")
+        b = m68l_add(b, m68l_imm(0xffff))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, "=")
+        // C = __tmp2 < __tmp1
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp2")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "<")
+        b = m68l_add(b, "=")
+        b = m68l_flag_tmp3(b, M68L_CC_C)
+        // V = ((x ^ op) & (x ^ res) & 0x8000) != 0
+        b = m68l_add(b, "__tmp3")
+        b = m68l_add(b, "__tmp2")
+        b = m68l_add(b, "__tmp1")
+        b = m68l_add(b, "^")
+        b = m68l_add(b, "__tmp2")
+        b = m68l_add(b, "__tmp0")
+        b = m68l_add(b, "^")
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(0x8000))
+        b = m68l_add(b, "&")
+        b = m68l_add(b, m68l_imm(0))
+        b = m68l_add(b, "!=")
+        b = m68l_add(b, "=")
+        b = m68l_flag_tmp3(b, M68L_CC_V)
+        return .Some(m68l_nz16(b, "__tmp0"))
+    }
+    if m == "anda" || m == "and" {
+        return m68l_lift_logic(insn, "a", 1)
+    }
+    if m == "andb" {
+        return m68l_lift_logic(insn, "b", 1)
+    }
+    if m == "oraa" || m == "or" {
+        return m68l_lift_logic(insn, "a", 2)
+    }
+    if m == "orab" {
+        return m68l_lift_logic(insn, "b", 2)
+    }
+    if m == "eora" || m == "xor" {
+        return m68l_lift_logic(insn, "a", 3)
+    }
+    if m == "eorb" {
+        return m68l_lift_logic(insn, "b", 3)
+    }
+    if m == "bita" || m == "bit" {
+        return m68l_lift_logic(insn, "a", 4)
+    }
+    if m == "bitb" {
+        return m68l_lift_logic(insn, "b", 4)
+    }
+    if m == "aba" {
+        return m68l_lift_aba(insn)
+    }
+    if m == "sba" {
+        return m68l_lift_sba(insn)
+    }
+    if m == "cba" {
+        return m68l_lift_cba(insn)
+    }
+    if m == "inca" {
+        return m68l_lift_step8(insn, "a", false)
+    }
+    if m == "incb" {
+        return m68l_lift_step8(insn, "b", false)
+    }
+    if m == "deca" {
+        return m68l_lift_step8(insn, "a", true)
+    }
+    if m == "decb" {
+        return m68l_lift_step8(insn, "b", true)
+    }
+    if m == "inc" {
+        return m68l_lift_step8(insn, "", false)
+    }
+    if m == "dec" {
+        return m68l_lift_step8(insn, "", true)
+    }
+    if m == "nega" {
+        return m68l_lift_unary(insn, "a", 1)
+    }
+    if m == "negb" {
+        return m68l_lift_unary(insn, "b", 1)
+    }
+    if m == "neg" {
+        return m68l_lift_unary(insn, "", 1)
+    }
+    if m == "coma" {
+        return m68l_lift_unary(insn, "a", 2)
+    }
+    if m == "comb" {
+        return m68l_lift_unary(insn, "b", 2)
+    }
+    if m == "com" {
+        return m68l_lift_unary(insn, "", 2)
+    }
+    if m == "clra" {
+        return m68l_lift_unary(insn, "a", 3)
+    }
+    if m == "clrb" {
+        return m68l_lift_unary(insn, "b", 3)
+    }
+    if m == "clr" {
+        return m68l_lift_unary(insn, "", 3)
+    }
+    if m == "tsta" {
+        return m68l_lift_unary(insn, "a", 4)
+    }
+    if m == "tstb" {
+        return m68l_lift_unary(insn, "b", 4)
+    }
+    if m == "tst" {
+        return m68l_lift_unary(insn, "", 4)
+    }
+    if m == "asla" {
+        return m68l_lift_shift(insn, "a", 1)
+    }
+    if m == "aslb" {
+        return m68l_lift_shift(insn, "b", 1)
+    }
+    if m == "asl" {
+        return m68l_lift_shift(insn, "", 1)
+    }
+    if m == "lsra" {
+        return m68l_lift_shift(insn, "a", 2)
+    }
+    if m == "lsrb" {
+        return m68l_lift_shift(insn, "b", 2)
+    }
+    if m == "lsr" {
+        return m68l_lift_shift(insn, "", 2)
+    }
+    if m == "rola" {
+        return m68l_lift_shift(insn, "a", 3)
+    }
+    if m == "rolb" {
+        return m68l_lift_shift(insn, "b", 3)
+    }
+    if m == "rol" {
+        return m68l_lift_shift(insn, "", 3)
+    }
+    if m == "rora" {
+        return m68l_lift_shift(insn, "a", 4)
+    }
+    if m == "rorb" {
+        return m68l_lift_shift(insn, "b", 4)
+    }
+    if m == "ror" {
+        return m68l_lift_shift(insn, "", 4)
+    }
+    if m == "asra" {
+        return m68l_lift_shift(insn, "a", 5)
+    }
+    if m == "asrb" {
+        return m68l_lift_shift(insn, "b", 5)
+    }
+    if m == "asr" {
+        return m68l_lift_shift(insn, "", 5)
+    }
+    if m == "mul" {
+        return m68l_lift_mul(insn)
+    }
+    if m == "psha" {
+        return m68l_lift_stack(insn, 1)
+    }
+    if m == "pshb" {
+        return m68l_lift_stack(insn, 2)
+    }
+    if m == "pula" {
+        return m68l_lift_stack(insn, 3)
+    }
+    if m == "pulb" {
+        return m68l_lift_stack(insn, 4)
+    }
+    if m == "pshx" {
+        return m68l_lift_stack(insn, 5)
+    }
+    if m == "pulx" {
+        return m68l_lift_stack(insn, 6)
+    }
+    if m == "clc" {
+        return m68l_lift_flag(insn, M68L_CC_C, false)
+    }
+    if m == "sec" {
+        return m68l_lift_flag(insn, M68L_CC_C, true)
+    }
+    if m == "cli" {
+        return m68l_lift_flag(insn, M68L_CC_I, false)
+    }
+    if m == "sei" {
+        return m68l_lift_flag(insn, M68L_CC_I, true)
+    }
+    if m == "clv" {
+        return m68l_lift_flag(insn, M68L_CC_V, false)
+    }
+    if m == "sev" {
+        return m68l_lift_flag(insn, M68L_CC_V, true)
+    }
+    if m == "abx" {
+        return m68l_lift_abx(insn)
+    }
+    if m == "inx" || m == "dex" || m == "ins" || m == "des" {
+        return m68l_lift_index_step(insn, m)
+    }
+    if m == "bra" || m == "brn" || m == "bhi" || m == "bls" || m == "bcc" || m == "bcs"
+        || m == "bne" || m == "beq" || m == "bvc" || m == "bvs" || m == "bpl" || m == "bmi"
+        || m == "bge" || m == "blt" || m == "bgt" || m == "ble" {
+        return m68l_lift_branch(insn, m)
+    }
+    if m == "bsr" {
+        return m68l_lift_bsr(insn)
+    }
+    if m == "jsr" {
+        return m68l_lift_jsr(insn)
+    }
+    if m == "jmp" {
+        return m68l_lift_jmp(insn)
+    }
+    if m == "rts" {
+        return m68l_lift_rts(insn)
+    }
+    .None
+}
+
+/// Decodes and lifts one 6800 instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_m6800_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    let .Some(insn) = decode_m6800(buf.view_of(), addr) else { return .None }
+    lift_m6800(insn)
+}
