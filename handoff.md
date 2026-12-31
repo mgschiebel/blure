@@ -9,15 +9,15 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-41 integrated on `main` (post-v0.5.0); Wave 41 is the latest integrated wave.
+- Waves 25-42 integrated on `main` (post-v0.5.0); Wave 42 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-41 are post-v0.5.0 on main.
-- Gates passing after Wave 41: `blood check`, `blood lint` (0 findings), `blood test`
-  (**2827 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-42 are post-v0.5.0 on main.
+- Gates passing after Wave 42: `blood check`, `blood lint` (0 findings), `blood test`
+  (**2997 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (191 tools, 1181 calls, server alive/state unchanged) + secret scan (961 files) pass.
-- MCP catalog: **191 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  (194 tools, 1199 calls, server alive/state unchanged) + secret scan (1012 files) pass.
+- MCP catalog: **194 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr
@@ -90,7 +90,12 @@ documentation.
   Renesas RX, Parallax Propeller P1, Motorola M*CORE decoders; 8051, AVR and M68K mini
   assemblers; multi-architecture switch-table recovery (`switch_multi.blood`);
   GB/NES/SNES/GBA/Genesis ROM detection in `Image.from_bytes` with `BinFormat.Rom` and magic
-  inquiry. New decoders/assemblers are not yet wired into shared dispatch/MCP/TUI (Wave 42
+  inquiry.
+- **Wave 42**: dispatch + lifters + `emulate_any` for CHIP-8/i4004/eBPF/Alpha/RX/Propeller/
+  M*CORE; decoders for ARC, C166/XC16x, CR16, EBC, Hexagon, TMS320C54x, TriCore, VAX; fixed
+  AVR `ldd`/`std` Y-pointer mask; MCP `assemble_8051`/`assemble_avr`/`assemble_m68k` (194
+  tools), `lift_instruction`/`open_raw` new archs, multi-arch `switch_tables`; TUI `--raw` new
+  arch names and `:asm` console assembler. New Wave 42 decoders are not yet dispatched (Wave 43
   integration).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
@@ -207,7 +212,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   plugins manifest/JSON/registry; config/project v3 annotations/types/persistence.
 - `packages/protocol`: Snapshot/Instruction/Function/Xref/Project DTOs, SSE framing, debug RPC
   DTOs (`debug.blood`), analysis DTOs (`analysis.blood`).
-- `packages/blure.mcp`: 191 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
+- `packages/blure.mcp`: 194 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
   resources/prompts, stdio + TLS HTTP `/mcp` (JSON + one-shot SSE, sessions isolated/capped 64)
   + `/rpc/*` (snapshot/disasm/read/functions/xrefs/data_xrefs + live `/rpc/debug/*` incl.
   backtrace), bearer auth.
@@ -249,13 +254,12 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Wave 42 integration: dispatch/analysis/ABI + lifters + MCP/TUI (`open_raw`, `--raw`,
-   `lift_instruction`, `emulate`, assembler tools, `switch_tables` multi-arch, corpus) for
-   Wave 41 decoders/assemblers/switch/ROM loader. Then Phase 2 depth: remaining rizin arches
-   (arc, c166, cr16, ebc, hexagon, m680x, prop done, tms320, tricore, vax, xcore, etc.),
-   embedded/new-arch assemblers, complete PDB/.NET/DEX/WASM details, decompiler quality/
-   coverage (embedded/new archs, WASM), TUI panes/dialogs/preferences, projects/multi-binary,
-   plugin native runtime.
+1. Wave 43 integration: dispatch/analysis/ABI + lifters + MCP/TUI for Wave 42 decoders
+   (ARC, C166, CR16, EBC, Hexagon, TMS320, TriCore, VAX); remaining rizin arches (`m680x`,
+   `xcore`); start Phase 3 (core-dump loader, AArch64 debugger, GDB remote transport, debug
+   panes). Then Phase 2 depth: embedded/new-arch assemblers, complete PDB/.NET/DEX/WASM
+   details, decompiler quality/coverage (embedded/new archs, WASM), TUI panes/dialogs/
+   preferences, projects/multi-binary, plugin native runtime.
 2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
    files, watchpoints.
 3. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.

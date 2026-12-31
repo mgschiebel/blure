@@ -16,10 +16,11 @@ for the full scope, phases, and workstreams.
 > `0.0.25`. The repo currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/
 > Intel-HEX/S-record/ROM-cartridge-header loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/
 > m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy/i8080/H8/300H/6809/V810/SPC700/RL78/H8/500/MCS-96/
-> OpenRISC/LoongArch/Xtensa/65816/6800/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE + JVM + .NET CIL
-> decoders with ESIL lifters for dispatched archs and `emulate_any` straight-line emulation,
+> OpenRISC/LoongArch/Xtensa/65816/6800/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE/ARC/C166/CR16/
+> EBC/Hexagon/TMS320/TriCore/VAX + JVM + .NET CIL decoders with ESIL lifters for dispatched archs
+> and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
-> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 191 structured tools,
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 194 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
 > metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
 
@@ -39,13 +40,16 @@ for the full scope, phases, and workstreams.
   assembler), MIPS/PPC (LE+BE, mini assemblers), SPARC (mini assembler), 6502, Z80, m68k,
   8051, SuperH, V850, S390, XAP, MSP430, Game Boy LR35902, Intel 8080, H8/300H, 6809, V810,
   SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800,
-  CHIP-8/SCHIP, Intel 4004, eBPF, DEC Alpha, Renesas RX, Parallax Propeller, Motorola M*CORE
-  decoders and .NET CIL bytecode; ROM/cartridge (GB/NES/SNES/GBA/Genesis) detection in
+  CHIP-8/SCHIP, Intel 4004, eBPF, DEC Alpha, Renesas RX, Parallax Propeller, Motorola M*CORE,
+  Synopsys ARC, Infineon C166/XC16x, National CR16, EFI Byte Code, Qualcomm Hexagon, TI
+  TMS320C54x, Infineon TriCore, DEC VAX decoders and .NET CIL bytecode; ROM/cartridge
+  (GB/NES/SNES/GBA/Genesis) detection in
   `Image.from_bytes`; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for every dispatched
   architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/
   SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/
-  Xtensa) and bounded multi-arch emulation (`emulate_any`); 6502/Z80/8051/AVR/m68k mini
-  assemblers; multi-arch switch-table recovery (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC);
+  Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE) and bounded multi-arch emulation
+  (`emulate_any`); 6502/Z80/8051/AVR/m68k mini assemblers; multi-arch switch-table recovery
+  (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC, exposed via `switch_tables`);
   pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
   with CFG structuring, type recovery and expression simplification; static analysis
   (function discovery, blocks,
@@ -89,7 +93,7 @@ for the full scope, phases, and workstreams.
   `assemble_aarch64`, `plugin_load`/`list`/`show`/`enable`/`disable`/`remove`, `open_raw`,
   `open_rom`, `cil_disassemble`, `ssa`, `assemble_riscv`, `assemble_mips`,
   `calling_convention`, `struct_recover`, `hash_data`, `extract_archive`, `search_rop_multi`,
-  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`, `pdb_lines`.
+  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`/`8051`/`avr`/`m68k`, `pdb_lines`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional

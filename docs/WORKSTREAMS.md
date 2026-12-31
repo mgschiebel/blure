@@ -424,6 +424,28 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-41.11 | `WS-41.11-switch-multiarch.md` | Multi-arch switch table recovery (`engine/switch_multi.blood`) | DONE |
 | WS-41.12 | `WS-41.12-rom-loader-integration.md` | ROM/cartridge detection in `Image.from_bytes` + `BinFormat.Rom` | DONE |
 
+### Wave 42 — Integration VI, Phase 2 breadth batch F (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-42.1 | `WS-42.1-engine-integration-vii.md` | Dispatch for CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE | DONE |
+| WS-42.2 | `WS-42.2-chip8-i4004-lift.md` | CHIP-8 + Intel 4004 ESIL lifters | DONE |
+| WS-42.3 | `WS-42.3-ebpf-alpha-lift.md` | eBPF + DEC Alpha ESIL lifters | DONE |
+| WS-42.4 | `WS-42.4-rx-lift.md` | Renesas RX ESIL lifter | DONE |
+| WS-42.5 | `WS-42.5-propeller-mcore-lift.md` | Propeller + M*CORE ESIL lifters (+ lint cleanup) | DONE |
+| WS-42.6 | `WS-42.6-arc-decoder.md` | Synopsys ARC disassembler | DONE |
+| WS-42.7 | `WS-42.7-c166-decoder.md` | Infineon C166/XC16x disassembler | DONE |
+| WS-42.8 | `WS-42.8-cr16-decoder.md` | National CR16 disassembler | DONE |
+| WS-42.9 | `WS-42.9-ebc-decoder.md` | EFI Byte Code disassembler | DONE |
+| WS-42.10 | `WS-42.10-hexagon-decoder.md` | Qualcomm Hexagon disassembler | DONE |
+| WS-42.11 | `WS-42.11-tms320-decoder.md` | TI TMS320C54x disassembler | DONE |
+| WS-42.12 | `WS-42.12-tricore-decoder.md` | Infineon TriCore disassembler | DONE |
+| WS-42.13 | `WS-42.13-vax-decoder.md` | DEC VAX disassembler | DONE |
+| WS-42.14 | `WS-42.14-mcp-integration-vi.md` | MCP `assemble_8051`/`avr`/`m68k`, lift/open_raw new archs, multi-arch `switch_tables` (194 tools) | DONE |
+| WS-42.15 | `WS-42.15-tui-integration-vi.md` | TUI `--raw` new archs + `:asm` console assembler | DONE |
+| WS-42.16 | `WS-42.16-avr-ldd-std-fix.md` | Fix AVR `ldd`/`std` Y-pointer mask + regression tests | DONE |
+| WS-42.17 | `WS-42.17-emulate-new-archs-ii.md` | 7 Wave 42 archs wired into `emulate_any` | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
