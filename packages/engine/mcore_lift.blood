@@ -1,0 +1,1872 @@
+/// Motorola M*CORE (M210/M310/M340) → ESIL lifter: turns one decoded `Instruction` from
+/// `mcore.blood` into a comma-separated expression that `engine.eval_esil` (il.blood) can
+/// run. Pure and deterministic: the same instruction always gives the same string. Unsupported,
+/// truncated or malformed instructions return `.None`; oversized mnemonic or operand text is
+/// rejected before scanning.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `r0`-`r15` are 32-bit registers masked with `0xffffffff` on every read/write. `r15` is
+///   the subroutine link register; `r0` is the conventional stack base.
+/// - `pc` is the 32-bit byte program counter (masked `0xffffffff`). Every instruction is 2
+///   bytes; fallthrough/link addresses are `(addr + 2) & 0xffffffff`. Branches and calls use
+///   the decoder's resolved `.target` (or the positive target text in the operand) as an
+///   absolute 32-bit `pc` value. Negative/underflowing targets (`.target == .None`) are
+///   unsupported and return `.None`.
+/// - `psr` is the 32-bit processor status register. Bit 0 `C` is the architectural
+///   condition/carry bit (bit test/compare/test instructions set it to their boolean result;
+///   `bt`/`bf`, `movt`/`movf`, `in*c`/`dec*`, `clrt`/`clrf` test it; `addc`/`subc` and the
+///   carry shifts consume/update it). Bits 1 `Z`, 2 `N`, 3 `V` are maintained by arithmetic,
+///   logical and extract operations (Z = result == 0, N = result bit 31, V = signed overflow for
+///   add/sub). Bits 4..31 are preserved except `psrclr`/`psrset`, which map `af`=0x10,
+///   `ie`=0x20, `fe`=0x40 and `ee`=0x80. Control-register moves address `psr`, `vbr`, `epsr`,
+///   `fpsr`, `epc`, `fpc`, `ss0`-`ss4`, `gcr`, `gsr` and `crN` as registers of the same name.
+/// - Memory is a flat 32-bit big-endian byte address space via il.blood byte cells: `ld`/`st`
+///   transfer 4 bytes, `ldh`/`sth` 2 bytes, `ldb`/`stb` 1 byte; loads zero-extend to 32 bits
+///   and stores write the low byte halfword/word. `ldm`/`stm` load/store `rF`..`r15` from
+///   ascending addresses starting at `(r0)` and `ldq`/`stq` do the fixed range `r4`..`r7` from
+///   `(rB)`; the base register is not modified (matched to the decoder's printed operands).
+///
+/// Supported decoder mnemonics: system `nop`/`bkpt`/`sync`/`rte`/`rfi`/`stop`/`wait`/`doze`/
+/// `idly4`/`trap` (all except `rte`/`rfi` are side-effect-free no-ops; `rte` restores
+/// `pc=epc, psr=epsr`, `rfi` restores `pc=fpc, psr=fpsr`, and a hand-built `rti` alias behaves
+/// like `rte`); control `mvc`/`mvcv`/`mfcr`/
+/// `mtcr`/`psrclr`/`psrset`; moves/memory `movi`/`mov`/`movt`/`movf`/`lrw`/`ld`/`st`/`ldb`/
+/// `stb`/`ldh`/`sth`/`ldm`/`stm`/`ldq`/`stq`; ALU `addu`/`add`/`addi`/`addc`/`subu`/`sub`/
+/// `subi`/`subc`/`rsub`/`rsubi`/`neg`/`abs`/`not`/`and`/`andi`/`andn`/`or`/`xor`/`mult`/
+/// `mulsh`/`divs`/`divu`; bit/byte `bgeni`/`bgenr`/`bmaski`/`bseti`/`bclri`/`btsti`/`tst`/
+/// `tstnbz`/`cmphs`/`cmplt`/`cmplti`/`cmpne`/`cmpnei`/`xtrb0`-`xtrb3`/`zextb`/`sextb`/
+/// `zexth`/`sexth`/`brev`/`ff1`; conditional unary `inct`/`incf`/`dect`/`decf`/`declt`/
+/// `decgt`/`decne`/`clrt`/`clrf`; shifts `lsl`/`lsr`/`asr`/`lsli`/`lsri`/`asri`/`rotli`/
+/// `lslc`/`lsrc`/`asrc`/`xsr`/`ixw`/`ixh`; control flow `br`/`bsr`/`bt`/`bf`/`jmp`/`jsr`/
+/// `jmpi`/`jsri`/`rts`/`loopt`.
+///
+/// Approximations documented: `mult` is the low 32 bits of the unsigned product and `mulsh`
+/// the high 32 bits of the signed product; `divs`/`divu` yield 0 on a zero divisor instead of
+/// raising an IL error; `tst` sets C when `D & S != 0`; `loopt` decrements its register, sets
+/// C from the nonzero result and branches when that result is nonzero; `tstnbz` sets C when
+/// none of the four bytes is zero; `ixw`/`ixh` add `S<<2`/`S<<1` without masking alignment.
+/// `mvc`/`mvcv` store the C bit/inverted C bit as 0/1. Unknown/`???` mnemonics and malformed
+/// operands are not lifted (`.None`).
+///
+/// Scratch registers `__x`, `__y`, `__r`, `__t`, `__b`, `__ea`, `__f`, `__p` and `__v` are
+/// written by lifts and stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const MCL_MAX_MNEMONIC: u64 = 16
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const MCL_MAX_TEXT: u64 = 96
+
+/// One parsed register/immediate operand.
+@derive(Copy)
+priv struct McOp {
+    imm: bool
+    value: u64
+}
+
+/// One parsed memory operand `(rB, 0xdisp)` or `(rB)`.
+@derive(Copy)
+priv struct McMem {
+    base: u64
+    disp: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn mcl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn mcl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Appends `cond ?{ body }` to a comma-separated expression.
+priv fn mcl_if(out: str, cond: str, body: str) -> str {
+    let b = out.clone()
+    if !b.is_empty() {
+        b.push(",")
+    }
+    b.push(cond)
+    b.push(",?{,")
+    b.push(body)
+    b.push(",}")
+    b
+}
+
+/// Parses `0x`-prefixed unsigned hex up to 32 bits (1..8 hex digits).
+priv fn mcl_parse_hex(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 3 || n > 10 || text.byte(0) != '0'
+        || (text.byte(1) != 'x' && text.byte(1) != 'X') {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 2
+    while i < n {
+        let b = text.byte(i)
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    if val > 0xffffffff {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses `r0`..`r15` into its register number.
+priv fn mcl_parse_reg(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 2 || n > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let i: u64 = 1
+    let val: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses a register or `0x` immediate operand.
+priv fn mcl_parse_op(text: str) -> Option<McOp> {
+    if text.len() > 0 && text.byte(0) == 'r' {
+        let .Some(r) = mcl_parse_reg(text) else { return .None }
+        return .Some(McOp { imm: false, value: r })
+    }
+    let .Some(v) = mcl_parse_hex(text) else { return .None }
+    .Some(McOp { imm: true, value: v })
+}
+
+/// Splits comma-separated operand text into at most two trimmed parts, respecting parens.
+priv fn mcl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > MCL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Splits a parenthesized operand's inner text on commas into 1 or 2 trimmed parts.
+priv fn mcl_split_inner(inner: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner.byte(i) == ',' {
+            let part = inner[start..i].trim().clone()
+            if part.is_empty() || out.len() >= 2 {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = inner[start..inner.len()].trim().clone()
+    if last.is_empty() || out.len() >= 2 {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses `(rB)` or `(rB, 0xdisp)`.
+priv fn mcl_parse_mem(text: str) -> Option<McMem> {
+    let n = text.len()
+    if n < 4 || text.byte(0) != '(' || text.byte(n - 1) != ')' {
+        return .None
+    }
+    let .Some(parts) = mcl_split_inner(text[1..n - 1].trim().clone()) else { return .None }
+    let .Some(base) = mcl_parse_reg(parts[0]) else { return .None }
+    if parts.len() == 1 {
+        return .Some(McMem { base, disp: 0 })
+    }
+    let .Some(disp) = mcl_parse_hex(parts[1]) else { return .None }
+    .Some(McMem { base, disp })
+}
+
+/// Parses a register range `rF-r15`.
+priv fn mcl_parse_range(text: str) -> Option<(u64, u64)> {
+    let n = text.len()
+    if n < 5 {
+        return .None
+    }
+    let dash: u64 = 0
+    let has_dash = false
+    let i: u64 = 1
+    while i < n {
+        if text.byte(i) == '-' {
+            dash = i
+            has_dash = true
+            break
+        }
+        i += 1
+    }
+    if !has_dash || dash == 0 || dash + 1 >= n {
+        return .None
+    }
+    let .Some(start) = mcl_parse_reg(text[0..dash].trim().clone()) else { return .None }
+    let .Some(end) = mcl_parse_reg(text[dash + 1..n].trim().clone()) else { return .None }
+    if start > end {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// True when `text` is a valid control register name emitted by the decoder.
+priv fn mcl_valid_cr(text: str) -> bool {
+    if text == "psr" || text == "vbr" || text == "epsr" || text == "fpsr" || text == "epc"
+        || text == "fpc" || text == "gcr" || text == "gsr" {
+        return true
+    }
+    if text == "ss0" || text == "ss1" || text == "ss2" || text == "ss3" || text == "ss4" {
+        return true
+    }
+    let n = text.len()
+    if n < 3 || n > 5 || text.byte(0) != 'c' || text.byte(1) != 'r' {
+        return false
+    }
+    let i: u64 = 2
+    let val: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    val >= 13 && val <= 31
+}
+
+/// Loads register `rN` masked into `dst`.
+priv fn mcl_load_reg(out: str, dst: str, r: u64) -> str {
+    let b = mcl_add(out, dst)
+    b = mcl_add(b, "r${r}")
+    b = mcl_add(b, "0xffffffff")
+    b = mcl_add(b, "&")
+    mcl_add(b, "=")
+}
+
+/// Stores `src` masked into `rN`.
+priv fn mcl_store_reg(out: str, r: u64, src: str) -> str {
+    let b = mcl_add(out, "r${r}")
+    b = mcl_add(b, src)
+    b = mcl_add(b, "0xffffffff")
+    b = mcl_add(b, "&")
+    mcl_add(b, "=")
+}
+
+/// Loads a parsed McOp into `dst` (masked).
+priv fn mcl_load_op(out: str, dst: str, op: McOp) -> str {
+    if op.imm {
+        let b = mcl_add(out, dst)
+        b = mcl_add(b, mcl_imm_tok(op.value & 0xffffffff))
+        return mcl_add(b, "=")
+    }
+    mcl_load_reg(out, dst, op.value)
+}
+
+/// Sets PSR bit 0 (C) from the 0/1 scratch `__f`, preserving all other bits.
+priv fn mcl_set_c(out: str) -> str {
+    let b = mcl_add(out, "psr")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "0xfffffffe")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "__f")
+    b = mcl_add(b, "0x1")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "|")
+    mcl_add(b, "=")
+}
+
+/// Commits result `__r` and overflow `__v` (0/1) to PSR bits Z/N/V, preserving C and upper bits.
+priv fn mcl_emit_znv(out: str) -> str {
+    let b = mcl_add(out, "psr")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "0xfffffff1")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "=")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "0")
+    b = mcl_add(b, "==")
+    b = mcl_add(b, "2")
+    b = mcl_add(b, "*")
+    b = mcl_add(b, "|")
+    b = mcl_add(b, "=")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "31")
+    b = mcl_add(b, ">>")
+    b = mcl_add(b, "0x1")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "4")
+    b = mcl_add(b, "*")
+    b = mcl_add(b, "|")
+    b = mcl_add(b, "=")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "psr")
+    b = mcl_add(b, "__v")
+    b = mcl_add(b, "0x1")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "8")
+    b = mcl_add(b, "*")
+    b = mcl_add(b, "|")
+    mcl_add(b, "=")
+}
+
+/// Computes signed-add overflow into `__v` from `__x`, `__y`, `__r`.
+priv fn mcl_add_v(out: str) -> str {
+    let b = mcl_add(out, "__v")
+    b = mcl_add(b, "__x")
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "^")
+    b = mcl_add(b, "__y")
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "^")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "0x80000000")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "0")
+    b = mcl_add(b, "!=")
+    mcl_add(b, "=")
+}
+
+/// Computes signed-sub overflow into `__v` from `__x`, `__y`, `__r`.
+priv fn mcl_sub_v(out: str) -> str {
+    let b = mcl_add(out, "__v")
+    b = mcl_add(b, "__x")
+    b = mcl_add(b, "__y")
+    b = mcl_add(b, "^")
+    b = mcl_add(b, "__x")
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "^")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "0x80000000")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "0")
+    b = mcl_add(b, "!=")
+    mcl_add(b, "=")
+}
+
+/// Replaces scratch `reg` with its signed 32-bit absolute value, using scratch `tmp`.
+priv fn mcl_abs_scratch(out: str, reg: str, tmp: str) -> str {
+    let b = mcl_add(out, tmp)
+    b = mcl_add(b, reg)
+    b = mcl_add(b, "31")
+    b = mcl_add(b, ">>")
+    b = mcl_add(b, "0x1")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "=")
+    b = mcl_add(b, reg)
+    b = mcl_add(b, reg)
+    b = mcl_add(b, "0")
+    b = mcl_add(b, tmp)
+    b = mcl_add(b, "-")
+    b = mcl_add(b, "^")
+    b = mcl_add(b, tmp)
+    b = mcl_add(b, "+")
+    b = mcl_add(b, "0xffffffff")
+    b = mcl_add(b, "&")
+    mcl_add(b, "=")
+}
+
+/// Reverses the low 32 bits of `__x` into `__r` (uses `__t`).
+priv fn mcl_rev32(out: str) -> str {
+    let b = out.clone()
+    let masks: [u64; 4] = [0x55555555, 0x33333333, 0x0f0f0f0f, 0x00ff00ff]
+    let shifts: [u64; 4] = [1, 2, 4, 8]
+    let i: u64 = 0
+    while i < 4 {
+        let m = mcl_imm_tok(masks[i])
+        let sh = mcl_imm_tok(shifts[i])
+        b = mcl_add(b, "__t")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, m)
+        b = mcl_add(b, "&")
+        b = mcl_add(b, sh)
+        b = mcl_add(b, "<<")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, sh)
+        b = mcl_add(b, ">>")
+        b = mcl_add(b, m)
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "__t")
+        b = mcl_add(b, "|")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        i += 1
+    }
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "__x")
+    b = mcl_add(b, "16")
+    b = mcl_add(b, "<<")
+    b = mcl_add(b, "__x")
+    b = mcl_add(b, "16")
+    b = mcl_add(b, ">>")
+    b = mcl_add(b, "|")
+    b = mcl_add(b, "0xffffffff")
+    b = mcl_add(b, "&")
+    mcl_add(b, "=")
+}
+
+/// Appends `__ea = (__ea + n) & 0xffffffff`.
+priv fn mcl_inc_ea(out: str, n: u64) -> str {
+    let b = mcl_add(out, "__ea")
+    b = mcl_add(b, "__ea")
+    b = mcl_add(b, mcl_imm_tok(n))
+    b = mcl_add(b, "+")
+    b = mcl_add(b, "0xffffffff")
+    b = mcl_add(b, "&")
+    mcl_add(b, "=")
+}
+
+/// Emits `__ea = (rBase + disp) & 0xffffffff` (or just base when disp is 0).
+priv fn mcl_set_ea(out: str, mem: McMem) -> str {
+    let b = mcl_add(out, "__ea")
+    b = mcl_add(b, "r${mem.base}")
+    b = mcl_add(b, "0xffffffff")
+    b = mcl_add(b, "&")
+    if mem.disp != 0 {
+        b = mcl_add(b, mcl_imm_tok(mem.disp))
+        b = mcl_add(b, "+")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+    }
+    mcl_add(b, "=")
+}
+
+/// Loads big-endian `count` bytes at `__ea` into `__r`, advancing `__ea` past the access.
+priv fn mcl_load_be(out: str, count: u64) -> str {
+    let b = out.clone()
+    if count == 1 {
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "[__ea]")
+        b = mcl_add(b, "0xff")
+        b = mcl_add(b, "&")
+        return mcl_add(b, "=")
+    }
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "0")
+    b = mcl_add(b, "=")
+    let i: u64 = 0
+    while i < count {
+        b = mcl_add(b, "__b")
+        b = mcl_add(b, "[__ea]")
+        b = mcl_add(b, "0xff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "8")
+        b = mcl_add(b, "<<")
+        b = mcl_add(b, "__b")
+        b = mcl_add(b, "|")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_inc_ea(b, 1)
+        i += 1
+    }
+    b
+}
+
+/// Stores big-endian `count` bytes of `src` at `__ea`, advancing `__ea` past the access.
+priv fn mcl_store_be(out: str, src: str, count: u64) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < count {
+        let shift = (count - 1 - i) * 8
+        b = mcl_add(b, "__b")
+        b = mcl_add(b, src)
+        if shift > 0 {
+            b = mcl_add(b, mcl_imm_tok(shift))
+            b = mcl_add(b, ">>")
+        }
+        b = mcl_add(b, "0xff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__b")
+        b = mcl_add(b, "=[__ea]")
+        b = mcl_inc_ea(b, 1)
+        i += 1
+    }
+    b
+}
+
+/// True when `op` is a register/immediate source accepted by a binary ALU form.
+priv fn mcl_lift_binary_reg(base: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = mcl_parse_reg(parts[0]) else { return .None }
+    let .Some(src) = mcl_parse_op(parts[1]) else { return .None }
+    // Decoder reg-reg forms print registers; immediate forms are distinct mnemonics.
+    if src.imm {
+        if base != "add" && base != "addu" && base != "sub" && base != "subu" {
+            return .None
+        }
+    }
+    let b = mcl_load_reg("", "__x", dst)
+    b = mcl_load_op(b, "__y", src)
+
+    if base == "addu" || base == "add" || base == "addc" {
+        b = b
+        if base == "addc" {
+            b = mcl_add(b, "__b")
+            b = mcl_add(b, "psr")
+            b = mcl_add(b, "1")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "+")
+            b = mcl_add(b, "__b")
+            b = mcl_add(b, "+")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, ">")
+            b = mcl_add(b, "=")
+            b = mcl_add_v(b)
+            b = mcl_store_reg(b, dst, "__r")
+            b = mcl_emit_znv(b)
+            return .Some(mcl_set_c(b))
+        }
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "+")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add_v(b)
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "subu" || base == "sub" || base == "subc" || base == "rsub" {
+        b = b
+        if base == "rsub" {
+            // __x = __y - __x
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "=")
+        }
+        if base == "subc" {
+            b = mcl_add(b, "__b")
+            b = mcl_add(b, "psr")
+            b = mcl_add(b, "1")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "__b")
+            b = mcl_add(b, "+")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__t")
+            b = mcl_add(b, "<")
+            b = mcl_add(b, "=")
+            b = mcl_add_v(b)
+            b = mcl_store_reg(b, dst, "__r")
+            b = mcl_emit_znv(b)
+            return .Some(mcl_set_c(b))
+        }
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "-")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_sub_v(b)
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "and" || base == "or" || base == "xor" || base == "andn" {
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__x")
+        if base == "and" {
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "&")
+        } else if base == "or" {
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "|")
+        } else if base == "xor" {
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "^")
+        } else {
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "&")
+        }
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "mult" {
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "*")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "mulsh" {
+        b = b
+        b = mcl_add(b, "__p")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "^")
+        b = mcl_add(b, "31")
+        b = mcl_add(b, ">>")
+        b = mcl_add(b, "0x1")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_abs_scratch(b, "__x", "__t")
+        b = mcl_abs_scratch(b, "__y", "__t")
+        b = mcl_add(b, "__t")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "*")
+        b = mcl_add(b, "=")
+        let neg_body = mcl_add("", "__t")
+        neg_body = mcl_add(neg_body, "0")
+        neg_body = mcl_add(neg_body, "__t")
+        neg_body = mcl_add(neg_body, "-")
+        neg_body = mcl_add(neg_body, "=")
+        b = mcl_if(b, "__p,0,!=", neg_body)
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__t")
+        b = mcl_add(b, "32")
+        b = mcl_add(b, ">>")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "divu" || base == "divs" {
+        b = b
+        if base == "divs" {
+            b = mcl_add(b, "__p")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "31")
+            b = mcl_add(b, ">>")
+            b = mcl_add(b, "0x1")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_abs_scratch(b, "__x", "__t")
+            b = mcl_abs_scratch(b, "__y", "__t")
+        }
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        let body = mcl_add("", "__r")
+        body = mcl_add(body, "__x")
+        body = mcl_add(body, "__y")
+        body = mcl_add(body, "/")
+        body = mcl_add(body, "=")
+        if base == "divs" {
+            let neg = mcl_add("", "__r")
+            neg = mcl_add(neg, "0")
+            neg = mcl_add(neg, "__r")
+            neg = mcl_add(neg, "-")
+            neg = mcl_add(neg, "0xffffffff")
+            neg = mcl_add(neg, "&")
+            neg = mcl_add(neg, "=")
+            body = mcl_if(body, "__p", neg)
+        }
+        b = mcl_if(b, "__y,0,!=", body)
+        b = mcl_store_reg(b, dst, "__r")
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "lsl" || base == "lsr" || base == "asr" {
+        b = mcl_add(b, "__p")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "0x1f")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__r")
+        if base == "lsl" {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__p")
+            b = mcl_add(b, "<<")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+        } else if base == "lsr" {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__p")
+            b = mcl_add(b, ">>")
+        } else {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__p")
+            b = mcl_add(b, ">>")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "31")
+            b = mcl_add(b, ">>")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "0x20")
+            b = mcl_add(b, "__p")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "<<")
+            b = mcl_add(b, "*")
+            b = mcl_add(b, "|")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+        }
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "ixw" || base == "ixh" {
+        let shift: u64 = if base == "ixw" { 2 } else { 1 }
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, mcl_imm_tok(shift))
+        b = mcl_add(b, "<<")
+        b = mcl_add(b, "+")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "movt" || base == "movf" {
+        let cond = mcl_add("", "psr")
+        cond = mcl_add(cond, "1")
+        cond = mcl_add(cond, "&")
+        if base == "movf" {
+            cond = mcl_add(cond, "!")
+        }
+        let body = mcl_store_reg("", dst, "__y")
+        b = mcl_if(b, cond, body)
+        return .Some(b)
+    }
+    if base == "bgenr" {
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "0x1")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "0x1f")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "<<")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(b)
+    }
+    if base == "cmphs" || base == "cmplt" || base == "cmpne" || base == "tst" {
+        b = mcl_add(b, "__f")
+        if base == "cmphs" {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, ">=")
+        } else if base == "cmplt" {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0x80000000")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "0x80000000")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "<")
+        } else if base == "cmpne" {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "!=")
+        } else {
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "!=")
+        }
+        b = mcl_add(b, "=")
+        return .Some(mcl_set_c(b))
+    }
+    .None
+}
+
+/// Lifts a binary instruction whose second operand is an immediate.
+priv fn mcl_lift_binary_imm(base: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = mcl_parse_reg(parts[0]) else { return .None }
+    let .Some(imm) = mcl_parse_hex(parts[1]) else { return .None }
+    let b = mcl_load_reg("", "__x", dst)
+    b = mcl_add(b, "__y")
+    b = mcl_add(b, mcl_imm_tok(imm))
+    b = mcl_add(b, "=")
+
+    if base == "addi" || base == "subi" || base == "rsubi" || base == "cmplti" || base == "cmpnei"
+        || base == "andi" {
+        if base == "addi" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "+")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add_v(b)
+            b = mcl_store_reg(b, dst, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "subi" || base == "rsubi" {
+            b = b
+            if base == "rsubi" {
+                b = mcl_add(b, "__t")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "__y")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__y")
+                b = mcl_add(b, "__t")
+                b = mcl_add(b, "=")
+            }
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_sub_v(b)
+            b = mcl_store_reg(b, dst, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "andi" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, dst, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        b = b
+        if base == "cmplti" {
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0x80000000")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "0x80000000")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "<")
+        } else {
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "__y")
+            b = mcl_add(b, "!=")
+        }
+        b = mcl_add(b, "=")
+        return .Some(mcl_set_c(b))
+    }
+    if base == "bgeni" || base == "bmaski" || base == "bseti" || base == "bclri" || base == "btsti"
+        || base == "rotli" || base == "asri" || base == "lsli" || base == "lsri" {
+        if base == "bmaski" {
+            if imm > 32 {
+                return .None
+            }
+            let mask: u64 = if imm == 0 {
+                0
+            } else if imm >= 32 {
+                0xffffffff
+            } else {
+                (1 << imm) - 1
+            }
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, mcl_imm_tok(mask))
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, dst, "__r")
+            return .Some(b)
+        }
+        if imm > 31 {
+            return .None
+        }
+        if base == "bgeni" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, mcl_imm_tok(1 << imm))
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, dst, "__r")
+            return .Some(b)
+        }
+        if base == "bseti" || base == "bclri" {
+            let mask: u64 = 1 << imm
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            if base == "bseti" {
+                b = mcl_add(b, mcl_imm_tok(mask))
+                b = mcl_add(b, "|")
+            } else {
+                b = mcl_add(b, mcl_imm_tok(0xffffffff ^ mask))
+                b = mcl_add(b, "&")
+            }
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, dst, "__r")
+            return .Some(b)
+        }
+        if base == "btsti" {
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, mcl_imm_tok(imm))
+            b = mcl_add(b, ">>")
+            b = mcl_add(b, "0x1")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            return .Some(mcl_set_c(b))
+        }
+        b = b
+        if base == "rotli" {
+            if imm == 0 {
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "=")
+            } else {
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, mcl_imm_tok(imm))
+                b = mcl_add(b, "<<")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, mcl_imm_tok(32 - imm))
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "|")
+                b = mcl_add(b, "0xffffffff")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+            }
+        } else if base == "lsli" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            if imm > 0 {
+                b = mcl_add(b, mcl_imm_tok(imm))
+                b = mcl_add(b, "<<")
+                b = mcl_add(b, "0xffffffff")
+                b = mcl_add(b, "&")
+            }
+            b = mcl_add(b, "=")
+        } else if base == "lsri" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            if imm > 0 {
+                b = mcl_add(b, mcl_imm_tok(imm))
+                b = mcl_add(b, ">>")
+            }
+            b = mcl_add(b, "=")
+        } else {
+            // asri
+            if imm == 0 {
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "=")
+            } else {
+                let fill: u64 = 0xffffffff << (32 - imm)
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, mcl_imm_tok(imm))
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "31")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, mcl_imm_tok(fill))
+                b = mcl_add(b, "*")
+                b = mcl_add(b, "|")
+                b = mcl_add(b, "0xffffffff")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+            }
+        }
+        b = mcl_add(b, "__v")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "movi" {
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "=")
+        b = mcl_store_reg(b, dst, "__r")
+        return .Some(b)
+    }
+    .None
+}
+
+/// Lifts one-operand instructions (conditional moves, clears, unary ALU, extracts, carries).
+priv fn mcl_lift_unary(base: str, parts: Vec<str>) -> Option<str> {
+    if base == "neg" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(r) = mcl_parse_reg(parts[0]) else { return .None }
+        let b = mcl_load_reg("", "__y", r)
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "0")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "__r")
+        b = mcl_add(b, "__x")
+        b = mcl_add(b, "__y")
+        b = mcl_add(b, "-")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_sub_v(b)
+        b = mcl_store_reg(b, r, "__r")
+        return .Some(mcl_emit_znv(b))
+    }
+    if base == "abs" || base == "not" || base == "brev" || base == "ff1" || base == "zextb"
+        || base == "sextb" || base == "zexth" || base == "sexth" || base == "tstnbz"
+        || base == "declt" || base == "decgt" || base == "decne" || base == "dect"
+        || base == "decf" || base == "inct" || base == "incf" || base == "clrt" || base == "clrf"
+        || base == "lslc" || base == "lsrc" || base == "asrc" || base == "xsr" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(r) = mcl_parse_reg(parts[0]) else { return .None }
+        let b = mcl_load_reg("", "__x", r)
+        if base == "clrt" || base == "clrf" {
+            let cond = mcl_add("", "psr")
+            let cond = mcl_add(cond, "1")
+            let cond = mcl_add(cond, "&")
+            let cond = if base == "clrf" { mcl_add(cond, "!") } else { cond }
+            let body = mcl_add("", "r${r}")
+            let body = mcl_add(body, "0")
+            let body = mcl_add(body, "=")
+            return .Some(mcl_if(b, cond, body))
+        }
+        if base == "inct" || base == "incf" || base == "dect" || base == "decf" {
+            let cond = mcl_add("", "psr")
+            let cond = mcl_add(cond, "1")
+            let cond = mcl_add(cond, "&")
+            let cond = if base == "incf" || base == "decf" { mcl_add(cond, "!") } else { cond }
+            let body = mcl_add("", "__r")
+            body = mcl_add(body, "__x")
+            body = mcl_add(body, "1")
+            if base == "inct" || base == "incf" {
+                body = mcl_add(body, "+")
+            } else {
+                body = mcl_add(body, "-")
+            }
+            body = mcl_add(body, "0xffffffff")
+            body = mcl_add(body, "&")
+            body = mcl_add(body, "=")
+            body = mcl_store_reg(body, r, "__r")
+            return .Some(mcl_if(b, cond, body))
+        }
+        if base == "abs" {
+            b = mcl_abs_scratch(b, "__x", "__t")
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "not" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "brev" {
+            b = mcl_rev32(b)
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "ff1" {
+            b = b
+            // __x = original masked value; __f = (__x == 0)
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "==")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "32")
+            b = mcl_add(b, "*")
+            b = mcl_add(b, "=")
+            let body = ""
+            let steps: [u64; 5] = [0xffff0000, 0x0000ff00, 0x000000f0, 0x0000000c, 0x00000002]
+            let shifts: [u64; 5] = [16, 8, 4, 2, 1]
+            let i: u64 = 0
+            while i < 5 {
+                let cset = mcl_add("", "__f")
+                cset = mcl_add(cset, "__x")
+                cset = mcl_add(cset, mcl_imm_tok(steps[i]))
+                cset = mcl_add(cset, "&")
+                cset = mcl_add(cset, "0")
+                cset = mcl_add(cset, "!=")
+                cset = mcl_add(cset, "=")
+                let yes = mcl_add("", "__x")
+                yes = mcl_add(yes, "__x")
+                yes = mcl_add(yes, mcl_imm_tok(shifts[i]))
+                yes = mcl_add(yes, ">>")
+                yes = mcl_add(yes, "=")
+                body = mcl_add(body, cset)
+                body = mcl_if(body, "__f", yes)
+                let no = mcl_add("", "__r")
+                no = mcl_add(no, "__r")
+                no = mcl_add(no, mcl_imm_tok(shifts[i]))
+                no = mcl_add(no, "+")
+                no = mcl_add(no, "=")
+                body = mcl_if(body, "__f,!", no)
+                i += 1
+            }
+            b = mcl_if(b, "__f,!", body)
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "zextb" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0xff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "sextb" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0xff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "0x80")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "0x80")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "zexth" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0xffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "sexth" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "0xffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "0x8000")
+            b = mcl_add(b, "^")
+            b = mcl_add(b, "0x8000")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_emit_znv(b))
+        }
+        if base == "tstnbz" {
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "1")
+            b = mcl_add(b, "=")
+            let shifts: [u64; 4] = [0, 8, 16, 24]
+            let i: u64 = 0
+            while i < 4 {
+                b = mcl_add(b, "__t")
+                b = mcl_add(b, "__x")
+                if shifts[i] > 0 {
+                    b = mcl_add(b, mcl_imm_tok(shifts[i]))
+                    b = mcl_add(b, ">>")
+                }
+                b = mcl_add(b, "0xff")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "0")
+                b = mcl_add(b, "!=")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__t")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+                i += 1
+            }
+            return .Some(mcl_set_c(b))
+        }
+        if base == "declt" || base == "decgt" || base == "decne" {
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "1")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            if base == "decne" {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "0")
+                b = mcl_add(b, "!=")
+                b = mcl_add(b, "=")
+            } else if base == "declt" {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "31")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "0x1")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+            } else {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "0")
+                b = mcl_add(b, "!=")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "31")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "0x1")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "!")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+            }
+            return .Some(mcl_set_c(b))
+        }
+        if base == "lslc" || base == "lsrc" || base == "asrc" || base == "xsr" {
+            b = b
+            if base == "xsr" {
+                b = mcl_add(b, "__p")
+                b = mcl_add(b, "psr")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+            }
+            if base == "lslc" {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "31")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, "<<")
+                b = mcl_add(b, "0xffffffff")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+            } else if base == "lsrc" {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "=")
+            } else if base == "asrc" {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "0x80000000")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "|")
+                b = mcl_add(b, "=")
+            } else {
+                b = mcl_add(b, "__f")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, "&")
+                b = mcl_add(b, "=")
+                b = mcl_add(b, "__r")
+                b = mcl_add(b, "__x")
+                b = mcl_add(b, "1")
+                b = mcl_add(b, ">>")
+                b = mcl_add(b, "__p")
+                b = mcl_add(b, "31")
+                b = mcl_add(b, "<<")
+                b = mcl_add(b, "|")
+                b = mcl_add(b, "=")
+            }
+            b = mcl_store_reg(b, r, "__r")
+            return .Some(mcl_set_c(b))
+        }
+    }
+    .None
+}
+
+/// Lifts `xtrb0`-`xtrb3 rD, rS`.
+priv fn mcl_lift_xtrb(base: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = mcl_parse_reg(parts[0]) else { return .None }
+    let .Some(src) = mcl_parse_reg(parts[1]) else { return .None }
+    let shift: u64 = if base == "xtrb0" {
+        0
+    } else if base == "xtrb1" {
+        8
+    } else if base == "xtrb2" {
+        16
+    } else {
+        24
+    }
+    let b = mcl_load_reg("", "__x", src)
+    b = mcl_add(b, "__r")
+    b = mcl_add(b, "__x")
+    if shift > 0 {
+        b = mcl_add(b, mcl_imm_tok(shift))
+        b = mcl_add(b, ">>")
+    }
+    b = mcl_add(b, "0xff")
+    b = mcl_add(b, "&")
+    b = mcl_add(b, "=")
+    b = mcl_add(b, "__v")
+    b = mcl_add(b, "0")
+    b = mcl_add(b, "=")
+    b = mcl_store_reg(b, dst, "__r")
+    .Some(mcl_emit_znv(b))
+}
+
+/// Lifts a memory load/store single (ld/st/ldb/stb/ldh/sth).
+priv fn mcl_lift_mem(base: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(reg) = mcl_parse_reg(parts[0]) else { return .None }
+    let .Some(mem) = mcl_parse_mem(parts[1]) else { return .None }
+    let is_load = base == "ld" || base == "ldb" || base == "ldh";
+    let count: u64 = if base == "ld" || base == "st" {
+        4
+    } else if base == "ldh" || base == "sth" {
+        2
+    } else {
+        1
+    }
+    let b = mcl_set_ea("", mem)
+    if is_load {
+        b = mcl_load_be(b, count)
+        return .Some(mcl_store_reg(b, reg, "__r"))
+    }
+    b = mcl_load_reg(b, "__r", reg)
+    .Some(mcl_store_be(b, "__r", count))
+}
+
+/// Lifts ldm/stm/ldq/stq multiple register transfers. Base is not modified.
+priv fn mcl_lift_multi(base: str, parts: Vec<str>) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let is_load = base == "ldm" || base == "ldq";
+    let start: u64 = 0
+    let end: u64 = 0
+    if base == "ldq" || base == "stq" {
+        if parts[0] != "r4-r7" {
+            return .None
+        }
+        start = 4
+        end = 7
+    } else {
+        let .Some(range) = mcl_parse_range(parts[0]) else { return .None }
+        let (s, e) = range
+        if e != 15 {
+            return .None
+        }
+        start = s
+        end = e
+    }
+    let .Some(mem) = mcl_parse_mem(parts[1]) else { return .None }
+    if mem.disp != 0 {
+        return .None
+    }
+    let b = mcl_set_ea("", mem)
+    let r = start
+    while r <= end {
+        if is_load {
+            b = mcl_load_be(b, 4)
+            b = mcl_store_reg(b, r, "__r")
+        } else {
+            b = mcl_load_reg(b, "__r", r)
+            b = mcl_store_be(b, "__r", 4)
+        }
+        r += 1
+    }
+    .Some(b)
+}
+
+/// Returns the decoded branch target (absolute 32-bit) or `.None` for negative/underflow forms.
+priv fn mcl_branch_target(insn: Instruction, parts: Vec<str>, index: u64) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        return .Some(t & 0xffffffff)
+    }
+    if index >= parts.len() {
+        return .None
+    }
+    let text = parts[index].clone()
+    if text.len() == 0 || text.byte(0) == '-' {
+        return .None
+    }
+    let .Some(v) = mcl_parse_hex(text) else { return .None }
+    .Some(v)
+}
+
+/// Lifts one decoded M*CORE instruction body.
+priv fn mcl_lift_body(base: str, insn: Instruction, parts: Vec<str>) -> Option<str> {
+    if base == "nop" || base == "bkpt" || base == "sync" || base == "stop" || base == "wait"
+        || base == "doze" || base == "idly4" {
+        if parts.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if base == "trap" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(_vec) = mcl_parse_hex(parts[0]) else { return .None }
+        return .Some("")
+    }
+    if base == "rte" || base == "rfi" || base == "rti" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let pc_src = if base == "rfi" { "fpc" } else { "epc" }
+        let psr_src = if base == "rfi" { "fpsr" } else { "epsr" }
+        let b = mcl_add("", "pc")
+        b = mcl_add(b, pc_src)
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        b = mcl_add(b, "=")
+        b = mcl_add(b, "psr")
+        b = mcl_add(b, psr_src)
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "mvc" || base == "mvcv" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(r) = mcl_parse_reg(parts[0]) else { return .None }
+        let b = mcl_add("", "r${r}")
+        b = mcl_add(b, "psr")
+        b = mcl_add(b, "1")
+        b = mcl_add(b, "&")
+        if base == "mvcv" {
+            b = mcl_add(b, "!")
+        }
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "mfcr" || base == "mtcr" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(r) = mcl_parse_reg(parts[0]) else { return .None }
+        if !mcl_valid_cr(parts[1]) {
+            return .None
+        }
+        if base == "mfcr" {
+            let b = mcl_add("", "r${r}")
+            b = mcl_add(b, parts[1])
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            return .Some(mcl_add(b, "="))
+        }
+        let b = mcl_add("", parts[1].clone())
+        b = mcl_add(b, "r${r}")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "psrclr" || base == "psrset" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let field = parts[0].clone()
+        let mask: u64 = 0
+        let start: u64 = 0
+        let i: u64 = 0
+        while i <= field.len() {
+            if i == field.len() || field.byte(i) == ',' {
+                let part = field[start..i].trim().clone()
+                if part == "af" {
+                    mask |= 0x10
+                } else if part == "ie" {
+                    mask |= 0x20
+                } else if part == "fe" {
+                    mask |= 0x40
+                } else if part == "ee" {
+                    mask |= 0x80
+                } else {
+                    return .None
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if mask == 0 {
+            return .None
+        }
+        let b = mcl_add("", "psr")
+        b = mcl_add(b, "psr")
+        if base == "psrclr" {
+            b = mcl_add(b, mcl_imm_tok(0xffffffff ^ mask))
+            b = mcl_add(b, "&")
+        } else {
+            b = mcl_add(b, mcl_imm_tok(mask))
+            b = mcl_add(b, "|")
+        }
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "mov" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = mcl_parse_reg(parts[0]) else { return .None }
+        let .Some(src) = mcl_parse_reg(parts[1]) else { return .None }
+        let b = mcl_load_reg("", "__y", src)
+        return .Some(mcl_store_reg(b, dst, "__y"))
+    }
+    if base == "movi" || base == "lrw" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = mcl_parse_reg(parts[0]) else { return .None }
+        if base == "movi" {
+            let .Some(imm) = mcl_parse_hex(parts[1]) else { return .None }
+            if imm > 0x7f {
+                return .None
+            }
+            let b = mcl_add("", "r${dst}")
+            b = mcl_add(b, mcl_imm_tok(imm))
+            return .Some(mcl_add(b, "="))
+        }
+        let .Some(lit) = mcl_parse_hex(parts[1]) else { return .None }
+        let b = mcl_add("", "r${dst}")
+        b = mcl_add(b, mcl_imm_tok(lit))
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "addu" || base == "add" || base == "addc" || base == "subu" || base == "sub"
+        || base == "subc" || base == "rsub" || base == "and" || base == "andn" || base == "or"
+        || base == "xor" || base == "mult" || base == "mulsh" || base == "divu"
+        || base == "divs" || base == "lsl" || base == "lsr" || base == "asr" || base == "ixw"
+        || base == "ixh" || base == "movt" || base == "movf" || base == "bgenr"
+        || base == "cmphs" || base == "cmplt" || base == "cmpne" || base == "tst" {
+        return mcl_lift_binary_reg(base, parts)
+    }
+    if base == "addi" || base == "subi" || base == "rsubi" || base == "cmplti" || base == "cmpnei"
+        || base == "andi" || base == "bgeni" || base == "bmaski" || base == "bseti"
+        || base == "bclri" || base == "btsti" || base == "rotli" || base == "asri"
+        || base == "lsli" || base == "lsri" {
+        return mcl_lift_binary_imm(base, parts)
+    }
+    if base == "xtrb0" || base == "xtrb1" || base == "xtrb2" || base == "xtrb3" {
+        return mcl_lift_xtrb(base, parts)
+    }
+    if base == "ld" || base == "st" || base == "ldb" || base == "stb" || base == "ldh"
+        || base == "sth" {
+        return mcl_lift_mem(base, parts)
+    }
+    if base == "ldm" || base == "stm" || base == "ldq" || base == "stq" {
+        return mcl_lift_multi(base, parts)
+    }
+    if base == "neg" || base == "abs" || base == "not" || base == "brev" || base == "ff1"
+        || base == "zextb" || base == "sextb" || base == "zexth" || base == "sexth"
+        || base == "tstnbz" || base == "declt" || base == "decgt" || base == "decne"
+        || base == "dect" || base == "decf" || base == "inct" || base == "incf"
+        || base == "clrt" || base == "clrf" || base == "lslc" || base == "lsrc"
+        || base == "asrc" || base == "xsr" {
+        return mcl_lift_unary(base, parts)
+    }
+    if base == "jmp" || base == "jsr" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(r) = mcl_parse_reg(parts[0]) else { return .None }
+        let fall = (insn.addr.wrapping_add(2)) & 0xffffffff
+        let b = ""
+        if base == "jsr" {
+            b = mcl_add(b, "r15")
+            b = mcl_add(b, mcl_imm_tok(fall))
+            b = mcl_add(b, "=")
+        }
+        b = mcl_add(b, "pc")
+        b = mcl_add(b, "r${r}")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "rts" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let b = mcl_add("", "pc")
+        b = mcl_add(b, "r15")
+        b = mcl_add(b, "0xffffffff")
+        b = mcl_add(b, "&")
+        return .Some(mcl_add(b, "="))
+    }
+    if base == "br" || base == "bsr" || base == "bt" || base == "bf" || base == "jmpi"
+        || base == "jsri" || base == "loopt" {
+        if base == "loopt" {
+            if parts.len() != 2 {
+                return .None
+            }
+            let .Some(r) = mcl_parse_reg(parts[0]) else { return .None }
+            let target = mcl_branch_target(insn, parts, 1)?
+            let b = mcl_load_reg("", "__x", r)
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "__x")
+            b = mcl_add(b, "1")
+            b = mcl_add(b, "-")
+            b = mcl_add(b, "0xffffffff")
+            b = mcl_add(b, "&")
+            b = mcl_add(b, "=")
+            b = mcl_store_reg(b, r, "__r")
+            b = mcl_add(b, "__f")
+            b = mcl_add(b, "__r")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "!=")
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "__v")
+            b = mcl_add(b, "0")
+            b = mcl_add(b, "=")
+            b = mcl_emit_znv(b)
+            b = mcl_set_c(b)
+            let branch = mcl_add("", "pc")
+            branch = mcl_add(branch, mcl_imm_tok(target))
+            let branch = mcl_add(branch, "=")
+            return .Some(mcl_if(b, "__r,0,!=", branch))
+        }
+        if parts.len() != 1 {
+            return .None
+        }
+        if base == "jmpi" || base == "jsri" {
+            let target = mcl_branch_target(insn, parts, 0)?
+            let b = ""
+            if base == "jsri" {
+                let fall = (insn.addr.wrapping_add(2)) & 0xffffffff
+                b = mcl_add(b, "r15")
+                b = mcl_add(b, mcl_imm_tok(fall))
+                b = mcl_add(b, "=")
+            }
+            b = mcl_add(b, "pc")
+            b = mcl_add(b, mcl_imm_tok(target))
+            return .Some(mcl_add(b, "="))
+        }
+        let target = mcl_branch_target(insn, parts, 0)?
+        let pc_set = mcl_add("", "pc")
+        let pc_set = mcl_add(pc_set, mcl_imm_tok(target))
+        let pc_set = mcl_add(pc_set, "=")
+        if base == "br" {
+            return .Some(pc_set)
+        }
+        if base == "bsr" {
+            let fall = (insn.addr.wrapping_add(2)) & 0xffffffff
+            let b = mcl_add("", "r15")
+            b = mcl_add(b, mcl_imm_tok(fall))
+            b = mcl_add(b, "=")
+            b = mcl_add(b, "pc")
+            b = mcl_add(b, mcl_imm_tok(target))
+            return .Some(mcl_add(b, "="))
+        }
+        let cond = mcl_add("", "psr")
+        let cond = mcl_add(cond, "1")
+        let cond = mcl_add(cond, "&")
+        if base == "bf" {
+            cond = mcl_add(cond, "!")
+        }
+        return .Some(mcl_if("", cond, pc_set))
+    }
+    .None
+}
+
+/// Lifts one decoded M*CORE instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_mcore(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.len() == 0 || insn.mnemonic.len() > MCL_MAX_MNEMONIC
+        || insn.operands.len() > MCL_MAX_TEXT {
+        return .None
+    }
+    let m = insn.mnemonic
+    let i: u64 = 0
+    while i < m.len() {
+        if m.byte(i) == ' ' {
+            return .None
+        }
+        i += 1
+    }
+    if m == "psrclr" || m == "psrset" {
+        let ops = insn.operands.trim().clone()
+        if ops.is_empty() {
+            return .None
+        }
+        let v: Vec<str> = Vec.new()
+        v.push(ops)
+        return mcl_lift_body(m, insn, v)
+    }
+    let .Some(parts) = mcl_split_ops(insn.operands) else { return .None }
+    mcl_lift_body(m, insn, parts)
+}
+
+/// Decodes and lifts one M*CORE instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so truncated input is `.None`, not a trap.
+pub fn lift_mcore_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    if buf.len() < 2 {
+        return .None
+    }
+    let .Some(insn) = decode_mcore(buf.view_of(), addr) else { return .None }
+    lift_mcore(insn)
+}

@@ -1,0 +1,1583 @@
+/// Parallax Propeller 1 (P8X32A) → ESIL lifter: turns one decoded `Instruction` from
+/// `propeller.blood` into a comma-separated expression that `engine.eval_esil` (il.blood)
+/// can run. Pure and deterministic: the same instruction always gives the same string.
+/// Unsupported, truncated or malformed instructions return `.None`; oversized mnemonic or
+/// operand text is rejected before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - The 9-bit COG RAM word addresses 0x000..0x1ff used by the decoder become `r0`..`r511`
+///   (decimal register index), all 32-bit unsigned and masked with `0xffffffff` on every read
+///   and write. Special-purpose registers 0x1f0..0x1ff use the same `r` names; their hardware
+///   peripheral behavior is not modeled.
+/// - `c` and `z` are 1-bit condition flags (values 0/1). The decoder's `if_*` mnemonic prefixes
+///   test them with the P1 condition table (for example `if_a` is `!C && !Z`, `if_c_ne_z` is
+///   `C != Z`). A false condition guards the whole instruction body, leaving registers, memory
+///   and `pc` unchanged. `if_never` never executes; `if_always` executes unconditionally.
+/// - The raw instruction word bits 24 (C-write enable) and 25 (Z-write enable) are honored:
+///   ALU/compare ops update `c` only when bit 24 is set and `z` only when bit 25 is set.
+///   An `Instruction` with fewer than 4 raw bytes defaults to updating both flags.
+/// - `pc` is the 9-bit COG word program counter (0..0x1ff), matching the decoder's raw
+///   `.target` values. The fallthrough word address is `((addr / 4) + 1) & 0x1ff`.
+///   `jmp #target`/`jmp reg` set `pc`; `jmpret d, s` stores the fallthrough word address in
+///   register `d` and sets `pc` from `s`. The P1 has no hardware stack; this lifter models the
+///   decoder's `call`/`ret` convention with a 32-bit byte stack pointer `sp` growing downward:
+///   `call` decrements `sp` by 4 and stores the fallthrough word address little-endian at
+///   `[sp]`, then sets `pc`; `ret` loads that 32-bit word, adds 4 to `sp`, and sets `pc` to its
+///   low 9 bits. The caller seeds `sp`; an unwritten `sp` reads 0 and wraps modulo 2^32.
+/// - Hub memory is a flat little-endian byte-addressed space via il.blood byte cells, with
+///   addresses masked to 16 bits. `rdbyte`/`wrbyte` use 1 byte, `rdword`/`wrword` use 2 bytes,
+///   and `rdlong`/`wrlong` use 4 bytes. Memory instructions leave `c`/`z` unchanged.
+///
+/// Supported decoder mnemonics: `nop`; `mov`/`movs`/`movd`/`movi`; `wrbyte`/`rdbyte`/
+/// `wrword`/`rdword`/`wrlong`/`rdlong`; `and`/`andn`/`or`/`xor`/`test`/`testn` and their
+/// 32-bit flag behavior; `add`/`addabs`/`addx`/`adds`/`addsx`, `sub`/`subabs`/`subx`/`subs`/
+/// `subsx`, `cmp`/`cmps`/`cmpx`/`cmpsx`/`cmpsub`, `sumc`/`sumnc`/`sumz`/`sumnz`, `min`/`max`/
+/// `mins`/`maxs`, `neg`/`negc`/`negnc`/`negz`/`negnz`, `abs`/`absneg`, `not`, `muxc`/`muxnc`/
+/// `muxz`/`muxnz`; shifts/rotates `ror`/`rol`/`shr`/`shl`/`rcr`/`rcl`/`sar`/`rev`; branches and
+/// calls `jmp`/`call`/`ret`/`jmpret`/`djnz`/`tjnz`/`tjz`; and the blocking `waitpeq`/
+/// `waitpne`/`waitcnt`/`waitvid` instructions, which lift to empty expressions after operand
+/// validation (no waiting is modeled).
+///
+/// Approximations documented: shifts and unary operations ignore the second operand field the
+/// decoder still prints; `min`/`max` set C to the predicate that selected S; `cmpsub` sets C=1
+/// when the subtraction happened; signed overflow flags for extended signed adds/subs use the
+/// 32-bit result/operand sign test without the carry-in term; `rev` sets C to the original bit 0;
+/// `movi` inserts S[8:0] into D[31:23]. Reserved/future opcodes 000100..000111 (decoded as
+/// `???`), hub operations (`clkset`/`cogid`/`coginit`/`cogstop`/`lock*`/`hubop`), unknown
+/// mnemonics and malformed operand text are not lifted (`.None`). Hand-built instructions with
+/// the listed future mnemonics `mul`/`muls`/`mulu` (low 32 bits), `divu`/`div` (unsigned/signed
+/// quotient, zero divisor yields 0) and `mod` (signed remainder, zero divisor yields 0) are
+/// lifted with C cleared and Z from the result; decoded 000100..000111 words remain `???`.
+///
+/// Scratch registers `__d`, `__s`, `__r`, `__t`, `__a`, `__b`, `__p`, `__v` and `__ea` are
+/// written by lifts and stay in the resulting `IlState.regs`.
+namespace engine
+
+/// Longest mnemonic accepted (including an `if_* ` prefix).
+priv const PL_MAX_MNEMONIC: u64 = 32
+/// Longest operand text accepted; longer strings are rejected without scanning them.
+priv const PL_MAX_TEXT: u64 = 64
+
+/// One parsed Propeller operand: immediate (`#0xNNN`) or COG register address (`0xNNN`).
+@derive(Copy)
+priv struct PlOp {
+    imm: bool
+    value: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn pl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+/// Appends `cond ?{ body }` to a comma-separated expression.
+priv fn pl_if(out: str, cond: str, body: str) -> str {
+    let b = out.clone()
+    if !b.is_empty() {
+        b.push(",")
+    }
+    b.push(cond)
+    b.push(",?{,")
+    b.push(body)
+    b.push(",}")
+    b
+}
+
+priv fn pl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn pl_reg_name(addr: u64) -> str {
+    "r${addr & 0x1ff}"
+}
+
+/// Parses exactly `n` hexadecimal digits (no prefix) into a value.
+priv fn pl_parse_hex_n(text: str, n: u64) -> Option<u64> {
+    if text.len() != n || n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses the decoder's 3-hex-digit register operand `0xNNN` (0x000..0x1ff).
+priv fn pl_parse_reg(text: str) -> Option<u64> {
+    if text.len() != 5 || text.byte(0) != '0' || text.byte(1) != 'x' {
+        return .None
+    }
+    let .Some(v) = pl_parse_hex_n(text[2..5], 3) else { return .None }
+    if v > 0x1ff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses a source operand: `#0xNNN` immediate or `0xNNN` register address.
+priv fn pl_parse_src(text: str) -> Option<PlOp> {
+    let n = text.len()
+    if n == 6 && text.byte(0) == '#' && text.byte(1) == '0' && text.byte(2) == 'x' {
+        let .Some(v) = pl_parse_hex_n(text[3..6], 3) else { return .None }
+        if v > 0x1ff {
+            return .None
+        }
+        return .Some(PlOp { imm: true, value: v })
+    }
+    let .Some(reg) = pl_parse_reg(text) else { return .None }
+    .Some(PlOp { imm: false, value: reg })
+}
+
+/// Splits comma-separated operand text into 0..2 trimmed non-empty parts.
+priv fn pl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > PL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Splits a decoded mnemonic into an optional `if_*` prefix and base mnemonic.
+priv fn pl_split_mnemonic(m: str) -> Option<(str, str)> {
+    if m.is_empty() || m.len() > PL_MAX_MNEMONIC {
+        return .None
+    }
+    if m.starts_with("if_") {
+        let space: u64 = 0
+        let has_space = false
+        let i: u64 = 0
+        while i < m.len() {
+            if m.byte(i) == ' ' {
+                space = i
+                has_space = true
+                break
+            }
+            i += 1
+        }
+        if !has_space || space < 3 || space + 1 >= m.len() {
+            return .None
+        }
+        return .Some((m[0..space].clone(), m[space + 1..m.len()].clone()))
+    }
+    let i: u64 = 0
+    while i < m.len() {
+        if m.byte(i) == ' ' {
+            return .None
+        }
+        i += 1
+    }
+    .Some(("", m.clone()))
+}
+
+/// Builds the ESIL predicate string for an `if_*` condition code (pushes 0 or 1).
+priv fn pl_cond_pred(prefix: str) -> Option<str> {
+    let b = ""
+    if prefix == "if_never" {
+        return .Some("0")
+    }
+    if prefix == "if_always" {
+        return .Some("1")
+    }
+    if prefix == "if_a" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        return .Some(pl_add(b, "&"))
+    }
+    if prefix == "if_nc_and_z" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        return .Some(pl_add(b, "&"))
+    }
+    if prefix == "if_nc" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        return .Some(pl_add(b, "=="))
+    }
+    if prefix == "if_c_and_nz" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        return .Some(pl_add(b, "&"))
+    }
+    if prefix == "if_nz" {
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        return .Some(pl_add(b, "=="))
+    }
+    if prefix == "if_c_ne_z" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        return .Some(pl_add(b, "!="))
+    }
+    if prefix == "if_nc_or_nz" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        return .Some(pl_add(b, "|"))
+    }
+    if prefix == "if_c_and_z" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        return .Some(pl_add(b, "&"))
+    }
+    if prefix == "if_c_eq_z" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        return .Some(pl_add(b, "=="))
+    }
+    if prefix == "if_z" {
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        return .Some(pl_add(b, "!="))
+    }
+    if prefix == "if_nc_or_z" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        return .Some(pl_add(b, "|"))
+    }
+    if prefix == "if_c" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        return .Some(pl_add(b, "!="))
+    }
+    if prefix == "if_c_or_nz" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        return .Some(pl_add(b, "|"))
+    }
+    if prefix == "if_c_or_z" {
+        b = pl_add(b, "c")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "z")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        return .Some(pl_add(b, "|"))
+    }
+    .None
+}
+
+/// Wraps a non-empty instruction body in an `if_*` guard when the prefix is conditional.
+priv fn pl_wrap_cond(prefix: str, body: str) -> Option<str> {
+    if body.is_empty() {
+        return .Some("")
+    }
+    if prefix.is_empty() {
+        return .Some(body.clone())
+    }
+    let pred = pl_cond_pred(prefix)?
+    if prefix == "if_never" {
+        return .Some("")
+    }
+    if prefix == "if_always" {
+        return .Some(body.clone())
+    }
+    let full = pred.clone()
+    full.push(",?{,")
+    full.push(body)
+    full.push(",}")
+    .Some(full)
+}
+
+/// Extracts the C/Z flag-write enables from the raw instruction bytes (bits 24/25).
+priv fn pl_write_bits(insn: Instruction) -> (bool, bool) {
+    if insn.bytes.len() < 4 {
+        return (true, true)
+    }
+    let w = insn.bytes[0].to_u64() | (insn.bytes[1].to_u64() << 8)
+        | (insn.bytes[2].to_u64() << 16) | (insn.bytes[3].to_u64() << 24)
+    let cw = ((w >> 24) & 1) != 0
+    let zw = ((w >> 25) & 1) != 0
+    (cw, zw)
+}
+
+/// Loads destination register `d` into `__d` (32-bit masked).
+priv fn pl_load_d(out: str, d: u64) -> str {
+    let b = pl_add(out, "__d")
+    b = pl_add(b, pl_reg_name(d))
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Loads source operand into `__s` (32-bit masked).
+priv fn pl_load_s(out: str, src: PlOp) -> str {
+    if src.imm {
+        let b = pl_add(out, "__s")
+        b = pl_add(b, pl_imm_tok(src.value))
+        return pl_add(b, "=")
+    }
+    let b = pl_add(out, "__s")
+    b = pl_add(b, pl_reg_name(src.value))
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Writes `__r` (or `src`) masked to register `d`.
+priv fn pl_store_r(out: str, d: u64, src: str) -> str {
+    let b = pl_add(out, pl_reg_name(d))
+    b = pl_add(b, src)
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Computes the 32-bit signed absolute value of `src` into `dst` (uses `__v`).
+priv fn pl_abs_into(out: str, dst: str, src: str) -> str {
+    let b = pl_add(out, "__v")
+    b = pl_add(b, src)
+    b = pl_add(b, "31")
+    b = pl_add(b, ">>")
+    b = pl_add(b, "0x1")
+    b = pl_add(b, "&")
+    b = pl_add(b, "=")
+    b = pl_add(b, dst)
+    b = pl_add(b, src)
+    b = pl_add(b, "0")
+    b = pl_add(b, "__v")
+    b = pl_add(b, "-")
+    b = pl_add(b, "^")
+    b = pl_add(b, "__v")
+    b = pl_add(b, "+")
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Computes parity of `__r` (0/1) into `dst` (uses `__p`).
+priv fn pl_parity_into(out: str, dst: str) -> str {
+    let b = pl_add(out, dst)
+    b = pl_add(b, "__r")
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    b = pl_add(b, "=")
+    let shifts: [u64; 5] = [16, 8, 4, 2, 1]
+    for sh in shifts {
+        b = pl_add(b, "__p")
+        b = pl_add(b, dst)
+        b = pl_add(b, pl_imm_tok(sh))
+        b = pl_add(b, ">>")
+        b = pl_add(b, "=")
+        b = pl_add(b, dst)
+        b = pl_add(b, dst)
+        b = pl_add(b, "__p")
+        b = pl_add(b, "^")
+        b = pl_add(b, "=")
+    }
+    b = pl_add(b, dst)
+    b = pl_add(b, dst)
+    b = pl_add(b, "1")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Commits `__r`/`__t` to the `c`/`z` flag registers according to the write enables.
+priv fn pl_emit_flags(out: str, update_c: bool, update_z: bool) -> str {
+    let b = out.clone()
+    if update_z {
+        b = pl_add(b, "z")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        b = pl_add(b, "=")
+    }
+    if update_c {
+        b = pl_add(b, "c")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "=")
+    }
+    b
+}
+
+/// Selects between `a` and `b` using 0/1 predicate `pred` into `dest`.
+priv fn pl_select(dest: str, pred: str, a: str, b: str) -> str {
+    let p = pl_add("", dest)
+    p = pl_add(p, pred)
+    p = pl_add(p, a)
+    p = pl_add(p, "*")
+    p = pl_add(p, "0x1")
+    p = pl_add(p, pred)
+    p = pl_add(p, "-")
+    p = pl_add(p, b)
+    p = pl_add(p, "*")
+    p = pl_add(p, "+")
+    p = pl_add(p, "0xffffffff")
+    p = pl_add(p, "&")
+    pl_add(p, "=")
+}
+
+/// Emits `__ea = (sp - 4) & 0xffffffff; sp = __ea` and stores `word` little-endian.
+priv fn pl_push_word(out: str, word: u64) -> str {
+    let b = pl_add(out, "__ea")
+    b = pl_add(b, "sp")
+    b = pl_add(b, "4")
+    b = pl_add(b, "-")
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    b = pl_add(b, "=")
+    b = pl_add(b, "sp")
+    b = pl_add(b, "__ea")
+    b = pl_add(b, "=")
+    let i: u64 = 0
+    while i < 4 {
+        let shift = i * 8
+        let byte = (word >> shift) & 0xff
+        b = pl_add(b, pl_imm_tok(byte))
+        b = pl_add(b, "=[__ea]")
+        if i < 3 {
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "1")
+            b = pl_add(b, "+")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Pops a little-endian 32-bit word from `[sp]` into `__r`, then adds 4 to `sp`.
+priv fn pl_pop_word(out: str) -> str {
+    let b = pl_add(out, "__ea")
+    b = pl_add(b, "sp")
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    b = pl_add(b, "=")
+    b = pl_add(b, "__r")
+    b = pl_add(b, "0")
+    b = pl_add(b, "=")
+    let i: u64 = 0
+    while i < 4 {
+        if i == 0 {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "[__ea]")
+            b = pl_add(b, "0xff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "[__ea]")
+            b = pl_add(b, "0xff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__b")
+            b = pl_add(b, "__b")
+            b = pl_add(b, pl_imm_tok(i * 8))
+            b = pl_add(b, "<<")
+            b = pl_add(b, "=")
+        }
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "|")
+        b = pl_add(b, "=")
+        if i < 3 {
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "1")
+            b = pl_add(b, "+")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        }
+        i += 1
+    }
+    b = pl_add(b, "sp")
+    b = pl_add(b, "sp")
+    b = pl_add(b, "4")
+    b = pl_add(b, "+")
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Emits `__ea = address(S) & 0xffff` (immediate or register-derived).
+priv fn pl_addr16(out: str, src: PlOp) -> str {
+    let b = pl_add(out, "__ea")
+    if src.imm {
+        b = pl_add(b, pl_imm_tok(src.value & 0xffff))
+    } else {
+        b = pl_add(b, pl_reg_name(src.value))
+        b = pl_add(b, "0xffff")
+        b = pl_add(b, "&")
+    }
+    pl_add(b, "=")
+}
+
+/// Stores `count` little-endian bytes of `src` at `__ea`, wrapping the 16-bit address.
+priv fn pl_store_le(out: str, src: str, count: u64) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < count {
+        let shift = i * 8
+        b = pl_add(b, "__b")
+        b = pl_add(b, src)
+        if shift > 0 {
+            b = pl_add(b, pl_imm_tok(shift))
+            b = pl_add(b, ">>")
+        }
+        b = pl_add(b, "0xff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "=[__ea]")
+        if i + 1 < count {
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "1")
+            b = pl_add(b, "+")
+            b = pl_add(b, "0xffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Loads `count` little-endian bytes from `__ea` into `__r`, wrapping the 16-bit address.
+priv fn pl_load_le(out: str, count: u64) -> str {
+    let b = out.clone()
+    if count == 1 {
+        b = pl_add(b, "__r")
+        b = pl_add(b, "[__ea]")
+        b = pl_add(b, "0xff")
+        b = pl_add(b, "&")
+        return pl_add(b, "=")
+    }
+    b = pl_add(b, "__r")
+    b = pl_add(b, "0")
+    b = pl_add(b, "=")
+    let i: u64 = 0
+    while i < count {
+        b = pl_add(b, "__b")
+        b = pl_add(b, "[__ea]")
+        b = pl_add(b, "0xff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        if i > 0 {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "__b")
+            b = pl_add(b, pl_imm_tok(i * 8))
+            b = pl_add(b, "<<")
+            b = pl_add(b, "=")
+        }
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "|")
+        b = pl_add(b, "=")
+        if i + 1 < count {
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "__ea")
+            b = pl_add(b, "1")
+            b = pl_add(b, "+")
+            b = pl_add(b, "0xffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        }
+        i += 1
+    }
+    b
+}
+
+/// Reverses the low 32 bits of `src` into `dst`, using `__a`/`__b`.
+priv fn pl_rev32_into(out: str, dst: str, src: str) -> str {
+    let b = pl_add(out, "__a")
+    b = pl_add(b, src)
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    b = pl_add(b, "=")
+    let masks: [u64; 4] = [0x55555555, 0x33333333, 0x0f0f0f0f, 0x00ff00ff]
+    let shifts: [u64; 4] = [1, 2, 4, 8]
+    let i: u64 = 0
+    while i < 4 {
+        let m = pl_imm_tok(masks[i])
+        let sh = shifts[i]
+        b = pl_add(b, "__b")
+        b = pl_add(b, "__a")
+        b = pl_add(b, m)
+        b = pl_add(b, "&")
+        b = pl_add(b, pl_imm_tok(sh))
+        b = pl_add(b, "<<")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__a")
+        b = pl_add(b, "__a")
+        b = pl_add(b, pl_imm_tok(sh))
+        b = pl_add(b, ">>")
+        b = pl_add(b, m)
+        b = pl_add(b, "&")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "|")
+        b = pl_add(b, "=")
+        i += 1
+    }
+    b = pl_add(b, dst)
+    b = pl_add(b, "__a")
+    b = pl_add(b, "16")
+    b = pl_add(b, "<<")
+    b = pl_add(b, "__a")
+    b = pl_add(b, "16")
+    b = pl_add(b, ">>")
+    b = pl_add(b, "|")
+    b = pl_add(b, "0xffffffff")
+    b = pl_add(b, "&")
+    pl_add(b, "=")
+}
+
+/// Lifts `djnz`/`tjz`/`tjnz` with the decoded D register and S target source.
+priv fn pl_lift_cond_branch(out: str, base: str, parts: Vec<str>, update_c: bool, update_z: bool) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(d) = pl_parse_reg(parts[0]) else { return .None }
+    let .Some(s) = pl_parse_src(parts[1]) else { return .None }
+    if base == "djnz" {
+        let b = pl_load_d(out, d)
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "0")
+        b = pl_add(b, "==")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "1")
+        b = pl_add(b, "-")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        b = pl_emit_flags(b, update_c, update_z)
+        b = pl_add(b, "__r")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b.push(",?{")
+        if s.imm {
+            b = pl_add(b, "pc")
+            b = pl_add(b, pl_imm_tok(s.value & 0x1ff))
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__a")
+            b = pl_add(b, pl_reg_name(s.value))
+            b = pl_add(b, "0x1ff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_add(b, "pc")
+            b = pl_add(b, "__a")
+            b = pl_add(b, "=")
+        }
+        return .Some(pl_add(b, "}"))
+    }
+    let b = pl_load_d(out, d)
+    b = pl_add(b, "__d")
+    b = pl_add(b, "0")
+    if base == "tjz" {
+        b = pl_add(b, "==")
+    } else {
+        b = pl_add(b, "!=")
+    }
+    b.push(",?{")
+    if s.imm {
+        b = pl_add(b, "pc")
+        b = pl_add(b, pl_imm_tok(s.value & 0x1ff))
+        b = pl_add(b, "=")
+    } else {
+        b = pl_add(b, "__a")
+        b = pl_add(b, pl_reg_name(s.value))
+        b = pl_add(b, "0x1ff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, "pc")
+        b = pl_add(b, "__a")
+        b = pl_add(b, "=")
+    }
+    .Some(pl_add(b, "}"))
+}
+
+/// Builds one two-operand ALU body with result in `__r`, comparing or writing as requested.
+priv fn pl_lift_alu(base: str, parts: Vec<str>, update_c: bool, update_z: bool) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(d) = pl_parse_reg(parts[0]) else { return .None }
+    let .Some(s) = pl_parse_src(parts[1]) else { return .None }
+    if base == "mov" {
+        let b = pl_load_s("", s)
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "31")
+        b = pl_add(b, ">>")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+    let b = pl_load_d("", d)
+    if base == "movs" || base == "movd" || base == "movi" {
+        b = pl_load_s(b, s)
+        b = pl_add(b, "__r")
+        if base == "movs" {
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0xfffffe00")
+            b = pl_add(b, "&")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "0x1ff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "|")
+        } else if base == "movd" {
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0xfffc01ff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "0x1ff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "9")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "|")
+        } else {
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0x007fffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "0x1ff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "23")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "|")
+        }
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "0")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+    b = pl_load_s(b, s)
+
+    if base == "and" || base == "andn" || base == "or" || base == "xor"
+        || base == "test" || base == "testn" {
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        if base == "and" || base == "test" {
+            b = pl_add(b, "__s")
+            b = pl_add(b, "&")
+        } else if base == "andn" || base == "testn" {
+            b = pl_add(b, "__s")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "^")
+            b = pl_add(b, "&")
+        } else if base == "or" {
+            b = pl_add(b, "__s")
+            b = pl_add(b, "|")
+        } else {
+            b = pl_add(b, "__s")
+            b = pl_add(b, "^")
+        }
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_parity_into(b, "__t")
+        if base != "test" && base != "testn" {
+            b = pl_store_r(b, d, "__r")
+        }
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "not" {
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "^")
+        b = pl_add(b, "=")
+        b = pl_parity_into(b, "__t")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "abs" || base == "absneg" {
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "31")
+        b = pl_add(b, ">>")
+        b = pl_add(b, "=")
+        b = pl_abs_into(b, "__r", "__d")
+        if base == "absneg" {
+            b = pl_add(b, "__r")
+            b = pl_add(b, "0")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "-")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        }
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "neg" || base == "negc" || base == "negnc" || base == "negz" || base == "negnz" {
+        b = pl_add(b, "__a")
+        b = pl_add(b, "0")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "-")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        if base == "neg" {
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__a")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__p")
+            if base == "negc" || base == "negnc" {
+                b = pl_add(b, "c")
+                b = pl_add(b, "0")
+                b = pl_add(b, "!=")
+            } else {
+                b = pl_add(b, "z")
+                b = pl_add(b, "0")
+                b = pl_add(b, "!=")
+            }
+            if base == "negnc" || base == "negnz" {
+                b = pl_add(b, "!")
+            }
+            b = pl_add(b, "=")
+            b = pl_add(b, pl_select("__r", "__p", "__a", "__d"))
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__p")
+            b = pl_add(b, "=")
+        }
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "muxc" || base == "muxnc" || base == "muxz" || base == "muxnz" {
+        b = pl_add(b, "__p")
+        if base == "muxc" || base == "muxnc" {
+            b = pl_add(b, "c")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+        } else {
+            b = pl_add(b, "z")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+        }
+        if base == "muxnc" || base == "muxnz" {
+            b = pl_add(b, "!")
+        }
+        b = pl_add(b, "=")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "^")
+        b = pl_add(b, "&")
+        b = pl_add(b, "0")
+        b = pl_add(b, "__p")
+        b = pl_add(b, "-")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "&")
+        b = pl_add(b, "|")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_parity_into(b, "__t")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "add" || base == "addabs" || base == "addx" || base == "adds" || base == "addsx" {
+        let extended = base == "addx" || base == "addsx"
+        let signed = base == "adds" || base == "addsx"
+        let b = if base == "addabs" {
+            pl_abs_into(b, "__a", "__s")
+        } else {
+            let c = pl_add(b, "__a")
+            let c = pl_add(c, "__s")
+            pl_add(c, "=")
+        };
+        b = b
+        if extended {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "c")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "0")
+            b = pl_add(b, "=")
+        }
+        b = pl_add(b, "__w")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__a")
+        b = pl_add(b, "+")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "+")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__w")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        if signed {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "^")
+            b = pl_add(b, "__a")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "^")
+            b = pl_add(b, "&")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "&")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__w")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, ">")
+            b = pl_add(b, "=")
+        }
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "sub" || base == "subabs" || base == "subx" || base == "subs" || base == "subsx"
+        || base == "cmp" || base == "cmpx" || base == "cmps" || base == "cmpsx" {
+        let extended = base == "subx" || base == "cmpx" || base == "subsx" || base == "cmpsx"
+        let signed = base == "subs" || base == "subsx" || base == "cmps" || base == "cmpsx"
+        let is_cmp = base == "cmp" || base == "cmpx" || base == "cmps" || base == "cmpsx"
+        let b = if base == "subabs" {
+            pl_abs_into(b, "__a", "__s")
+        } else {
+            let c = pl_add(b, "__a")
+            let c = pl_add(c, "__s")
+            pl_add(c, "=")
+        };
+        b = b
+        if extended {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "c")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__b")
+            b = pl_add(b, "0")
+            b = pl_add(b, "=")
+        }
+        b = pl_add(b, "__p")
+        b = pl_add(b, "__a")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "+")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__p")
+        b = pl_add(b, "-")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        if base == "cmps" || base == "cmpsx" {
+            // C = signed(D) < signed(S + carry)
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "^")
+            b = pl_add(b, "__p")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "^")
+            b = pl_add(b, "<")
+            b = pl_add(b, "=")
+        } else if signed {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "__a")
+            b = pl_add(b, "^")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "^")
+            b = pl_add(b, "&")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "&")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "__p")
+            b = pl_add(b, "<")
+            b = pl_add(b, "=")
+        }
+        if !is_cmp {
+            b = pl_store_r(b, d, "__r")
+        }
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "cmpsub" {
+        b = pl_add(b, "__p")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__s")
+        b = pl_add(b, ">=")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "-")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, pl_select("__a", "__p", "__r", "__d"))
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__a")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__p")
+        b = pl_add(b, "=")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "min" || base == "max" || base == "mins" || base == "maxs" {
+        let signed = base == "mins" || base == "maxs";
+        b = pl_add(b, "__p")
+        if signed {
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "^")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "^")
+            b = pl_add(b, "<")
+        } else {
+            b = pl_add(b, "__d")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "<")
+        }
+        if base == "max" || base == "maxs" {
+            b = pl_add(b, "!")
+        }
+        b = pl_add(b, "=")
+        b = pl_add(b, pl_select("__r", "__p", "__s", "__d"))
+        b = pl_store_r(b, d, "__r")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__p")
+        b = pl_add(b, "=")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "sumc" || base == "sumnc" || base == "sumz" || base == "sumnz" {
+        let use_z = base == "sumz" || base == "sumnz";
+        let invert = base == "sumnc" || base == "sumnz";
+        b = pl_add(b, "__p")
+        if use_z {
+            b = pl_add(b, "z")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+        } else {
+            b = pl_add(b, "c")
+            b = pl_add(b, "0")
+            b = pl_add(b, "!=")
+        }
+        if invert {
+            b = pl_add(b, "!")
+        }
+        b = pl_add(b, "=")
+        // __a = (0 - __s) & mask; select addend into __b.
+        b = pl_add(b, "__a")
+        b = pl_add(b, "0")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "-")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, pl_select("__b", "__p", "__a", "__s"))
+        b = pl_add(b, "__w")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "+")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__w")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "^")
+        b = pl_add(b, "__b")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "^")
+        b = pl_add(b, "&")
+        b = pl_add(b, "0x80000000")
+        b = pl_add(b, "&")
+        b = pl_add(b, "0")
+        b = pl_add(b, "!=")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    if base == "mul" || base == "muls" || base == "mulu" {
+        b = pl_add(b, "__r")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "__s")
+        b = pl_add(b, "*")
+        b = pl_add(b, "0xffffffff")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "0")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+    if base == "divu" || base == "div" {
+        let signed = base == "div";
+        if signed {
+            b = pl_add(b, "__p")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "^")
+            b = pl_add(b, "31")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "0x1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_abs_into(b, "__a", "__d")
+            b = pl_abs_into(b, "__b", "__s")
+        } else {
+            b = pl_add(b, "__a")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__b")
+            b = pl_add(b, "__s")
+            b = pl_add(b, "=")
+        }
+        b = pl_add(b, "__r")
+        b = pl_add(b, "0")
+        b = pl_add(b, "=")
+        let div_body = "__r,__a,__b,/,="
+        if signed {
+            div_body = pl_if(div_body, "__p", "__r,0,__r,-,0xffffffff,&,=")
+        }
+        b = pl_if(b, "__b,0,!=", div_body)
+        b = pl_add(b, "__t")
+        b = pl_add(b, "0")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+    if base == "mod" {
+        b = pl_add(b, "__p")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "31")
+        b = pl_add(b, ">>")
+        b = pl_add(b, "0x1")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_abs_into(b, "__a", "__d")
+        b = pl_abs_into(b, "__b", "__s")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "0")
+        b = pl_add(b, "=")
+        let rem_body = "__r,__a,__b,%,="
+        let rem_neg = "__r,0,__r,-,0xffffffff,&,="
+        rem_body = pl_if(rem_body, "__p", rem_neg)
+        b = pl_if(b, "__b,0,!=", rem_body)
+        b = pl_add(b, "__t")
+        b = pl_add(b, "0")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+
+    .None
+}
+
+/// Lifts a shift/rotate body (the decoder still prints an ignored S operand).
+priv fn pl_lift_shift(base: str, parts: Vec<str>, update_c: bool, update_z: bool) -> Option<str> {
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(d) = pl_parse_reg(parts[0]) else { return .None }
+    let .Some(_s) = pl_parse_src(parts[1]) else { return .None }
+    let b = pl_load_d("", d)
+    if base == "rev" {
+        b = pl_rev32_into(b, "__r", "__d")
+        b = pl_add(b, "__t")
+        b = pl_add(b, "__d")
+        b = pl_add(b, "1")
+        b = pl_add(b, "&")
+        b = pl_add(b, "=")
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+    if base == "ror" || base == "rol" || base == "shr" || base == "shl" || base == "sar"
+        || base == "rcr" || base == "rcl" {
+        b = b
+        if base == "rcr" || base == "rcl" {
+            b = pl_add(b, "__p")
+            b = pl_add(b, "c")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        }
+        if base == "ror" {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "__t")
+            b = pl_add(b, "31")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "|")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else if base == "rol" {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "31")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "__t")
+            b = pl_add(b, "|")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else if base == "shr" {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "=")
+        } else if base == "shl" {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "31")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else if base == "sar" {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "0x80000000")
+            b = pl_add(b, "&")
+            b = pl_add(b, "|")
+            b = pl_add(b, "=")
+        } else if base == "rcr" {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "__p")
+            b = pl_add(b, "31")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "|")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "=")
+        } else {
+            b = pl_add(b, "__t")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "31")
+            b = pl_add(b, ">>")
+            b = pl_add(b, "=")
+            b = pl_add(b, "__r")
+            b = pl_add(b, "__d")
+            b = pl_add(b, "1")
+            b = pl_add(b, "<<")
+            b = pl_add(b, "0xffffffff")
+            b = pl_add(b, "&")
+            b = pl_add(b, "__p")
+            b = pl_add(b, "|")
+            b = pl_add(b, "=")
+        }
+        b = pl_store_r(b, d, "__r")
+        return .Some(pl_emit_flags(b, update_c, update_z))
+    }
+    .None
+}
+
+/// Lifts the body of one decoded Propeller instruction (before condition wrapping).
+priv fn pl_lift_body(base: str, insn: Instruction, parts: Vec<str>, update_c: bool, update_z: bool) -> Option<str> {
+    if base == "nop" {
+        if parts.len() == 0 {
+            return .Some("")
+        }
+        return .None
+    }
+    if base == "???" {
+        return .None
+    }
+    if base == "mov" || base == "movs" || base == "movd" || base == "movi" || base == "and"
+        || base == "andn" || base == "or" || base == "xor" || base == "test" || base == "testn"
+        || base == "not" || base == "abs" || base == "absneg" || base == "neg" || base == "negc"
+        || base == "negnc" || base == "negz" || base == "negnz" || base == "muxc"
+        || base == "muxnc" || base == "muxz" || base == "muxnz" || base == "add"
+        || base == "addabs" || base == "addx" || base == "adds" || base == "addsx"
+        || base == "sub" || base == "subabs" || base == "subx" || base == "subs"
+        || base == "subsx" || base == "cmp" || base == "cmpx" || base == "cmps"
+        || base == "cmpsx" || base == "cmpsub" || base == "min" || base == "max"
+        || base == "mins" || base == "maxs" || base == "sumc" || base == "sumnc"
+        || base == "sumz" || base == "sumnz" || base == "mul" || base == "muls"
+        || base == "mulu" || base == "div" || base == "divu" || base == "mod" {
+        return pl_lift_alu(base, parts, update_c, update_z)
+    }
+    if base == "ror" || base == "rol" || base == "shr" || base == "shl" || base == "rcr"
+        || base == "rcl" || base == "sar" || base == "rev" {
+        return pl_lift_shift(base, parts, update_c, update_z)
+    }
+    if base == "wrbyte" || base == "wrword" || base == "wrlong" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(d) = pl_parse_reg(parts[0]) else { return .None }
+        let .Some(s) = pl_parse_src(parts[1]) else { return .None }
+        let b = pl_load_d("", d)
+        b = pl_addr16(b, s)
+        let count: u64 = if base == "wrbyte" {
+            1
+        } else if base == "wrword" {
+            2
+        } else {
+            4
+        }
+        return .Some(pl_store_le(b, "__d", count))
+    }
+    if base == "rdbyte" || base == "rdword" || base == "rdlong" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(d) = pl_parse_reg(parts[0]) else { return .None }
+        let .Some(s) = pl_parse_src(parts[1]) else { return .None }
+        let b = pl_addr16("", s)
+        let count: u64 = if base == "rdbyte" {
+            1
+        } else if base == "rdword" {
+            2
+        } else {
+            4
+        }
+        b = pl_load_le(b, count)
+        return .Some(pl_store_r(b, d, "__r"))
+    }
+    if base == "waitpeq" || base == "waitpne" || base == "waitcnt" || base == "waitvid" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(_d) = pl_parse_reg(parts[0]) else { return .None }
+        let .Some(_s) = pl_parse_src(parts[1]) else { return .None }
+        return .Some("")
+    }
+    if base == "jmp" || base == "call" {
+        if parts.len() != 1 {
+            return .None
+        }
+        let .Some(s) = pl_parse_src(parts[0]) else { return .None }
+        let fall = ((insn.addr / 4) + 1) & 0x1ff
+        let b = ""
+        if base == "call" {
+            b = pl_push_word(b, fall)
+        }
+        if s.imm {
+            b = pl_add(b, "pc")
+            b = pl_add(b, pl_imm_tok(s.value & 0x1ff))
+            return .Some(pl_add(b, "="))
+        }
+        b = pl_add(b, "pc")
+        b = pl_add(b, pl_reg_name(s.value))
+        b = pl_add(b, "0x1ff")
+        b = pl_add(b, "&")
+        return .Some(pl_add(b, "="))
+    }
+    if base == "ret" {
+        if parts.len() != 0 {
+            return .None
+        }
+        let b = pl_pop_word("")
+        b = pl_add(b, "pc")
+        b = pl_add(b, "__r")
+        b = pl_add(b, "0x1ff")
+        b = pl_add(b, "&")
+        return .Some(pl_add(b, "="))
+    }
+    if base == "jmpret" {
+        if parts.len() != 2 {
+            return .None
+        }
+        let .Some(d) = pl_parse_reg(parts[0]) else { return .None }
+        let .Some(s) = pl_parse_src(parts[1]) else { return .None }
+        let fall = ((insn.addr / 4) + 1) & 0x1ff
+        let b = pl_add("", pl_reg_name(d))
+        b = pl_add(b, pl_imm_tok(fall))
+        b = pl_add(b, "=")
+        if s.imm {
+            b = pl_add(b, "pc")
+            b = pl_add(b, pl_imm_tok(s.value & 0x1ff))
+            return .Some(pl_add(b, "="))
+        }
+        b = pl_add(b, "pc")
+        b = pl_add(b, pl_reg_name(s.value))
+        b = pl_add(b, "0x1ff")
+        b = pl_add(b, "&")
+        return .Some(pl_add(b, "="))
+    }
+    if base == "djnz" || base == "tjz" || base == "tjnz" {
+        return pl_lift_cond_branch("", base, parts, update_c, update_z)
+    }
+    .None
+}
+
+/// Lifts one decoded Propeller P1 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_propeller(insn: Instruction) -> Option<str> {
+    if insn.mnemonic.len() > PL_MAX_MNEMONIC || insn.operands.len() > PL_MAX_TEXT {
+        return .None
+    }
+    let .Some((prefix, base)) = pl_split_mnemonic(insn.mnemonic) else { return .None }
+    if prefix.len() > 0 {
+        if pl_cond_pred(prefix) is .None {
+            return .None
+        }
+    }
+    let .Some(parts) = pl_split_ops(insn.operands) else { return .None }
+    let (update_c, update_z) = pl_write_bits(insn)
+    let .Some(body) = pl_lift_body(base, insn, parts, update_c, update_z) else { return .None }
+    pl_wrap_cond(prefix, body)
+}
+
+/// Decodes and lifts one Propeller instruction at `addr` from `img` (`.None` when undecodable
+/// or unsupported). Uses `read_upto` so truncated input is `.None`, not a trap.
+pub fn lift_propeller_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_propeller(buf.view_of(), addr) else { return .None }
+    lift_propeller(insn)
+}
