@@ -1,0 +1,1351 @@
+/// EFI Byte Code (EBC, little-endian `decode_ebc` output) → ESIL lifter: turns one decoded
+/// `Instruction` into a comma-separated expression that `engine.eval_esil` (il.blood) can run.
+/// Pure and deterministic: the same instruction always lifts to the same string. Unsupported,
+/// unknown, malformed or oversized instructions return `.None`; no input can trap.
+///
+/// Register model (seeded/read through `IlState.regs`):
+/// - `r0`-`r7` hold 64-bit values. `r0` is the stack pointer; writes to `r0` mirror into the
+///   alias `sp`, and stack-using instructions read `r0` (falling back to `sp` when `r0` is
+///   zero) so either seed works. `ip` is the 64-bit instruction pointer and `flags` holds the
+///   VM flags: bit 0 `C` (condition set by CMP/CMPI/LOADSP and read by conditional jumps),
+///   bit 1 `S` (single-step; preserved by lifts except LOADSP), bits 2..63 reserved.
+/// - Ordinary instructions do not advance `ip`; branches/calls/returns update it. Conditional
+///   jumps first write the fallthrough `addr + size` and then overwrite `ip` with the target
+///   when the condition holds. `stor...`/`calla` conventions follow `decode_ebc`'s resolved
+///   operand text. `call` pushes the 64-bit return address at `[r0 - 16]` and `ret` pops it
+///   and adds 16; `push`/`pop` use 4/8 bytes and `pushn`/`popn` use the 64-bit natural size.
+/// - Widths: 8/16/32/64-bit operations mask register results to the operation width (upper bits
+///   cleared) and access little-endian bytes in flat byte-addressed memory. 32-bit signed
+///   operations interpret the low 32 bits as signed; 64-bit ones use all 64 bits. Natural
+///   indexes are resolved with a 64-bit native size (`sizeof(VOID *) = 8`): `(+n, +c)` is
+///   `n * 8 + c`, and negative indexes are two's-complement negatives of that offset.
+/// - `mov`/`movn`/`movsn` zero-extend their move width into registers; `movi` sign-extends
+///   its immediate field to the move width before masking; `movin` materializes a natural
+///   index value (sign-extended to 64 bits for a register destination); `movrel` materializes
+///   the decoder's resolved IP-relative address (`addr + size + signed offset`). `movsn`
+///   uses the 64-bit natural width in this model.
+/// - `break 1` writes the VM revision `0x00010000` to `r7`; other defined break codes
+///   (`0`, `3`, `4`, `5`, `6`) lift as side-effect-free no-ops because ESIL has no break
+///   exception/thunk mechanism. `nop` lifts to the empty expression.
+/// - Memory: effective addresses wrap modulo 2^64; loads assemble/zero-extend little-endian
+///   bytes and stores write the low 1/2/4/8 bytes. `div`/`divu`/`mod`/`modu` by zero yield 0
+///   instead of failing `eval_esil` (matching the convention in other lifters).
+///
+/// Supported decoder subset (everything else returns `.None`): `nop`, `break`, `ret`,
+/// `loadsp`/`storesp`, `mov*`, `movn*`, `movsn*`, `movi*`, `movin*`, `movrel*`, `push*`,
+/// `pop*`, `cmp*`, `cmpi*`, all decoded ALU/logic/compare/shift/sign-extend opcodes, and
+/// `jmp`/`jmp8`/`call` forms. Malformed text, invalid direct-index combinations, reserved
+/// opcodes (`???`), truncation and oversized mnemonic/operand strings are rejected before
+/// unbounded scanning.
+///
+/// Scratch registers `__ea` (memory cursor/address), `__a`/`__b` (operands), `__r` (result),
+/// `__m` (byte temp), `__t`/`__u`/`__x`/`__y` (temporaries), `__sa`/`__sb` (divmod signs),
+/// `__c` (comparison condition) and `__sp` (stack pointer temp) are written by lifts and stay
+/// in the resulting `IlState.regs`. Every expression consumes its operands and stays well
+/// inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const EB_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted; longer strings are rejected without scanning them.
+priv const EB_MAX_TEXT: u64 = 160
+/// Longest single operand accepted.
+priv const EB_MAX_OPERAND: u64 = 80
+/// Longest decimal/hex literal accepted.
+priv const EB_MAX_IMM: u64 = 20
+/// Native pointer size assumed for natural indexes and natural moves (64-bit VM model).
+priv const EB_NATURAL: u64 = 8
+priv const EB_MASK64: u64 = 0xffffffffffffffff
+
+@derive(Copy, Eq)
+priv enum EbKind {
+    Reg
+    Mem
+    Imm
+}
+
+@derive(Copy, Eq)
+priv enum EbIndexKind {
+    None
+    Signed
+    Natural
+}
+
+/// One parsed EBC operand.
+@derive(Copy)
+priv struct EbOp {
+    kind: EbKind
+    reg: u64
+    offset: u64
+    has_idx: bool
+    idx_kind: EbIndexKind
+    imm: u64
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn eb_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn eb_num(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn eb_width_mask(bits: u64) -> u64 {
+    if bits >= 64 {
+        EB_MASK64
+    } else {
+        let one: u64 = 1
+        (one << bits) - 1
+    }
+}
+
+priv fn eb_width_bytes(bits: u64) -> u64 {
+    bits / 8
+}
+
+priv fn eb_reg_name(idx: u64) -> str {
+    "r${idx & 7}"
+}
+
+priv fn eb_assign_reg(out: str, dst: str, src: str) -> str {
+    let b = eb_add(out, dst)
+    let b = eb_add(b, src)
+    eb_add(b, "=")
+}
+
+/// Emits `dst = src & width_mask`.
+priv fn eb_assign_masked(out: str, dst: str, src: str, bits: u64) -> str {
+    if bits >= 64 {
+        return eb_assign_reg(out, dst, src)
+    }
+    let b = eb_add(out, dst)
+    let b = eb_add(b, src)
+    let b = eb_add(b, eb_num(eb_width_mask(bits)))
+    let b = eb_add(b, "&")
+    eb_add(b, "=")
+}
+
+/// Emits `dst = a op b [& width_mask]` (the mask is applied when `bits < 64`).
+priv fn eb_binop(out: str, dst: str, a: str, b: str, op: str, bits: u64) -> str {
+    let exp = eb_add(out, dst)
+    let exp = eb_add(exp, a)
+    let exp = eb_add(exp, b)
+    let exp = eb_add(exp, op)
+    if bits < 64 {
+        exp = eb_add(exp, eb_num(eb_width_mask(bits)))
+        exp = eb_add(exp, "&")
+    }
+    eb_add(exp, "=")
+}
+
+/// Emits `dst = dst & mask`.
+priv fn eb_mask_inplace(out: str, dst: str, mask: u64) -> str {
+    let b = eb_add(out, dst)
+    let b = eb_add(b, dst)
+    let b = eb_add(b, eb_num(mask))
+    let b = eb_add(b, "&")
+    eb_add(b, "=")
+}
+
+priv fn eb_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn eb_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > EB_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let dig: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if eb_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(d) = dig else { return .None }
+        if val > (std.u64.MAX - d) / base {
+            return .None
+        }
+        val = val * base + d
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`/`0X`-prefixed hex up to 16 digits.
+priv fn eb_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.len() > 18 {
+        return .None
+    }
+    if text.byte(0) != '0' || (text.byte(1) != 'x' && text.byte(1) != 'X') {
+        return .None
+    }
+    eb_parse_digits(text[2..], 16)
+}
+
+/// Parses a non-empty unsigned decimal up to 20 digits.
+priv fn eb_parse_dec(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > EB_MAX_IMM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if !eb_is_digit(b) {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Sign-extends the low `bits` of `raw` to 64 bits.
+priv fn eb_sext(raw: u64, bits: u64) -> u64 {
+    if bits == 0 || bits >= 64 {
+        return raw
+    }
+    let mask = eb_width_mask(bits)
+    let masked = raw & mask
+    let sign_mask = eb_width_mask(bits) ^ eb_width_mask(bits - 1)
+    if (masked & sign_mask) != 0 {
+        masked | (EB_MASK64 ^ mask)
+    } else {
+        masked
+    }
+}
+
+/// Parses `r0`-`r7` starting at byte `at`; returns the register index.
+priv fn eb_parse_reg_at(text: str, at: u64) -> Option<u64> {
+    if at + 2 > text.len() {
+        return .None
+    }
+    if text.byte(at) != 'r' {
+        return .None
+    }
+    let b = text.byte(at + 1)
+    if b < '0' || b > '7' {
+        return .None
+    }
+    .Some((b - '0').to_u64())
+}
+
+/// Parses a parenthesized natural index `(+n, +c)` or `(-n, -c)` into its two's-complement
+/// 64-bit byte offset using an 8-byte natural unit.
+priv fn eb_parse_natural(text: str) -> Option<u64> {
+    if text.len() < 7 || text.len() > EB_MAX_OPERAND {
+        return .None
+    }
+    if text.byte(0) != '(' || text.byte(text.len() - 1) != ')' {
+        return .None
+    }
+    let inner = text[1..text.len() - 1].trim().clone()
+    let cut: u64 = 0
+    let has_cut = false
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if b == '(' || b == ')' {
+            return .None
+        }
+        if b == ',' {
+            if has_cut {
+                return .None
+            }
+            cut = i
+            has_cut = true
+        }
+        i += 1
+    }
+    if !has_cut {
+        return .None
+    }
+    let a = inner[0..cut].trim().clone()
+    let c = inner[cut + 1..inner.len()].trim().clone()
+    if a.len() < 2 || c.len() < 2 {
+        return .None
+    }
+    let sa = a.byte(0)
+    let sc = c.byte(0)
+    if (sa != '+' && sa != '-') || sa != sc {
+        return .None
+    }
+    let n = eb_parse_dec(a[1..a.len()].trim())?
+    let k = eb_parse_dec(c[1..c.len()].trim())?
+    if n > (std.u64.MAX - k) / EB_NATURAL {
+        return .None
+    }
+    let mag = n * EB_NATURAL + k
+    if sa == '-' {
+        let zero: u64 = 0
+        return .Some(zero.wrapping_sub(mag))
+    }
+    .Some(mag)
+}
+
+/// Parses a signed hex delta `+0x...`/`-0x...` emitted for direct operands.
+priv fn eb_parse_delta(text: str) -> Option<u64> {
+    if text.len() < 4 || text.len() > 20 {
+        return .None
+    }
+    let sign = text.byte(0)
+    if sign != '+' && sign != '-' {
+        return .None
+    }
+    let mag = eb_parse_hex(text[1..].trim())?
+    if sign == '-' {
+        let zero: u64 = 0
+        return .Some(zero.wrapping_sub(mag))
+    }
+    .Some(mag)
+}
+
+/// Parses one operand in the exact textual forms `decode_ebc` emits.
+priv fn eb_parse_op(text: str) -> Option<EbOp> {
+    let n = text.len()
+    if n == 0 || n > EB_MAX_OPERAND {
+        return .None
+    }
+    let b0 = text.byte(0)
+    if b0 == '0' && n > 1 && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        let v = eb_parse_hex(text)?
+        return .Some(EbOp {
+            kind: .Imm,
+            reg: 0,
+            offset: 0,
+            has_idx: false,
+            idx_kind: .None,
+            imm: v,
+        })
+    }
+    if b0 == '@' {
+        let r = eb_parse_reg_at(text, 1)?
+        if n == 3 {
+            return .Some(EbOp {
+                kind: .Mem,
+                reg: r,
+                offset: 0,
+                has_idx: false,
+                idx_kind: .None,
+                imm: 0,
+            })
+        }
+        if text.byte(3) != '(' {
+            return .None
+        }
+        let off = eb_parse_natural(text[3..])?
+        return .Some(EbOp {
+            kind: .Mem,
+            reg: r,
+            offset: off,
+            has_idx: true,
+            idx_kind: .Natural,
+            imm: 0,
+        })
+    }
+    if b0 == 'r' {
+        let r = eb_parse_reg_at(text, 0)?
+        if n == 2 {
+            return .Some(EbOp {
+                kind: .Reg,
+                reg: r,
+                offset: 0,
+                has_idx: false,
+                idx_kind: .None,
+                imm: 0,
+            })
+        }
+        let next = text.byte(2)
+        if next == '(' {
+            let off = eb_parse_natural(text[2..])?
+            return .Some(EbOp {
+                kind: .Reg,
+                reg: r,
+                offset: off,
+                has_idx: true,
+                idx_kind: .Natural,
+                imm: 0,
+            })
+        }
+        if next == '+' || next == '-' {
+            let off = eb_parse_delta(text[2..])?
+            return .Some(EbOp {
+                kind: .Reg,
+                reg: r,
+                offset: off,
+                has_idx: true,
+                idx_kind: .Signed,
+                imm: 0,
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Splits operand text on top-level commas (parentheses group their contents) into at most
+/// two trimmed parts. Rejects unbalanced/empty parts and oversized text.
+priv fn eb_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > EB_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '(' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Emits `__ea = base (+ offset)` (address arithmetic wraps modulo 2^64).
+priv fn eb_calc_ea(out: str, base: str, offset: u64) -> str {
+    if offset == 0 {
+        return eb_assign_reg(out, "__ea", base)
+    }
+    let b = eb_add(out, "__ea")
+    let b = eb_add(b, base)
+    let b = eb_add(b, eb_num(offset))
+    let b = eb_add(b, "+")
+    eb_add(b, "=")
+}
+
+/// Emits `__ea = __ea + 1`.
+priv fn eb_inc_ea(out: str) -> str {
+    let b = eb_add(out, "__ea")
+    let b = eb_add(b, "__ea")
+    let b = eb_add(b, "0x1")
+    let b = eb_add(b, "+")
+    eb_add(b, "=")
+}
+
+/// Loads `bits` little-endian bytes at `__ea` into `dst` (zero-extended to 64 bits), advancing
+/// `__ea` past each byte after the first. `dst` must not be `__ea` or `__m`.
+priv fn eb_load_at_ea(out: str, dst: str, bits: u64) -> str {
+    let bytes = eb_width_bytes(bits)
+    let b = eb_assign_reg(out, dst, "[__ea]")
+    let i: u64 = 1
+    while i < bytes {
+        b = eb_inc_ea(b)
+        b = eb_assign_reg(b, "__m", "[__ea]")
+        b = eb_add(b, dst)
+        b = eb_add(b, dst)
+        b = eb_add(b, "__m")
+        b = eb_add(b, eb_num(i * 8))
+        b = eb_add(b, "<<")
+        b = eb_add(b, "|")
+        b = eb_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Stores the low `bits` of `src` little-endian at `__ea`, advancing `__ea` after each byte
+/// past the first. `src` must not be `__ea` or `__m`.
+priv fn eb_store_at_ea(out: str, src: str, bits: u64) -> str {
+    let bytes = eb_width_bytes(bits)
+    let b = eb_add(out, src)
+    let b = eb_add(b, "=[__ea]")
+    let i: u64 = 1
+    while i < bytes {
+        b = eb_inc_ea(b)
+        b = eb_add(b, "__m")
+        b = eb_add(b, src)
+        b = eb_add(b, eb_num(i * 8))
+        b = eb_add(b, ">>")
+        b = eb_add(b, "=")
+        b = eb_add(b, "__m")
+        b = eb_add(b, "=[__ea]")
+        i += 1
+    }
+    b
+}
+
+/// Reads a direct register operand (`R + offset`) masked to `bits`.
+priv fn eb_read_reg_expr(out: str, op: EbOp, dst: str, bits: u64) -> str {
+    let rn = eb_reg_name(op.reg)
+    if op.offset == 0 {
+        return eb_assign_masked(out, dst, rn, bits)
+    }
+    let b = eb_add(out, dst)
+    let b = eb_add(b, rn)
+    let b = eb_add(b, eb_num(op.offset))
+    let b = eb_add(b, "+")
+    if bits < 64 {
+        b = eb_add(b, eb_num(eb_width_mask(bits)))
+        b = eb_add(b, "&")
+    }
+    eb_add(b, "=")
+}
+
+/// Reads a register or memory operand into `dst`, masked/zero-extended to `bits`.
+priv fn eb_read_op(out: str, op: EbOp, dst: str, bits: u64) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(eb_read_reg_expr(out, op, dst, bits))
+    }
+    if op.kind is .Mem {
+        let b = eb_calc_ea(out, eb_reg_name(op.reg), op.offset)
+        return .Some(eb_load_at_ea(b, dst, bits))
+    }
+    .None
+}
+
+/// Writes `src` to a direct register, masking to `bits`; mirrors writes to `r0` into `sp`.
+priv fn eb_write_reg_direct(out: str, reg: u64, src: str, bits: u64) -> str {
+    let b = eb_assign_masked(out, eb_reg_name(reg), src, bits)
+    if reg == 0 {
+        b = eb_assign_reg(b, "sp", "r0")
+    }
+    b
+}
+
+/// Writes `src` to a register/memory destination (`Reg` destinations may not carry an index).
+priv fn eb_write_dest(out: str, op: EbOp, src: str, bits: u64) -> Option<str> {
+    if op.kind is .Mem {
+        let b = eb_calc_ea(out, eb_reg_name(op.reg), op.offset)
+        return .Some(eb_store_at_ea(b, src, bits))
+    }
+    if op.kind is .Reg {
+        if op.has_idx {
+            return .None
+        }
+        return .Some(eb_write_reg_direct(out, op.reg, src, bits))
+    }
+    .None
+}
+
+/// Reads the current stack pointer into `dst`: uses `r0` unless it is zero, then `sp`.
+priv fn eb_sp_load(out: str, dst: str) -> str {
+    let b = eb_assign_reg(out, dst, "sp")
+    let b = eb_add(b, "r0")
+    let b = eb_add(b, "0x0")
+    let b = eb_add(b, "!=")
+    let b = eb_add(b, "?{")
+    let b = eb_assign_reg(b, dst, "r0")
+    eb_add(b, "}")
+}
+
+/// Writes `src` to both `r0` and its alias `sp`.
+priv fn eb_write_sp_pair(out: str, src: str) -> str {
+    let b = eb_assign_reg(out, "r0", src)
+    eb_assign_reg(b, "sp", src)
+}
+
+/// Emits signed absolute value `dst = abs(src)` for a `bits`-wide two's-complement value in
+/// `src` (already masked to `bits`); result is masked to `bits`. Uses `__t`/`__u` temps.
+priv fn eb_emit_abs(out: str, dst: str, src: str, bits: u64) -> str {
+    let b = eb_binop(out, "__t", src, eb_num(bits - 1), ">>", 64)
+    b = eb_binop(b, "__t", "__t", "0x1", "&", 64)
+    b = eb_binop(b, "__u", "0x0", "__t", "-", 64)
+    b = eb_binop(b, dst, src, "__u", "^", 64)
+    b = eb_binop(b, dst, dst, "__t", "+", 64)
+    if bits < 64 {
+        b = eb_mask_inplace(b, dst, eb_width_mask(bits))
+    }
+    b
+}
+
+/// Computes signed `__a / __b` or `__a % __b` into `__r`; zero divisor yields 0. Uses
+/// `__x`/`__y`/`__sa`/`__sb`/`__t`/`__u`.
+priv fn eb_emit_signed_divmod(out: str, is_mod: bool, bits: u64) -> str {
+    let b = eb_assign_reg(out, "__r", "0x0")
+    b = eb_add(b, "__b")
+    b = eb_add(b, "0x0")
+    b = eb_add(b, "!=")
+    b = eb_add(b, "?{")
+    b = eb_binop(b, "__sa", "__a", eb_num(bits - 1), ">>", 64)
+    b = eb_binop(b, "__sa", "__sa", "0x1", "&", 64)
+    b = eb_binop(b, "__sb", "__b", eb_num(bits - 1), ">>", 64)
+    b = eb_binop(b, "__sb", "__sb", "0x1", "&", 64)
+    b = eb_emit_abs(b, "__x", "__a", bits)
+    b = eb_emit_abs(b, "__y", "__b", bits)
+    if is_mod {
+        b = eb_assign_reg(b, "__t", "__sa")
+        b = eb_binop(b, "__x", "__x", "__y", "%", 64)
+    } else {
+        b = eb_binop(b, "__t", "__sa", "__sb", "^", 64)
+        b = eb_binop(b, "__x", "__x", "__y", "/", 64)
+    }
+    b = eb_binop(b, "__u", "0x0", "__t", "-", 64)
+    b = eb_binop(b, "__x", "__x", "__u", "^", 64)
+    b = eb_binop(b, "__x", "__x", "__t", "+", 64)
+    b = eb_assign_masked(b, "__r", "__x", bits)
+    eb_add(b, "}")
+}
+
+/// Emits `dst = sext(src, src_bits)` into `dst_bits` width; `src` must already fit in
+/// `src_bits`, `dst` may not alias scratch temp names.
+priv fn eb_emit_sext(out: str, dst: str, src: str, src_bits: u64, dst_bits: u64) -> str {
+    let src_mask = eb_width_mask(src_bits)
+    let target_mask = eb_width_mask(dst_bits)
+    let high_mask = target_mask ^ src_mask
+    let b = eb_binop(out, "__t", src, eb_num(src_bits - 1), ">>", 64)
+    b = eb_binop(b, "__t", "__t", "0x1", "&", 64)
+    b = eb_binop(b, "__u", "0x0", "__t", "-", 64)
+    b = eb_add(b, dst)
+    b = eb_add(b, src)
+    b = eb_add(b, "__u")
+    b = eb_add(b, eb_num(high_mask))
+    b = eb_add(b, "&")
+    b = eb_add(b, "|")
+    b = eb_add(b, "=")
+    b
+}
+
+/// Sets/clears `flags.C` (bit 0) from the 0/1 register `cond`, preserving other bits.
+priv fn eb_set_flags_c(out: str, cond: str) -> str {
+    let b = eb_add(out, "flags")
+    let b = eb_add(b, "flags")
+    let b = eb_add(b, "0xfffffffffffffffe")
+    let b = eb_add(b, "&")
+    let b = eb_add(b, cond)
+    let b = eb_add(b, "|")
+    eb_add(b, "=")
+}
+
+/// Emits `dst` = 0/1 result of comparing `a`/`b` (both masked to `bits`). Conditions:
+/// 1 eq, 2 signed lte, 3 signed gte, 4 unsigned lte, 5 unsigned ugte.
+priv fn eb_emit_cmp(out: str, dst: str, cond: u64, bits: u64, a: str, b: str) -> str {
+    if cond == 1 {
+        return eb_binop(out, dst, a, b, "==", 64)
+    }
+    if cond == 4 {
+        return eb_binop(out, dst, a, b, "<=", 64)
+    }
+    if cond == 5 {
+        return eb_binop(out, dst, a, b, ">=", 64)
+    }
+    let sign_mask = eb_width_mask(bits) ^ eb_width_mask(bits - 1)
+    let o = eb_binop(out, "__x", a, eb_num(sign_mask), "^", 64)
+    o = eb_binop(o, "__y", b, eb_num(sign_mask), "^", 64)
+    if cond == 2 {
+        eb_binop(o, dst, "__x", "__y", "<=", 64)
+    } else {
+        eb_binop(o, dst, "__x", "__y", ">=", 64)
+    }
+}
+
+/// ALU operation ids.
+priv fn eb_alu_id(base: str) -> Option<u64> {
+    if base == "not" {
+        .Some(1)
+    } else if base == "neg" {
+        .Some(2)
+    } else if base == "add" {
+        .Some(3)
+    } else if base == "sub" {
+        .Some(4)
+    } else if base == "mul" {
+        .Some(5)
+    } else if base == "mulu" {
+        .Some(6)
+    } else if base == "div" {
+        .Some(7)
+    } else if base == "divu" {
+        .Some(8)
+    } else if base == "mod" {
+        .Some(9)
+    } else if base == "modu" {
+        .Some(10)
+    } else if base == "and" {
+        .Some(11)
+    } else if base == "or" {
+        .Some(12)
+    } else if base == "xor" {
+        .Some(13)
+    } else if base == "shl" {
+        .Some(14)
+    } else if base == "shr" {
+        .Some(15)
+    } else if base == "ashr" {
+        .Some(16)
+    } else if base == "extndb" {
+        .Some(17)
+    } else if base == "extndw" {
+        .Some(18)
+    } else if base == "extndd" {
+        .Some(19)
+    } else {
+        .None
+    }
+}
+
+priv fn eb_cond_id(text: str) -> Option<u64> {
+    if text == "eq" {
+        .Some(1)
+    } else if text == "lte" {
+        .Some(2)
+    } else if text == "gte" {
+        .Some(3)
+    } else if text == "ulte" {
+        .Some(4)
+    } else if text == "ugte" {
+        .Some(5)
+    } else {
+        .None
+    }
+}
+
+priv fn eb_lift_alu(insn: Instruction, id: u64, bits: u64, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    let o2 = eb_parse_op(ops[1])?
+    if o1.kind is .Imm || (o2.kind is .Imm) {
+        return .None
+    }
+    // Operand 1 has no index in the ALU encoding.
+    if o1.has_idx {
+        return .None
+    }
+    let unary = id == 1 || id == 2 || id == 17 || id == 18 || id == 19
+    let src_bits: u64 = if id == 17 {
+        8
+    } else if id == 18 {
+        16
+    } else if id == 19 {
+        32
+    } else {
+        bits
+    }
+    let b = ""
+    if !unary {
+        b = eb_read_op(b, o1, "__a", bits)?
+    }
+    b = eb_read_op(b, o2, "__b", src_bits)?
+    let mask = eb_width_mask(bits)
+    if id == 1 {
+        // NOT
+        b = eb_binop(b, "__r", "__b", eb_num(mask), "^", bits)
+    } else if id == 2 {
+        // NEG
+        b = eb_binop(b, "__r", "0x0", "__b", "-", bits)
+    } else if id == 3 {
+        b = eb_binop(b, "__r", "__a", "__b", "+", bits)
+    } else if id == 4 {
+        b = eb_binop(b, "__r", "__a", "__b", "-", bits)
+    } else if id == 5 || id == 6 {
+        b = eb_binop(b, "__r", "__a", "__b", "*", bits)
+    } else if id == 7 {
+        b = eb_emit_signed_divmod(b, false, bits)
+    } else if id == 8 {
+        b = eb_assign_reg(b, "__r", "0x0")
+        b = eb_add(b, "__b")
+        b = eb_add(b, "0x0")
+        b = eb_add(b, "!=")
+        b = eb_add(b, "?{")
+        b = eb_binop(b, "__r", "__a", "__b", "/", bits)
+        b = eb_add(b, "}")
+    } else if id == 9 {
+        b = eb_emit_signed_divmod(b, true, bits)
+    } else if id == 10 {
+        b = eb_assign_reg(b, "__r", "0x0")
+        b = eb_add(b, "__b")
+        b = eb_add(b, "0x0")
+        b = eb_add(b, "!=")
+        b = eb_add(b, "?{")
+        b = eb_binop(b, "__r", "__a", "__b", "%", bits)
+        b = eb_add(b, "}")
+    } else if id == 11 {
+        b = eb_binop(b, "__r", "__a", "__b", "&", bits)
+    } else if id == 12 {
+        b = eb_binop(b, "__r", "__a", "__b", "|", bits)
+    } else if id == 13 {
+        b = eb_binop(b, "__r", "__a", "__b", "^", bits)
+    } else if id == 14 {
+        b = eb_binop(b, "__r", "__a", "__b", "<<", bits)
+    } else if id == 15 {
+        b = eb_binop(b, "__r", "__a", "__b", ">>", bits)
+    } else if id == 16 {
+        // Arithmetic shift: logical shift plus sign fill above the shifted-in zeros.
+        b = eb_binop(b, "__x", "__a", "__b", ">>", 64)
+        b = eb_binop(b, "__t", "__a", eb_num(bits - 1), ">>", 64)
+        b = eb_binop(b, "__t", "__t", "0x1", "&", 64)
+        b = eb_binop(b, "__u", "0x0", "__t", "-", 64)
+        b = eb_binop(b, "__t", eb_num(mask), "__b", ">>", 64)
+        b = eb_binop(b, "__t", eb_num(mask), "__t", "^", 64)
+        b = eb_binop(b, "__u", "__u", "__t", "&", 64)
+        b = eb_binop(b, "__r", "__x", "__u", "|", bits)
+    } else if id == 17 || id == 18 || id == 19 {
+        b = eb_emit_sext(b, "__r", "__b", src_bits, bits)
+    } else {
+        return .None
+    }
+    eb_write_dest(b, o1, "__r", bits)
+}
+
+priv fn eb_lift_cmp(insn: Instruction, bits: u64, cond: u64, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    let o2 = eb_parse_op(ops[1])?
+    if o1.kind is .Imm || (o2.kind is .Imm) {
+        return .None
+    }
+    if !(o1.kind is .Reg) || o1.has_idx {
+        return .None
+    }
+    let b = eb_read_op("", o1, "__a", bits)?
+    let b = eb_read_op(b, o2, "__b", bits)?
+    let b = eb_emit_cmp(b, "__c", cond, bits, "__a", "__b")
+    .Some(eb_set_flags_c(b, "__c"))
+}
+
+priv fn eb_lift_cmpi(insn: Instruction, bits: u64, imm_bits: u64, cond: u64, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    let o2 = eb_parse_op(ops[1])?
+    if o1.kind is .Imm || !(o2.kind is .Imm) {
+        return .None
+    }
+    if o1.kind is .Reg && o1.has_idx {
+        return .None
+    }
+    let raw = if imm_bits == 16 {
+        o2.imm & 0xffff
+    } else if imm_bits == 32 {
+        o2.imm & 0xffffffff
+    } else {
+        o2.imm
+    }
+    let imm0 = eb_sext(raw, imm_bits)
+    let imm = imm0
+    if bits < 64 {
+        imm = imm & eb_width_mask(bits)
+    }
+    let b = eb_read_op("", o1, "__a", bits)?
+    let b = eb_assign_reg(b, "__b", eb_num(imm))
+    let b = eb_emit_cmp(b, "__c", cond, bits, "__a", "__b")
+    .Some(eb_set_flags_c(b, "__c"))
+}
+
+/// Wide MOV/MOVn/MOVsn transfer (width in bits is the move width).
+priv fn eb_lift_mov(insn: Instruction, bits: u64, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    let o2 = eb_parse_op(ops[1])?
+    if o1.kind is .Imm || (o2.kind is .Imm) {
+        return .None
+    }
+    if o1.kind is .Reg && o1.has_idx {
+        return .None
+    }
+    let b = eb_read_op("", o2, "__r", bits)?
+    eb_write_dest(b, o1, "__r", bits)
+}
+
+priv fn eb_lift_movi(insn: Instruction, move_bits: u64, imm_bits: u64, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    let o2 = eb_parse_op(ops[1])?
+    if o1.kind is .Imm || !(o2.kind is .Imm) {
+        return .None
+    }
+    if o1.kind is .Reg && o1.has_idx {
+        return .None
+    }
+    let raw = if imm_bits == 16 {
+        o2.imm & 0xffff
+    } else if imm_bits == 32 {
+        o2.imm & 0xffffffff
+    } else {
+        o2.imm
+    }
+    let v0 = eb_sext(raw, imm_bits)
+    let v = v0
+    if move_bits < 64 {
+        v = v & eb_width_mask(move_bits)
+    }
+    let b = eb_assign_reg("", "__r", eb_num(v))
+    eb_write_dest(b, o1, "__r", move_bits)
+}
+
+priv fn eb_lift_movin(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    if o1.kind is .Imm {
+        return .None
+    }
+    if o1.kind is .Reg && o1.has_idx {
+        return .None
+    }
+    let value = eb_parse_natural(ops[1])?
+    let b = eb_assign_reg("", "__r", eb_num(value))
+    eb_write_dest(b, o1, "__r", 64)
+}
+
+priv fn eb_lift_movrel(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let o1 = eb_parse_op(ops[0])?
+    let o2 = eb_parse_op(ops[1])?
+    if o1.kind is .Imm || !(o2.kind is .Imm) {
+        return .None
+    }
+    if o1.kind is .Reg && o1.has_idx {
+        return .None
+    }
+    let b = eb_assign_reg("", "__r", eb_num(o2.imm))
+    eb_write_dest(b, o1, "__r", 64)
+}
+
+priv fn eb_lift_loadsp(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    if ops[0] != "flags" {
+        return .None
+    }
+    let dst = eb_parse_op(ops[1])?
+    if !(dst.kind is .Reg) || dst.has_idx || dst.offset != 0 {
+        return .None
+    }
+    let rn = eb_reg_name(dst.reg)
+    let b = eb_add("", "flags")
+    let b = eb_add(b, "flags")
+    let b = eb_add(b, "0xfffffffffffffffc")
+    let b = eb_add(b, "&")
+    let b = eb_add(b, rn)
+    let b = eb_add(b, "0x3")
+    let b = eb_add(b, "&")
+    let b = eb_add(b, "|")
+    .Some(eb_add(b, "="))
+}
+
+priv fn eb_lift_storesp(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let dst = eb_parse_op(ops[0])?
+    if !(dst.kind is .Reg) || dst.has_idx || dst.offset != 0 {
+        return .None
+    }
+    if ops[1] == "flags" {
+        let b = eb_binop("", "__r", "flags", "0x3", "&", 64)
+        return .Some(eb_write_reg_direct(b, dst.reg, "__r", 64))
+    }
+    if ops[1] == "ip" {
+        let next = insn.addr.wrapping_add(insn.size)
+        return .Some(eb_write_reg_direct("", dst.reg, eb_num(next), 64))
+    }
+    .None
+}
+
+/// Pushes a 64-bit return address at `[r0 - 16]` (CALL convention).
+priv fn eb_call_push(out: str, ret: u64) -> str {
+    let b = eb_assign_reg(out, "__r", eb_num(ret))
+    let b = eb_sp_load(b, "__sp")
+    let b = eb_binop(b, "__sp", "__sp", "0x10", "-", 64)
+    let b = eb_write_sp_pair(b, "__sp")
+    let b = eb_calc_ea(b, "__sp", 0)
+    eb_store_at_ea(b, "__r", 64)
+}
+
+priv fn eb_lift_push(insn: Instruction, bits: u64, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let op = eb_parse_op(ops[0])?
+    if op.kind is .Imm {
+        return .None
+    }
+    let width_bytes = eb_width_bytes(bits)
+    let b = eb_read_op("", op, "__r", bits)?
+    let b = eb_sp_load(b, "__sp")
+    let b = eb_binop(b, "__sp", "__sp", eb_num(width_bytes), "-", 64)
+    let b = eb_write_sp_pair(b, "__sp")
+    let b = eb_calc_ea(b, "__sp", 0)
+    .Some(eb_store_at_ea(b, "__r", bits))
+}
+
+priv fn eb_lift_pop(insn: Instruction, bits: u64, natural: bool, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let op = eb_parse_op(ops[0])?
+    if op.kind is .Imm {
+        return .None
+    }
+    let width_bytes = eb_width_bytes(bits)
+    let b = eb_sp_load("", "__sp")
+    let b = eb_calc_ea(b, "__sp", 0)
+    let b = eb_load_at_ea(b, "__r", bits)
+    let b = eb_binop(b, "__sp", "__sp", eb_num(width_bytes), "+", 64)
+    let b = eb_write_sp_pair(b, "__sp")
+    if op.kind is .Mem {
+        return eb_write_dest(b, op, "__r", bits)
+    }
+    if !(op.kind is .Reg) {
+        return .None
+    }
+    // Direct POP destination may carry a signed immediate offset added to the popped value.
+    let o0 = b
+    let o = o0
+    if bits == 32 && !natural {
+        o = eb_emit_sext(o, "__x", "__r", 32, 64)
+    } else {
+        o = eb_assign_reg(o, "__x", "__r")
+    }
+    if op.offset != 0 {
+        o = eb_binop(o, "__x", "__x", eb_num(op.offset), "+", 64)
+    }
+    .Some(eb_write_reg_direct(o, op.reg, "__x", 64))
+}
+
+/// Detects the relative-address bit for a JMP32 register/indirect operand from decoded bytes,
+/// because `decode_ebc` resolves relative immediates into absolute text only for direct R0
+/// forms and does not encode the bit in the mnemonic for register targets.
+priv fn eb_jmp32_relative(insn: Instruction) -> bool {
+    if insn.bytes.len() < 2 {
+        return false
+    }
+    let b0 = insn.bytes[0].to_u64()
+    if (b0 & 0x3f) != 0x01 || (b0 & 0x40) != 0 {
+        return false
+    }
+    (insn.bytes[1].to_u64() & 0x10) != 0
+}
+
+/// Emits an unconditional/conditional branch. `cond`: 0 unconditional, 1 cs, 2 cc.
+priv fn eb_emit_branch(out: str, cond: u64, fallthrough: u64, target: str) -> str {
+    if cond == 0 {
+        return eb_assign_reg(out, "ip", target)
+    }
+    let b = eb_assign_reg(out, "ip", eb_num(fallthrough))
+    let b = eb_add(b, "flags")
+    let b = eb_add(b, "0x1")
+    let b = eb_add(b, "&")
+    if cond == 2 {
+        b = eb_add(b, "!")
+    }
+    let b = eb_add(b, "?{")
+    let b = eb_assign_reg(b, "ip", target)
+    eb_add(b, "}")
+}
+
+priv fn eb_lift_jmp(insn: Instruction, m: str, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let width: u64 = 0
+    let cond: u64 = 0
+    if m == "jmp32" {
+        width = 32
+    } else if m == "jmp32cs" {
+        width = 32
+        cond = 1
+    } else if m == "jmp32cc" {
+        width = 32
+        cond = 2
+    } else if m == "jmp64" {
+        width = 64
+    } else if m == "jmp64cs" {
+        width = 64
+        cond = 1
+    } else if m == "jmp64cc" {
+        width = 64
+        cond = 2
+    } else if m == "jmp8" {
+        width = 8
+    } else if m == "jmp8cs" {
+        width = 8
+        cond = 1
+    } else if m == "jmp8cc" {
+        width = 8
+        cond = 2
+    } else {
+        return .None
+    }
+    let op = eb_parse_op(ops[0])?
+    let fallthrough = insn.addr.wrapping_add(insn.size)
+    if op.kind is .Imm {
+        return .Some(eb_emit_branch("", cond, fallthrough, eb_num(op.imm)))
+    }
+    if width != 32 || op.kind is .Imm {
+        return .None
+    }
+    let b = eb_read_op("", op, "__t", 64)?
+    let b = if eb_jmp32_relative(insn) {
+        eb_binop(b, "__t", "__t", eb_num(fallthrough), "+", 64)
+    } else {
+        b
+    }
+    .Some(eb_emit_branch(b, cond, fallthrough, "__t"))
+}
+
+priv fn eb_lift_call(insn: Instruction, m: str, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let is64 = m == "call64a" || m == "call64exa"
+    let is32 = m == "call32" || m == "call32a" || m == "call32ex" || m == "call32exa"
+    if !is64 && !is32 {
+        return .None
+    }
+    let relative = m == "call32" || m == "call32ex"
+    let op = eb_parse_op(ops[0])?
+    let ret = insn.addr.wrapping_add(insn.size)
+    if op.kind is .Imm {
+        let b = eb_call_push("", ret)
+        return .Some(eb_assign_reg(b, "ip", eb_num(op.imm)))
+    }
+    if is64 {
+        return .None
+    }
+    let b = eb_read_op("", op, "__t", 64)?
+    let b = if relative {
+        eb_binop(b, "__t", "__t", eb_num(ret), "+", 64)
+    } else {
+        b
+    }
+    let b = eb_call_push(b, ret)
+    .Some(eb_assign_reg(b, "ip", "__t"))
+}
+
+priv fn eb_lift_ret(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 0 {
+        return .None
+    }
+    let b = eb_sp_load("", "__sp")
+    let b = eb_calc_ea(b, "__sp", 0)
+    let b = eb_load_at_ea(b, "__t", 64)
+    let b = eb_binop(b, "__sp", "__sp", "0x10", "+", 64)
+    let b = eb_write_sp_pair(b, "__sp")
+    .Some(eb_assign_reg(b, "ip", "__t"))
+}
+
+pub fn lift_ebc(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic.clone()
+    if m.is_empty() || m.len() > EB_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > EB_MAX_TEXT {
+        return .None
+    }
+    let ops = eb_split_ops(insn.operands)?
+    if m == "nop" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "break" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let op = eb_parse_op(ops[0])?
+        if !(op.kind is .Imm) || op.imm > 6 {
+            return .None
+        }
+        if op.imm == 2 {
+            return .None
+        }
+        if op.imm == 1 {
+            return .Some(eb_assign_reg("", "r7", "0x00010000"))
+        }
+        return .Some("")
+    }
+    if m == "ret" {
+        return eb_lift_ret(insn, ops)
+    }
+    if m == "loadsp" {
+        return eb_lift_loadsp(insn, ops)
+    }
+    if m == "storesp" {
+        return eb_lift_storesp(insn, ops)
+    }
+    if m == "movsnw" || m == "movsnd" || m == "movnw" || m == "movnd" {
+        return eb_lift_mov(insn, 64, ops)
+    }
+    if m == "movrelw" || m == "movreld" || m == "movrelq" {
+        return eb_lift_movrel(insn, ops)
+    }
+    if m.len() == 6 && m.starts_with("movin") {
+        return eb_lift_movin(insn, ops)
+    }
+    if m.len() == 6 && m.starts_with("movi") && !m.starts_with("movin") {
+        let mb = m.byte(4)
+        let ib = m.byte(5)
+        let move_bits: u64 = if mb == 'b' {
+            8
+        } else if mb == 'w' {
+            16
+        } else if mb == 'd' {
+            32
+        } else if mb == 'q' {
+            64
+        } else {
+            return .None
+        }
+        let imm_bits: u64 = if ib == 'w' {
+            16
+        } else if ib == 'd' {
+            32
+        } else if ib == 'q' {
+            64
+        } else {
+            return .None
+        }
+        return eb_lift_movi(insn, move_bits, imm_bits, ops)
+    }
+    let mov_bits: u64 = if m == "movbw" || m == "movbd" {
+        8
+    } else if m == "movww" || m == "movwd" {
+        16
+    } else if m == "movdw" || m == "movdd" {
+        32
+    } else if m == "movqw" || m == "movqd" || m == "movqq" {
+        64
+    } else {
+        0
+    }
+    if mov_bits != 0 {
+        return eb_lift_mov(insn, mov_bits, ops)
+    }
+    if m.starts_with("cmpi") {
+        if m.len() < 9 {
+            return .None
+        }
+        let bits: u64 = if m[4..6] == "32" {
+            32
+        } else if m[4..6] == "64" {
+            64
+        } else {
+            return .None
+        }
+        let ib = m.byte(6)
+        let imm_bits: u64 = if ib == 'w' {
+            16
+        } else if ib == 'd' {
+            32
+        } else {
+            return .None
+        }
+        let cond_text = m[7..m.len()].trim().clone()
+        let cond = eb_cond_id(cond_text)?
+        return eb_lift_cmpi(insn, bits, imm_bits, cond, ops)
+    }
+    if m.starts_with("cmp") {
+        if m.len() < 6 {
+            return .None
+        }
+        let bits: u64 = if m[3..5] == "32" {
+            32
+        } else if m[3..5] == "64" {
+            64
+        } else {
+            return .None
+        }
+        let cond_text = m[5..m.len()].trim().clone()
+        let cond = eb_cond_id(cond_text)?
+        return eb_lift_cmp(insn, bits, cond, ops)
+    }
+    if m.starts_with("jmp") {
+        return eb_lift_jmp(insn, m, ops)
+    }
+    if m.starts_with("call") {
+        return eb_lift_call(insn, m, ops)
+    }
+    if m == "push32" {
+        return eb_lift_push(insn, 32, ops)
+    }
+    if m == "push64" {
+        return eb_lift_push(insn, 64, ops)
+    }
+    if m == "pushn" {
+        return eb_lift_push(insn, 64, ops)
+    }
+    if m == "pop32" {
+        return eb_lift_pop(insn, 32, false, ops)
+    }
+    if m == "pop64" {
+        return eb_lift_pop(insn, 64, false, ops)
+    }
+    if m == "popn" {
+        return eb_lift_pop(insn, 64, true, ops)
+    }
+    let is32 = m.ends_with("32") && m.len() > 2
+    let is64 = m.ends_with("64") && m.len() > 2
+    if is32 || is64 {
+        let base = m[0..m.len() - 2].clone()
+        let aid = eb_alu_id(base)
+        if aid is .Some(_) {
+            let bits: u64 = if is64 { 64 } else { 32 }
+            return eb_lift_alu(insn, aid ?? 0, bits, ops)
+        }
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when unreadable, truncated
+/// or unsupported). Reads at most the maximum EBC instruction length (18 bytes) with
+/// `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_ebc_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 18) else { return .None }
+    let .Some(insn) = decode_ebc(buf.view_of(), addr) else { return .None }
+    lift_ebc(insn)
+}
