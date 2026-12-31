@@ -1,0 +1,220 @@
+/// Pure, bounds-checked post-mortem debugger model over Linux ELF core dumps.
+///
+/// `load_core_debug` wraps `parse_elf_core` in a debugger-facing `CoreDebug`:
+/// - one `CoreThread` per `NT_PRSTATUS`/`NT_PRPSINFO` process, with registers in kernel order;
+/// - memory maps from `PT_LOAD` segments (start/end/offset/permissions);
+/// - auxiliary vector entries and `NT_FILE` file-backed mappings from the `CORE` notes.
+///
+/// Register conventions (parsed in `elf_core.blood`):
+/// - x86-64: 27 u64s `r15..r8, rax, rcx, rdx, rsi, rdi, orig_rax, rip, cs, eflags, rsp, ss,
+///   fs_base, gs_base, ds, es, fs, gs`; PC register is `rip`.
+/// - AArch64: 34 u64s `x0..x30, sp, pc, pstate`; PC register is `pc`.
+/// - Other architectures have no parsed register set; `core_debug_pc` still checks the common
+///   PC names (`pc`, `rip`, `eip`, `ip`) if a caller supplies registers manually.
+///
+/// Non-core, non-ELF, malformed or empty images yield an empty model (`valid == false`) with no
+/// traps. `core_debug_read` returns at most `CORE_DEBUG_MAX_READ` bytes and checks section and
+/// `PT_LOAD` segment bounds.
+namespace engine
+
+/// Maximum byte count returned by one `core_debug_read` call (1 MiB).
+pub const CORE_DEBUG_MAX_READ: u64 = 1048576
+
+/// One thread/process note in a core dump.
+@derive(Eq, Show)
+pub struct CoreThread {
+    /// Thread id (Linux `pr_pid`; core notes do not carry a separate tgid, so this equals `pid`).
+    pub tid: u32
+    /// Owning process id (same as `tid` in the parsed model).
+    pub pid: u32
+    /// Name/value registers in architecture kernel order.
+    pub registers: Vec<(str, u64)>
+}
+
+/// One loadable memory map from a `PT_LOAD` segment.
+@derive(Copy, Eq, Show)
+pub struct CoreMemoryMap {
+    pub start: u64
+    pub end: u64
+    pub offset: u64
+    pub perms: Perms
+}
+
+/// Debugger-facing model of an ELF core dump.
+@derive(Eq, Show)
+pub struct CoreDebug {
+    pub valid: bool
+    pub arch: Arch
+    pub bits: u16
+    pub little_endian: bool
+    pub threads: Vec<CoreThread>
+    /// Loadable memory maps derived from `PT_LOAD` segments.
+    pub maps: Vec<CoreMemoryMap>
+    pub auxv: Vec<CoreAuxv>
+    /// `NT_FILE` file-backed mappings (empty when the note is absent).
+    pub nt_file: Vec<CoreMap>
+    pub entry: u64
+    /// Initial PC from the first thread that exposes a parsable PC register.
+    pub pc: Option<u64>
+    pub path: str
+    pub format: BinFormat
+}
+
+/// Builds a `CoreDebug` from an ELF core image. Non-core, non-ELF, malformed or empty images
+/// return an empty model (`valid == false`) without trapping.
+pub fn load_core_debug(img: Image) -> CoreDebug {
+    let parsed = parse_elf_core(img)
+    let out = CoreDebug {
+        valid: false,
+        arch: img.info.arch,
+        bits: img.info.bits,
+        little_endian: img.info.little_endian,
+        threads: Vec.new(),
+        maps: Vec.new(),
+        auxv: Vec.new(),
+        nt_file: Vec.new(),
+        entry: img.info.entry,
+        pc: .None,
+        path: img.info.path.clone(),
+        format: img.info.format,
+    }
+    if !parsed.valid {
+        return out
+    }
+    out.valid = true
+    for i in 0..parsed.processes.len() {
+        let p = parsed.processes[i]
+        let registers: Vec<(str, u64)> = Vec.new()
+        match p.regs {
+            .Some(r) => {
+                for j in 0..r.regs.len() {
+                    registers.push((r.regs[j].0.clone(), r.regs[j].1))
+                }
+            }
+            .None => {}
+        }
+        out.threads.push(CoreThread {
+            tid: p.pid,
+            pid: p.pid,
+            registers,
+        })
+    }
+    for i in 0..parsed.auxv.len() {
+        out.auxv.push(parsed.auxv[i])
+    }
+    for i in 0..parsed.maps.len() {
+        out.nt_file.push(parsed.maps[i].clone())
+    }
+    for i in 0..img.segments.len() {
+        let seg = img.segments[i]
+        if seg.kind != "LOAD" || seg.size == 0 {
+            continue
+        }
+        if seg.addr > std.u64.MAX - seg.size {
+            continue
+        }
+        out.maps.push(CoreMemoryMap {
+            start: seg.addr,
+            end: seg.addr + seg.size,
+            offset: seg.offset,
+            perms: seg.perms,
+        })
+    }
+    let pc = core_debug_pc(img, out)
+    out.pc = pc
+    out
+}
+
+/// Reads `len` bytes at virtual address `addr` from the core image, capped at
+/// `CORE_DEBUG_MAX_READ`. Checks `Image.read_at` (section mapping) first, then `PT_LOAD`
+/// segments using their file offset. Returns `.None` for invalid cores, oversized reads,
+/// unmapped ranges or truncated data.
+pub fn core_debug_read(
+    img: Image,
+    core: CoreDebug,
+    addr: u64,
+    len: u64,
+) -> Option<Vec<u8>> {
+    if !core.valid || len > CORE_DEBUG_MAX_READ {
+        return .None
+    }
+    if len == 0 {
+        return .Some(Vec.new())
+    }
+    let mapped = img.read_at(addr, len)
+    if mapped.is_some() {
+        return mapped
+    }
+    for i in 0..img.segments.len() {
+        let seg = img.segments[i]
+        if seg.kind != "LOAD" || seg.size == 0 {
+            continue
+        }
+        if seg.addr > std.u64.MAX - seg.size {
+            continue
+        }
+        if addr < seg.addr {
+            continue
+        }
+        let delta = addr - seg.addr
+        if delta >= seg.size || len > seg.size - delta {
+            continue
+        }
+        if seg.offset > img.data.len() || delta > img.data.len() - seg.offset {
+            continue
+        }
+        let off = seg.offset + delta
+        if len > img.data.len() - off {
+            continue
+        }
+        let bytes = img.data.view_of()
+        return .Some(std.slice.to_vec(bytes[off..off + len]))
+    }
+    .None
+}
+
+/// Returns the index of the `PT_LOAD` memory map containing `addr`, if any.
+pub fn core_debug_map_for(core: CoreDebug, addr: u64) -> Option<u64> {
+    for i in 0..core.maps.len() {
+        let m = core.maps[i]
+        if addr >= m.start && addr < m.end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the index of the thread whose `tid` equals `tid`, if any.
+pub fn core_debug_thread(core: CoreDebug, tid: u32) -> Option<u64> {
+    for i in 0..core.threads.len() {
+        if core.threads[i].tid == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the initial PC from the first thread that has the architecture's PC register.
+pub fn core_debug_pc(img: Image, core: CoreDebug) -> Option<u64> {
+    let arch = if core.arch is .Unknown { img.info.arch } else { core.arch }
+    let names: [str; 4] = if arch is .X86_64 {
+        ["rip", "pc", "eip", "ip"]
+    } else if arch is .X86 {
+        ["eip", "rip", "pc", "ip"]
+    } else if arch is .AArch64 {
+        ["pc", "rip", "eip", "ip"]
+    } else {
+        ["pc", "rip", "eip", "ip"]
+    }
+    for i in 0..core.threads.len() {
+        let t = core.threads[i]
+        for n in 0..4 {
+            for j in 0..t.registers.len() {
+                if t.registers[j].0 == names[n] {
+                    return .Some(t.registers[j].1)
+                }
+            }
+        }
+    }
+    .None
+}
