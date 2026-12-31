@@ -1,0 +1,1436 @@
+/// OpenRISC 1000 (or1k, `decode_or1k` output) → ESIL lifter: turns one decoded `Instruction`
+/// into a comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported mnemonics,
+/// `???`, malformed or oversized operands return `.None` no input can trap.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - `r0`-`r31` are 32-bit general-purpose registers (reads and writes masked with
+///   `0xffffffff`). `r0` reads as the literal `0x0` and writes to it are dropped per the
+///   OR1K architecture. `pc` is the 32-bit program counter (masked with `0xffffffff`).
+/// - `sr` is the 32-bit supervisor register, preserving all bits except the flags written by
+///   an instruction. Flag bits follow the OR1K layout: F (compare flag) `0x00000200`,
+///   CY (carry) `0x00000400`, OV (overflow) `0x00000800`. `l.sf*` writes only F integer
+///   add/sub/mul/div update CY/OV as documented per op branches test F.
+/// - `epcr`, `esr` and `evbar` are 32-bit exception registers. `l.rfe` restores
+///   `pc = epcr` and `sr = esr`; static `l.mfspr`/`l.mtspr` accesses to SPR numbers
+///   `0x0b` (EVBAR), `0x11` (SR), `0x20` (EPCR0) and `0x40` (ESR0) with `rA == r0` alias
+///   `evbar`, `sr`, `epcr` and `esr`. `l.sys` and `l.trap` raise exceptions that are not
+///   modeled and return `.None` `l.msync`/`l.psync`/`l.csync` lift to the empty expression.
+///   OR1K delay slots are not modeled: branches/jumps use the decoder's target and the
+///   fallthrough is `(addr + 4) & 0xffffffff` `l.jal`/`l.jalr` link that fallthrough in r9.
+/// - Memory is flat byte-addressed and big-endian (matching the primary `decode_or1k`), with
+///   effective addresses `(rA + sign_extend(offset16)) & 0xffffffff`. Word/halfword loads and
+///   stores assemble/store big-endian byte cells. Signed loads sign-extend to 32 bits `l.lwz`
+///   and `l.lhz` zero-extend. Unsupported: `l.ld`/`l.lf`/`l.lwa`/`l.swa`/`l.adrp`/`l.maci`/
+///   MAC ops/`l.ff1`/`l.fl1`/custom/FP forms return `.None`.
+/// - Other `l.mfspr`/`l.mtspr` accesses address a synthetic big-endian 32-bit SPR window in
+///   memory at `0x100000 + ((spr & 0xffff) * 4)` where `spr = rA | imm16`.
+///
+/// Width policy: every value-producing lift masks with `0xffffffff` signed operations use
+/// 32-bit two's-complement arithmetic (signed compares bias both sides with `0x80000000`
+/// signed multiply/divide use sign/magnitude). Register shift amounts use the low 5 bits.
+/// `l.div`/`l.divu` guard a zero divisor with a conditional block and set OV (for `l.div`) or
+/// CY (for `l.divu`) without trapping.
+///
+/// Scratch registers `__a`, `__b`, `__r`, `__t`, `__u`, `__s`, `__f`, `__ea`, `__n`, `__q`,
+/// `__rem`, `__m`, `__c`, `__v` stay in the resulting `IlState.regs`. Every expression consumes
+/// its operands and stays inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const O1K_MAX_MNEMONIC: u64 = 16
+/// Longest full operand text accepted.
+priv const O1K_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const O1K_MAX_OPERAND: u64 = 48
+
+priv const O1K_MASK32: u64 = 0xffffffff
+priv const O1K_SIGN32: u64 = 0x80000000
+priv const O1K_SR_F: u64 = 0x00000200
+priv const O1K_SR_CY: u64 = 0x00000400
+priv const O1K_SR_OV: u64 = 0x00000800
+priv const O1K_SPR_BASE: u64 = 0x100000
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn o1k_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn o1k_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `dst,value,=`.
+priv fn o1k_set(out: str, dst: str, value: str) -> str {
+    let b = o1k_add(out, dst)
+    b = o1k_add(b, value)
+    o1k_add(b, "=")
+}
+
+priv fn o1k_set_imm(out: str, dst: str, v: u64) -> str {
+    o1k_set(out, dst, o1k_imm_tok(v))
+}
+
+priv fn o1k_parse_hex(text: str, max_digits: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > max_digits {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x`/`0X`-prefixed hex, bounded to 32 bits.
+priv fn o1k_parse_u32(text: str) -> Option<u64> {
+    if text.len() < 3 || text.byte(0) != '0' {
+        return .None
+    }
+    let p = text.byte(1)
+    if p != 'x' && p != 'X' {
+        return .None
+    }
+    let .Some(v) = o1k_parse_hex(text[2..text.len()], 16) else { return .None }
+    if v > O1K_MASK32 {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses `0x...` or `-0x...` into a 32-bit wrapped target value.
+priv fn o1k_parse_target(text: str) -> Option<u64> {
+    if text.len() > 1 && text.byte(0) == '-' {
+        let .Some(mag) = o1k_parse_u32(text[1..text.len()]) else { return .None }
+        if mag == 0 || mag > 0x100000000 {
+            return .None
+        }
+        return .Some((0x100000000 - mag) & O1K_MASK32)
+    }
+    o1k_parse_u32(text)
+}
+
+/// Parses the decoder's `r0`..`r31` register names.
+priv fn o1k_parse_reg(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 2 || n > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if n == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 31 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses a memory operand `0xIMM(rA)` into `(imm16, reg)`.
+priv fn o1k_parse_mem(text: str) -> Option<(u64, u64)> {
+    if text.len() < 6 || text.byte(text.len() - 1) != ')' {
+        return .None
+    }
+    let lp: Option<u64> = o1k_find_lparen(text)
+    let .Some(i) = lp else { return .None }
+    if i < 3 || i + 1 >= text.len() - 1 {
+        return .None
+    }
+    let .Some(imm) = o1k_parse_u32(text[0..i]) else { return .None }
+    if imm > 0xffff {
+        return .None
+    }
+    let .Some(reg) = o1k_parse_reg(text[i + 1..text.len() - 1]) else { return .None }
+    .Some((imm, reg))
+}
+
+priv fn o1k_find_lparen(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '(' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits operand text on commas into 0..max_parts trimmed non-empty parts.
+priv fn o1k_split_ops(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > O1K_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Sign-extends a 16-bit raw immediate to a 32-bit two's-complement token value.
+priv fn o1k_sext16(v: u64) -> u64 {
+    let x = v & 0xffff
+    if x >= 0x8000 {
+        0x100000000 - (0x10000 - x)
+    } else {
+        x
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Register and memory helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Reads GPR `r` (masked 32-bit) into `dst` r0 reads as zero.
+priv fn o1k_load_reg(out: str, dst: str, r: u64) -> str {
+    if r == 0 {
+        return o1k_set_imm(out, dst, 0)
+    }
+    let b = o1k_add(out, dst)
+    let b = o1k_add(b, "r${r}")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+/// Writes `src` (masked 32-bit) to GPR `r` writes to r0 are dropped.
+priv fn o1k_store_reg(out: str, r: u64, src: str) -> str {
+    if r == 0 {
+        return out.clone()
+    }
+    let b = o1k_add(out, "r${r}")
+    let b = o1k_add(b, src)
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+priv fn o1k_inc_ea(out: str) -> str {
+    let b = o1k_add(out, "__ea")
+    let b = o1k_add(b, "__ea")
+    let b = o1k_add(b, "0x1")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+/// Computes effective address `(base + offset32) & 0xffffffff` into `__ea`.
+priv fn o1k_emit_ea(out: str, base_reg: u64, offset32: u64) -> str {
+    let b = o1k_add(out, "__ea")
+    if base_reg != 0 {
+        b = o1k_add(b, "r${base_reg}")
+        b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        b = o1k_add(b, "&")
+        b = o1k_add(b, o1k_imm_tok(offset32))
+        b = o1k_add(b, "+")
+    } else {
+        b = o1k_add(b, o1k_imm_tok(offset32))
+    }
+    b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+/// Loads a big-endian byte at `__ea` into `dst` (raw 0..255).
+priv fn o1k_load_byte(out: str, dst: str) -> str {
+    let b = o1k_add(out, dst)
+    let b = o1k_add(b, "[__ea]")
+    o1k_add(b, "=")
+}
+
+/// Loads a big-endian halfword at `__ea` into `dst` (advances `__ea` past it).
+priv fn o1k_load_half(out: str, dst: str) -> str {
+    let b = o1k_add(out, dst)
+    let b = o1k_add(b, "[__ea]")
+    let b = o1k_add(b, "=")
+    let b = o1k_inc_ea(b)
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "[__ea]")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, dst)
+    let b = o1k_add(b, dst)
+    let b = o1k_add(b, "0x8")
+    let b = o1k_add(b, "<<")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "|")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+/// Loads a big-endian word at `__ea` into `dst` (advances `__ea` past it).
+priv fn o1k_load_word(out: str, dst: str) -> str {
+    let b = o1k_add(out, dst)
+    let b = o1k_add(b, "[__ea]")
+    let b = o1k_add(b, "=")
+    let i: u64 = 1
+    while i < 4 {
+        b = o1k_inc_ea(b)
+        b = o1k_add(b, "__t")
+        b = o1k_add(b, "[__ea]")
+        b = o1k_add(b, "=")
+        b = o1k_add(b, dst)
+        b = o1k_add(b, dst)
+        b = o1k_add(b, "0x8")
+        b = o1k_add(b, "<<")
+        b = o1k_add(b, "__t")
+        b = o1k_add(b, "|")
+        b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        b = o1k_add(b, "&")
+        b = o1k_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Stores the low byte of `src` at `__ea`.
+priv fn o1k_store_byte(out: str, src: str) -> str {
+    let b = o1k_add(out, src)
+    o1k_add(b, "=[__ea]")
+}
+
+/// Stores the low halfword of `src` big-endian at `__ea` (advances `__ea`).
+priv fn o1k_store_half(out: str, src: str) -> str {
+    let b = o1k_add(out, "__t")
+    let b = o1k_add(b, src)
+    let b = o1k_add(b, "0x8")
+    let b = o1k_add(b, ">>")
+    let b = o1k_add(b, "0xff")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "=[__ea]")
+    let b = o1k_inc_ea(b)
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, src)
+    let b = o1k_add(b, "0xff")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__t")
+    o1k_add(b, "=[__ea]")
+}
+
+/// Stores the low word of `src` big-endian at `__ea` (advances `__ea`).
+priv fn o1k_store_word(out: str, src: str) -> str {
+    let b = out.clone()
+    let i: u64 = 0
+    while i < 4 {
+        let shift: u64 = 24 - i * 8
+        b = o1k_add(b, "__t")
+        b = o1k_add(b, src)
+        if shift > 0 {
+            b = o1k_add(b, o1k_imm_tok(shift))
+            b = o1k_add(b, ">>")
+        }
+        b = o1k_add(b, "0xff")
+        b = o1k_add(b, "&")
+        b = o1k_add(b, "=")
+        b = o1k_add(b, "__t")
+        b = o1k_add(b, "=[__ea]")
+        if i < 3 {
+            b = o1k_inc_ea(b)
+        }
+        i += 1
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flag and ALU helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// `sr = ((sr & ~mask) | (tmp * mask)) & 0xffffffff` `tmp` holds 0/1.
+priv fn o1k_set_flag(out: str, mask: u64, tmp: str) -> str {
+    let b = o1k_add(out, "sr")
+    let b = o1k_add(b, "sr")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32 ^ mask))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, tmp)
+    let b = o1k_add(b, o1k_imm_tok(mask))
+    let b = o1k_add(b, "*")
+    let b = o1k_add(b, "|")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+priv fn o1k_set_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = o1k_add(out, "sr")
+    let b = o1k_add(b, "sr")
+    if set {
+        b = o1k_add(b, o1k_imm_tok(mask))
+        b = o1k_add(b, "|")
+    } else {
+        b = o1k_add(b, o1k_imm_tok(O1K_MASK32 ^ mask))
+        b = o1k_add(b, "&")
+    }
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    o1k_add(b, "=")
+}
+
+/// Reads a flag bit into `__f` as 0/1.
+priv fn o1k_flag_bit(out: str, mask: u64) -> str {
+    let b = o1k_add(out, "__f")
+    let b = o1k_add(b, "sr")
+    let b = o1k_add(b, o1k_imm_tok(mask))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "0")
+    let b = o1k_add(b, "!=")
+    o1k_add(b, "=")
+}
+
+/// `__r = (__a + __b (+ CY)) & 0xffffffff` updates CY and OV.
+priv fn o1k_emit_add(out: str, with_carry: bool) -> str {
+    let b = out.clone()
+    if with_carry {
+        b = o1k_add(b, "__c")
+        b = o1k_add(b, "sr")
+        b = o1k_add(b, o1k_imm_tok(O1K_SR_CY))
+        b = o1k_add(b, "&")
+        b = o1k_add(b, "0")
+        b = o1k_add(b, "!=")
+        b = o1k_add(b, "=")
+    } else {
+        b = o1k_set_imm(b, "__c", 0)
+    }
+    b = o1k_add(b, "__t")
+    b = o1k_add(b, "__a")
+    b = o1k_add(b, "__b")
+    b = o1k_add(b, "+")
+    if with_carry {
+        b = o1k_add(b, "__c")
+        b = o1k_add(b, "+")
+    }
+    b = o1k_add(b, "=")
+    b = o1k_add(b, "__r")
+    b = o1k_add(b, "__t")
+    b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    b = o1k_add(b, "&")
+    b = o1k_add(b, "=")
+    // CY = wide sum > 0xffffffff
+    b = o1k_add(b, "__v")
+    b = o1k_add(b, "__t")
+    b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    b = o1k_add(b, ">")
+    b = o1k_add(b, "=")
+    b = o1k_set_flag(b, O1K_SR_CY, "__v")
+    // OV = ((a ^ r) & (b ^ r) & 0x80000000) != 0
+    b = o1k_add(b, "__v")
+    b = o1k_add(b, "__a")
+    b = o1k_add(b, "__r")
+    b = o1k_add(b, "^")
+    b = o1k_add(b, "__b")
+    b = o1k_add(b, "__r")
+    b = o1k_add(b, "^")
+    b = o1k_add(b, "&")
+    b = o1k_add(b, o1k_imm_tok(O1K_SIGN32))
+    b = o1k_add(b, "&")
+    b = o1k_add(b, "0")
+    b = o1k_add(b, "!=")
+    b = o1k_add(b, "=")
+    o1k_set_flag(b, O1K_SR_OV, "__v")
+}
+
+/// `__r = (__a - __b) & 0xffffffff` CY = borrow (a < b), OV = signed overflow.
+priv fn o1k_emit_sub(out: str) -> str {
+    let b = o1k_add(out, "__r")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "-")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__v")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "<")
+    let b = o1k_add(b, "=")
+    let b = o1k_set_flag(b, O1K_SR_CY, "__v")
+    let b = o1k_add(b, "__v")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__r")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, o1k_imm_tok(O1K_SIGN32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "0")
+    let b = o1k_add(b, "!=")
+    let b = o1k_add(b, "=")
+    o1k_set_flag(b, O1K_SR_OV, "__v")
+}
+
+/// Signed 32x32 low product into `__r` updates OV on signed overflow.
+priv fn o1k_emit_mul_signed(out: str) -> str {
+    let b = o1k_add(out, "__r")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "*")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    // signs __s = sa, __u = sb
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "0x1f")
+    let b = o1k_add(b, ">>")
+    let b = o1k_add(b, "0x1")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0x1f")
+    let b = o1k_add(b, ">>")
+    let b = o1k_add(b, "0x1")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    // __m = abs(a), __t = abs(b)
+    let b = o1k_add(b, "__m")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "-")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "-")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    // __m = mag __s = sign = sa ^ sb
+    let b = o1k_add(b, "__m")
+    let b = o1k_add(b, "__m")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "*")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "=")
+    // overflow iff mag > 0x7fffffff + sign
+    let b = o1k_add(b, "__v")
+    let b = o1k_add(b, "__m")
+    let b = o1k_add(b, "0x7fffffff")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, ">")
+    let b = o1k_add(b, "=")
+    o1k_set_flag(b, O1K_SR_OV, "__v")
+}
+
+/// Unsigned 32x32 low product into `__r` updates CY on unsigned overflow.
+priv fn o1k_emit_mul_unsigned(out: str) -> str {
+    let b = o1k_add(out, "__t")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "*")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__r")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__v")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, ">")
+    let b = o1k_add(b, "=")
+    o1k_set_flag(b, O1K_SR_CY, "__v")
+}
+
+/// Signed division into `__r` guards zero divisor, updates OV.
+priv fn o1k_emit_div_signed(out: str) -> str {
+    let b = o1k_add(out, "__r")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__c")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0")
+    let b = o1k_add(b, "==")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "0x1f")
+    let b = o1k_add(b, ">>")
+    let b = o1k_add(b, "0x1")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0x1f")
+    let b = o1k_add(b, ">>")
+    let b = o1k_add(b, "0x1")
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__m")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "-")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "-")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "__u")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "0")
+    let b = o1k_add(b, "!=")
+    let b = o1k_add(b, "?{")
+    let b = o1k_add(b, "__q")
+    let b = o1k_add(b, "__m")
+    let b = o1k_add(b, "__t")
+    let b = o1k_add(b, "/")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__r")
+    let b = o1k_add(b, "__q")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "-")
+    let b = o1k_add(b, "^")
+    let b = o1k_add(b, "__s")
+    let b = o1k_add(b, "+")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "}")
+    let b = o1k_set_flag(b, O1K_SR_OV, "__c")
+    b
+}
+
+/// Unsigned division into `__r` guards zero divisor, updates CY.
+priv fn o1k_emit_div_unsigned(out: str) -> str {
+    let b = o1k_add(out, "__r")
+    let b = o1k_add(b, "0x0")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__c")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0")
+    let b = o1k_add(b, "==")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "0")
+    let b = o1k_add(b, "!=")
+    let b = o1k_add(b, "?{")
+    let b = o1k_add(b, "__r")
+    let b = o1k_add(b, "__a")
+    let b = o1k_add(b, "__b")
+    let b = o1k_add(b, "/")
+    let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+    let b = o1k_add(b, "&")
+    let b = o1k_add(b, "=")
+    let b = o1k_add(b, "}")
+    o1k_set_flag(b, O1K_SR_CY, "__c")
+}
+
+/// Sets F from a comparison of `__a` and `__b` (or signed-biased `__t`/`__u`).
+priv fn o1k_emit_cmp(out: str, signed: bool, op: str) -> Option<str> {
+    let b = out.clone()
+    if signed {
+        b = o1k_add(b, "__t")
+        b = o1k_add(b, "__a")
+        b = o1k_add(b, o1k_imm_tok(O1K_SIGN32))
+        b = o1k_add(b, "^")
+        b = o1k_add(b, "=")
+        b = o1k_add(b, "__u")
+        b = o1k_add(b, "__b")
+        b = o1k_add(b, o1k_imm_tok(O1K_SIGN32))
+        b = o1k_add(b, "^")
+        b = o1k_add(b, "=")
+        b = o1k_add(b, "__f")
+        b = o1k_add(b, "__t")
+        b = o1k_add(b, "__u")
+    } else {
+        b = o1k_add(b, "__f")
+        b = o1k_add(b, "__a")
+        b = o1k_add(b, "__b")
+    }
+    if op == "eq" {
+        b = o1k_add(b, "==")
+    } else if op == "ne" {
+        b = o1k_add(b, "!=")
+    } else if op == "lt" {
+        b = o1k_add(b, "<")
+    } else if op == "ge" {
+        b = o1k_add(b, ">=")
+    } else if op == "le" {
+        b = o1k_add(b, "<=")
+    } else if op == "gt" {
+        b = o1k_add(b, ">")
+    } else {
+        return .None
+    }
+    let b = o1k_add(b, "=")
+    .Some(o1k_set_flag(b, O1K_SR_F, "__f"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction lifting.
+// ---------------------------------------------------------------------------------------------
+
+priv fn o1k_three_regs(raw: [str]) -> Option<(u64, u64, u64)> {
+    if raw.len() != 3 {
+        return .None
+    }
+    let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+    let .Some(ra) = o1k_parse_reg(raw[1]) else { return .None }
+    let .Some(rb) = o1k_parse_reg(raw[2]) else { return .None }
+    .Some((rd, ra, rb))
+}
+
+priv fn o1k_two_regs(raw: [str]) -> Option<(u64, u64)> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+    let .Some(ra) = o1k_parse_reg(raw[1]) else { return .None }
+    .Some((rd, ra))
+}
+
+/// Two registers plus an immediate (`imm` parsed and bounded to 16 bits).
+priv fn o1k_two_regs_imm(raw: [str]) -> Option<(u64, u64, u64)> {
+    if raw.len() != 3 {
+        return .None
+    }
+    let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+    let .Some(ra) = o1k_parse_reg(raw[1]) else { return .None }
+    let .Some(imm) = o1k_parse_u32(raw[2]) else { return .None }
+    if imm > 0xffff {
+        return .None
+    }
+    .Some((rd, ra, imm))
+}
+
+/// Lifts R/I ALU instructions into `__r`, then writes rD.
+priv fn o1k_lift_alu(out: str, m: str, raw: [str]) -> Option<str> {
+    let b = out.clone()
+    if m == "l.add" || m == "l.addc" || m == "l.sub" || m == "l.and" || m == "l.or"
+        || m == "l.xor" || m == "l.sll" || m == "l.srl" || m == "l.sra" || m == "l.mul"
+        || m == "l.mulu" || m == "l.div" || m == "l.divu" || m == "l.ror" || m == "l.cmov" {
+        let .Some((rd, ra, rb)) = o1k_three_regs(raw) else { return .None }
+        let b = o1k_load_reg(b, "__a", ra)
+        let b = o1k_load_reg(b, "__b", rb)
+        if m == "l.add" || m == "l.addc" {
+            let b = o1k_emit_add(b, m == "l.addc")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.sub" {
+            let b = o1k_emit_sub(b)
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.and" || m == "l.or" || m == "l.xor" {
+            let op_tok = if m == "l.and" {
+                "&"
+            } else if m == "l.or" {
+                "|"
+            } else {
+                "^"
+            }
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "__b")
+            let b = o1k_add(b, op_tok)
+            let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.sll" || m == "l.srl" || m == "l.sra" || m == "l.ror" {
+            let b = o1k_add(b, "__n")
+            let b = o1k_add(b, "__b")
+            let b = o1k_add(b, "0x1f")
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return o1k_lift_shift_reg(b, m, rd)
+        }
+        if m == "l.mul" {
+            let b = o1k_emit_mul_signed(b)
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.mulu" {
+            let b = o1k_emit_mul_unsigned(b)
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.div" {
+            let b = o1k_emit_div_signed(b)
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.divu" {
+            let b = o1k_emit_div_unsigned(b)
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.cmov" {
+            // __r = F ? __a : __b
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__b")
+            let b = o1k_add(b, "=")
+            let b = o1k_flag_bit(b, O1K_SR_F)
+            let b = o1k_add(b, "__f")
+            let b = o1k_add(b, "?{")
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "=")
+            let b = o1k_add(b, "}")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        return .None
+    }
+    // I-type forms: addi/addic/andi/ori/xori/muli/slli/srli/srai/rori
+    if m == "l.addi" || m == "l.addic" || m == "l.andi" || m == "l.ori" || m == "l.xori"
+        || m == "l.muli" || m == "l.slli" || m == "l.srli" || m == "l.srai" || m == "l.rori" {
+        let .Some((rd, ra, imm)) = o1k_two_regs_imm(raw) else { return .None }
+        let b = o1k_load_reg(b, "__a", ra)
+        if m == "l.addi" || m == "l.addic" {
+            let b = o1k_set_imm(b, "__b", o1k_sext16(imm))
+            let b = o1k_emit_add(b, m == "l.addic")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.andi" {
+            let b = o1k_set_imm(b, "__b", imm & 0xffff)
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "__b")
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.ori" {
+            let b = o1k_set_imm(b, "__b", imm & 0xffff)
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "__b")
+            let b = o1k_add(b, "|")
+            let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.xori" {
+            let b = o1k_set_imm(b, "__b", o1k_sext16(imm))
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "__b")
+            let b = o1k_add(b, "^")
+            let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.muli" {
+            let b = o1k_set_imm(b, "__b", o1k_sext16(imm))
+            let b = o1k_emit_mul_signed(b)
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        let b = o1k_set_imm(b, "__n", imm & 0x1f)
+        return o1k_lift_shift_imm(b, m, rd)
+    }
+    .None
+}
+
+/// Emits shift/rotate using `__a` and shift amount `__n`.
+priv fn o1k_lift_shift_reg(out: str, m: str, rd: u64) -> Option<str> {
+    let b = out.clone()
+    if m == "l.sll" {
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "__n")
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.srl" {
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "__n")
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.sra" {
+        let b = o1k_add(b, "__s")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "0x1f")
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, "0x1")
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_add(b, "__t")
+        let b = o1k_add(b, "0x0")
+        let b = o1k_add(b, "__s")
+        let b = o1k_add(b, "-")
+        let b = o1k_add(b, "0x20")
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, "__n")
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "__n")
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, "|")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "__t")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.ror" {
+        let b = o1k_add(b, "__t")
+        let b = o1k_add(b, "0x20")
+        let b = o1k_add(b, "__n")
+        let b = o1k_add(b, "-")
+        let b = o1k_add(b, "0x1f")
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "__n")
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "__t")
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, "|")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    .None
+}
+
+/// Emits shift/rotate using `__a` and immediate shift count already in `__n`.
+priv fn o1k_lift_shift_imm(out: str, m: str, rd: u64) -> Option<str> {
+    let base = if m == "l.slli" {
+        "l.sll"
+    } else if m == "l.srli" {
+        "l.srl"
+    } else if m == "l.srai" {
+        "l.sra"
+    } else if m == "l.rori" {
+        "l.ror"
+    } else {
+        return .None
+    }
+    o1k_lift_shift_reg(out, base, rd)
+}
+
+/// Lifts a load/store memory form.
+priv fn o1k_lift_mem(out: str, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let b = out.clone()
+    if m == "l.lwz" || m == "l.lws" || m == "l.lbz" || m == "l.lbs" || m == "l.lhz"
+        || m == "l.lhs" {
+        let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some((imm, ra)) = o1k_parse_mem(raw[1]) else { return .None }
+        let b = o1k_emit_ea(b, ra, o1k_sext16(imm))
+        if m == "l.lwz" || m == "l.lws" {
+            let b = o1k_load_word(b, "__r")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.lbz" || m == "l.lbs" {
+            let b = o1k_load_byte(b, "__r")
+            if m == "l.lbz" {
+                let b = o1k_add(b, "__r")
+                let b = o1k_add(b, "__r")
+                let b = o1k_add(b, "0xff")
+                let b = o1k_add(b, "&")
+                let b = o1k_add(b, "=")
+                return .Some(o1k_store_reg(b, rd, "__r"))
+            }
+            // lbs sign extend byte to 32
+            let b = o1k_add(b, "__s")
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "0x7")
+            let b = o1k_add(b, ">>")
+            let b = o1k_add(b, "0x1")
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "0x0")
+            let b = o1k_add(b, "__s")
+            let b = o1k_add(b, "-")
+            let b = o1k_add(b, "0x8")
+            let b = o1k_add(b, "<<")
+            let b = o1k_add(b, "|")
+            let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        // lhz/lhs
+        let b = o1k_load_half(b, "__r")
+        if m == "l.lhz" {
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "0xffff")
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        let b = o1k_add(b, "__s")
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "0xf")
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, "0x1")
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "0x0")
+        let b = o1k_add(b, "__s")
+        let b = o1k_add(b, "-")
+        let b = o1k_add(b, "0x10")
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, "|")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.sw" || m == "l.sb" || m == "l.sh" {
+        let .Some((imm, ra)) = o1k_parse_mem(raw[0]) else { return .None }
+        let .Some(rb) = o1k_parse_reg(raw[1]) else { return .None }
+        let b = o1k_load_reg(b, "__a", rb)
+        let b = o1k_emit_ea(b, ra, o1k_sext16(imm))
+        if m == "l.sw" {
+            return .Some(o1k_store_word(b, "__a"))
+        }
+        if m == "l.sb" {
+            return .Some(o1k_store_byte(b, "__a"))
+        }
+        return .Some(o1k_store_half(b, "__a"))
+    }
+    .None
+}
+
+/// Static SPR alias name for `rA == r0`, or `""` for the generic SPR window.
+priv fn o1k_static_spr(imm: u64) -> str {
+    if imm == 0x0b {
+        "evbar"
+    } else if imm == 0x11 {
+        "sr"
+    } else if imm == 0x20 {
+        "epcr"
+    } else if imm == 0x40 {
+        "esr"
+    } else {
+        ""
+    }
+}
+
+/// Lifts l.mfspr/l.mtspr against static exception registers or the synthetic SPR window.
+priv fn o1k_lift_spr(out: str, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 3 {
+        return .None
+    }
+    let b = out.clone()
+    if m == "l.mfspr" {
+        let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some(ra) = o1k_parse_reg(raw[1]) else { return .None }
+        let .Some(imm) = o1k_parse_u32(raw[2]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        if ra == 0 {
+            let alias = o1k_static_spr(imm)
+            if alias != "" {
+                let b = o1k_add(b, "__r")
+                let b = o1k_add(b, alias)
+                let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+                let b = o1k_add(b, "&")
+                let b = o1k_add(b, "=")
+                return .Some(o1k_store_reg(b, rd, "__r"))
+            }
+        }
+        let b = o1k_load_reg(b, "__b", ra)
+        let b = o1k_add(b, "__ea")
+        let b = o1k_add(b, "__b")
+        let b = o1k_add(b, o1k_imm_tok(imm))
+        let b = o1k_add(b, "|")
+        let b = o1k_add(b, "0xffff")
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "0x2")
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, o1k_imm_tok(O1K_SPR_BASE))
+        let b = o1k_add(b, "+")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_load_word(b, "__r")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.mtspr" {
+        let .Some(ra) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some(rb) = o1k_parse_reg(raw[1]) else { return .None }
+        let .Some(imm) = o1k_parse_u32(raw[2]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        if ra == 0 {
+            let alias = o1k_static_spr(imm)
+            if alias != "" {
+                let b = o1k_load_reg(b, "__r", rb)
+                let b = o1k_add(b, alias)
+                let b = o1k_add(b, "__r")
+                let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+                let b = o1k_add(b, "&")
+                let b = o1k_add(b, "=")
+                return .Some(b)
+            }
+        }
+        let b = o1k_load_reg(b, "__b", ra)
+        let b = o1k_load_reg(b, "__a", rb)
+        let b = o1k_add(b, "__ea")
+        let b = o1k_add(b, "__b")
+        let b = o1k_add(b, o1k_imm_tok(imm))
+        let b = o1k_add(b, "|")
+        let b = o1k_add(b, "0xffff")
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "0x2")
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, o1k_imm_tok(O1K_SPR_BASE))
+        let b = o1k_add(b, "+")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_word(b, "__a"))
+    }
+    .None
+}
+
+/// Lifts one decoded OpenRISC 1000 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_or1k(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > O1K_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > O1K_MAX_TEXT {
+        return .None
+    }
+    let raw = o1k_split_ops(insn.operands, 4)?
+    if m == "l.nop" {
+        if raw.len() == 0 {
+            return .Some("")
+        }
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(_) = o1k_parse_u32(raw[0]) else { return .None }
+        return .Some("")
+    }
+    if m == "l.msync" || m == "l.psync" || m == "l.csync" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "l.rfe" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = o1k_add("", "pc")
+        let b = o1k_add(b, "epcr")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_add(b, "sr")
+        let b = o1k_add(b, "esr")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(b)
+    }
+    if m == "l.sys" || m == "l.trap" {
+        return .None
+    }
+    if m == "l.movhi" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some(imm) = o1k_parse_u32(raw[1]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        let b = o1k_set_imm("", "__r", (imm << 16) & O1K_MASK32)
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.add" || m == "l.addc" || m == "l.sub" || m == "l.and" || m == "l.or"
+        || m == "l.xor" || m == "l.sll" || m == "l.srl" || m == "l.sra" || m == "l.mul"
+        || m == "l.mulu" || m == "l.div" || m == "l.divu" || m == "l.ror" || m == "l.cmov"
+        || m == "l.addi" || m == "l.addic" || m == "l.andi" || m == "l.ori" || m == "l.xori"
+        || m == "l.muli" || m == "l.slli" || m == "l.srli" || m == "l.srai" || m == "l.rori" {
+        return o1k_lift_alu("", m, raw)
+    }
+    // Compare-and-set-flag forms.
+    if m == "l.sfeq" || m == "l.sfne" || m == "l.sfgtu" || m == "l.sfgeu" || m == "l.sfltu"
+        || m == "l.sfleu" || m == "l.sfgts" || m == "l.sfges" || m == "l.sflts"
+        || m == "l.sfles" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(ra) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some(rb) = o1k_parse_reg(raw[1]) else { return .None }
+        let b = o1k_load_reg("", "__a", ra)
+        let b = o1k_load_reg(b, "__b", rb)
+        let signed = m == "l.sfgts" || m == "l.sfges" || m == "l.sflts" || m == "l.sfles"
+        let op: str = if m == "l.sfeq" {
+            "eq"
+        } else if m == "l.sfne" {
+            "ne"
+        } else if m == "l.sfgtu" || m == "l.sfgts" {
+            "gt"
+        } else if m == "l.sfgeu" || m == "l.sfges" {
+            "ge"
+        } else if m == "l.sfltu" || m == "l.sflts" {
+            "lt"
+        } else {
+            "le"
+        }
+        return o1k_emit_cmp(b, signed, op)
+    }
+    if m == "l.sfeqi" || m == "l.sfnei" || m == "l.sfgtui" || m == "l.sfgeui"
+        || m == "l.sfltui" || m == "l.sfleui" || m == "l.sfgtsi" || m == "l.sfgesi"
+        || m == "l.sfltsi" || m == "l.sflesi" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(ra) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some(imm) = o1k_parse_u32(raw[1]) else { return .None }
+        if imm > 0xffff {
+            return .None
+        }
+        let b = o1k_load_reg("", "__a", ra)
+        let b = o1k_set_imm(b, "__b", o1k_sext16(imm))
+        let signed = m == "l.sfgtsi" || m == "l.sfgesi" || m == "l.sfltsi" || m == "l.sflesi"
+        let op: str = if m == "l.sfeqi" {
+            "eq"
+        } else if m == "l.sfnei" {
+            "ne"
+        } else if m == "l.sfgtui" || m == "l.sfgtsi" {
+            "gt"
+        } else if m == "l.sfgeui" || m == "l.sfgesi" {
+            "ge"
+        } else if m == "l.sfltui" || m == "l.sfltsi" {
+            "lt"
+        } else {
+            "le"
+        }
+        return o1k_emit_cmp(b, signed, op)
+    }
+    if m == "l.lwz" || m == "l.lws" || m == "l.lbz" || m == "l.lbs" || m == "l.lhz"
+        || m == "l.lhs" || m == "l.sw" || m == "l.sb" || m == "l.sh" {
+        return o1k_lift_mem("", m, raw)
+    }
+    if m == "l.mfspr" || m == "l.mtspr" {
+        return o1k_lift_spr("", m, raw)
+    }
+    if m == "l.extbs" || m == "l.extbz" || m == "l.exths" || m == "l.exthz" || m == "l.extws"
+        || m == "l.extwz" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = o1k_parse_reg(raw[0]) else { return .None }
+        let .Some(ra) = o1k_parse_reg(raw[1]) else { return .None }
+        let b = o1k_load_reg("", "__a", ra)
+        if m == "l.extbz" {
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "0xff")
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.exthz" {
+            let b = o1k_add(b, "__r")
+            let b = o1k_add(b, "__a")
+            let b = o1k_add(b, "0xffff")
+            let b = o1k_add(b, "&")
+            let b = o1k_add(b, "=")
+            return .Some(o1k_store_reg(b, rd, "__r"))
+        }
+        if m == "l.extws" || m == "l.extwz" {
+            return .Some(o1k_store_reg(b, rd, "__a"))
+        }
+        let shift: u64 = if m == "l.extbs" || m == "l.extbz" { 8 } else { 16 }
+        let bit: u64 = shift - 1
+        let b = o1k_add(b, "__s")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, o1k_imm_tok(bit))
+        let b = o1k_add(b, ">>")
+        let b = o1k_add(b, "0x1")
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        let b = o1k_add(b, "__r")
+        let b = o1k_add(b, "__a")
+        let b = o1k_add(b, "0x0")
+        let b = o1k_add(b, "__s")
+        let b = o1k_add(b, "-")
+        let b = o1k_add(b, o1k_imm_tok(shift))
+        let b = o1k_add(b, "<<")
+        let b = o1k_add(b, "|")
+        let b = o1k_add(b, o1k_imm_tok(O1K_MASK32))
+        let b = o1k_add(b, "&")
+        let b = o1k_add(b, "=")
+        return .Some(o1k_store_reg(b, rd, "__r"))
+    }
+    if m == "l.j" || m == "l.jal" || m == "l.bf" || m == "l.bnf" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(parsed) = o1k_parse_target(raw[0]) else { return .None }
+        let target: u64 = if insn.target is .Some(_) {
+            let .Some(t) = insn.target else { return .None }
+            if t > O1K_MASK32 {
+                return .None
+            }
+            t
+        } else {
+            parsed
+        }
+        if insn.addr > std.u64.MAX - insn.size {
+            return .None
+        }
+        let fall = (insn.addr + insn.size) & O1K_MASK32
+        if m == "l.j" {
+            return .Some(o1k_set_imm("", "pc", target))
+        }
+        if m == "l.jal" {
+            let b = o1k_set_imm("", "r9", fall)
+            let b = o1k_add(b, "pc")
+            let b = o1k_add(b, o1k_imm_tok(target))
+            let b = o1k_add(b, "=")
+            return .Some(b)
+        }
+        if m == "l.bf" || m == "l.bnf" {
+            let b = o1k_set_imm("", "pc", fall)
+            let b = o1k_add(b, "sr")
+            let b = o1k_add(b, o1k_imm_tok(O1K_SR_F))
+            let b = o1k_add(b, "&")
+            if m == "l.bnf" {
+                let b2 = o1k_add(b, "!")
+                b = b2
+            }
+            let b = o1k_add(b, "?{")
+            let b = o1k_set_imm(b, "pc", target)
+            let b = o1k_add(b, "}")
+            return .Some(b)
+        }
+        return .None
+    }
+    if m == "l.jr" || m == "l.jalr" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(rb) = o1k_parse_reg(raw[0]) else { return .None }
+        if insn.addr > std.u64.MAX - insn.size {
+            return .None
+        }
+        let fall = (insn.addr + insn.size) & O1K_MASK32
+        let b = o1k_load_reg("", "__a", rb)
+        if m == "l.jalr" {
+            let b = o1k_set_imm(b, "r9", fall)
+            let b = o1k_set(b, "pc", "__a")
+            return .Some(b)
+        }
+        return .Some(o1k_set(b, "pc", "__a"))
+    }
+    .None
+}
+
+/// Decodes and lifts one OpenRISC 1000 instruction at `addr` from `img` (`.None` when
+/// undecodable or unsupported). Uses `read_upto` so a truncated final instruction is `.None`.
+/// Image byte order selects `decode_or1k_le` when `img.info.little_endian` is true.
+pub fn lift_or1k_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let maybe = if img.info.little_endian {
+        decode_or1k_le(buf.view_of(), addr)
+    } else {
+        decode_or1k(buf.view_of(), addr)
+    }
+    let .Some(insn) = maybe else { return .None }
+    lift_or1k(insn)
+}

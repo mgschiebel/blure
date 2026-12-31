@@ -1,0 +1,2139 @@
+/// Intel MCS-96 / 8096 → ESIL lifter: turns one decoded `Instruction` from `mcs96.blood` into
+/// a comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction and address always give the same string. Unsupported
+/// (`???`), malformed or oversized instructions return `.None` no input can trap.
+///
+/// Register model (documented convention, seeded and read through `IlState.regs`):
+/// - The on-chip register file is the flat byte-addressed memory window `0x0000..0x00ff`
+///   (SFR cells at low addresses and GPRs above, with no MMIO side effects). Word operands use
+///   two little-endian byte cells: low byte at the operand address, high byte at `addr + 1`.
+///   Byte operands use one cell. Direct operands `$xx` name that window.
+/// - `sp` is the 16-bit stack pointer (masked with `0xffff`) direct word accesses to SFR `$18`
+///   (and byte accesses to `$18`/`$19`, its low/high bytes) alias `sp`. The stack lives in
+///   byte-addressed memory and grows downward: push/call decrement `sp` by 2 and store a
+///   little-endian word at the new `sp` pop/ret load the word at `sp` and add 2.
+/// - `pc` is the 16-bit byte program counter (masked with `0xffff`), matching the decoder's
+///   wrapped 16-bit branch targets. Only control-flow instructions write `pc`.
+/// - `psw` is the 16-bit program status word (masked with `0xffff`). Flag bits follow the
+///   MCS-96 layout: C `0x0001` (carry for add / no-borrow for subtract), Z `0x0002`, N `0x0004`,
+///   V `0x0008`, VT `0x0010` (sticky overflow trap, set whenever arithmetic sets V and cleared
+///   by `clrvt`), I `0x0020` (interrupt enable), ST `0x0040` (sticky bit from right shifts).
+///   Other bits are preserved. `pushf` pushes `psw` then clears it `popf` loads `psw`.
+/// - Arithmetic flags follow the MCS-96 rules: ADDC/SUBC preserve an already-clear Z
+///   (`Z = oldZ & newZ`) subtraction sets C when there is no borrow (`a >= b`) JGT/JLE/JGE/JLT
+///   test N/Z as in the decoder's condition table JVT/JNVT clear VT after testing it.
+///   Shifts set C to the last bit shifted out (for right shifts ST records a 1 shifted into C
+///   and then out), V=0, and Z/N from the result. `norml` normalizes a 32-bit long by shifting
+///   left up to 31 times and stores the count in the second operand's register address.
+/// - Multi-byte operands: `mul`/`mulu`/`div`/`divu`/`ext`/`shrl`/`shll`/`shral`/`norml` use a
+///   little-endian 32-bit long at the destination register address (4 byte cells) byte
+///   multiply/divide use a 16-bit word result. MUL/MULB leave flags unchanged. DIV/DIVB set V
+///   (and VT) on divide-by-zero or quotient overflow and never execute a division by zero.
+///   EXT sign-extends the low word to 32 bits EXTB sign-extends the low byte to 16 bits.
+///
+/// Memory model: effective addresses are 16-bit and wrap with `& 0xffff`. Indirect `[$xx]`
+/// reads the word pointer stored at register-file address `$xx`; `[$xx]+` also increments that
+/// pointer word by 2 (word ops) or 1 (byte ops). Indexed `$off[$base]` adds the word stored at
+/// `$base` to the offset (short 8-bit offsets are sign-extended; 16/24-bit offsets are
+/// unsigned) and wraps to 16 bits. Directed arithmetic/load ops are destination first; the
+/// store forms (`st`/`stb`/`est`/`estb`) are source first, destination second (the decoder
+/// emits the source register before the destination operand). 3-byte `est`/`estb` operands
+/// store the source to the numeric register address in the second operand; 6-byte
+/// `est`/`estb` store to the indexed destination. `trap` pushes its return address and loads
+/// `pc` from vector `0x2010`; `rst` clears `psw` and sets `pc = 0x2080`; `skip` and `nop`
+/// lift to the empty expression.
+///
+/// Scratch registers `__ea`, `__e1`, `__lo`, `__hi`, `__a`, `__b`, `__r`, `__t`, `__c`, `__v`,
+/// `__z`, `__ci`, `__n`, `__cnt`, `__q`, `__rem`, `__s`, `__u` stay in the resulting
+/// `IlState.regs`. Every expression consumes its operands and stays inside `MAX_IL_STEPS` and
+/// `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const M96_MAX_MNEMONIC: u64 = 8
+/// Longest full operand text accepted.
+priv const M96_MAX_TEXT: u64 = 128
+/// Longest single operand accepted.
+priv const M96_MAX_OPERAND: u64 = 48
+
+priv const M96_PSW_C: u64 = 0x0001
+priv const M96_PSW_Z: u64 = 0x0002
+priv const M96_PSW_N: u64 = 0x0004
+priv const M96_PSW_V: u64 = 0x0008
+priv const M96_PSW_VT: u64 = 0x0010
+priv const M96_PSW_I: u64 = 0x0020
+priv const M96_PSW_ST: u64 = 0x0040
+
+@derive(Copy, Eq)
+priv enum M96Kind {
+    Direct
+    Imm
+    Indirect
+    IndirectInc
+    Indexed
+}
+
+/// One parsed MCS-96 operand. `addr` is the direct register address or pointer-register
+/// address `value` is an immediate or index offset `base` is the indexed base register.
+@derive(Copy)
+priv struct M96Op {
+    kind: M96Kind
+    addr: u64
+    value: u64
+    base: u64
+    off_signed: bool
+}
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn m96_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn m96_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn m96_mem_tok(addr: u64) -> str {
+    "[0x${hex_u64(addr)}]"
+}
+
+/// Emits `dst,value,=`.
+priv fn m96_set(out: str, dst: str, value: str) -> str {
+    let b = m96_add(out, dst)
+    b = m96_add(b, value)
+    m96_add(b, "=")
+}
+
+priv fn m96_set_imm(out: str, dst: str, v: u64) -> str {
+    m96_set(out, dst, m96_imm_tok(v))
+}
+
+/// Parses 1..max_digits hexadecimal digits (no prefix) into a value.
+priv fn m96_parse_hex(text: str, max_digits: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > max_digits {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `$` + 2 hex digits (direct register-file address).
+priv fn m96_parse_reg(text: str) -> Option<u64> {
+    if text.len() != 3 || text.byte(0) != '$' {
+        return .None
+    }
+    m96_parse_hex(text[1..3], 2)
+}
+
+/// Parses a branch target operand `$xxxx` (1..4 hex digits).
+priv fn m96_parse_target(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 5 || text.byte(0) != '$' {
+        return .None
+    }
+    let .Some(v) = m96_parse_hex(text[1..text.len()], 4) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Splits operand text on commas into 0..3 trimmed non-empty parts.
+priv fn m96_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > M96_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 3 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 3 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parses one operand in the textual forms `decode_mcs96` emits.
+priv fn m96_parse_op(text: str) -> Option<M96Op> {
+    let n = text.len()
+    if n == 0 || n > M96_MAX_OPERAND {
+        return .None
+    }
+    let c = text.byte(0)
+    if c == '#' {
+        if n < 4 || text.byte(1) != '$' {
+            return .None
+        }
+        let .Some(v) = m96_parse_hex(text[2..n], 4) else { return .None }
+        if v > 0xffff {
+            return .None
+        }
+        return .Some(M96Op {
+            kind: .Imm,
+            addr: 0,
+            value: v,
+            base: 0,
+            off_signed: false,
+        })
+    }
+    if c == '[' {
+        let end: u64 = if text.byte(n - 1) == ']' {
+            n - 1
+        } else if n >= 2 && text.byte(n - 1) == '+' && text.byte(n - 2) == ']' {
+            n - 2
+        } else {
+            return .None
+        }
+        if end < 4 {
+            return .None
+        }
+        let inner = text[1..end].clone()
+        let .Some(addr) = m96_parse_reg(inner) else { return .None }
+        let inc = text.byte(n - 1) == '+'
+        return .Some(M96Op {
+            kind: if inc { .IndirectInc } else { .Indirect },
+            addr: addr,
+            value: 0,
+            base: 0,
+            off_signed: false,
+        })
+    }
+    if c == '$' {
+        // Indexed form `$off[$base]` or direct `$xx`.
+        let lb: Option<u64> = m96_find_bracket(text)
+        if lb is .Some(_) {
+            let .Some(bi) = lb else { return .None }
+            if text.byte(n - 1) != ']' || bi < 2 || bi + 5 != n {
+                return .None
+            }
+            let off_text = text[1..bi].clone()
+            if off_text.len() != 2 && off_text.len() != 4 && off_text.len() != 6 {
+                return .None
+            }
+            let .Some(off) = m96_parse_hex(off_text, 6) else { return .None }
+            let base_text = text[bi + 1..n - 1].clone()
+            let .Some(base) = m96_parse_reg(base_text) else { return .None }
+            return .Some(M96Op {
+                kind: .Indexed,
+                addr: 0,
+                value: off,
+                base: base,
+                off_signed: off_text.len() == 2,
+            })
+        }
+        let .Some(addr) = m96_parse_reg(text) else { return .None }
+        return .Some(M96Op {
+            kind: .Direct,
+            addr: addr,
+            value: 0,
+            base: 0,
+            off_signed: false,
+        })
+    }
+    .None
+}
+
+priv fn m96_find_bracket(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory and register-file helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Loads a little-endian word at address register `ea` into `dst` (masked to 16 bits).
+priv fn m96_load_word_ea(out: str, ea: str, dst: str) -> str {
+    let b = out.clone()
+    b = m96_add(b, "__lo")
+    b = m96_add(b, "[${ea}]")
+    b = m96_add(b, "=")
+    b = m96_add(b, "__e1")
+    b = m96_add(b, ea)
+    b = m96_add(b, "0x1")
+    b = m96_add(b, "+")
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    b = m96_add(b, "__hi")
+    b = m96_add(b, "[__e1]")
+    b = m96_add(b, "=")
+    b = m96_add(b, dst)
+    b = m96_add(b, "__hi")
+    b = m96_add(b, "0x8")
+    b = m96_add(b, "<<")
+    b = m96_add(b, "__lo")
+    b = m96_add(b, "|")
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    m96_add(b, "=")
+}
+
+/// Stores a little-endian word `src` at address register `ea`.
+priv fn m96_store_word_ea(out: str, ea: str, src: str) -> str {
+    let b = out.clone()
+    b = m96_add(b, "__lo")
+    b = m96_add(b, src)
+    b = m96_add(b, "0xff")
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    b = m96_add(b, "__hi")
+    b = m96_add(b, src)
+    b = m96_add(b, "0x8")
+    b = m96_add(b, ">>")
+    b = m96_add(b, "0xff")
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    b = m96_add(b, "__e1")
+    b = m96_add(b, ea)
+    b = m96_add(b, "0x1")
+    b = m96_add(b, "+")
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    b = m96_add(b, "__lo")
+    b = m96_add(b, "=[${ea}]")
+    b = m96_add(b, "__hi")
+    m96_add(b, "=[__e1]")
+}
+
+/// Reads a byte from register-file address `addr` (SP bytes `$18`/`$19` alias `sp`).
+priv fn m96_rf_load_byte(out: str, addr: u64, dst: str) -> str {
+    let b = out.clone()
+    if addr == 0x18 {
+        b = m96_add(b, dst)
+        b = m96_add(b, "sp")
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        return m96_add(b, "=")
+    }
+    if addr == 0x19 {
+        b = m96_add(b, dst)
+        b = m96_add(b, "sp")
+        b = m96_add(b, "0x8")
+        b = m96_add(b, ">>")
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        return m96_add(b, "=")
+    }
+    b = m96_set_imm(b, "__ea", addr & 0xff)
+    b = m96_add(b, dst)
+    b = m96_add(b, "[__ea]")
+    b = m96_add(b, "0xff")
+    b = m96_add(b, "&")
+    m96_add(b, "=")
+}
+
+/// Writes a byte `src` to register-file address `addr` (SP bytes `$18`/`$19` alias `sp`).
+priv fn m96_rf_store_byte(out: str, addr: u64, src: str) -> str {
+    let b = out.clone()
+    if addr == 0x18 {
+        b = m96_add(b, "sp")
+        b = m96_add(b, "sp")
+        b = m96_add(b, "0xff00")
+        b = m96_add(b, "&")
+        b = m96_add(b, src)
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "|")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        return m96_add(b, "=")
+    }
+    if addr == 0x19 {
+        b = m96_add(b, "sp")
+        b = m96_add(b, "sp")
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        b = m96_add(b, src)
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "0x8")
+        b = m96_add(b, "<<")
+        b = m96_add(b, "|")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        return m96_add(b, "=")
+    }
+    b = m96_set_imm(b, "__ea", addr & 0xff)
+    b = m96_add(b, src)
+    b = m96_add(b, "0xff")
+    b = m96_add(b, "&")
+    m96_add(b, "=[__ea]")
+}
+
+/// Reads a word from register-file address `addr` (`$18` aliases `sp`).
+priv fn m96_rf_load_word(out: str, addr: u64, dst: str) -> str {
+    if addr == 0x18 {
+        let b = m96_add(out, dst)
+        let b = m96_add(b, "sp")
+        let b = m96_add(b, "0xffff")
+        let b = m96_add(b, "&")
+        return m96_add(b, "=")
+    }
+    let b = m96_set_imm(out, "__ea", addr & 0xff)
+    m96_load_word_ea(b, "__ea", dst)
+}
+
+/// Writes a word `src` to register-file address `addr` (`$18` aliases `sp`).
+priv fn m96_rf_store_word(out: str, addr: u64, src: str) -> str {
+    if addr == 0x18 {
+        let b = m96_add(out, "sp")
+        let b = m96_add(b, src)
+        let b = m96_add(b, "0xffff")
+        let b = m96_add(b, "&")
+        return m96_add(b, "=")
+    }
+    let b = m96_set_imm(out, "__ea", addr & 0xff)
+    m96_store_word_ea(b, "__ea", src)
+}
+
+/// Loads a little-endian 32-bit long at memory address `addr` into `dst`.
+priv fn m96_load_long(out: str, addr: u64, dst: str) -> str {
+    let b = m96_set_imm(out, "__ea", addr & 0xffff)
+    b = m96_set_imm(b, dst, 0)
+    let i: u64 = 0
+    while i < 4 {
+        b = m96_add(b, "__v")
+        b = m96_add(b, "[__ea]")
+        b = m96_add(b, "=")
+        if i == 0 {
+            b = m96_add(b, dst)
+            b = m96_add(b, "__v")
+            b = m96_add(b, "=")
+        } else {
+            b = m96_add(b, dst)
+            b = m96_add(b, dst)
+            b = m96_add(b, "__v")
+            b = m96_add(b, m96_imm_tok(i * 8))
+            b = m96_add(b, "<<")
+            b = m96_add(b, "|")
+            b = m96_add(b, "0xffffffff")
+            b = m96_add(b, "&")
+            b = m96_add(b, "=")
+        }
+        b = m96_add(b, "__ea")
+        b = m96_add(b, "__ea")
+        b = m96_add(b, "0x1")
+        b = m96_add(b, "+")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Stores a little-endian 32-bit long `src` at memory address `addr`.
+priv fn m96_store_long(out: str, addr: u64, src: str) -> str {
+    let b = m96_set_imm(out, "__ea", addr & 0xffff)
+    let i: u64 = 0
+    while i < 4 {
+        b = m96_add(b, "__v")
+        b = m96_add(b, src)
+        if i > 0 {
+            b = m96_add(b, m96_imm_tok(i * 8))
+            b = m96_add(b, ">>")
+        }
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+        b = m96_add(b, "__v")
+        b = m96_add(b, "=[__ea]")
+        b = m96_add(b, "__ea")
+        b = m96_add(b, "__ea")
+        b = m96_add(b, "0x1")
+        b = m96_add(b, "+")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+        i += 1
+    }
+    b
+}
+
+/// Computes the 16-bit effective address of an indirect/indexed operand into `__ea`.
+priv fn m96_emit_ea(out: str, op: M96Op) -> Option<str> {
+    let b = out.clone()
+    if op.kind is .Indirect || op.kind is .IndirectInc {
+        return .Some(m96_rf_load_word(b, op.addr, "__ea"))
+    }
+    if op.kind is .Indexed {
+        b = m96_rf_load_word(b, op.base, "__ea")
+        let off: u64 = if op.off_signed && op.value >= 0x80 {
+            0x10000 - (0x100 - (op.value & 0xff))
+        } else {
+            op.value & 0xffff
+        }
+        b = m96_add(b, "__ea")
+        b = m96_add(b, "__ea")
+        b = m96_add(b, m96_imm_tok(off))
+        b = m96_add(b, "+")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+        return .Some(b)
+    }
+    .None
+}
+
+/// Reads an operand's value into `dst`, masked to the operation width.
+priv fn m96_read_op(out: str, op: M96Op, byte: bool, dst: str) -> Option<str> {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    if op.kind is .Imm {
+        if op.value > mask {
+            return .None
+        }
+        return .Some(m96_set_imm(out, dst, op.value))
+    }
+    if op.kind is .Direct {
+        if byte {
+            return .Some(m96_rf_load_byte(out, op.addr, dst))
+        }
+        return .Some(m96_rf_load_word(out, op.addr, dst))
+    }
+    let b = m96_emit_ea(out, op)?
+    if byte {
+        b = m96_add(b, dst)
+        b = m96_add(b, "[__ea]")
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+    } else {
+        b = m96_load_word_ea(b, "__ea", dst)
+    }
+    if op.kind is .IndirectInc {
+        let step: u64 = if byte { 1 } else { 2 }
+        b = m96_add(b, "__t")
+        b = m96_add(b, "__ea")
+        b = m96_add(b, m96_imm_tok(step))
+        b = m96_add(b, "+")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+        b = m96_rf_store_word(b, op.addr, "__t")
+    }
+    .Some(b)
+}
+
+/// Writes `src` to a destination operand (direct, indirect or indexed).
+priv fn m96_write_op(out: str, op: M96Op, byte: bool, src: str) -> Option<str> {
+    if op.kind is .Imm {
+        return .None
+    }
+    if op.kind is .Direct {
+        if byte {
+            return .Some(m96_rf_store_byte(out, op.addr, src))
+        }
+        return .Some(m96_rf_store_word(out, op.addr, src))
+    }
+    let b = m96_emit_ea(out, op)?
+    if byte {
+        b = m96_add(b, src)
+        b = m96_add(b, "0xff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=[__ea]")
+    } else {
+        b = m96_store_word_ea(b, "__ea", src)
+    }
+    if op.kind is .IndirectInc {
+        let step: u64 = if byte { 1 } else { 2 }
+        b = m96_add(b, "__t")
+        b = m96_add(b, "__ea")
+        b = m96_add(b, m96_imm_tok(step))
+        b = m96_add(b, "+")
+        b = m96_add(b, "0xffff")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+        b = m96_rf_store_word(b, op.addr, "__t")
+    }
+    .Some(b)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack and flag helpers.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m96_push_word(out: str, src: str) -> str {
+    let b = m96_add(out, "sp")
+    let b = m96_add(b, "sp")
+    let b = m96_add(b, "0x2")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "0xffff")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__ea")
+    let b = m96_add(b, "sp")
+    let b = m96_add(b, "0xffff")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    m96_store_word_ea(b, "__ea", src)
+}
+
+priv fn m96_pop_word(out: str, dst: str) -> str {
+    let b = m96_add(out, "__ea")
+    let b = m96_add(b, "sp")
+    let b = m96_add(b, "0xffff")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    b = m96_load_word_ea(b, "__ea", dst)
+    b = m96_add(b, "sp")
+    b = m96_add(b, "sp")
+    b = m96_add(b, "0x2")
+    b = m96_add(b, "+")
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    m96_add(b, "=")
+}
+
+/// `psw = ((psw & ~mask) | (tmp * mask)) & 0xffff` `tmp` holds 0/1.
+priv fn m96_flag_from(out: str, mask: u64, tmp: str) -> str {
+    let b = m96_add(out, "psw")
+    b = m96_add(b, "psw")
+    b = m96_add(b, m96_imm_tok(0xffff ^ mask))
+    b = m96_add(b, "&")
+    b = m96_add(b, tmp)
+    b = m96_add(b, m96_imm_tok(mask))
+    b = m96_add(b, "*")
+    b = m96_add(b, "|")
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    m96_add(b, "=")
+}
+
+priv fn m96_set_flag(out: str, mask: u64, set: bool) -> str {
+    let b = m96_add(out, "psw")
+    b = m96_add(b, "psw")
+    if set {
+        b = m96_add(b, m96_imm_tok(mask))
+        b = m96_add(b, "|")
+    } else {
+        b = m96_add(b, m96_imm_tok(0xffff ^ mask))
+        b = m96_add(b, "&")
+    }
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    m96_add(b, "=")
+}
+
+/// Sets N (from bit `bit`) and Z from `src`.
+priv fn m96_nz_bits(out: str, src: str, bit: u64) -> str {
+    let b = m96_add(out, "__v")
+    b = m96_add(b, src)
+    b = m96_add(b, m96_imm_tok(bit))
+    b = m96_add(b, ">>")
+    b = m96_add(b, "0x1")
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    b = m96_flag_from(b, M96_PSW_N, "__v")
+    b = m96_add(b, "__v")
+    b = m96_add(b, src)
+    b = m96_add(b, "0")
+    b = m96_add(b, "==")
+    b = m96_add(b, "=")
+    m96_flag_from(b, M96_PSW_Z, "__v")
+}
+
+/// Sets N and Z from `src` (already masked to width).
+priv fn m96_nz_from(out: str, src: str, byte: bool) -> str {
+    let bit: u64 = if byte { 7 } else { 15 }
+    m96_nz_bits(out, src, bit)
+}
+
+/// `VT = VT | V`.
+priv fn m96_vt_from_v(out: str) -> str {
+    let b = m96_add(out, "psw")
+    b = m96_add(b, "psw")
+    b = m96_add(b, "psw")
+    b = m96_add(b, m96_imm_tok(M96_PSW_V))
+    b = m96_add(b, "&")
+    b = m96_add(b, "0x1")
+    b = m96_add(b, "<<")
+    b = m96_add(b, "|")
+    b = m96_add(b, "0xffff")
+    b = m96_add(b, "&")
+    m96_add(b, "=")
+}
+
+/// Emits `__a + __b (+ carry)` into `__r` with C/Z/N/V/VT flags.
+priv fn m96_emit_add(out: str, byte: bool, with_carry: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let sign: u64 = if byte { 0x80 } else { 0x8000 }
+    let mut_b: str = out.clone()
+    if with_carry {
+        mut_b = m96_add(mut_b, "__z")
+        mut_b = m96_add(mut_b, "psw")
+        mut_b = m96_add(mut_b, m96_imm_tok(M96_PSW_Z))
+        mut_b = m96_add(mut_b, "&")
+        mut_b = m96_add(mut_b, "0")
+        mut_b = m96_add(mut_b, "!=")
+        mut_b = m96_add(mut_b, "=")
+        mut_b = m96_add(mut_b, "__ci")
+        mut_b = m96_add(mut_b, "psw")
+        mut_b = m96_add(mut_b, m96_imm_tok(M96_PSW_C))
+        mut_b = m96_add(mut_b, "&")
+        mut_b = m96_add(mut_b, "0")
+        mut_b = m96_add(mut_b, "!=")
+        mut_b = m96_add(mut_b, "=")
+    }
+    let b = m96_add(mut_b, "__t")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, "+")
+    if with_carry {
+        let b2 = m96_add(b, "__ci")
+        let b2 = m96_add(b2, "+")
+        b = b2
+    }
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "__t")
+    let b = m96_add(b, m96_imm_tok(mask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    // C = wide sum > mask
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__t")
+    let b = m96_add(b, m96_imm_tok(mask))
+    let b = m96_add(b, ">")
+    let b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_C, "__v")
+    // Z (ADDC only clears Z)
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "==")
+    let b = m96_add(b, "=")
+    if with_carry {
+        let b2 = m96_add(b, "__v")
+        let b2 = m96_add(b2, "__v")
+        let b2 = m96_add(b2, "__z")
+        let b2 = m96_add(b2, "&")
+        let b2 = m96_add(b2, "=")
+        b = b2
+    }
+    let b = m96_flag_from(b, M96_PSW_Z, "__v")
+    // N
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, m96_imm_tok(if byte { 7 } else { 15 }))
+    let b = m96_add(b, ">>")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_N, "__v")
+    // V = ((a ^ r) & (b ^ r) & sign) != 0
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, m96_imm_tok(sign))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "!=")
+    let b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_V, "__v")
+    m96_vt_from_v(b)
+}
+
+/// Emits `__a - __b (- borrow)` into `__r` with C/Z/N/V/VT flags.
+priv fn m96_emit_sub(out: str, byte: bool, with_borrow: bool) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let sign: u64 = if byte { 0x80 } else { 0x8000 }
+    let b = out.clone()
+    if with_borrow {
+        b = m96_add(b, "__z")
+        b = m96_add(b, "psw")
+        b = m96_add(b, m96_imm_tok(M96_PSW_Z))
+        b = m96_add(b, "&")
+        b = m96_add(b, "0")
+        b = m96_add(b, "!=")
+        b = m96_add(b, "=")
+        b = m96_add(b, "__ci")
+        b = m96_add(b, "0x1")
+        b = m96_add(b, "psw")
+        b = m96_add(b, m96_imm_tok(M96_PSW_C))
+        b = m96_add(b, "&")
+        b = m96_add(b, "-")
+        b = m96_add(b, "=")
+        b = m96_add(b, "__t")
+        b = m96_add(b, "__b")
+        b = m96_add(b, "__ci")
+        b = m96_add(b, "+")
+        b = m96_add(b, "=")
+    } else {
+        b = m96_add(b, "__t")
+        b = m96_add(b, "__b")
+        b = m96_add(b, "=")
+    }
+    // __r = (__a - __t) & mask
+    b = m96_add(b, "__r")
+    b = m96_add(b, "__a")
+    b = m96_add(b, "__t")
+    b = m96_add(b, "-")
+    b = m96_add(b, m96_imm_tok(mask))
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    // C = (a >= t) (no borrow)
+    b = m96_add(b, "__v")
+    b = m96_add(b, "__a")
+    b = m96_add(b, "__t")
+    b = m96_add(b, ">=")
+    b = m96_add(b, "=")
+    b = m96_flag_from(b, M96_PSW_C, "__v")
+    // Z
+    b = m96_add(b, "__v")
+    b = m96_add(b, "__r")
+    b = m96_add(b, "0")
+    b = m96_add(b, "==")
+    b = m96_add(b, "=")
+    if with_borrow {
+        b = m96_add(b, "__v")
+        b = m96_add(b, "__v")
+        b = m96_add(b, "__z")
+        b = m96_add(b, "&")
+        b = m96_add(b, "=")
+    }
+    b = m96_flag_from(b, M96_PSW_Z, "__v")
+    // N
+    b = m96_add(b, "__v")
+    b = m96_add(b, "__r")
+    b = m96_add(b, m96_imm_tok(if byte { 7 } else { 15 }))
+    b = m96_add(b, ">>")
+    b = m96_add(b, "0x1")
+    b = m96_add(b, "&")
+    b = m96_add(b, "=")
+    b = m96_flag_from(b, M96_PSW_N, "__v")
+    // V = ((a ^ t) & (a ^ r) & sign) != 0
+    b = m96_add(b, "__v")
+    b = m96_add(b, "__a")
+    b = m96_add(b, "__t")
+    b = m96_add(b, "^")
+    b = m96_add(b, "__a")
+    b = m96_add(b, "__r")
+    b = m96_add(b, "^")
+    b = m96_add(b, "&")
+    b = m96_add(b, m96_imm_tok(sign))
+    b = m96_add(b, "&")
+    b = m96_add(b, "0")
+    b = m96_add(b, "!=")
+    b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_V, "__v")
+    m96_vt_from_v(b)
+}
+
+/// Logic result `__r = (__a op __b) & mask` with Z/N, C=0, V=0 (VT preserved).
+priv fn m96_emit_logic(out: str, byte: bool, op_tok: str) -> str {
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    let b = m96_add(out, "__r")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, op_tok)
+    let b = m96_add(b, m96_imm_tok(mask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_nz_from(b, "__r", byte)
+    let b = m96_set_flag(b, M96_PSW_C, false)
+    m96_set_flag(b, M96_PSW_V, false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU, shifts, multiply/divide.
+// ---------------------------------------------------------------------------------------------
+
+/// Reads current destination (direct `$addr`) into `__a` and the source operand into `__b`.
+priv fn m96_prep_binary(out: str, dst: M96Op, src: M96Op, byte: bool) -> Option<str> {
+    if !(dst.kind is .Direct) {
+        return .None
+    }
+    let b = if byte {
+        m96_rf_load_byte(out, dst.addr, "__a")
+    } else {
+        m96_rf_load_word(out, dst.addr, "__a")
+    }
+    m96_read_op(b, src, byte, "__b")
+}
+
+priv fn m96_write_direct(out: str, dst: M96Op, byte: bool, src: str) -> Option<str> {
+    if !(dst.kind is .Direct) {
+        return .None
+    }
+    if byte {
+        return .Some(m96_rf_store_byte(out, dst.addr, src))
+    }
+    .Some(m96_rf_store_word(out, dst.addr, src))
+}
+
+/// Lifts one 2-operand or 3-operand arithmetic/logic/move instruction.
+priv fn m96_lift_alu(out: str, m: str, raw: [str], byte: bool, is_three: bool) -> Option<str> {
+    if is_three {
+        if raw.len() != 3 {
+            return .None
+        }
+        let .Some(dst) = m96_parse_op(raw[0]) else { return .None }
+        let .Some(src0) = m96_parse_op(raw[1]) else { return .None }
+        let .Some(src1) = m96_parse_op(raw[2]) else { return .None }
+        if !(dst.kind is .Direct) || !(src0.kind is .Direct) {
+            return .None
+        }
+        // Multiply 3-operand forms have a wide destination.
+        if m == "mul" || m == "mulu" {
+            let b = m96_rf_load_word(out, src0.addr, "__a")
+            let b = m96_read_op(b, src1, false, "__b")?
+            let b = m96_add(b, "__r")
+            let b = m96_add(b, "__a")
+            let b = m96_add(b, "__b")
+            let b = m96_add(b, "*")
+            let b = m96_add(b, "0xffffffff")
+            let b = m96_add(b, "&")
+            let b = m96_add(b, "=")
+            return .Some(m96_store_long(b, dst.addr, "__r"))
+        }
+        if m == "mulb" || m == "mulub" {
+            let b = m96_rf_load_byte(out, src0.addr, "__a")
+            let b = m96_read_op(b, src1, true, "__b")?
+            let b = m96_add(b, "__r")
+            let b = m96_add(b, "__a")
+            let b = m96_add(b, "__b")
+            let b = m96_add(b, "*")
+            let b = m96_add(b, "0xffff")
+            let b = m96_add(b, "&")
+            let b = m96_add(b, "=")
+            return .Some(m96_rf_store_word(b, dst.addr, "__r"))
+        }
+        let b0 = if byte {
+            m96_rf_load_byte(out, src0.addr, "__a")
+        } else {
+            m96_rf_load_word(out, src0.addr, "__a")
+        }
+        let b0 = m96_read_op(b0, src1, byte, "__b")?
+        if m == "and" || m == "andb" {
+            let b1 = m96_emit_logic(b0, byte, "&")
+            return m96_write_direct(b1, dst, byte, "__r")
+        }
+        if m == "or" || m == "orb" {
+            let b1 = m96_emit_logic(b0, byte, "|")
+            return m96_write_direct(b1, dst, byte, "__r")
+        }
+        if m == "xor" || m == "xorb" {
+            let b1 = m96_emit_logic(b0, byte, "^")
+            return m96_write_direct(b1, dst, byte, "__r")
+        }
+        if m == "add" || m == "addb" || m == "addc" || m == "addcb" {
+            let with_carry = m == "addc" || m == "addcb"
+            let b1 = m96_emit_add(b0, byte, with_carry)
+            return m96_write_direct(b1, dst, byte, "__r")
+        }
+        if m == "sub" || m == "subb" || m == "subc" || m == "subcb" {
+            let with_borrow = m == "subc" || m == "subcb"
+            let b1 = m96_emit_sub(b0, byte, with_borrow)
+            return m96_write_direct(b1, dst, byte, "__r")
+        }
+        return .None
+    }
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = m96_parse_op(raw[0]) else { return .None }
+    let .Some(src) = m96_parse_op(raw[1]) else { return .None }
+    if !(dst.kind is .Direct) {
+        return .None
+    }
+    if m == "ld" || m == "ldb" || m == "ldbze" || m == "ldbse" {
+        if m == "ld" {
+            let b = m96_read_op(out, src, false, "__r")?
+            return .Some(m96_rf_store_word(b, dst.addr, "__r"))
+        }
+        let b = m96_read_op(out, src, true, "__a")?
+        if m == "ldb" {
+            return .Some(m96_rf_store_byte(b, dst.addr, "__a"))
+        }
+        if m == "ldbze" {
+            let b = m96_add(b, "__r")
+            let b = m96_add(b, "__a")
+            let b = m96_add(b, "0xff")
+            let b = m96_add(b, "&")
+            let b = m96_add(b, "=")
+            return .Some(m96_rf_store_word(b, dst.addr, "__r"))
+        }
+        // ldbse: sign-extend byte to word
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x7")
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x0")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "0x8")
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, "|")
+        let b = m96_add(b, "0xffff")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        return .Some(m96_rf_store_word(b, dst.addr, "__r"))
+    }
+    if m == "st" || m == "stb" {
+        // Store operand order is source (first), destination (second).
+        if !(dst.kind is .Direct) {
+            return .None
+        }
+        let b = if m == "stb" {
+            m96_rf_load_byte(out, dst.addr, "__r")
+        } else {
+            m96_rf_load_word(out, dst.addr, "__r")
+        }
+        return m96_write_op(b, src, m == "stb", "__r")
+    }
+    if m == "mul" || m == "mulu" {
+        // 16x16 -> 32-bit long in dst flags unchanged.
+        let b = m96_rf_load_word(out, dst.addr, "__a")
+        let b = m96_read_op(b, src, false, "__b")?
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "*")
+        let b = m96_add(b, "0xffffffff")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        return .Some(m96_store_long(b, dst.addr, "__r"))
+    }
+    if m == "mulb" || m == "mulub" {
+        let b = m96_rf_load_byte(out, dst.addr, "__a")
+        let b = m96_read_op(b, src, true, "__b")?
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "*")
+        let b = m96_add(b, "0xffff")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        return .Some(m96_rf_store_word(b, dst.addr, "__r"))
+    }
+    if m == "div" || m == "divu" {
+        return m96_lift_div(out, dst, src, false, m == "div")
+    }
+    if m == "divb" || m == "divub" {
+        return m96_lift_div(out, dst, src, true, m == "divb")
+    }
+    let b0 = m96_prep_binary(out, dst, src, byte)?
+    if m == "and" || m == "andb" {
+        let b1 = m96_emit_logic(b0, byte, "&")
+        return m96_write_direct(b1, dst, byte, "__r")
+    }
+    if m == "or" || m == "orb" {
+        let b1 = m96_emit_logic(b0, byte, "|")
+        return m96_write_direct(b1, dst, byte, "__r")
+    }
+    if m == "xor" || m == "xorb" {
+        let b1 = m96_emit_logic(b0, byte, "^")
+        return m96_write_direct(b1, dst, byte, "__r")
+    }
+    if m == "add" || m == "addb" || m == "addc" || m == "addcb" {
+        let with_carry = m == "addc" || m == "addcb"
+        let b1 = m96_emit_add(b0, byte, with_carry)
+        return m96_write_direct(b1, dst, byte, "__r")
+    }
+    if m == "sub" || m == "subb" || m == "subc" || m == "subcb" {
+        let with_borrow = m == "subc" || m == "subcb"
+        let b1 = m96_emit_sub(b0, byte, with_borrow)
+        return m96_write_direct(b1, dst, byte, "__r")
+    }
+    if m == "cmp" || m == "cmpb" {
+        let b1 = m96_emit_sub(b0, byte, false)
+        return .Some(b1)
+    }
+    .None
+}
+
+/// Lifts DIV/DIVU/DIVB/DIVUB with a guarded divide (no trap on divisor 0).
+priv fn m96_lift_div(out: str, dst: M96Op, src: M96Op, byte: bool, signed: bool) -> Option<str> {
+    if !(dst.kind is .Direct) {
+        return .None
+    }
+    let qbits: u64 = if byte { 8 } else { 16 }
+    let dbits: u64 = qbits * 2
+    let dmask: u64 = if byte { 0xffff } else { 0xffffffff }
+    let qmask: u64 = if byte { 0xff } else { 0xffff }
+    let qpos: u64 = if byte { 0x7f } else { 0x7fff }
+    let signpos: u64 = dbits - 1
+    let dsignpos: u64 = qbits - 1
+    let b = if byte {
+        m96_rf_load_word(out, dst.addr, "__a")
+    } else {
+        m96_load_long(out, dst.addr, "__a")
+    }
+    let b = m96_read_op(b, src, byte, "__b")?
+    // Guard: __c = (divisor == 0) default result = original dividend.
+    let b = m96_add(b, "__c")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "==")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "=")
+    if !signed {
+        // __b != 0 ? { __q = __a / __b __rem = __a % __b __r = packed __v = __q > qmask }
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "0")
+        let b = m96_add(b, "!=")
+        let b = m96_add(b, "?{")
+        let b = m96_add(b, "__q")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "/")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__rem")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "%")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__q")
+        let b = m96_add(b, m96_imm_tok(qmask))
+        let b = m96_add(b, "&")
+        let b = m96_add(b, m96_imm_tok(qbits))
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, "__rem")
+        let b = m96_add(b, m96_imm_tok(qmask))
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "|")
+        let b = m96_add(b, m96_imm_tok(dmask))
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__q")
+        let b = m96_add(b, m96_imm_tok(qmask))
+        let b = m96_add(b, ">")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "}")
+        let b = m96_add(b, "__c")
+        let b = m96_add(b, "__c")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "|")
+        let b = m96_add(b, "=")
+        let b = m96_flag_from(b, M96_PSW_V, "__c")
+        let b = m96_vt_from_v(b)
+        let b = if byte {
+            m96_rf_store_word(b, dst.addr, "__r")
+        } else {
+            m96_store_long(b, dst.addr, "__r")
+        }
+        return .Some(b)
+    }
+    // Signed division: sign-extend divisor to dividend width, divide magnitudes.
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, m96_imm_tok(dsignpos))
+    let b = m96_add(b, ">>")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, "0x0")
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, m96_imm_tok(qbits))
+    let b = m96_add(b, "<<")
+    let b = m96_add(b, "|")
+    let b = m96_add(b, m96_imm_tok(dmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    // __s = dividend sign bit __u = divisor sign bit __z = quotient sign (sa ^ sb)
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, m96_imm_tok(signpos))
+    let b = m96_add(b, ">>")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__u")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, m96_imm_tok(dbits - 1))
+    let b = m96_add(b, ">>")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__z")
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "__u")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "=")
+    // __a = abs(dividend) __t = abs(divisor)
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "0x0")
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "+")
+    let b = m96_add(b, m96_imm_tok(dmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__t")
+    let b = m96_add(b, "__b")
+    let b = m96_add(b, "0x0")
+    let b = m96_add(b, "__u")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "__u")
+    let b = m96_add(b, "+")
+    let b = m96_add(b, m96_imm_tok(dmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__t")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "!=")
+    let b = m96_add(b, "?{")
+    let b = m96_add(b, "__q")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__t")
+    let b = m96_add(b, "/")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__rem")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__t")
+    let b = m96_add(b, "%")
+    let b = m96_add(b, "=")
+    // overflow: __q > qpos + __z
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__q")
+    let b = m96_add(b, m96_imm_tok(qpos))
+    let b = m96_add(b, "__z")
+    let b = m96_add(b, "+")
+    let b = m96_add(b, ">")
+    let b = m96_add(b, "=")
+    // signed quotient: __u = (__q ^ (0 - __z)) + __z
+    let b = m96_add(b, "__u")
+    let b = m96_add(b, "__q")
+    let b = m96_add(b, "0x0")
+    let b = m96_add(b, "__z")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "__z")
+    let b = m96_add(b, "+")
+    let b = m96_add(b, m96_imm_tok(dmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    // signed remainder: __s = (__rem ^ (0 - __s)) + __s
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "__rem")
+    let b = m96_add(b, "0x0")
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "^")
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, "+")
+    let b = m96_add(b, m96_imm_tok(dmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "__u")
+    let b = m96_add(b, m96_imm_tok(qmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, m96_imm_tok(qbits))
+    let b = m96_add(b, "<<")
+    let b = m96_add(b, "__s")
+    let b = m96_add(b, m96_imm_tok(qmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "|")
+    let b = m96_add(b, m96_imm_tok(dmask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "}")
+    let b = m96_add(b, "__c")
+    let b = m96_add(b, "__c")
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "|")
+    let b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_V, "__c")
+    let b = m96_vt_from_v(b)
+    let b = if byte {
+        m96_rf_store_word(b, dst.addr, "__r")
+    } else {
+        m96_store_long(b, dst.addr, "__r")
+    }
+    .Some(b)
+}
+
+/// Lifts unary ALU operations (clr/not/neg/inc/dec/ext).
+priv fn m96_lift_unary(out: str, m: str, raw: [str], byte: bool) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(op) = m96_parse_op(raw[0]) else { return .None }
+    if !(op.kind is .Direct) {
+        return .None
+    }
+    let mask: u64 = if byte { 0xff } else { 0xffff }
+    if m == "ext" || m == "extb" {
+        if m == "ext" {
+            let b = m96_rf_load_word(out, op.addr, "__a")
+            let b = m96_add(b, "__v")
+            let b = m96_add(b, "__a")
+            let b = m96_add(b, "0xf")
+            let b = m96_add(b, ">>")
+            let b = m96_add(b, "0x1")
+            let b = m96_add(b, "&")
+            let b = m96_add(b, "=")
+            let b = m96_add(b, "__r")
+            let b = m96_add(b, "__a")
+            let b = m96_add(b, "0x0")
+            let b = m96_add(b, "__v")
+            let b = m96_add(b, "-")
+            let b = m96_add(b, "0x10")
+            let b = m96_add(b, "<<")
+            let b = m96_add(b, "|")
+            let b = m96_add(b, "0xffffffff")
+            let b = m96_add(b, "&")
+            let b = m96_add(b, "=")
+            let b = m96_nz_bits(b, "__r", 31)
+            let b = m96_set_flag(b, M96_PSW_C, false)
+            let b = m96_set_flag(b, M96_PSW_V, false)
+            return .Some(m96_store_long(b, op.addr, "__r"))
+        }
+        let b = m96_rf_load_byte(out, op.addr, "__a")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x7")
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x0")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "0x8")
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, "|")
+        let b = m96_add(b, "0xffff")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_nz_from(b, "__r", false)
+        let b = m96_set_flag(b, M96_PSW_C, false)
+        let b = m96_set_flag(b, M96_PSW_V, false)
+        return .Some(m96_rf_store_word(b, op.addr, "__r"))
+    }
+    if m == "clr" || m == "clrb" {
+        let b = m96_set_imm(out, "__r", 0)
+        let b = m96_set_flag(b, M96_PSW_Z, true)
+        let b = m96_set_flag(b, M96_PSW_N, false)
+        let b = m96_set_flag(b, M96_PSW_C, false)
+        let b = m96_set_flag(b, M96_PSW_V, false)
+        if byte {
+            return .Some(m96_rf_store_byte(b, op.addr, "__r"))
+        }
+        return .Some(m96_rf_store_word(b, op.addr, "__r"))
+    }
+    let b = if byte {
+        m96_rf_load_byte(out, op.addr, "__a")
+    } else {
+        m96_rf_load_word(out, op.addr, "__a")
+    }
+    if m == "not" || m == "notb" {
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, m96_imm_tok(mask))
+        let b = m96_add(b, "^")
+        let b = m96_add(b, "=")
+        let b = m96_nz_from(b, "__r", byte)
+        let b = m96_set_flag(b, M96_PSW_C, false)
+        let b = m96_set_flag(b, M96_PSW_V, false)
+        if byte {
+            return .Some(m96_rf_store_byte(b, op.addr, "__r"))
+        }
+        return .Some(m96_rf_store_word(b, op.addr, "__r"))
+    }
+    if m == "neg" || m == "negb" {
+        let b = m96_set_imm(b, "__b", 0)
+        let b = m96_add(b, "__t")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__b")
+        let b = m96_add(b, "__t")
+        let b = m96_add(b, "=")
+        let b = m96_emit_sub(b, byte, false)
+        if byte {
+            return .Some(m96_rf_store_byte(b, op.addr, "__r"))
+        }
+        return .Some(m96_rf_store_word(b, op.addr, "__r"))
+    }
+    if m == "inc" || m == "incb" {
+        let b = m96_set_imm(b, "__b", 1)
+        let b = m96_emit_add(b, byte, false)
+        if byte {
+            return .Some(m96_rf_store_byte(b, op.addr, "__r"))
+        }
+        return .Some(m96_rf_store_word(b, op.addr, "__r"))
+    }
+    if m == "dec" || m == "decb" {
+        let b = m96_set_imm(b, "__b", 1)
+        let b = m96_emit_sub(b, byte, false)
+        if byte {
+            return .Some(m96_rf_store_byte(b, op.addr, "__r"))
+        }
+        return .Some(m96_rf_store_word(b, op.addr, "__r"))
+    }
+    .None
+}
+
+/// Lifts shifts (shr/shl/shra/shrl/shll/shral/shrb/shlb/shrab) and norml.
+priv fn m96_lift_shift(out: str, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(op) = m96_parse_op(raw[0]) else { return .None }
+    let .Some(cnt_op) = m96_parse_op(raw[1]) else { return .None }
+    if !(op.kind is .Direct) {
+        return .None
+    }
+    if m == "norml" {
+        let cnt_addr: u64 = if cnt_op.kind is .Direct {
+            cnt_op.addr
+        } else if cnt_op.kind is .Imm {
+            cnt_op.value
+        } else {
+            return .None
+        }
+        let b = m96_load_long(out, op.addr, "__a")
+        let b = m96_set_imm(b, "__cnt", 0)
+        let i: u64 = 0
+        while i < 31 {
+            b = m96_add(b, "__a")
+            b = m96_add(b, "0x1f")
+            b = m96_add(b, ">>")
+            b = m96_add(b, "0")
+            b = m96_add(b, "==")
+            b = m96_add(b, "?{")
+            b = m96_add(b, "__a")
+            b = m96_add(b, "__a")
+            b = m96_add(b, "0x1")
+            b = m96_add(b, "<<")
+            b = m96_add(b, "0xffffffff")
+            b = m96_add(b, "&")
+            b = m96_add(b, "=")
+            b = m96_add(b, "__cnt")
+            b = m96_add(b, "__cnt")
+            b = m96_add(b, "0x1")
+            b = m96_add(b, "+")
+            b = m96_add(b, "=")
+            b = m96_add(b, "}")
+            i += 1
+        }
+        let b = m96_store_long(b, op.addr, "__a")
+        let b = m96_rf_store_byte(b, cnt_addr & 0xff, "__cnt")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0")
+        let b = m96_add(b, "==")
+        let b = m96_add(b, "=")
+        let b = m96_flag_from(b, M96_PSW_Z, "__v")
+        let b = m96_set_flag(b, M96_PSW_C, false)
+        return .Some(b)
+    }
+    let long = m == "shrl" || m == "shll" || m == "shral"
+    let byte = m == "shrb" || m == "shlb" || m == "shrab"
+    let arith = m == "shra" || m == "shrab" || m == "shral"
+    let left = m == "shl" || m == "shlb" || m == "shll"
+    let mask: u64 = if long { 0xffffffff } else if byte { 0xff } else { 0xffff }
+    let width: u64 = if long { 32 } else if byte { 8 } else { 16 }
+    let signbit: u64 = width - 1
+    let nzbit: u64 = if long { 31 } else if byte { 7 } else { 15 }
+    let b = if long {
+        m96_load_long(out, op.addr, "__a")
+    } else if byte {
+        m96_rf_load_byte(out, op.addr, "__a")
+    } else {
+        m96_rf_load_word(out, op.addr, "__a")
+    }
+    // Read shift count into __n (masked to 5 bits).
+    let b = if cnt_op.kind is .Imm {
+        m96_set_imm(b, "__n", cnt_op.value & 0x1f)
+    } else if cnt_op.kind is .Direct {
+        let c = m96_rf_load_byte(b, cnt_op.addr, "__n")
+        let c = m96_add(c, "__n")
+        let c = m96_add(c, "__n")
+        let c = m96_add(c, "0x1f")
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "=")
+        c
+    } else {
+        return .None
+    }
+    if left {
+        // __r = (__a << __n) & mask
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, m96_imm_tok(mask))
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        // C = ((__a << ((__n - 1) & 63)) >> signbit) & 1 * (__n != 0)
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "0x3f")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, m96_imm_tok(signbit))
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "0")
+        let b = m96_add(b, "!=")
+        let b = m96_add(b, "*")
+        let b = m96_add(b, "=")
+        let b = m96_flag_from(b, M96_PSW_C, "__v")
+        let b = m96_nz_bits(b, "__r", nzbit)
+        let b = m96_set_flag(b, M96_PSW_V, false)
+        let b = if long {
+            m96_store_long(b, op.addr, "__r")
+        } else if byte {
+            m96_rf_store_byte(b, op.addr, "__r")
+        } else {
+            m96_rf_store_word(b, op.addr, "__r")
+        }
+        return .Some(b)
+    }
+    // Right shifts: __r result C = bit (n-1) ST sticky.
+    if arith {
+        // Sign-extend to 64 bits, shift right logically, then mask to width.
+        let b = m96_add(b, "__s")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, m96_imm_tok(signbit))
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__t")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x0")
+        let b = m96_add(b, "__s")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, m96_imm_tok(width))
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, "|")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__t")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, m96_imm_tok(mask))
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "0x3f")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "0")
+        let b = m96_add(b, "!=")
+        let b = m96_add(b, "*")
+        let b = m96_add(b, "=")
+        let b = m96_flag_from(b, M96_PSW_C, "__v")
+        let b = m96_nz_bits(b, "__r", nzbit)
+        let b = m96_set_flag(b, M96_PSW_V, false)
+        // ST = any bit in [0 .. n-2] shifted out (n > 1)
+        let b = m96_add(b, "__v")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "0x3f")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "<<")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "0")
+        let b = m96_add(b, "!=")
+        let b = m96_add(b, "__n")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, ">")
+        let b = m96_add(b, "*")
+        let b = m96_add(b, "=")
+        let b = m96_flag_from(b, M96_PSW_ST, "__v")
+        let b = if long {
+            m96_store_long(b, op.addr, "__r")
+        } else if byte {
+            m96_rf_store_byte(b, op.addr, "__r")
+        } else {
+            m96_rf_store_word(b, op.addr, "__r")
+        }
+        return .Some(b)
+    }
+    // Logical right shift.
+    let b = m96_add(b, "__r")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__n")
+    let b = m96_add(b, ">>")
+    let b = m96_add(b, m96_imm_tok(mask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "=")
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "__n")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "0x3f")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, ">>")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "__n")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "!=")
+    let b = m96_add(b, "*")
+    let b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_C, "__v")
+    let b = m96_nz_bits(b, "__r", nzbit)
+    let b = m96_set_flag(b, M96_PSW_N, false)
+    let b = m96_set_flag(b, M96_PSW_V, false)
+    let b = m96_add(b, "__v")
+    let b = m96_add(b, "__a")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "__n")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "0x3f")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "<<")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, "-")
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "!=")
+    let b = m96_add(b, "__n")
+    let b = m96_add(b, "0x1")
+    let b = m96_add(b, ">")
+    let b = m96_add(b, "*")
+    let b = m96_add(b, "=")
+    let b = m96_flag_from(b, M96_PSW_ST, "__v")
+    let b = if long {
+        m96_store_long(b, op.addr, "__r")
+    } else if byte {
+        m96_rf_store_byte(b, op.addr, "__r")
+    } else {
+        m96_rf_store_word(b, op.addr, "__r")
+    }
+    .Some(b)
+}
+
+/// Lifts EST/ESTB (source, destination direct or indexed).
+priv fn m96_lift_est(out: str, raw: [str], byte: bool) -> Option<str> {
+    if raw.len() != 2 {
+        return .None
+    }
+    let .Some(src) = m96_parse_op(raw[0]) else { return .None }
+    let .Some(dst) = m96_parse_op(raw[1]) else { return .None }
+    if !(src.kind is .Direct) {
+        return .None
+    }
+    let b = if byte {
+        m96_rf_load_byte(out, src.addr, "__r")
+    } else {
+        m96_rf_load_word(out, src.addr, "__r")
+    }
+    if dst.kind is .Imm {
+        if dst.value > 0xffff {
+            return .None
+        }
+        let c = m96_set_imm(b, "__ea", dst.value)
+        let c = if byte {
+            let c = m96_add(c, "__r")
+            let c = m96_add(c, "0xff")
+            let c = m96_add(c, "&")
+            m96_add(c, "=[__ea]")
+        } else {
+            m96_store_word_ea(c, "__ea", "__r")
+        }
+        return .Some(c)
+    }
+    m96_write_op(b, dst, byte, "__r")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Control flow.
+// ---------------------------------------------------------------------------------------------
+
+/// Parses the target operand, preferring the decoder's `.target` when present.
+priv fn m96_lift_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(parsed) = m96_parse_target(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffff {
+            return .None
+        }
+        return .Some(t)
+    }
+    .Some(parsed)
+}
+
+priv fn m96_fallthrough(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & 0xffff)
+}
+
+/// Emits `pc = fallthrough cond ? { pc = target }`.
+priv fn m96_branch_cond(out: str, cond: str, fall: u64, target: u64) -> str {
+    let b = m96_set_imm(out, "pc", fall)
+    let b = m96_add(b, cond)
+    let b = m96_add(b, "?{")
+    let b = m96_set_imm(b, "pc", target)
+    m96_add(b, "}")
+}
+
+/// Builds the condition expression into `__c` for a conditional jump mnemonic.
+priv fn m96_branch_cond_expr(m: str) -> Option<str> {
+    let b = ""
+    if m == "je" {
+        return .Some(m96_flag_bit("", M96_PSW_Z, false))
+    }
+    if m == "jne" {
+        return .Some(m96_flag_bit("", M96_PSW_Z, true))
+    }
+    if m == "jc" {
+        return .Some(m96_flag_bit("", M96_PSW_C, false))
+    }
+    if m == "jnc" {
+        return .Some(m96_flag_bit("", M96_PSW_C, true))
+    }
+    if m == "jv" {
+        return .Some(m96_flag_bit("", M96_PSW_V, false))
+    }
+    if m == "jnv" {
+        return .Some(m96_flag_bit("", M96_PSW_V, true))
+    }
+    if m == "jge" {
+        return .Some(m96_flag_bit("", M96_PSW_N, true))
+    }
+    if m == "jlt" {
+        return .Some(m96_flag_bit("", M96_PSW_N, false))
+    }
+    if m == "jst" {
+        return .Some(m96_flag_bit("", M96_PSW_ST, false))
+    }
+    if m == "jnst" {
+        return .Some(m96_flag_bit("", M96_PSW_ST, true))
+    }
+    if m == "jgt" {
+        // N == 0 and Z == 0
+        let c = m96_flag_bit(b, M96_PSW_N, true)
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "psw")
+        let c = m96_add(c, m96_imm_tok(M96_PSW_Z))
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "0")
+        let c = m96_add(c, "==")
+        let c = m96_add(c, "=")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "=")
+        return .Some(c)
+    }
+    if m == "jle" {
+        // N == 1 or Z == 1
+        let c = m96_flag_bit(b, M96_PSW_N, false)
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "psw")
+        let c = m96_add(c, m96_imm_tok(M96_PSW_Z))
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "0")
+        let c = m96_add(c, "!=")
+        let c = m96_add(c, "=")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "|")
+        let c = m96_add(c, "=")
+        return .Some(c)
+    }
+    if m == "jh" {
+        // C == 1 and Z == 0
+        let c = m96_flag_bit(b, M96_PSW_C, false)
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "psw")
+        let c = m96_add(c, m96_imm_tok(M96_PSW_Z))
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "0")
+        let c = m96_add(c, "==")
+        let c = m96_add(c, "=")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "=")
+        return .Some(c)
+    }
+    if m == "jnh" {
+        // C == 0 or Z == 1
+        let c = m96_flag_bit(b, M96_PSW_C, true)
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "psw")
+        let c = m96_add(c, m96_imm_tok(M96_PSW_Z))
+        let c = m96_add(c, "&")
+        let c = m96_add(c, "0")
+        let c = m96_add(c, "!=")
+        let c = m96_add(c, "=")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__c")
+        let c = m96_add(c, "__v")
+        let c = m96_add(c, "|")
+        let c = m96_add(c, "=")
+        return .Some(c)
+    }
+    if m == "jvt" || m == "jnvt" {
+        // Save VT condition in __c, then clear VT.
+        let c = m96_flag_bit(b, M96_PSW_VT, false)
+        if m == "jnvt" {
+            let c2 = m96_add(c, "__c")
+            let c2 = m96_add(c2, "__c")
+            let c2 = m96_add(c2, "!")
+            let c2 = m96_add(c2, "=")
+            c = c2
+        }
+        let c = m96_set_flag(c, M96_PSW_VT, false)
+        return .Some(c)
+    }
+    .None
+}
+
+/// Computes `__c = flag bit` (or inverted) from psw.
+priv fn m96_flag_bit(out: str, mask: u64, invert: bool) -> str {
+    let b = m96_add(out, "__c")
+    let b = m96_add(b, "psw")
+    let b = m96_add(b, m96_imm_tok(mask))
+    let b = m96_add(b, "&")
+    let b = m96_add(b, "0")
+    let b = m96_add(b, "!=")
+    if invert {
+        let b2 = m96_add(b, "!")
+        b = b2
+    }
+    m96_add(b, "=")
+}
+
+priv fn m96_lift_branch(insn: Instruction, m: str, raw: [str]) -> Option<str> {
+    if raw.len() != 1 {
+        return .None
+    }
+    let .Some(t) = m96_lift_target(insn, raw[0]) else { return .None }
+    if m == "sjmp" || m == "br" || m == "ljmp" {
+        return .Some(m96_set_imm("", "pc", t))
+    }
+    if m == "scall" || m == "lcall" {
+        let .Some(ret) = m96_fallthrough(insn) else { return .None }
+        let b = m96_set_imm("", "__t", ret)
+        let b = m96_push_word(b, "__t")
+        return .Some(m96_set_imm(b, "pc", t))
+    }
+    .None
+}
+
+/// Lifts one decoded MCS-96 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_mcs96(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.len() == 0 || m.len() > M96_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > M96_MAX_TEXT {
+        return .None
+    }
+    let raw = m96_split_ops(insn.operands)?
+    // Implied instructions.
+    if m == "nop" || m == "skip" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "ret" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = m96_pop_word("", "__a")
+        return .Some(m96_set(b, "pc", "__a"))
+    }
+    if m == "pushf" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = m96_add("", "__t")
+        let b = m96_add(b, "psw")
+        let b = m96_add(b, "0xffff")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_push_word(b, "__t")
+        return .Some(m96_set_imm(b, "psw", 0))
+    }
+    if m == "popf" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = m96_pop_word("", "__a")
+        return .Some(m96_set(b, "psw", "__a"))
+    }
+    if m == "clrc" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(m96_set_flag("", M96_PSW_C, false))
+    }
+    if m == "setc" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(m96_set_flag("", M96_PSW_C, true))
+    }
+    if m == "di" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(m96_set_flag("", M96_PSW_I, false))
+    }
+    if m == "ei" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(m96_set_flag("", M96_PSW_I, true))
+    }
+    if m == "clrvt" {
+        if raw.len() != 0 {
+            return .None
+        }
+        return .Some(m96_set_flag("", M96_PSW_VT, false))
+    }
+    if m == "rst" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let b = m96_set_imm("", "psw", 0)
+        return .Some(m96_set_imm(b, "pc", 0x2080))
+    }
+    if m == "trap" {
+        if raw.len() != 0 {
+            return .None
+        }
+        let .Some(ret) = m96_fallthrough(insn) else { return .None }
+        let b = m96_set_imm("", "__t", ret)
+        let b = m96_push_word(b, "__t")
+        let b = m96_set_imm(b, "__ea", 0x2010)
+        let b = m96_load_word_ea(b, "__ea", "pc")
+        return .Some(b)
+    }
+    // Unary ALU.
+    if m == "clr" || m == "not" || m == "neg" || m == "dec" || m == "ext" || m == "inc" {
+        return m96_lift_unary("", m, raw, false)
+    }
+    if m == "clrb" || m == "notb" || m == "negb" || m == "decb" || m == "extb" || m == "incb" {
+        return m96_lift_unary("", m, raw, true)
+    }
+    // Shifts and norml.
+    if m == "shr" || m == "shl" || m == "shra" || m == "shrl" || m == "shll" || m == "shral"
+        || m == "norml" || m == "shrb" || m == "shlb" || m == "shrab" {
+        return m96_lift_shift("", m, raw)
+    }
+    // Extended stores.
+    if m == "est" {
+        return m96_lift_est("", raw, false)
+    }
+    if m == "estb" {
+        return m96_lift_est("", raw, true)
+    }
+    // Branches and calls.
+    if m == "sjmp" || m == "br" || m == "ljmp" || m == "scall" || m == "lcall" {
+        return m96_lift_branch(insn, m, raw)
+    }
+    if m == "jbc" || m == "jbs" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(bitreg) = m96_parse_op(raw[0]) else { return .None }
+        if !(bitreg.kind is .Direct) {
+            return .None
+        }
+        let .Some(t) = m96_lift_target(insn, raw[1]) else { return .None }
+        let .Some(fall) = m96_fallthrough(insn) else { return .None }
+        let bitno: u64 = if insn.bytes.len() > 0 {
+            (insn.bytes[0] & 0x07).to_u64()
+        } else {
+            0
+        }
+        let b = m96_rf_load_byte("", bitreg.addr, "__a")
+        let b = m96_add(b, "__c")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, m96_imm_tok(bitno))
+        let b = m96_add(b, ">>")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "&")
+        if m == "jbc" {
+            let b2 = m96_add(b, "0")
+            let b2 = m96_add(b2, "==")
+            b = b2
+        }
+        let b = m96_add(b, "=")
+        return .Some(m96_branch_cond(b, "__c", fall, t))
+    }
+    if m == "djnz" {
+        if raw.len() != 2 {
+            return .None
+        }
+        let .Some(reg) = m96_parse_op(raw[0]) else { return .None }
+        if !(reg.kind is .Direct) {
+            return .None
+        }
+        let .Some(t) = m96_lift_target(insn, raw[1]) else { return .None }
+        let .Some(fall) = m96_fallthrough(insn) else { return .None }
+        let b = m96_rf_load_byte("", reg.addr, "__a")
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "__a")
+        let b = m96_add(b, "0x1")
+        let b = m96_add(b, "-")
+        let b = m96_add(b, "0xff")
+        let b = m96_add(b, "&")
+        let b = m96_add(b, "=")
+        let b = m96_rf_store_byte(b, reg.addr, "__r")
+        let b = m96_add(b, "__c")
+        let b = m96_add(b, "__r")
+        let b = m96_add(b, "0")
+        let b = m96_add(b, "!=")
+        let b = m96_add(b, "=")
+        return .Some(m96_branch_cond(b, "__c", fall, t))
+    }
+    if m == "jnst" || m == "jnh" || m == "jgt" || m == "jnc" || m == "jnvt" || m == "jnv"
+        || m == "jge" || m == "jne" || m == "jst" || m == "jh" || m == "jle" || m == "jc"
+        || m == "jvt" || m == "jv" || m == "jlt" || m == "je" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(t) = m96_lift_target(insn, raw[0]) else { return .None }
+        let .Some(fall) = m96_fallthrough(insn) else { return .None }
+        let .Some(cond) = m96_branch_cond_expr(m) else { return .None }
+        return .Some(m96_branch_cond(cond, "__c", fall, t))
+    }
+    // Stack.
+    if m == "push" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(op) = m96_parse_op(raw[0]) else { return .None }
+        if op.kind is .Indirect || op.kind is .IndirectInc {
+            return .None
+        }
+        let b = m96_read_op("", op, false, "__r")?
+        return .Some(m96_push_word(b, "__r"))
+    }
+    if m == "pop" {
+        if raw.len() != 1 {
+            return .None
+        }
+        let .Some(op) = m96_parse_op(raw[0]) else { return .None }
+        if !(op.kind is .Direct) && !(op.kind is .Indexed) {
+            return .None
+        }
+        let b = m96_pop_word("", "__r")
+        return m96_write_op(b, op, false, "__r")
+    }
+    // ALU/move/compare/store 2-op and 3-op forms.
+    let is_alu_name = m == "and" || m == "andb" || m == "add" || m == "addb" || m == "sub"
+        || m == "subb" || m == "or" || m == "orb" || m == "xor" || m == "xorb" || m == "cmp"
+        || m == "cmpb" || m == "addc" || m == "addcb" || m == "subc" || m == "subcb"
+        || m == "mul" || m == "mulu" || m == "mulb" || m == "mulub" || m == "div" || m == "divu"
+        || m == "divb" || m == "divub" || m == "ld" || m == "ldb" || m == "ldbze" || m == "ldbse"
+        || m == "st" || m == "stb"
+    if !is_alu_name {
+        return .None
+    }
+    let byte = m == "andb" || m == "addb" || m == "subb" || m == "orb" || m == "xorb"
+        || m == "cmpb" || m == "addcb" || m == "subcb" || m == "mulb" || m == "mulub"
+        || m == "divb" || m == "divub" || m == "ldb" || m == "ldbze" || m == "ldbse"
+        || m == "stb"
+    if raw.len() == 3 {
+        return m96_lift_alu("", m, raw, byte, true)
+    }
+    if raw.len() == 2 {
+        return m96_lift_alu("", m, raw, byte, false)
+    }
+    .None
+}
+
+/// Decodes and lifts one MCS-96 instruction at `addr` from `img` (`.None` when undecodable
+/// or unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_mcs96_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 7) else { return .None }
+    let .Some(insn) = decode_mcs96(buf.view_of(), addr) else { return .None }
+    lift_mcs96(insn)
+}
