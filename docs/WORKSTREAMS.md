@@ -391,6 +391,22 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-39.15 | `WS-39.15-msp430-lift.md` | MSP430 → ESIL lifter (`engine/msp430_lift.blood`) | DONE |
 | WS-39.16 | `WS-39.16-xap-lift.md` | XAP → ESIL lifter (`engine/xap_lift.blood`) | DONE |
 
+### Wave 40 — Integration V, full lifter coverage, PDB lines pane (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-40.1 | `WS-40.1-engine-integration-v.md` | Dispatch for RL78/H8/500/MCS-96/OR1K/LoongArch/Xtensa/65816/6800 (`engine/{types,arch,anal,abi}.blood`) | DONE |
+| WS-40.2 | `WS-40.2-lift-integration-v.md` | SPARC/8051/Game Boy/SuperH/MSP430/XAP lifters in `emulate_any` | DONE |
+| WS-40.3 | `WS-40.3-i8080-h8300-lift.md` | Intel 8080 + H8/300H ESIL lifters (`i8080_lift`, `h8300_lift`) + lint cleanup | DONE |
+| WS-40.4 | `WS-40.4-m6809-v810-spc700-lift.md` | 6809/V810/SPC700 ESIL lifters | DONE |
+| WS-40.5 | `WS-40.5-m6800-m65816-lift.md` | Motorola 6800 + WDC 65816 ESIL lifters | DONE |
+| WS-40.6 | `WS-40.6-rl78-h8500-lift.md` | RL78 + H8/500 ESIL lifters | DONE |
+| WS-40.7 | `WS-40.7-mcs96-or1k-lift.md` | MCS-96 + OpenRISC 1000 ESIL lifters | DONE |
+| WS-40.8 | `WS-40.8-loongarch-xtensa-lift.md` | LoongArch + Xtensa ESIL lifters | DONE |
+| WS-40.9 | `WS-40.9-mcp-integration-v.md` | MCP `lift_instruction` for all lifters, catalog descriptions, `open_raw` new archs (191 tools) | DONE |
+| WS-40.10 | `WS-40.10-tui-integration-v.md` | TUI `--raw` new archs, bounded PDB lines pane + `:pdb`/`:pdblines` | DONE |
+| WS-40.11 | `WS-40.11-emulate-new-archs.md` | 13 new archs wired into `emulate_any` | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

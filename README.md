@@ -16,7 +16,8 @@ for the full scope, phases, and workstreams.
 > `0.0.25`. The repo currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/
 > Intel-HEX/S-record/ROM-cartridge-header loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/
 > m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy/i8080/H8/300H/6809/V810/SPC700/RL78/H8/500/MCS-96/
-> OpenRISC/LoongArch/Xtensa/65816/6800 + JVM + .NET CIL decoders with ESIL lifters and emulation,
+> OpenRISC/LoongArch/Xtensa/65816/6800 + JVM + .NET CIL decoders with ESIL lifters (all decoders) and
+> `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
 > xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 191 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
@@ -38,8 +39,10 @@ for the full scope, phases, and workstreams.
   assembler), MIPS/PPC (LE+BE, mini assemblers), SPARC (mini assembler), 6502, Z80, m68k,
   8051, SuperH, V850, S390, XAP, MSP430, Game Boy LR35902, Intel 8080, H8/300H, 6809, V810,
   SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800
-  decoders and .NET CIL bytecode; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters
-  (incl. 8051/Game Boy/SuperH/MSP430/XAP modules) and bounded emulation; 6502/Z80 mini
+  decoders and .NET CIL bytecode; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for
+  every decoded architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/
+  8051/Game Boy/SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/
+  OR1K/LoongArch/Xtensa) and bounded multi-arch emulation (`emulate_any`); 6502/Z80 mini
   assemblers; pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
   with CFG structuring, type recovery and expression simplification; static analysis
   (function discovery, blocks,
@@ -99,7 +102,7 @@ for the full scope, phases, and workstreams.
   themes/keymaps (`:theme`, `:keymap`), live local debug commands
   (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
   certificate summary (`:pecert`), byte-pattern search (`:search bytes <hex>`), image hash
-  summary (`:hash`), PDB line-info summary (`:pdb <path>`), local `:open <path>`, config
+  summary (`:hash`), PDB C13 lines pane (`:pdb <path>`, `:pane pdb`/`:pdblines`), local `:open <path>`, config
   updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
   N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
   the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel

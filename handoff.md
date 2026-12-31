@@ -4,19 +4,19 @@ Reconnect document for the autonomous porting session. Keep this tracked on `ori
 fresh session can resume without chat history. This is working handoff material, not release
 documentation.
 
-## Current state (2026-12-30, session cleaned up)
+## Current state (2026-12-31, session cleaned up)
 
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-39 integrated on `main` (post-v0.5.0); Wave 39 is the latest integrated wave.
+- Waves 25-40 integrated on `main` (post-v0.5.0); Wave 40 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-39 are post-v0.5.0 on main.
-- Gates passing after Wave 39: `blood check`, `blood lint` (0 findings), `blood test`
-  (**2554 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-40 are post-v0.5.0 on main.
+- Gates passing after Wave 40: `blood check`, `blood lint` (0 findings), `blood test`
+  (**2718 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (191 tools, 1181 calls, server alive/state unchanged) + secret scan (886 files) pass.
+  (191 tools, 1181 calls, server alive/state unchanged) + secret scan (927 files) pass.
 - MCP catalog: **191 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
@@ -80,6 +80,12 @@ documentation.
   tools); TUI M68K Pseudo, `:pdb` summary, `--raw` new arch names; RL78, H8/500, MCS-96,
   OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800 decoders; 8051/Game Boy/SuperH/
   MSP430/XAP ESIL lifter modules.
+- **Wave 40**: dispatch for RL78/H8/500/MCS-96/OR1K/LoongArch/Xtensa/65816/6800; SPARC/8051/
+  Game Boy/SuperH/MSP430/XAP lifters wired into `emulate_any`; ESIL lifters for i8080, H8/300H,
+  6809, V810, SPC700, 6800, 65816, RL78, H8/500, MCS-96, OR1K, LoongArch, Xtensa; all 13 new
+  archs wired into `emulate_any`; MCP `lift_instruction` covers every lifted arch and `open_raw`
+  accepts all new arch names (191 tools); TUI `--raw` new arch names and bounded PDB lines pane
+  (`:pdb`/`:pdblines`/`:pane pdb`); lint cleanup for 40.3 lift helpers.
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -183,8 +189,9 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   assembler), 6502/Z80 (mini assemblers), m68k, AVR, 8051, SH, V850, S390, XAP, MSP430, Game
   Boy, i8080, H8/300H, 6809, V810, SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch,
   Xtensa, WDC 65816, 6800, Dalvik, WASM; ESIL VM + lifters/emulation for x86-64/AArch64/ARM/
-  Thumb/MIPS/PPC/RISC-V/6502/Z80/m68k/AVR/SPARC plus lifter modules for 8051/Game Boy/SuperH/
-  MSP430/XAP; analysis (functions/blocks/xrefs/callgraph/CFG/dataflow x86+AArch64+RISC-V/
+  Thumb/MIPS/PPC/RISC-V/6502/Z80/m68k/AVR/SPARC/8051/Game Boy/SuperH/MSP430/XAP/i8080/H8/300H/
+  6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/Xtensa (`emulate_any`); analysis
+  (functions/blocks/xrefs/callgraph/CFG/dataflow x86+AArch64+RISC-V/
   SSA IR/stackvars/switch/ABI/noreturn/signatures/types calling-convention+struct recovery/
   data xrefs multi-arch/RTTI/classes/vtables/FLIRT/magic/diff/ROP/multi-arch ROP/heap/
   basefind/hashes/entropy); decompilers (x86-64, AArch64, ARM/Thumb, MIPS, RISC-V, PPC, SPARC,
@@ -201,21 +208,21 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 - `packages/blure.tui`: panes Sections/Functions/Imports/Exports/Strings/Disassembly/Hexdump/
   Xrefs(code/data)/Types/Graph(CFG/call)/Annotations/Pseudo(structured x86-64/AArch64/ARM/Thumb/
   MIPS/PPC/RISC-V/SPARC/M68K/WASM + flat)/Vtables/Debug/Plugins/Dwarf/Dataflow/Segments/Relocs/
-  Resources/Structs/Callconv; themes/keymaps runtime; console commands (`:method`, `:pecert`,
-  `:hash`, `:pdb`, `:open`, `:search bytes`, `:config set`, `:plugin ...`, `:dbg ...`); live
+  Resources/Structs/Callconv/Pdb; themes/keymaps runtime; console commands (`:method`, `:pecert`,
+  `:hash`, `:pdb`, `:pdblines`, `:open`, `:search bytes`, `:config set`, `:plugin ...`, `:dbg ...`); live
   local ptrace + remote `/rpc/debug/*` debug; remote `--connect`; `--raw` CLI for raw firmware.
 - `packages/blure.debug`: Linux x86-64 ptrace backend/launch/procfs + pure AArch64 primitives.
 
 ## Known limitations / remaining work
 
-- **Integration backlog**: waves 36-39 finished the MCP/TUI backlog (arch dispatch through
-  SPC700, M68K decompiler, dataflow, assemblers, plugin tools, raw firmware, DWARF/PDB/CIL/
-  SSA/metadata/struct/callconv tools & panes, PDB C13 lines, 6502/Z80 asm). Only long-lived
+- **Integration backlog**: waves 36-40 finished the MCP/TUI backlog (arch dispatch through
+  6800/RL78/etc., M68K decompiler, dataflow, assemblers, plugin tools, raw firmware, DWARF/PDB/CIL/
+  SSA/metadata/struct/callconv tools & panes, PDB C13 lines + pane, 6502/Z80 asm, lifters everywhere). Only long-lived
   SSE/streaming remains blocked on the http package lacking a streaming response API.
-- **Next integration**: wire Wave 39 lifter modules (8051/Game Boy/SuperH/MSP430/XAP) into
-  generic `lift_instruction`/`emulate_multi` dispatch (and MCP description/tests); Wave 39
-  decoders are already dispatched. Lifters for remaining new arches (RL78/H8/500/MCS-96/
-  OR1K/LoongArch/Xtensa/65816/6800/i8080/H8/300H/6809/V810/SPC700) are still absent.
+- **Lifter/emulation gaps**: all decoded architectures now have ESIL lifters and
+  `lift_instruction`/`emulate_any` dispatch apart from `.X86` (32-bit), `.Dalvik`, `.Wasm`,
+  `.V850`, `.S390` (unsupported in `emulate_any`/lift); lifters remain documented subsets of
+  each decoder's ISA (see each module header for approximations/known gaps).
 - **Phase 2 static parity (large)**: many rizin arches still absent (alpha, arc, bpf, c166,
   chip8, cr16, ebc, hexagon, i4004, m680x, mcore, or1k done, prop, rx, snes/65816 done,
   tms320, tricore, vax, xcore, etc.) and existing decoders/assemblers are documented subsets
@@ -236,17 +243,14 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Wave 40 integration: wire Wave 39 lifters (8051/GB/SH/MSP430/XAP) into generic
-   `lift_instruction`/`emulate_multi` dispatch + MCP/TUI descriptions/tests; consider adding
-   lifters for the remaining new archs and a PDB-lines TUI pane if desired.
-2. Phase 2 depth: remaining rizin arches (alpha, arc, bpf/chip8/c166/cr16/etc. as feasible),
-   assemblers (8051/AVR/m68k/embedded), raw/BIOS/ROM/archive loader integration into
-   `Image.from_bytes`/TUI CLI, complete PDB/.NET/DEX/WASM details, multi-arch switch tables,
-   decompiler quality (WASM/embedded), TUI panes/dialogs/preferences, projects/multi-binary,
-   plugin native runtime.
-3. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
+1. Phase 2 depth: remaining rizin arches (alpha, arc, bpf/chip8/c166/cr16/etc. as feasible),
+   assemblers (8051/AVR/m68k/embedded + new archs), raw/BIOS/ROM/archive loader integration
+   into `Image.from_bytes`/TUI CLI, complete PDB/.NET/DEX/WASM details, multi-arch switch
+   tables, decompiler quality/coverage (embedded/new archs, WASM), TUI panes/dialogs/
+   preferences, projects/multi-binary, plugin native runtime.
+2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
    files, watchpoints.
-4. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.
+3. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.
 
 ## Blood 0.0.25 notes / gotchas
 
@@ -277,7 +281,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (2554 tests / 191 tools expected).
+2. Run the full gate above to confirm baseline (2718 tests / 191 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.
