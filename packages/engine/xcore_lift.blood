@@ -1,0 +1,848 @@
+/// XMOS XCore (XS3, 32-bit little-endian) → ESIL lifter: turns one decoded `Instruction`
+/// from `xcore.blood` into a comma-separated expression that `engine.eval_esil` (il.blood) can
+/// run. Pure and deterministic: the same instruction always gives the same string. Unsupported,
+/// `???`, malformed or oversized instructions return `.None`; no input can trap.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `r0`-`r11`, `cp`, `dp`, `sp`, `lr` and `pc` are 32-bit registers. Every write is masked
+///   with `0xffffffff`; reads used by comparisons, shifts, memory addresses and branches are
+///   masked to 32 bits as well. Ordinary instructions do not advance `pc`.
+/// - XCore has no condition flags. `cmp`, `lss` and `lsu` write a 0/1 boolean into the
+///   destination register. `cmp` compares the low 32 bits for equality; `lss` is a signed
+///   32-bit less-than (implemented by flipping bit 31 before an unsigned compare); `lsu` is an
+///   unsigned 32-bit less-than. `bt`/`bf` test bit 0 of the condition register (true when set).
+/// - Register shifts (`shl`, `shr`, `asr`) use the low 5 bits of the shift-count register;
+///   immediate shifts (`lshl`, `lshr`, `ashr`) use the decoded bit position verbatim (up to
+///   32). `asr`/`ashr` sign-extend the 32-bit source through scratch `__t`/`__r`.
+/// - Memory is a flat byte-addressed little-endian space with a 32-bit wrapped effective
+///   address `(base + index_or_imm) & 0xffffffff`. `ld`/`ldw` load 4 bytes, `ld16` loads 2
+///   bytes sign-extended to 32 bits, and `ldb` loads 1 byte zero-extended. `st`/`stw` store
+///   the low 4 bytes, `st16` the low 2 bytes and `stb` the low byte.
+/// - Control flow uses fallthrough `(addr + size) & 0xffffffff`. Direct branches (`bu`,
+///   `ljmp`, `bl target`, `lcall`) require the decoded `.target` to match the printed operand
+///   and write `pc` to it; `bt`/`bf` first write fallthrough then conditionally overwrite
+///   `pc` with the target. `bl`/`lcall`/`kcall` write fallthrough into `lr` before transferring
+///   control. `ret`/`retsp`/`kret` set `pc = lr`; `retsp imm` additionally approximates the
+///   stack adjustment as `sp = (sp + imm) & 0xffffffff` (immediate treated as bytes).
+///   `jmp rN` sets `pc = rN`; `br rN` is a relative branch approximated as
+///   `pc = fallthrough + (rN << 1)` (the register offset is scaled by the 2-byte issue width
+///   like decoded immediate displacements); `bl rN`/`kcall rN` link fallthrough into `lr` and
+///   set `pc = rN`.
+/// - Channel/port control instructions are approximated as 32-bit register transfers in
+///   printed operand order: `setd`/`getd`/`getc` (`dst = src`) and `setc` (`dst = value`,
+///   register or immediate). Their hardware side effects are not modeled. Synchronous or
+///   privileged operations with unmodeled state (`chkct`, `outct`, `int`, `freer`, `dcall`,
+///   `dret`, `krest`) return `.None`. XCore XS3 has no rotate instruction, so `rol`/`ror` and
+///   any other unknown mnemonics also return `.None`.
+///
+/// Scratch registers `__ea` (effective address), `__v` (memory value), `__a` (masked source),
+/// `__n` (shift count), `__t` (sign bit) and `__r` (arithmetic-shift result) are written by
+/// lifts and stay in the resulting `IlState.regs`. Expressions consume their operands and stay
+/// well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const XCL_MAX_MNEMONIC: u64 = 12
+/// Longest full operand text accepted; longer text is rejected before scanning.
+priv const XCL_MAX_TEXT: u64 = 96
+/// Longest single comma-separated operand accepted.
+priv const XCL_MAX_PART: u64 = 80
+/// Longest numeric literal accepted.
+priv const XCL_MAX_NUM: u64 = 24
+/// Most top-level comma-separated operands accepted.
+priv const XCL_MAX_PARTS: u64 = 3
+priv const XCL_MASK32: u64 = 0xffffffff
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn xcl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn xcl_imm_tok(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+priv fn xcl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn xcl_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > XCL_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if xcl_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses a non-negative `0x`-hex or decimal literal.
+priv fn xcl_parse_num(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > XCL_MAX_NUM {
+        return .None
+    }
+    if text.len() > 2 && text.byte(0) == '0' && (text.byte(1) == 'x' || text.byte(1) == 'X') {
+        return xcl_parse_digits(text[2..], 16)
+    }
+    xcl_parse_digits(text, 10)
+}
+
+/// Parses a decoder register name (`r0`-`r11`, `cp`, `dp`, `sp`, `lr`, `pc`), rejecting
+/// leading zeros and out-of-range numbers.
+priv fn xcl_parse_reg(text: str) -> Option<str> {
+    if text == "cp" {
+        return .Some("cp")
+    }
+    if text == "dp" {
+        return .Some("dp")
+    }
+    if text == "sp" {
+        return .Some("sp")
+    }
+    if text == "lr" {
+        return .Some("lr")
+    }
+    if text == "pc" {
+        return .Some("pc")
+    }
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    if text.len() == 3 && text.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if !xcl_is_digit(b) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 11 {
+        return .None
+    }
+    .Some("r${val}")
+}
+
+/// Splits top-level comma-separated operands (brackets group memory offsets) into at most
+/// `XCL_MAX_PARTS` trimmed non-empty parts; rejects unbalanced delimiters and oversized text.
+priv fn xcl_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > XCL_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= XCL_MAX_PARTS - 1 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > XCL_MAX_PART {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= XCL_MAX_PARTS {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > XCL_MAX_PART {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Parsed `rB[rC]` or `rB[imm]` memory operand.
+priv struct XclMem {
+    base: str
+    off_is_reg: bool
+    off_reg: str
+    imm: u64
+}
+
+priv fn xcl_parse_mem(text: str) -> Option<XclMem> {
+    let n = text.len()
+    if n < 5 || n > XCL_MAX_PART {
+        return .None
+    }
+    if text.byte(n - 1) != ']' {
+        return .None
+    }
+    let open: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < n - 1 {
+        let b = text.byte(i)
+        if b == '[' {
+            if found {
+                return .None
+            }
+            open = i
+            found = true
+        } else if b == ']' {
+            return .None
+        }
+        i += 1
+    }
+    if !found || open == 0 {
+        return .None
+    }
+    let base_text = text[0..open].trim().clone()
+    let .Some(base) = xcl_parse_reg(base_text) else { return .None }
+    let inner = text[open + 1..n - 1].trim().clone()
+    if inner.is_empty() || inner.len() > XCL_MAX_NUM {
+        return .None
+    }
+    let maybe_reg = xcl_parse_reg(inner)
+    if maybe_reg is .Some(_) {
+        let .Some(off) = maybe_reg else { return .None }
+        return .Some(XclMem {
+            base: base,
+            off_is_reg: true,
+            off_reg: off,
+            imm: 0,
+        })
+    }
+    let .Some(imm) = xcl_parse_num(inner) else { return .None }
+    if imm > XCL_MASK32 {
+        return .None
+    }
+    .Some(XclMem {
+        base: base,
+        off_is_reg: false,
+        off_reg: "",
+        imm: imm,
+    })
+}
+
+/// Emits `dst = src & 0xffffffff` (plain assignment; no extra mask token).
+priv fn xcl_assign(out: str, dst: str, expr: str) -> str {
+    let b = xcl_add(out, dst)
+    let b2 = xcl_add(b, expr)
+    xcl_add(b2, "=")
+}
+
+/// Appends tokens pushing `reg & 0xffffffff`.
+priv fn xcl_push_reg32(out: str, reg: str) -> str {
+    let b = xcl_add(out, reg)
+    b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    xcl_add(b, "&")
+}
+
+/// Appends tokens pushing a 32-bit value operand (register or bounded immediate).
+priv fn xcl_push_value32(out: str, text: str, allow_imm: bool) -> Option<str> {
+    let maybe_reg = xcl_parse_reg(text)
+    if maybe_reg is .Some(_) {
+        let .Some(r) = maybe_reg else { return .None }
+        return .Some(xcl_push_reg32(out, r))
+    }
+    if !allow_imm {
+        return .None
+    }
+    let .Some(v) = xcl_parse_num(text) else { return .None }
+    if v > XCL_MASK32 {
+        return .None
+    }
+    .Some(xcl_add(out, xcl_imm_tok(v)))
+}
+
+/// Emits `dst = src` for two register operands.
+priv fn xcl_lift_mov(ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(src) = xcl_parse_reg(ops[1]) else { return .None }
+    let b = xcl_add("", dst)
+    let b2 = xcl_push_reg32(b, src)
+    .Some(xcl_add(b2, "="))
+}
+
+/// Emits `dst = value` for two operands where the source may be a register or immediate.
+priv fn xcl_lift_set(ops: Vec<str>) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let b = xcl_add("", dst)
+    let b2 = xcl_push_value32(b, ops[1], true)?
+    .Some(xcl_add(b2, "="))
+}
+
+/// Emits `dst = (src +/- 1) & 0xffffffff`.
+priv fn xcl_lift_incdec(ops: Vec<str>, op: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(src) = xcl_parse_reg(ops[1]) else { return .None }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, src)
+    let b = xcl_add(b, "0x1")
+    let b = xcl_add(b, op)
+    let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    let b = xcl_add(b, "&")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `dst = ((lhs & mask) op rhs) & mask`.
+priv fn xcl_lift_binop(ops: Vec<str>, op: str, allow_imm_rhs: bool) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(lhs) = xcl_parse_reg(ops[1]) else { return .None }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_push_value32(b, ops[2], allow_imm_rhs)?
+    let b = xcl_add(b, op)
+    let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    let b = xcl_add(b, "&")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `dst = (lhs == rhs)` comparing low 32 bits (result 0/1).
+priv fn xcl_lift_cmp(ops: Vec<str>) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(lhs) = xcl_parse_reg(ops[1]) else { return .None }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_push_value32(b, ops[2], true)?
+    let b = xcl_add(b, "==")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `dst = (signed32(lhs) < signed32(rhs))` (result 0/1).
+priv fn xcl_lift_lss(ops: Vec<str>) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(lhs) = xcl_parse_reg(ops[1]) else { return .None }
+    let .Some(rhs) = xcl_parse_reg(ops[2]) else { return .None }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_add(b, "0x80000000")
+    let b = xcl_add(b, "^")
+    let b = xcl_push_reg32(b, rhs)
+    let b = xcl_add(b, "0x80000000")
+    let b = xcl_add(b, "^")
+    let b = xcl_add(b, "<")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `dst = (unsigned32(lhs) < unsigned32(rhs))` (result 0/1).
+priv fn xcl_lift_lsu(ops: Vec<str>) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(lhs) = xcl_parse_reg(ops[1]) else { return .None }
+    let .Some(rhs) = xcl_parse_reg(ops[2]) else { return .None }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_push_reg32(b, rhs)
+    let b = xcl_add(b, "<")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `not` (`dst = ~src & 0xffffffff`) or `neg` (`dst = -src & 0xffffffff`).
+priv fn xcl_lift_unary(ops: Vec<str>, m: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(src) = xcl_parse_reg(ops[1]) else { return .None }
+    if m == "not" {
+        let b = xcl_add("", dst)
+        let b = xcl_push_reg32(b, src)
+        let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+        let b = xcl_add(b, "^")
+        return .Some(xcl_add(b, "="))
+    }
+    let b = xcl_add("", dst)
+    let b = xcl_add(b, "0x0")
+    let b = xcl_push_reg32(b, src)
+    let b = xcl_add(b, "-")
+    let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    let b = xcl_add(b, "&")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits a 32-bit arithmetic right shift into `dst` using scratch `__a`, `__n`, `__t`, `__r`.
+/// `amt_tok` is a register name (masked to 5 bits when `amt_is_imm` is false) or an immediate.
+priv fn xcl_lift_asr(out: str, amt_is_imm: bool, dst: str, lhs: str, amt_tok: str) -> str {
+    let b = xcl_add(out, "__a")
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_add(b, "=")
+    let b2 = xcl_add(b, "__n")
+    let b2 = xcl_add(b2, amt_tok)
+    if !amt_is_imm {
+        b2 = xcl_add(b2, "0x1f")
+        b2 = xcl_add(b2, "&")
+    }
+    let b2 = xcl_add(b2, "=")
+    let b3 = xcl_add(b2, "__t")
+    let b3 = xcl_add(b3, "__a")
+    let b3 = xcl_add(b3, "0x1f")
+    let b3 = xcl_add(b3, ">>")
+    let b3 = xcl_add(b3, "=")
+    let b4 = xcl_add(b3, "__r")
+    let b4 = xcl_add(b4, "__a")
+    let b4 = xcl_add(b4, "__n")
+    let b4 = xcl_add(b4, ">>")
+    let b4 = xcl_add(b4, "__t")
+    let b4 = xcl_add(b4, xcl_imm_tok(XCL_MASK32))
+    let b4 = xcl_add(b4, "0x20")
+    let b4 = xcl_add(b4, "__n")
+    let b4 = xcl_add(b4, "-")
+    let b4 = xcl_add(b4, "<<")
+    let b4 = xcl_add(b4, "*")
+    let b4 = xcl_add(b4, "|")
+    let b4 = xcl_add(b4, xcl_imm_tok(XCL_MASK32))
+    let b4 = xcl_add(b4, "&")
+    let b4 = xcl_add(b4, "=")
+    let b5 = xcl_add(b4, dst)
+    let b5 = xcl_add(b5, "__r")
+    xcl_add(b5, "=")
+}
+
+/// Emits `shl`/`shr`/`asr` with a register shift count masked to 5 bits.
+priv fn xcl_lift_regshift(ops: Vec<str>, m: str) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(lhs) = xcl_parse_reg(ops[1]) else { return .None }
+    let .Some(rhs) = xcl_parse_reg(ops[2]) else { return .None }
+    if m == "asr" {
+        return .Some(xcl_lift_asr("", false, dst, lhs, rhs))
+    }
+    let op = if m == "shl" { "<<" } else { ">>" }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_add(b, rhs)
+    let b = xcl_add(b, "0x1f")
+    let b = xcl_add(b, "&")
+    let b = xcl_add(b, op)
+    let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    let b = xcl_add(b, "&")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `lshl`/`lshr`/`ashr` with a decoded immediate bit position (0..32).
+priv fn xcl_lift_imm_shift(ops: Vec<str>, m: str) -> Option<str> {
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(lhs) = xcl_parse_reg(ops[1]) else { return .None }
+    let .Some(imm) = xcl_parse_num(ops[2]) else { return .None }
+    if imm > 32 {
+        return .None
+    }
+    if m == "ashr" {
+        return .Some(xcl_lift_asr("", true, dst, lhs, xcl_imm_tok(imm)))
+    }
+    let op = if m == "lshl" { "<<" } else { ">>" }
+    let b = xcl_add("", dst)
+    let b = xcl_push_reg32(b, lhs)
+    let b = xcl_add(b, xcl_imm_tok(imm))
+    let b = xcl_add(b, op)
+    let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    let b = xcl_add(b, "&")
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `__ea = (base + offset) & 0xffffffff`.
+priv fn xcl_ea(out: str, mem: XclMem) -> str {
+    let b = xcl_add(out, "__ea")
+    let b = xcl_push_reg32(b, mem.base)
+    let b = if mem.off_is_reg {
+        xcl_push_reg32(b, mem.off_reg)
+    } else {
+        xcl_add(b, xcl_imm_tok(mem.imm))
+    }
+    let b = xcl_add(b, "+")
+    let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+    let b = xcl_add(b, "&")
+    xcl_add(b, "=")
+}
+
+/// Loads `width` little-endian bytes at `__ea` into `__v`, zero-extended.
+priv fn xcl_load_bytes(out: str, width: u64) -> str {
+    let b = xcl_assign(out, "__v", "[__ea]")
+    let j: u64 = 1
+    while j < width {
+        b = xcl_assign(b, "__ea", "__ea,0x1,+,0xffffffff,&")
+        b = xcl_assign(b, "__v", "__v,[__ea],${xcl_imm_tok(j * 8)},<<,|")
+        j += 1
+    }
+    b
+}
+
+/// Stores the low `width` bytes of `__v` at `__ea`, advancing `__ea` after each byte.
+priv fn xcl_store_bytes(out: str, width: u64) -> str {
+    let b = out.clone()
+    let j: u64 = 0
+    while j < width {
+        b = xcl_add(b, "__v")
+        b = xcl_add(b, "=[__ea]")
+        if j + 1 < width {
+            b = xcl_assign(b, "__ea", "__ea,0x1,+,0xffffffff,&")
+            b = xcl_assign(b, "__v", "__v,0x8,>>")
+        }
+        j += 1
+    }
+    b
+}
+
+/// Lifts a load (`ld`, `ldw`, `ld16`, `ldb`) with width and optional 16-bit sign extension.
+priv fn xcl_lift_load(ops: Vec<str>, width: u64, signed16: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(dst) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(mem) = xcl_parse_mem(ops[1]) else { return .None }
+    let b = xcl_ea("", mem)
+    let b = xcl_load_bytes(b, width)
+    if signed16 {
+        let b2 = xcl_add(b, dst)
+        let b2 = xcl_add(b2, "__v")
+        let b2 = xcl_add(b2, "0x8000")
+        let b2 = xcl_add(b2, "^")
+        let b2 = xcl_add(b2, "0x8000")
+        let b2 = xcl_add(b2, "-")
+        let b2 = xcl_add(b2, xcl_imm_tok(XCL_MASK32))
+        let b2 = xcl_add(b2, "&")
+        return .Some(xcl_add(b2, "="))
+    }
+    let b2 = xcl_add(b, dst)
+    let b2 = xcl_add(b2, "__v")
+    let b2 = xcl_add(b2, xcl_imm_tok(XCL_MASK32))
+    let b2 = xcl_add(b2, "&")
+    .Some(xcl_add(b2, "="))
+}
+
+/// Lifts a store (`st`, `stw`, `st16`, `stb`) with width mask.
+priv fn xcl_lift_store(ops: Vec<str>, width: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(src) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(mem) = xcl_parse_mem(ops[1]) else { return .None }
+    let mask: u64 = if width == 1 {
+        0xff
+    } else if width == 2 {
+        0xffff
+    } else {
+        XCL_MASK32
+    }
+    let b = xcl_ea("", mem)
+    let b = xcl_add(b, "__v")
+    let b = xcl_add(b, src)
+    let b = xcl_add(b, xcl_imm_tok(mask))
+    let b = xcl_add(b, "&")
+    let b = xcl_add(b, "=")
+    .Some(xcl_store_bytes(b, width))
+}
+
+priv fn xcl_fallthrough(insn: Instruction) -> u64 {
+    insn.addr.wrapping_add(insn.size) & XCL_MASK32
+}
+
+/// Validates a direct branch target operand against the decoded `.target`.
+priv fn xcl_target(insn: Instruction, text: str) -> Option<u64> {
+    if text.is_empty() || text.byte(0) == '-' {
+        return .None
+    }
+    let .Some(parsed) = xcl_parse_num(text) else { return .None }
+    let .Some(target) = insn.target else { return .None }
+    if parsed != target {
+        return .None
+    }
+    .Some(target & XCL_MASK32)
+}
+
+/// Emits `pc = fallthrough; cond ? { pc = target }` for `bt`/`bf`.
+priv fn xcl_lift_cond_branch(insn: Instruction, ops: Vec<str>, m: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(reg) = xcl_parse_reg(ops[0]) else { return .None }
+    let .Some(target) = xcl_target(insn, ops[1]) else { return .None }
+    let fall = xcl_fallthrough(insn)
+    let b = xcl_add("", "pc")
+    let b = xcl_add(b, xcl_imm_tok(fall))
+    let b = xcl_add(b, "=")
+    let b = xcl_add(b, reg)
+    let b = xcl_add(b, "0x1")
+    let b = xcl_add(b, "&")
+    if m == "bf" {
+        b = xcl_add(b, "!")
+    }
+    let b = xcl_add(b, "?{")
+    let b = xcl_add(b, "pc")
+    let b = xcl_add(b, xcl_imm_tok(target))
+    let b = xcl_add(b, "=")
+    .Some(xcl_add(b, "}"))
+}
+
+/// Emits a direct unconditional branch/call (`pc = target`, optionally linking fallthrough).
+priv fn xcl_lift_direct(insn: Instruction, ops: Vec<str>, link: bool) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(target) = xcl_target(insn, ops[0]) else { return .None }
+    let b = ""
+    if link {
+        b = xcl_add(b, "lr")
+        b = xcl_add(b, xcl_imm_tok(xcl_fallthrough(insn)))
+        b = xcl_add(b, "=")
+    }
+    let b = xcl_add(b, "pc")
+    let b = xcl_add(b, xcl_imm_tok(target))
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits a register-indirect call (`lr = fallthrough; pc = reg`).
+priv fn xcl_lift_call_reg(insn: Instruction, ops: Vec<str>) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(reg) = xcl_parse_reg(ops[0]) else { return .None }
+    let b = xcl_add("", "lr")
+    let b = xcl_add(b, xcl_imm_tok(xcl_fallthrough(insn)))
+    let b = xcl_add(b, "=")
+    let b = xcl_add(b, "pc")
+    let b = xcl_push_reg32(b, reg)
+    .Some(xcl_add(b, "="))
+}
+
+/// Emits `pc = lr & 0xffffffff`.
+priv fn xcl_lift_ret(out: str) -> str {
+    let b = xcl_add(out, "pc")
+    let b = xcl_push_reg32(b, "lr")
+    xcl_add(b, "=")
+}
+
+/// Lifts one decoded XCore instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/unknown/malformed instructions (never traps).
+pub fn lift_xcore(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > XCL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > XCL_MAX_TEXT {
+        return .None
+    }
+    if insn.size != 2 && insn.size != 4 {
+        return .None
+    }
+    if m == "???" {
+        return .None
+    }
+    let .Some(ops) = xcl_split_ops(insn.operands) else { return .None }
+    if m == "nop" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some("")
+    }
+    if m == "mov" {
+        return xcl_lift_mov(ops)
+    }
+    if m == "inc" {
+        return xcl_lift_incdec(ops, "+")
+    }
+    if m == "dec" {
+        return xcl_lift_incdec(ops, "-")
+    }
+    if m == "add" {
+        return xcl_lift_binop(ops, "+", true)
+    }
+    if m == "sub" {
+        return xcl_lift_binop(ops, "-", true)
+    }
+    if m == "and" {
+        return xcl_lift_binop(ops, "&", false)
+    }
+    if m == "or" {
+        return xcl_lift_binop(ops, "|", false)
+    }
+    if m == "xor" {
+        return xcl_lift_binop(ops, "^", false)
+    }
+    if m == "mul" {
+        return xcl_lift_binop(ops, "*", false)
+    }
+    if m == "cmp" {
+        return xcl_lift_cmp(ops)
+    }
+    if m == "lss" {
+        return xcl_lift_lss(ops)
+    }
+    if m == "lsu" {
+        return xcl_lift_lsu(ops)
+    }
+    if m == "not" || m == "neg" {
+        return xcl_lift_unary(ops, m)
+    }
+    if m == "shl" || m == "shr" || m == "asr" {
+        return xcl_lift_regshift(ops, m)
+    }
+    if m == "lshl" || m == "lshr" || m == "ashr" {
+        return xcl_lift_imm_shift(ops, m)
+    }
+    if m == "ld" || m == "ldw" {
+        return xcl_lift_load(ops, 4, false)
+    }
+    if m == "ld16" {
+        return xcl_lift_load(ops, 2, true)
+    }
+    if m == "ldb" {
+        return xcl_lift_load(ops, 1, false)
+    }
+    if m == "st" || m == "stw" {
+        return xcl_lift_store(ops, 4)
+    }
+    if m == "st16" {
+        return xcl_lift_store(ops, 2)
+    }
+    if m == "stb" {
+        return xcl_lift_store(ops, 1)
+    }
+    if m == "bt" || m == "bf" {
+        return xcl_lift_cond_branch(insn, ops, m)
+    }
+    if m == "bu" || m == "ljmp" {
+        return xcl_lift_direct(insn, ops, false)
+    }
+    if m == "bl" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let maybe_reg = xcl_parse_reg(ops[0])
+        if maybe_reg is .Some(_) {
+            return xcl_lift_call_reg(insn, ops)
+        }
+        return xcl_lift_direct(insn, ops, true)
+    }
+    if m == "lcall" {
+        return xcl_lift_direct(insn, ops, true)
+    }
+    if m == "kcall" {
+        return xcl_lift_call_reg(insn, ops)
+    }
+    if m == "ret" || m == "kret" {
+        if ops.len() != 0 {
+            return .None
+        }
+        return .Some(xcl_lift_ret(""))
+    }
+    if m == "retsp" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(imm) = xcl_parse_num(ops[0]) else { return .None }
+        if imm > XCL_MASK32 {
+            return .None
+        }
+        let b = xcl_add("", "sp")
+        let b = xcl_add(b, "sp")
+        let b = xcl_add(b, xcl_imm_tok(imm))
+        let b = xcl_add(b, "+")
+        let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+        let b = xcl_add(b, "&")
+        let b = xcl_add(b, "=")
+        return .Some(xcl_lift_ret(b))
+    }
+    if m == "jmp" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(reg) = xcl_parse_reg(ops[0]) else { return .None }
+        let b = xcl_add("", "pc")
+        let b = xcl_push_reg32(b, reg)
+        return .Some(xcl_add(b, "="))
+    }
+    if m == "br" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(reg) = xcl_parse_reg(ops[0]) else { return .None }
+        let fall = xcl_fallthrough(insn)
+        let b = xcl_add("", "pc")
+        let b = xcl_add(b, xcl_imm_tok(fall))
+        let b = xcl_push_reg32(b, reg)
+        let b = xcl_add(b, "0x1")
+        let b = xcl_add(b, "<<")
+        let b = xcl_add(b, "+")
+        let b = xcl_add(b, xcl_imm_tok(XCL_MASK32))
+        let b = xcl_add(b, "&")
+        return .Some(xcl_add(b, "="))
+    }
+    if m == "setd" || m == "getd" || m == "getc" {
+        return xcl_lift_mov(ops)
+    }
+    if m == "setc" {
+        return xcl_lift_set(ops)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_xcore_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    let .Some(insn) = decode_xcore(buf.view_of(), addr) else { return .None }
+    lift_xcore(insn)
+}
