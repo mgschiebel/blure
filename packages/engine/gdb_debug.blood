@@ -1,0 +1,272 @@
+/// Pure, sans-I/O GDB remote debugging session driver on top of `gdbstub`, `gdbclient` and
+/// `gdb_transport`.
+///
+/// Handshake sequence:
+/// 1. `gdb_debug_start` enters `Handshaking` and queues `qSupported:...`; send the returned
+///    frame (or drain frames with `gdb_debug_take_packet`).
+/// 2. Feed the stub's `qSupported` reply through `gdb_debug_feed`. The client parses features
+///    and the session moves to `Stopped` (remote targets start halted); a `Reply` event carries
+///    the feature payload.
+/// 3. Optionally call `gdb_debug_interrupt` to queue `?` and feed the resulting `T`/`S` stop
+///    reply to learn the initial stop reason and thread.
+///
+/// Request/response correlation:
+/// `GdbClient` tracks a single pending request kind. Each request helper queues exactly one
+/// framed packet into the transport outbox and returns its wire text; drain frames with
+/// `gdb_debug_take_packet`. Inbound bytes are decoded by `GdbTransport` (framing, checksums,
+/// acks/NAKs) and passed to `GdbClient.on_packet`, which correlates the next response with the
+/// pending request. `gdb_debug_feed` emits events in arrival order: `Stop` for `T`/`S`/`W`/`X`
+/// stop/exit replies, `Error` for client/transport errors and `E<hex>` remote error replies,
+/// `Reply` for recognized non-stop responses, and `Packet` for unrecognized payloads.
+///
+/// Limits: payloads <= `MAX_GDB_PAYLOAD` (1 MiB), memory reads/writes <=
+/// `MAX_GDB_DEBUG_MEMORY` (1 MiB), breakpoints <= `MAX_GDB_BREAKPOINTS`, outbox <=
+/// `MAX_GDB_OUTBOX`/`MAX_GDB_TRANSPORT_OUTBOX`, transport input buffer <=
+/// `MAX_GDB_TRANSPORT_BUFFER` (overflow closes the transport and enters `Error`). Malformed
+/// input never traps; malformed frames are dropped/counted by the transport and reported as an
+/// `Error` event. No sockets or host I/O are used.
+namespace engine
+
+/// Largest memory read/write request accepted by the session driver.
+pub const MAX_GDB_DEBUG_MEMORY: u64 = 1048576
+
+/// High-level connection state of a GDB remote debug session.
+@derive(Copy, Eq, Show)
+pub enum GdbDebugConn {
+    Disconnected
+    Handshaking
+    Stopped
+    Running
+    Exited
+    Error
+}
+
+/// Event emitted by `gdb_debug_feed` for inbound bytes.
+@derive(Eq, Show)
+pub enum GdbDebugEvent {
+    Reply(str)
+    Stop(StopReply)
+    Error(str)
+    Packet(str)
+}
+
+/// Sans-I/O GDB debug session: transport + client + high-level connection/selection state.
+@derive(Eq, Show)
+pub struct GdbDebugState {
+    pub client: GdbClient
+    pub transport: GdbTransport
+    pub conn: GdbDebugConn
+    pub selected_thread: Option<u32>
+    pub features: Vec<str>
+    pub last_stop: Option<StopReply>
+    pub breakpoints: Vec<ClientBreakpoint>
+    pub last_error: Option<str>
+}
+
+/// Fresh disconnected session with empty client/transport state.
+pub fn GdbDebug.new() -> GdbDebugState {
+    GdbDebugState {
+        client: GdbClient.new(),
+        transport: GdbTransport.new(),
+        conn: .Disconnected,
+        selected_thread: .None,
+        features: Vec.new(),
+        last_stop: .None,
+        breakpoints: Vec.new(),
+        last_error: .None,
+    }
+}
+
+/// Constructor matching the state type name.
+pub fn GdbDebugState.new() -> GdbDebugState {
+    GdbDebug.new()
+}
+
+/// Starts the handshake by queueing `qSupported:...`; returns the framed wire packet.
+/// Returns `""` and records an error when the session is not `Disconnected`.
+pub fn gdb_debug_start(mut s: GdbDebugState) -> str {
+    if !(s.conn is .Disconnected) {
+        s.last_error = .Some("session already started")
+        return ""
+    }
+    s.conn = .Handshaking
+    let wire = GdbClient.request_supported(mut s.client)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Pops the oldest queued outbound framed packet, or `.None` when empty.
+pub fn gdb_debug_take_packet(mut s: GdbDebugState) -> Option<str> {
+    GdbTransport.next_outbound(mut s.transport)
+}
+
+/// Feeds inbound bytes through the transport and client, returning events in arrival order.
+pub fn gdb_debug_feed(mut s: GdbDebugState, bytes: [u8]) -> Vec<GdbDebugEvent> {
+    let events: Vec<GdbDebugEvent> = Vec.new()
+    let was_closed = s.transport.closed
+    let malformed_before = s.transport.stats.malformed
+    let lines = GdbTransport.on_bytes(mut s.transport, bytes)
+    if !was_closed && s.transport.closed {
+        s.conn = .Error
+        s.last_error = .Some("transport closed")
+        events.push(.Error("transport closed"))
+    } else if s.transport.stats.malformed > malformed_before {
+        s.last_error = .Some("malformed input")
+        events.push(.Error("malformed input"))
+    }
+    for line in lines {
+        let parsed_error = parse_error_response(line)
+        let result = GdbClient.on_packet(mut s.client, line)
+        match result {
+            .Err(message) => {
+                s.conn = .Error
+                s.last_error = .Some(message.clone())
+                events.push(.Error(message.clone()))
+            }
+            .Ok(handled) => {
+                gdbd_sync(mut s)
+                if s.conn is .Handshaking && s.client.phase is .Ready {
+                    s.conn = .Stopped
+                }
+                if parsed_error is .Some(errno) {
+                    let msg = "remote error E"
+                    msg.push(hex_u64(errno.to_u64()))
+                    s.last_error = .Some(msg.clone())
+                    events.push(.Error(msg))
+                } else {
+                    let stop_event: Option<StopReply> = match s.last_stop.clone() {
+                        .Some(sr) => {
+                            if sr.raw == line {
+                                .Some(sr)
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None,
+                    }
+                    if stop_event is .Some(sr) {
+                        if s.client.phase is .Exited {
+                            s.conn = .Exited
+                        } else {
+                            s.conn = .Stopped
+                        }
+                        events.push(.Stop(sr.clone()))
+                    } else if handled {
+                        events.push(.Reply(line.clone()))
+                    } else {
+                        events.push(.Packet(line.clone()))
+                    }
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Queues `m<addr>,<len>`; rejects lengths above `MAX_GDB_DEBUG_MEMORY` with `""`.
+pub fn gdb_debug_read_memory(mut s: GdbDebugState, addr: u64, len: u64) -> str {
+    if len > MAX_GDB_DEBUG_MEMORY {
+        s.last_error = .Some("memory read too large")
+        return ""
+    }
+    let wire = GdbClient.request_read_memory(mut s.client, addr, len)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `M<addr>,<len>:<hexbytes>`; rejects writes above `MAX_GDB_DEBUG_MEMORY` with `""`.
+pub fn gdb_debug_write_memory(mut s: GdbDebugState, addr: u64, bytes: [u8]) -> str {
+    if bytes.len() > MAX_GDB_DEBUG_MEMORY {
+        s.last_error = .Some("memory write too large")
+        return ""
+    }
+    let wire = GdbClient.request_write_memory(mut s.client, addr, bytes)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `g` to read all registers.
+pub fn gdb_debug_read_registers(mut s: GdbDebugState) -> str {
+    let wire = GdbClient.request_registers(mut s.client)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `Z<kind>,<addr>,1` to insert a breakpoint; the table updates on an `OK` reply.
+pub fn gdb_debug_set_breakpoint(mut s: GdbDebugState, addr: u64, kind: u8) -> str {
+    let wire = GdbClient.request_breakpoint(mut s.client, true, kind, addr, 1)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `z<kind>,<addr>,1` to remove a breakpoint; the table updates on an `OK` reply.
+pub fn gdb_debug_clear_breakpoint(mut s: GdbDebugState, addr: u64, kind: u8) -> str {
+    let wire = GdbClient.request_breakpoint(mut s.client, false, kind, addr, 1)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `vCont;c` or `vCont;c:<tid>` and marks the session `Running`.
+pub fn gdb_debug_continue(mut s: GdbDebugState, thread: Option<u32>) -> str {
+    if thread is .Some(tid) {
+        s.selected_thread = .Some(tid)
+    }
+    let wire = GdbClient.request_continue(mut s.client, thread)
+    s.conn = .Running
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `vCont;s` or `vCont;s:<tid>` and marks the session `Running`.
+pub fn gdb_debug_step(mut s: GdbDebugState, thread: Option<u32>) -> str {
+    if thread is .Some(tid) {
+        s.selected_thread = .Some(tid)
+    }
+    let wire = GdbClient.request_step(mut s.client, thread)
+    s.conn = .Running
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `?` (halt-reason query) as the framed interrupt request.
+pub fn gdb_debug_interrupt(mut s: GdbDebugState) -> str {
+    let wire = GdbClient.request_halt_reason(mut s.client)
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `D` and marks the session `Disconnected`.
+pub fn gdb_debug_detach(mut s: GdbDebugState) -> str {
+    let wire = GdbClient.request_detach(mut s.client)
+    s.conn = .Disconnected
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+/// Queues `k` and marks the session `Exited`.
+pub fn gdb_debug_kill(mut s: GdbDebugState) -> str {
+    let wire = GdbClient.request_kill(mut s.client)
+    s.conn = .Exited
+    gdbd_drain_outbox(mut s)
+    wire
+}
+
+priv fn gdbd_drain_outbox(mut s: GdbDebugState) {
+    while GdbClient.take_packet(mut s.client) is .Some(pkt) {
+        if !GdbTransport.enqueue(mut s.transport, pkt) {
+            s.last_error = .Some("outbound queue rejected packet")
+        }
+    }
+}
+
+priv fn gdbd_sync(mut s: GdbDebugState) {
+    s.features = s.client.features.clone()
+    s.last_stop = s.client.last_stop.clone()
+    s.breakpoints = s.client.breakpoints.clone()
+    let stop = s.last_stop.clone()
+    if stop is .Some(sr) {
+        if sr.thread is .Some(tid) {
+            s.selected_thread = .Some(tid)
+        }
+    }
+}
