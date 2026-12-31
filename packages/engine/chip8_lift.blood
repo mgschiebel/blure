@@ -1,0 +1,824 @@
+/// CHIP-8/SCHIP → ESIL lifter: turns one decoded `Instruction` from `chip8.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported or malformed
+/// instructions return `.None`; oversized mnemonic/operand text is rejected before scanning.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `v0`-`vf` hold 8-bit values (every write masks with `0xff`).
+/// - `i` holds a 16-bit index value (masked with `0xffff`; `ld i,0xNNN` loads a 12-bit
+///   address, `add i,vx` wraps at 16 bits); `pc` and `sp` are 16-bit / 8-bit values.
+/// - `dt` and `st` are the 8-bit delay/sound timer registers; lifts only copy them, no timer
+///   ticking is modelled.
+/// - `f` and `hf` are the low/high-resolution font address registers: `f = 0x50 +
+///   (vx & 0xf) * 5` for the standard 4x5 glyphs at `0x50..0x9f`, and `hf = 0xa0 +
+///   (vx & 0xf) * 10` for SCHIP 8x10 glyphs at `0xa0..0x13f`. No glyph bytes are loaded;
+///   these addresses are conventions into flat memory.
+/// - `r` is the SCHIP RPL flag pseudo-register; `ld r,vx` / `ld vx,r` are not modelled
+///   (`.None`).
+///
+/// Memory model: flat byte-addressed `IlState.memory` cells. The flat memory model covers the
+/// CHIP-8 address space (and synthetic addresses beyond it) without interpreter/font/display
+/// banking. The key state used by `skp`/`sknp` and `ld vx,k` is a single documented byte cell
+/// at `0xfff` (any byte; `0xff` conventionally means no key pressed). The display is not
+/// modelled, so `clr`, `drw`, `scr`, `scl`, `exit`, `lores` and `hires` return `.None`.
+///
+/// Stack convention: `sp` is the stack depth (0..255); return addresses are stored big-endian
+/// (high byte, then low byte) at `0x1000 + sp * 2` and `0x1001 + sp * 2`. `call` pushes the
+/// wrapped 16-bit fallthrough address, `ret` pops into `pc`.
+///
+/// Branch/skip convention: `pc` is 16-bit masked. Decoded targets (`.target` when present,
+/// otherwise the operand address) are used for `jp`/`call`; `jp v0,0xNNN` adds `v0` at runtime
+/// modulo 65536. Conditional comparisons and skips first set `pc` to the fallthrough address
+/// `(addr + size) & 0xffff`, then skip by setting `pc = (fallthrough + 2) & 0xffff`; `se`/`skp`
+/// skip on equality, `sne`/`sknp` skip on inequality.
+///
+/// Supported subset (everything else returns `.None`):
+/// - `nop` (empty operands) → `Some("")`.
+/// - `jp` absolute and `jp v0,0xNNN`; `call`; `ret`; `se`/`sne` register-immediate and
+///   register-register; `skp`/`sknp`.
+/// - `ld vx,0xKK`, `ld vx,vy`, `ld i,0xNNN`, `ld vx,dt`, `ld dt,vx`, `ld st,vx`,
+///   `ld vx,k` (reads the key cell), `ld vx,[i]`/`ld [i],vx` range loads/stores that also
+///   increment `i` by `x + 1` (classic CHIP-8 pointer increment), `ld f,vx`, `ld hf,vx`,
+///   and `ld b,vx` (BCD: stores hundreds, tens, ones at `i`, `i+1`, `i+2` without changing
+///   `i` or a BCD register).
+/// - `add vx,0xKK` (8-bit wrap, no VF), `add vx,vy` (8xy4 with VF carry),
+///   `add i,vx` (16-bit wrap).
+/// - ALU `8xy0`-`8xyE`: `ld vx,vy`, `or`, `and`, `xor` (no VF change), `add` (VF = carry),
+///   `sub` (vx = vx - vy, VF = no borrow), `shr`/`shl` (source is `vy`, VF = shifted-out
+///   bit), `subn` (vx = vy - vx, VF = no borrow). Result is written before VF, so an operation
+///   whose destination is `vf` leaves VF holding the flag.
+///
+/// Optional/approximated forms: `ld vx,k` and `Fx33` are lifted as immediate flat-memory
+/// operations (no blocking key wait); `rnd` returns `.None` because there is no random source
+/// in ESIL. Unsupported opcodes (`clr`, `drw`, `rnd`, `sys`, `???`, SCHIP scrollers/exit/
+/// resolution changes/RPL flags) and malformed/oversized input return `.None`.
+///
+/// Scratch registers `__x`, `__y`, `__t`, `__v`, `__e`, `__d0`, `__d1`, `__d2` stay in the
+/// resulting `IlState.regs`. Every expression stays well inside `MAX_IL_STEPS` and
+/// `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const C8L_MAX_MNEMONIC: u64 = 8
+/// Longest full operand text accepted.
+priv const C8L_MAX_TEXT: u64 = 48
+/// Longest single operand accepted.
+priv const C8L_MAX_OPERAND: u64 = 24
+/// Longest hex digits accepted in one literal.
+priv const C8L_MAX_DIGITS: u64 = 4
+
+priv const C8L_KEY_ADDR: u64 = 0xfff
+priv const C8L_STACK_BASE: u64 = 0x1000
+priv const C8L_FONT_BASE: u64 = 0x50
+priv const C8L_HFONT_BASE: u64 = 0xa0
+priv const C8L_PC_MASK: u64 = 0xffff
+priv const C8L_I_MASK: u64 = 0xffff
+priv const C8L_SP_MASK: u64 = 0xff
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn c8l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn c8l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `dst, value, =`.
+priv fn c8l_set(out: str, dst: str, value: str) -> str {
+    let b = c8l_add(out, dst)
+    b = c8l_add(b, value)
+    c8l_add(b, "=")
+}
+
+/// Emits `dst = src & mask`.
+priv fn c8l_mask_into(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = c8l_add(out, dst)
+    b = c8l_add(b, src)
+    b = c8l_add(b, c8l_imm(mask))
+    b = c8l_add(b, "&")
+    c8l_add(b, "=")
+}
+
+priv fn c8l_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.len() > C8L_MAX_DIGITS + 2 {
+        return .None
+    }
+    if text.byte(0) != '0' || text.byte(1) != 'x' {
+        return .None
+    }
+    let digits = text[2..]
+    if digits.is_empty() || digits.len() > C8L_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        let dig = nib.to_u64()
+        if val > (std.u64.MAX - dig) / 16 {
+            return .None
+        }
+        val = val * 16 + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn c8l_parse_dec(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 3 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let dig = (b - '0').to_u64()
+        val = val * 10 + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses a register name `v0`..`vf` into its index 0..15.
+priv fn c8l_reg_index(text: str) -> Option<u64> {
+    if text.len() != 2 || text.byte(0) != 'v' {
+        return .None
+    }
+    let .Some(nib) = std.enc.hex_nibble(text.byte(1)) else { return .None }
+    .Some(nib.to_u64())
+}
+
+priv fn c8l_reg_name(idx: u64) -> str {
+    "v${hex_u64(idx & 0xf)}"
+}
+
+/// Splits operand text on commas into up to three trimmed parts.
+priv fn c8l_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > C8L_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 3 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > C8L_MAX_OPERAND {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 3 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > C8L_MAX_OPERAND {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Resolves a 12-bit jump/call target from `.target` or the operand text.
+priv fn c8l_target(insn: Instruction, text: str) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xfff {
+            return .None
+        }
+        return .Some(t)
+    }
+    let .Some(v) = c8l_parse_hex(text) else { return .None }
+    if v > 0xfff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn c8l_fall(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & C8L_PC_MASK)
+}
+
+/// Emits `sp = (sp ± 1) & 0xff`.
+priv fn c8l_sp_step(out: str, dec: bool) -> str {
+    let b = c8l_add(out, "sp")
+    b = c8l_add(b, "sp")
+    b = c8l_add(b, "1")
+    b = c8l_add(b, if dec { "-" } else { "+" })
+    b = c8l_add(b, c8l_imm(C8L_SP_MASK))
+    b = c8l_add(b, "&")
+    c8l_add(b, "=")
+}
+
+priv fn c8l_push_imm(out: str, v: u64) -> str {
+    let b = c8l_add(out, "__x")
+    b = c8l_add(b, c8l_imm(v & C8L_PC_MASK))
+    b = c8l_add(b, "=")
+    // __e = 0x1000 + (sp & 0xff) * 2
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "sp")
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "2")
+    b = c8l_add(b, "*")
+    b = c8l_add(b, c8l_imm(C8L_STACK_BASE))
+    b = c8l_add(b, "+")
+    b = c8l_add(b, "=")
+    // __y = high byte, store at [__e]
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "8")
+    b = c8l_add(b, ">>")
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "=")
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, "=[__e]")
+    // __e = (__e + 1) & 0xffff
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "1")
+    b = c8l_add(b, "+")
+    b = c8l_add(b, c8l_imm(C8L_PC_MASK))
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "=")
+    // low byte at [__e]
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "=")
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, "=[__e]")
+    c8l_sp_step(b, false)
+}
+
+priv fn c8l_pop_pc(out: str) -> str {
+    let b = c8l_sp_step(out, true)
+    // __e = 0x1000 + (sp & 0xff) * 2
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "sp")
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "2")
+    b = c8l_add(b, "*")
+    b = c8l_add(b, c8l_imm(C8L_STACK_BASE))
+    b = c8l_add(b, "+")
+    b = c8l_add(b, "=")
+    // __y = high byte
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, "[__e]")
+    b = c8l_add(b, "=")
+    // __e = (__e + 1) & 0xffff
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "1")
+    b = c8l_add(b, "+")
+    b = c8l_add(b, c8l_imm(C8L_PC_MASK))
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "=")
+    // __x = low byte
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "[__e]")
+    b = c8l_add(b, "=")
+    // pc = ((__y << 8) | __x) & 0xffff
+    b = c8l_add(b, "pc")
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, "8")
+    b = c8l_add(b, "<<")
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "|")
+    b = c8l_add(b, c8l_imm(C8L_PC_MASK))
+    b = c8l_add(b, "&")
+    c8l_add(b, "=")
+}
+
+priv fn c8l_lift_jp(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() == 1 {
+        let .Some(t) = c8l_target(insn, ops[0]) else { return .None }
+        return .Some(c8l_set("", "pc", c8l_imm(t)))
+    }
+    if ops.len() == 2 {
+        if ops[0] != "v0" {
+            return .None
+        }
+        let .Some(nnn) = c8l_parse_hex(ops[1]) else { return .None }
+        if nnn > 0xfff {
+            return .None
+        }
+        // pc = ((v0 & 0xff) + nnn) & 0xffff
+        let b = c8l_add("", "pc")
+        b = c8l_add(b, "v0")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, c8l_imm(nnn))
+        b = c8l_add(b, "+")
+        b = c8l_add(b, c8l_imm(C8L_PC_MASK))
+        b = c8l_add(b, "&")
+        return .Some(c8l_add(b, "="))
+    }
+    .None
+}
+
+priv fn c8l_lift_call(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(t) = c8l_target(insn, ops[0]) else { return .None }
+    let .Some(fall) = c8l_fall(insn) else { return .None }
+    let b = c8l_push_imm("", fall)
+    .Some(c8l_set(b, "pc", c8l_imm(t)))
+}
+
+priv fn c8l_lift_ret(ops: [str]) -> Option<str> {
+    if ops.len() != 0 {
+        return .None
+    }
+    .Some(c8l_pop_pc(""))
+}
+
+/// `se`/`sne` vx, imm|vy. `skip_on_equal` true for `se`; false for `sne`.
+priv fn c8l_lift_compare(insn: Instruction, ops: [str], skip_on_equal: bool) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(x) = c8l_reg_index(ops[0]) else { return .None }
+    let vx = c8l_reg_name(x)
+    let .Some(fall) = c8l_fall(insn) else { return .None }
+    let skip = (fall + 2) & C8L_PC_MASK
+    let b = c8l_mask_into("", "__x", vx, 0xff)
+    let maybe_y = c8l_reg_index(ops[1])
+    let b = if maybe_y is .Some(_) {
+        let .Some(y) = maybe_y else { return .None }
+        c8l_mask_into(b, "__y", c8l_reg_name(y), 0xff)
+    } else {
+        let .Some(imm) = c8l_parse_hex(ops[1]) else { return .None }
+        if imm > 0xff {
+            return .None
+        }
+        c8l_set(b, "__y", c8l_imm(imm))
+    }
+    let b = c8l_set(b, "pc", c8l_imm(fall))
+    let b = c8l_add(b, "__x")
+    let b = c8l_add(b, "__y")
+    b = c8l_add(b, if skip_on_equal { "==" } else { "!=" })
+    b = c8l_add(b, "?{")
+    b = c8l_set(b, "pc", c8l_imm(skip))
+    .Some(c8l_add(b, "}"))
+}
+
+/// `skp`/`sknp`: compare `vx` against the key cell at `0xfff`.
+priv fn c8l_lift_skp(insn: Instruction, ops: [str], skip_on_equal: bool) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(x) = c8l_reg_index(ops[0]) else { return .None }
+    let vx = c8l_reg_name(x)
+    let .Some(fall) = c8l_fall(insn) else { return .None }
+    let skip = (fall + 2) & C8L_PC_MASK
+    let b = c8l_mask_into("", "__x", vx, 0xff)
+    b = c8l_set(b, "pc", c8l_imm(fall))
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "[0xfff]")
+    b = c8l_add(b, if skip_on_equal { "==" } else { "!=" })
+    b = c8l_add(b, "?{")
+    b = c8l_set(b, "pc", c8l_imm(skip))
+    .Some(c8l_add(b, "}"))
+}
+
+/// Store `v0..vx` at `i + 0..x`, then increment `i` by `x + 1`.
+priv fn c8l_lift_store_range(x: u64) -> str {
+    let b: str = ""
+    let n: u64 = 0
+    while n <= x {
+        let c = c8l_add(b, "__e")
+        let c = c8l_add(c, "i")
+        let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+        let c = c8l_add(c, "&")
+        let c = c8l_add(c, c8l_imm(n))
+        let c = c8l_add(c, "+")
+        let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+        let c = c8l_add(c, "&")
+        let c = c8l_add(c, "=")
+        let c = c8l_add(c, c8l_reg_name(n))
+        b = c8l_add(c, "=[__e]")
+        n += 1
+    }
+    // i = (i + x + 1) & 0xffff
+    let c = c8l_add(b, "i")
+    let c = c8l_add(c, "i")
+    let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+    let c = c8l_add(c, "&")
+    let c = c8l_add(c, c8l_imm(x + 1))
+    let c = c8l_add(c, "+")
+    let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+    let c = c8l_add(c, "&")
+    c8l_add(c, "=")
+}
+
+/// Load `v0..vx` from `i + 0..x`, then increment `i` by `x + 1`.
+priv fn c8l_lift_load_range(x: u64) -> str {
+    let b: str = ""
+    let n: u64 = 0
+    while n <= x {
+        let c = c8l_add(b, "__e")
+        let c = c8l_add(c, "i")
+        let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+        let c = c8l_add(c, "&")
+        let c = c8l_add(c, c8l_imm(n))
+        let c = c8l_add(c, "+")
+        let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+        let c = c8l_add(c, "&")
+        let c = c8l_add(c, "=")
+        let c = c8l_add(c, c8l_reg_name(n))
+        let c = c8l_add(c, "[__e]")
+        b = c8l_add(c, "=")
+        n += 1
+    }
+    let c = c8l_add(b, "i")
+    let c = c8l_add(c, "i")
+    let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+    let c = c8l_add(c, "&")
+    let c = c8l_add(c, c8l_imm(x + 1))
+    let c = c8l_add(c, "+")
+    let c = c8l_add(c, c8l_imm(C8L_I_MASK))
+    let c = c8l_add(c, "&")
+    c8l_add(c, "=")
+}
+
+/// BCD `ld b,vx` (Fx33): store the three decimal digits of `vx` at `i`, `i+1`, `i+2`.
+priv fn c8l_lift_bcd(vx: str) -> str {
+    let b = c8l_mask_into("", "__x", vx, 0xff)
+    // __d0 = hundreds, __d1 = tens, __d2 = ones
+    b = c8l_add(b, "__d0")
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "100")
+    b = c8l_add(b, "/")
+    b = c8l_add(b, "=")
+    // __d1 = (__x % 100) / 10
+    b = c8l_add(b, "__d1")
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "100")
+    b = c8l_add(b, "%")
+    b = c8l_add(b, "10")
+    b = c8l_add(b, "/")
+    b = c8l_add(b, "=")
+    // __d2 = __x % 10
+    b = c8l_add(b, "__d2")
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "10")
+    b = c8l_add(b, "%")
+    b = c8l_add(b, "=")
+    // __e = i & 0xffff; store hundreds
+    b = c8l_mask_into(b, "__e", "i", C8L_I_MASK)
+    b = c8l_add(b, "__d0")
+    b = c8l_add(b, "=[__e]")
+    // __e = (__e + 1) & 0xffff; store tens
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "1")
+    b = c8l_add(b, "+")
+    b = c8l_add(b, c8l_imm(C8L_I_MASK))
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "=")
+    b = c8l_add(b, "__d1")
+    b = c8l_add(b, "=[__e]")
+    // __e = (__e + 1) & 0xffff; store ones
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "__e")
+    b = c8l_add(b, "1")
+    b = c8l_add(b, "+")
+    b = c8l_add(b, c8l_imm(C8L_I_MASK))
+    b = c8l_add(b, "&")
+    b = c8l_add(b, "=")
+    b = c8l_add(b, "__d2")
+    c8l_add(b, "=[__e]")
+}
+
+priv fn c8l_lift_ld(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let dst = ops[0].clone()
+    let src = ops[1].clone()
+    if dst == "i" {
+        let .Some(v) = c8l_parse_hex(src) else { return .None }
+        if v > 0xfff {
+            return .None
+        }
+        return .Some(c8l_set("", "i", c8l_imm(v & C8L_I_MASK)))
+    }
+    if dst == "dt" || dst == "st" {
+        let .Some(x) = c8l_reg_index(src) else { return .None }
+        return .Some(c8l_mask_into("", dst, c8l_reg_name(x), 0xff))
+    }
+    if dst == "f" || dst == "hf" {
+        let .Some(x) = c8l_reg_index(src) else { return .None }
+        let base: u64 = if dst == "f" { C8L_FONT_BASE } else { C8L_HFONT_BASE }
+        let step: u64 = if dst == "f" { 5 } else { 10 }
+        let b = c8l_add("", dst)
+        b = c8l_add(b, c8l_imm(base))
+        b = c8l_add(b, c8l_reg_name(x))
+        b = c8l_add(b, "0xf")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, c8l_imm(step))
+        b = c8l_add(b, "*")
+        b = c8l_add(b, "+")
+        return .Some(c8l_add(b, "="))
+    }
+    if dst == "b" {
+        let .Some(x) = c8l_reg_index(src) else { return .None }
+        return .Some(c8l_lift_bcd(c8l_reg_name(x)))
+    }
+    if dst == "r" {
+        // RPL flag store is not modelled.
+        return .None
+    }
+    if dst == "[i]" {
+        let .Some(x) = c8l_reg_index(src) else { return .None }
+        return .Some(c8l_lift_store_range(x))
+    }
+    let maybe_x = c8l_reg_index(dst)
+    if maybe_x is .None {
+        return .None
+    }
+    let .Some(x) = maybe_x else { return .None }
+    let vx = c8l_reg_name(x)
+    if src == "dt" || src == "st" {
+        return .Some(c8l_mask_into("", vx, src, 0xff))
+    }
+    if src == "k" {
+        // vx = key cell [0xfff] & 0xff
+        let b = c8l_add("", vx)
+        b = c8l_add(b, "[0xfff]")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        return .Some(c8l_add(b, "="))
+    }
+    if src == "[i]" {
+        return .Some(c8l_lift_load_range(x))
+    }
+    if src == "r" {
+        return .None
+    }
+    let maybe_y = c8l_reg_index(src)
+    if maybe_y is .Some(_) {
+        let .Some(y) = maybe_y else { return .None }
+        return .Some(c8l_mask_into("", vx, c8l_reg_name(y), 0xff))
+    }
+    let .Some(imm) = c8l_parse_hex(src) else { return .None }
+    if imm > 0xff {
+        return .None
+    }
+    .Some(c8l_set("", vx, c8l_imm(imm)))
+}
+
+priv fn c8l_lift_add(ops: [str]) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    if ops[0] == "i" {
+        let .Some(x) = c8l_reg_index(ops[1]) else { return .None }
+        // i = (i + vx) & 0xffff
+        let b = c8l_add("", "i")
+        b = c8l_add(b, "i")
+        b = c8l_add(b, c8l_imm(C8L_I_MASK))
+        b = c8l_add(b, "&")
+        b = c8l_add(b, c8l_reg_name(x))
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "+")
+        b = c8l_add(b, c8l_imm(C8L_I_MASK))
+        b = c8l_add(b, "&")
+        return .Some(c8l_add(b, "="))
+    }
+    let .Some(x) = c8l_reg_index(ops[0]) else { return .None }
+    let vx = c8l_reg_name(x)
+    let maybe_y = c8l_reg_index(ops[1])
+    if maybe_y is .Some(_) {
+        let .Some(y) = maybe_y else { return .None }
+        let vy = c8l_reg_name(y)
+        let b = c8l_mask_into("", "__x", vx, 0xff)
+        b = c8l_mask_into(b, "__y", vy, 0xff)
+        // __t = __x + __y; __v = (__t > 0xff); vx = __t & 0xff; vf = __v
+        b = c8l_add(b, "__t")
+        b = c8l_add(b, "__x")
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "+")
+        b = c8l_add(b, "=")
+        b = c8l_add(b, "__v")
+        b = c8l_add(b, "__t")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, ">")
+        b = c8l_add(b, "=")
+        b = c8l_mask_into(b, vx, "__t", 0xff)
+        return .Some(c8l_set(b, "vf", "__v"))
+    }
+    let .Some(imm) = c8l_parse_hex(ops[1]) else { return .None }
+    if imm > 0xff {
+        return .None
+    }
+    // vx = (vx + imm) & 0xff; VF is unaffected.
+    let b = c8l_add("", vx)
+    b = c8l_add(b, vx)
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    b = c8l_add(b, c8l_imm(imm))
+    b = c8l_add(b, "+")
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    .Some(c8l_add(b, "="))
+}
+
+/// Logical 8xy1/2/3 over `vx,vy`.
+priv fn c8l_lift_logic(ops: [str], esil_op: str) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(x) = c8l_reg_index(ops[0]) else { return .None }
+    let .Some(y) = c8l_reg_index(ops[1]) else { return .None }
+    let vx = c8l_reg_name(x)
+    let b = c8l_mask_into("", "__x", vx, 0xff)
+    b = c8l_mask_into(b, "__y", c8l_reg_name(y), 0xff)
+    b = c8l_add(b, vx)
+    b = c8l_add(b, "__x")
+    b = c8l_add(b, "__y")
+    b = c8l_add(b, esil_op)
+    b = c8l_add(b, "0xff")
+    b = c8l_add(b, "&")
+    .Some(c8l_add(b, "="))
+}
+
+/// 8xy5 sub, 8xy7 subn, 8xy6 shr, 8xyE shl.
+priv fn c8l_lift_alu_shift(ops: [str], kind: u64) -> Option<str> {
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(x) = c8l_reg_index(ops[0]) else { return .None }
+    let .Some(y) = c8l_reg_index(ops[1]) else { return .None }
+    let vx = c8l_reg_name(x)
+    let b = c8l_mask_into("", "__x", vx, 0xff)
+    b = c8l_mask_into(b, "__y", c8l_reg_name(y), 0xff)
+    if kind == 1 {
+        // sub: __v = __x >= __y; vx = (__x - __y) & 0xff; vf = __v
+        b = c8l_add(b, "__v")
+        b = c8l_add(b, "__x")
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, ">=")
+        b = c8l_add(b, "=")
+        b = c8l_add(b, vx)
+        b = c8l_add(b, "__x")
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "-")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "=")
+    } else if kind == 2 {
+        // subn: __v = __y >= __x; vx = (__y - __x) & 0xff; vf = __v
+        b = c8l_add(b, "__v")
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "__x")
+        b = c8l_add(b, ">=")
+        b = c8l_add(b, "=")
+        b = c8l_add(b, vx)
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "__x")
+        b = c8l_add(b, "-")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "=")
+    } else if kind == 3 {
+        // shr: source vy: __v = __y & 1; vx = (__y >> 1) & 0xff; vf = __v
+        b = c8l_add(b, "__v")
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "1")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "=")
+        b = c8l_add(b, vx)
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "1")
+        b = c8l_add(b, ">>")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "=")
+    } else {
+        // shl: source vy: __v = (__y >> 7) & 1; vx = (__y << 1) & 0xff; vf = __v
+        b = c8l_add(b, "__v")
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "7")
+        b = c8l_add(b, ">>")
+        b = c8l_add(b, "1")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "=")
+        b = c8l_add(b, vx)
+        b = c8l_add(b, "__y")
+        b = c8l_add(b, "1")
+        b = c8l_add(b, "<<")
+        b = c8l_add(b, "0xff")
+        b = c8l_add(b, "&")
+        b = c8l_add(b, "=")
+    }
+    .Some(c8l_set(b, "vf", "__v"))
+}
+
+/// Lifts one decoded CHIP-8/SCHIP instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/malformed instructions (never traps).
+pub fn lift_chip8(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > C8L_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > C8L_MAX_TEXT {
+        return .None
+    }
+    if insn.size != 2 {
+        return .None
+    }
+    let ops = c8l_split_ops(insn.operands)?
+    if m == "nop" {
+        if ops.len() == 0 {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "jp" {
+        return c8l_lift_jp(insn, ops)
+    }
+    if m == "call" {
+        return c8l_lift_call(insn, ops)
+    }
+    if m == "ret" {
+        return c8l_lift_ret(ops)
+    }
+    if m == "se" {
+        return c8l_lift_compare(insn, ops, true)
+    }
+    if m == "sne" {
+        return c8l_lift_compare(insn, ops, false)
+    }
+    if m == "skp" {
+        return c8l_lift_skp(insn, ops, true)
+    }
+    if m == "sknp" {
+        return c8l_lift_skp(insn, ops, false)
+    }
+    if m == "ld" {
+        return c8l_lift_ld(ops)
+    }
+    if m == "add" {
+        return c8l_lift_add(ops)
+    }
+    if m == "or" {
+        return c8l_lift_logic(ops, "|")
+    }
+    if m == "and" {
+        return c8l_lift_logic(ops, "&")
+    }
+    if m == "xor" {
+        return c8l_lift_logic(ops, "^")
+    }
+    if m == "sub" {
+        return c8l_lift_alu_shift(ops, 1)
+    }
+    if m == "subn" {
+        return c8l_lift_alu_shift(ops, 2)
+    }
+    if m == "shr" {
+        return c8l_lift_alu_shift(ops, 3)
+    }
+    if m == "shl" {
+        return c8l_lift_alu_shift(ops, 4)
+    }
+    // clr, drw, rnd, sys, scr, scl, exit, lores, hires, ??? and anything else.
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_chip8_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    let .Some(insn) = decode_chip8(buf.view_of(), addr) else { return .None }
+    lift_chip8(insn)
+}

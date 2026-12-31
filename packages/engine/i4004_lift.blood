@@ -1,0 +1,1062 @@
+/// Intel 4004 → ESIL lifter: turns one decoded `Instruction` from `i4004.blood` into a
+/// comma-separated expression that `engine.eval_esil` (il.blood) can run. Pure and
+/// deterministic: the same instruction always gives the same string. Unsupported, illegal
+/// (`???`), truncated or malformed instructions return `.None`; oversized mnemonic/operand
+/// text is rejected before scanning and no input can trap.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `a` is the 4-bit accumulator (writes are masked with `0xf`).
+/// - `cy` is the canonical carry/link bit (0/1); `c` is kept as a mirror whenever the lift
+///   updates carry. The incoming carry is a borrow for `sub`/`sbm`, and the outgoing carry
+///   is the complement of borrow (4004 convention: 1 = no borrow). `add`/`adm` include the
+///   incoming carry and set carry on a sum greater than 15. `iac`/`dac` also update carry;
+///   `inc`, `ld`, `ldm`, `xch`, `fim`, `src`, `fin`, `dcl` and the I/O transfers leave it
+///   untouched.
+/// - `r0`-`r15` are 16 four-bit registers (masked with `0xf`). Register pairs `p0`-`p7`
+///   are aliases over `r(2N)`: `r(2N+1)`: the even register is the high nibble, the odd
+///   register is the low nibble, so pair value = `(r(2N) << 4) | r(2N+1)`.
+/// - `pc` is a 12-bit program counter (masked with `0xfff`). Only control-flow instructions
+///   write `pc`; ordinary one-byte/two-byte instructions leave it as supplied.
+/// - Return stack: a three-level hardware stack modelled by `stack0` (top), `stack1`,
+///   `stack2` and depth `sp` (0..3). Push shifts entries down (`stack2=stack1`,
+///   `stack1=stack0`, `stack0=value`, `sp=min(sp+1,3)`); pop loads `pc=stack0`, shifts up,
+///   clears `stack2` and `sp=max(sp-1,0)`. Pushing when full drops the oldest entry.
+/// - `test` is the external test-pin register (0/1, default 0) used by `jcn`; `src` is
+///   the latched 8-bit address from the last `src`; `bank` is the 0..7 RAM bank latched by
+///   `dcl`; `ramp`/`romp` are single 4-bit port latch registers for `wmp`/`wrr`/`rdr`.
+///
+/// Memory model (flat byte-addressed `IlState.memory` cells, 4-bit values masked):
+/// - ROM/program cells occupy flat addresses `0..0xfff`; `fin` reads a byte there and
+///   `jcn`/`isz`/`jin` resolve targets against the page of the next instruction. `fin` uses
+///   pair 0 as the 8-bit address and loads the fetched byte's high/low nibbles into the
+///   designated pair `p`. `jin` loads `pc` with the page of the next instruction OR pair
+///   `p`. `src` latches the pair value into `src`.
+/// - RAM main-memory nibbles live at `0x1000 + (bank & 7) * 0x100 + (src & 0xff)`.
+/// - RAM status characters 0..3 live at
+///   `0x2000 + ((bank & 7) * 4 + n) * 0x100 + (src & 0xff)`.
+/// - `wpm` is approximated as writing the accumulator nibble to the flat program cell at
+///   address `src & 0xff`; `wmp`/`wrr`/`rdr` use the single `ramp`/`romp` latches rather
+///   than per-chip ports.
+///
+/// Supported decoder mnemonics: `nop` (`Some("")`), `ldm`, `ld`, `xch`, `fim`, `fin`,
+/// `src`, `add`, `sub`, `inc`, `isz`, `adm`, `sbm`, `rdm`, `wrm`, `wmp`, `wrr`, `wpm`,
+/// `wr0`-`wr3`, `rd0`-`rd3`, `rdr`, `clb`, `clc`, `iac`, `cmc`, `cma`, `ral`, `rar`,
+/// `tcc`, `dac`, `tcs`, `stc`, `daa`, `kbp`, `dcl`, `jun`, `jms`, `jcn`, `jin`, `bbl`.
+/// `daa` follows the manual description (add 6 when carry is set or accumulator > 9;
+/// carry set if that addition overflows, otherwise unchanged); `kbp` maps one-hot codes
+/// `0/1/2/4/8` to `0/1/2/3/4` and all other values to `15`.
+///
+/// Scratch registers `__x`, `__y`, `__t`, `__v`, `__e`, `__m`, `__p` stay in the resulting
+/// `IlState.regs`. Every expression stays well inside `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const I4L_MAX_MNEMONIC: u64 = 8
+/// Longest full operand text accepted.
+priv const I4L_MAX_TEXT: u64 = 32
+/// Longest single operand accepted.
+priv const I4L_MAX_OPERAND: u64 = 24
+/// Longest hex literal digits accepted.
+priv const I4L_MAX_DIGITS: u64 = 4
+
+priv const I4L_PC_MASK: u64 = 0xfff
+priv const I4L_NIBBLE_MASK: u64 = 0xf
+priv const I4L_RAM_BASE: u64 = 0x1000
+priv const I4L_STATUS_BASE: u64 = 0x2000
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn i4l_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn i4l_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `dst, value, =`.
+priv fn i4l_set(out: str, dst: str, value: str) -> str {
+    let b = i4l_add(out, dst)
+    b = i4l_add(b, value)
+    i4l_add(b, "=")
+}
+
+/// Emits `dst = src & mask`.
+priv fn i4l_set_mask(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = i4l_add(out, dst)
+    b = i4l_add(b, src)
+    b = i4l_add(b, i4l_imm(mask))
+    b = i4l_add(b, "&")
+    i4l_add(b, "=")
+}
+
+/// Emits `dst = (src >> shift) & mask`.
+priv fn i4l_set_shr_mask(out: str, dst: str, src: str, shift: u64, mask: u64) -> str {
+    let b = i4l_add(out, dst)
+    b = i4l_add(b, src)
+    if shift != 0 {
+        b = i4l_add(b, i4l_imm(shift))
+        b = i4l_add(b, ">>")
+    }
+    b = i4l_add(b, i4l_imm(mask))
+    b = i4l_add(b, "&")
+    i4l_add(b, "=")
+}
+
+priv fn i4l_parse_hex(text: str) -> Option<u64> {
+    if text.len() < 3 || text.len() > I4L_MAX_DIGITS + 2 {
+        return .None
+    }
+    if text.byte(0) != '0' || text.byte(1) != 'x' {
+        return .None
+    }
+    let digits = text[2..]
+    if digits.is_empty() || digits.len() > I4L_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        val = val * 16 + nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `r0`..`r15` into 0..15.
+priv fn i4l_parse_reg(text: str) -> Option<u64> {
+    if text.len() < 2 || text.len() > 3 || text.byte(0) != 'r' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses `p0`..`p7` into 0..7.
+priv fn i4l_parse_pair(text: str) -> Option<u64> {
+    if text.len() != 2 || text.byte(0) != 'p' {
+        return .None
+    }
+    let b = text.byte(1)
+    if b < '0' || b > '7' {
+        return .None
+    }
+    .Some((b - '0').to_u64())
+}
+
+priv fn i4l_reg_name(idx: u64) -> str {
+    "r${idx & 0xf}"
+}
+
+/// Splits operand text on commas into at most two trimmed parts.
+priv fn i4l_split_ops(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return .Some(out)
+    }
+    if text.len() > I4L_MAX_TEXT {
+        return .None
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() || part.len() > I4L_MAX_OPERAND {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= 2 {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() || last.len() > I4L_MAX_OPERAND {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn i4l_fall(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - insn.size {
+        return .None
+    }
+    .Some((insn.addr + insn.size) & I4L_PC_MASK)
+}
+
+priv fn i4l_target(insn: Instruction, text: str) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > I4L_PC_MASK {
+            return .None
+        }
+        return .Some(t)
+    }
+    let .Some(v) = i4l_parse_hex(text) else { return .None }
+    if v > I4L_PC_MASK {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Resolves a page-relative JCN/ISZ target from `.target` or the address byte.
+priv fn i4l_page_target(insn: Instruction, addr_byte: u64) -> Option<u64> {
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > I4L_PC_MASK {
+            return .None
+        }
+        return .Some(t)
+    }
+    let .Some(fall) = i4l_fall(insn) else { return .None }
+    .Some(((fall & 0xf00) | (addr_byte & 0xff)) & I4L_PC_MASK)
+}
+
+priv fn i4l_two_byte_mnemonic(m: str) -> bool {
+    m == "jcn" || m == "fim" || m == "jun" || m == "jms" || m == "isz"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Carry and register-pair helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Emits `cy = scratch & 1; c = cy`.
+priv fn i4l_set_cy_scratch(out: str, scratch: str) -> str {
+    let b = i4l_set_mask(out, "cy", scratch, 1)
+    i4l_set(b, "c", "cy")
+}
+
+/// Emits `cy = val; c = val`.
+priv fn i4l_set_cy_const(out: str, val: u64) -> str {
+    let b = i4l_set(out, "cy", i4l_imm(val))
+    i4l_set(b, "c", i4l_imm(val))
+}
+
+/// Emits `dst = ((r_even & 0xf) << 4) | (r_odd & 0xf)`.
+priv fn i4l_emit_pair(out: str, pair: u64, dst: str) -> str {
+    let even = i4l_reg_name(pair * 2)
+    let odd = i4l_reg_name(pair * 2 + 1)
+    let b = i4l_add(out, dst)
+    b = i4l_add(b, even)
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "4")
+    b = i4l_add(b, "<<")
+    b = i4l_add(b, odd)
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "0xff")
+    b = i4l_add(b, "&")
+    i4l_add(b, "=")
+}
+
+/// Writes the low byte of scratch `src` (high nibble -> even, low -> odd) into pair `p`.
+priv fn i4l_write_pair(out: str, pair: u64, src: str) -> str {
+    let even = i4l_reg_name(pair * 2)
+    let odd = i4l_reg_name(pair * 2 + 1)
+    let b = i4l_set_shr_mask(out, even, src, 4, 0xf)
+    i4l_set_mask(b, odd, src, 0xf)
+}
+
+/// Emits `__e = RAM_BASE + (bank & 7) * 0x100 + (src & 0xff)`.
+priv fn i4l_ram_addr(out: str) -> str {
+    let b = i4l_add(out, "__e")
+    b = i4l_add(b, i4l_imm(I4L_RAM_BASE))
+    b = i4l_add(b, "bank")
+    b = i4l_add(b, "0x7")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "0x100")
+    b = i4l_add(b, "*")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "src")
+    b = i4l_add(b, "0xff")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "+")
+    i4l_add(b, "=")
+}
+
+/// Emits `__e = STATUS_BASE + ((bank & 7) * 4 + n) * 0x100 + (src & 0xff)`.
+priv fn i4l_status_addr(out: str, n: u64) -> str {
+    let b = i4l_add(out, "__e")
+    b = i4l_add(b, i4l_imm(I4L_STATUS_BASE))
+    b = i4l_add(b, "bank")
+    b = i4l_add(b, "0x7")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "4")
+    b = i4l_add(b, "*")
+    b = i4l_add(b, i4l_imm(n))
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "0x100")
+    b = i4l_add(b, "*")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "src")
+    b = i4l_add(b, "0xff")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "+")
+    i4l_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack helpers (`stack0` is top, push shifts down, pop shifts up).
+// ---------------------------------------------------------------------------------------------
+
+priv fn i4l_push_imm(out: str, v: u64) -> str {
+    let b = i4l_set_mask(out, "stack2", "stack1", I4L_PC_MASK)
+    b = i4l_set_mask(b, "stack1", "stack0", I4L_PC_MASK)
+    b = i4l_set(b, "stack0", i4l_imm(v & I4L_PC_MASK))
+    // if sp < 3: sp = sp + 1
+    b = i4l_add(b, "sp")
+    b = i4l_add(b, "3")
+    b = i4l_add(b, "<")
+    b = i4l_add(b, "?{")
+    b = i4l_add(b, "sp")
+    b = i4l_add(b, "sp")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "=")
+    i4l_add(b, "}")
+}
+
+priv fn i4l_pop_pc(out: str) -> str {
+    let b = i4l_set_mask(out, "pc", "stack0", I4L_PC_MASK)
+    b = i4l_set_mask(b, "stack0", "stack1", I4L_PC_MASK)
+    b = i4l_set_mask(b, "stack1", "stack2", I4L_PC_MASK)
+    b = i4l_set(b, "stack2", "0")
+    // if sp > 0: sp = sp - 1
+    b = i4l_add(b, "sp")
+    b = i4l_add(b, "0")
+    b = i4l_add(b, ">")
+    b = i4l_add(b, "?{")
+    b = i4l_add(b, "sp")
+    b = i4l_add(b, "sp")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "-")
+    b = i4l_add(b, "=")
+    i4l_add(b, "}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Adds 4-bit `rhs` register/token plus incoming carry into `a`; updates `cy`/`c`.
+priv fn i4l_emit_add(out: str, rhs: str) -> str {
+    let b = i4l_set_mask(out, "__x", "a", I4L_NIBBLE_MASK)
+    b = i4l_set_mask(b, "__y", rhs, I4L_NIBBLE_MASK)
+    // __t = __x + __y + (cy & 1)
+    b = i4l_add(b, "__t")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "__y")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "cy")
+    b = i4l_add(b, "0x1")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "=")
+    // a = __t & 0xf; __v = __t > 0xf
+    b = i4l_set_mask(b, "a", "__t", I4L_NIBBLE_MASK)
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__t")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, ">")
+    b = i4l_add(b, "=")
+    i4l_set_cy_scratch(b, "__v")
+}
+
+/// Subtracts 4-bit `rhs` register/token and incoming borrow into `a`; updates `cy`/`c`.
+priv fn i4l_emit_sub(out: str, rhs: str) -> str {
+    let b = i4l_set_mask(out, "__x", "a", I4L_NIBBLE_MASK)
+    // __y = (rhs & 0xf) + (cy & 1)
+    b = i4l_add(b, "__y")
+    b = i4l_add(b, rhs)
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "cy")
+    b = i4l_add(b, "0x1")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "=")
+    // __v = __x >= __y (no borrow); a = (__x - __y) & 0xf
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "__y")
+    b = i4l_add(b, ">=")
+    b = i4l_add(b, "=")
+    // a = (__x - __y) & 0xf
+    b = i4l_add(b, "a")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "__y")
+    b = i4l_add(b, "-")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    i4l_set_cy_scratch(b, "__v")
+}
+
+/// `iac`: a = (a+1)&0xf, cy = 1 iff old a was 0xf.
+priv fn i4l_lift_iac() -> str {
+    let b = i4l_set_mask("", "__x", "a", I4L_NIBBLE_MASK)
+    b = i4l_add(b, "a")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "==")
+    b = i4l_add(b, "=")
+    i4l_set_cy_scratch(b, "__v")
+}
+
+/// `dac`: a = (a-1)&0xf, cy = 1 iff old a was nonzero (no borrow).
+priv fn i4l_lift_dac() -> str {
+    let b = i4l_set_mask("", "__x", "a", I4L_NIBBLE_MASK)
+    b = i4l_add(b, "a")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "-")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "0")
+    b = i4l_add(b, "!=")
+    b = i4l_add(b, "=")
+    i4l_set_cy_scratch(b, "__v")
+}
+
+priv fn i4l_lift_ral() -> str {
+    let b = i4l_set_mask("", "__x", "a", I4L_NIBBLE_MASK)
+    // __v = old bit 3 (new carry)
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "3")
+    b = i4l_add(b, ">>")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    // a = ((__x << 1) | (cy & 1)) & 0xf
+    b = i4l_add(b, "a")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "<<")
+    b = i4l_add(b, "cy")
+    b = i4l_add(b, "0x1")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    i4l_set_cy_scratch(b, "__v")
+}
+
+priv fn i4l_lift_rar() -> str {
+    let b = i4l_set_mask("", "__x", "a", I4L_NIBBLE_MASK)
+    // __v = old bit 0 (new carry)
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    // a = ((__x >> 1) | ((cy & 1) << 3)) & 0xf
+    b = i4l_add(b, "a")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, ">>")
+    b = i4l_add(b, "cy")
+    b = i4l_add(b, "0x1")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "3")
+    b = i4l_add(b, "<<")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    i4l_set_cy_scratch(b, "__v")
+}
+
+/// `daa`: approximate BCD adjust per the 4004 manual description.
+priv fn i4l_lift_daa() -> str {
+    let b = i4l_set_mask("", "__x", "a", I4L_NIBBLE_MASK)
+    // __v = (cy & 1) | (__x > 9)
+    b = i4l_set_mask(b, "__v", "cy", 1)
+    b = i4l_add(b, "__t")
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "9")
+    b = i4l_add(b, ">")
+    b = i4l_add(b, "=")
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "__t")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "=")
+    // if __v: __t = __x + 6; a = __t & 0xf; if __t > 0xf: cy = 1
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "?{")
+    // __t = __x + 6; a = __t & 0xf; if __t > 0xf: cy = 1
+    let c = i4l_add(b, "__t")
+    let c = i4l_add(c, "__x")
+    let c = i4l_add(c, "6")
+    let c = i4l_add(c, "+")
+    let c = i4l_add(c, "=")
+    let c = i4l_set_mask(c, "a", "__t", I4L_NIBBLE_MASK)
+    let c = i4l_add(c, "__t")
+    let c = i4l_add(c, "0xf")
+    let c = i4l_add(c, ">")
+    let c = i4l_add(c, "?{")
+    let c = i4l_set(c, "cy", "1")
+    let c = i4l_add(c, "}")
+    let c = i4l_add(c, "}")
+    let c = i4l_add(c, "c")
+    i4l_set(c, "cy", "cy")
+}
+
+/// `kbp`: convert one-hot keyboard code to binary (invalid -> 15).
+priv fn i4l_lift_kbp() -> str {
+    let b = i4l_set_mask("", "__x", "a", I4L_NIBBLE_MASK)
+    b = i4l_set(b, "__v", i4l_imm(15))
+    // __x == 0 -> 0
+    let b = i4l_kbp_case(b, 0, 0)
+    let b = i4l_kbp_case(b, 1, 1)
+    let b = i4l_kbp_case(b, 2, 2)
+    let b = i4l_kbp_case(b, 4, 3)
+    let b = i4l_kbp_case(b, 8, 4)
+    i4l_set(b, "a", "__v")
+}
+
+priv fn i4l_kbp_case(out: str, input: u64, output: u64) -> str {
+    let b = i4l_add(out, "__x")
+    b = i4l_add(b, i4l_imm(input))
+    b = i4l_add(b, "==")
+    b = i4l_add(b, "?{")
+    b = i4l_set(b, "__v", i4l_imm(output))
+    i4l_add(b, "}")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction lifts.
+// ---------------------------------------------------------------------------------------------
+
+priv fn i4l_lift_ldm_ops(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(v) = i4l_parse_hex(ops[0]) else { return .None }
+    if v > 0xf {
+        return .None
+    }
+    .Some(i4l_set("", "a", i4l_imm(v)))
+}
+
+priv fn i4l_lift_ld(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(r) = i4l_parse_reg(ops[0]) else { return .None }
+    .Some(i4l_set_mask("", "a", i4l_reg_name(r), I4L_NIBBLE_MASK))
+}
+
+priv fn i4l_lift_xch(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(r) = i4l_parse_reg(ops[0]) else { return .None }
+    let rn = i4l_reg_name(r)
+    let b = i4l_set_mask("", "__v", "a", I4L_NIBBLE_MASK)
+    b = i4l_set_mask(b, "a", rn, I4L_NIBBLE_MASK)
+    .Some(i4l_set_mask(b, rn, "__v", I4L_NIBBLE_MASK))
+}
+
+priv fn i4l_lift_inc(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(r) = i4l_parse_reg(ops[0]) else { return .None }
+    let rn = i4l_reg_name(r)
+    let b = i4l_add("", rn)
+    b = i4l_add(b, rn)
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    .Some(i4l_add(b, "="))
+}
+
+priv fn i4l_lift_fim(insn: Instruction, ops: [str]) -> Option<str> {
+    if insn.size != 2 || ops.len() != 2 {
+        return .None
+    }
+    let .Some(pair) = i4l_parse_pair(ops[0]) else { return .None }
+    let .Some(v) = i4l_parse_hex(ops[1]) else { return .None }
+    if v > 0xff {
+        return .None
+    }
+    let even = i4l_reg_name(pair * 2)
+    let odd = i4l_reg_name(pair * 2 + 1)
+    let b = i4l_set("", even, i4l_imm((v >> 4) & 0xf))
+    .Some(i4l_set(b, odd, i4l_imm(v & 0xf)))
+}
+
+priv fn i4l_lift_src(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(pair) = i4l_parse_pair(ops[0]) else { return .None }
+    .Some(i4l_emit_pair("", pair, "src"))
+}
+
+priv fn i4l_lift_fin(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(pair) = i4l_parse_pair(ops[0]) else { return .None }
+    let .Some(fall) = i4l_fall(insn) else { return .None }
+    let page = fall & 0xf00
+    // __e = page | ((r0 & 0xf) << 4 | (r1 & 0xf))
+    let b = i4l_add("", "__e")
+    b = i4l_add(b, i4l_imm(page))
+    b = i4l_add(b, "r0")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "4")
+    b = i4l_add(b, "<<")
+    b = i4l_add(b, "r1")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "0xfff")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    // __x = [__e]
+    b = i4l_add(b, "__x")
+    b = i4l_add(b, "[__e]")
+    b = i4l_add(b, "=")
+    .Some(i4l_write_pair(b, pair, "__x"))
+}
+
+priv fn i4l_lift_jin(insn: Instruction, ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(pair) = i4l_parse_pair(ops[0]) else { return .None }
+    let .Some(fall) = i4l_fall(insn) else { return .None }
+    let page = fall & 0xf00
+    let b = i4l_emit_pair("", pair, "__p")
+    b = i4l_add(b, "pc")
+    b = i4l_add(b, i4l_imm(page))
+    b = i4l_add(b, "__p")
+    b = i4l_add(b, "|")
+    b = i4l_add(b, "0xfff")
+    b = i4l_add(b, "&")
+    .Some(i4l_add(b, "="))
+}
+
+priv fn i4l_lift_jun(insn: Instruction, ops: [str]) -> Option<str> {
+    if insn.size != 2 || ops.len() != 1 {
+        return .None
+    }
+    let .Some(t) = i4l_target(insn, ops[0]) else { return .None }
+    .Some(i4l_set_mask("", "pc", i4l_imm(t), I4L_PC_MASK))
+}
+
+priv fn i4l_lift_jms(insn: Instruction, ops: [str]) -> Option<str> {
+    if insn.size != 2 || ops.len() != 1 {
+        return .None
+    }
+    let .Some(t) = i4l_target(insn, ops[0]) else { return .None }
+    let .Some(fall) = i4l_fall(insn) else { return .None }
+    let b = i4l_push_imm("", fall)
+    .Some(i4l_set_mask(b, "pc", i4l_imm(t), I4L_PC_MASK))
+}
+
+priv fn i4l_lift_jcn(insn: Instruction, ops: [str]) -> Option<str> {
+    if insn.size != 2 || ops.len() != 2 {
+        return .None
+    }
+    let .Some(cond) = i4l_parse_hex(ops[0]) else { return .None }
+    if cond > 0xf {
+        return .None
+    }
+    let .Some(addr_byte) = i4l_parse_hex(ops[1]) else { return .None }
+    if addr_byte > 0xff {
+        return .None
+    }
+    let .Some(target) = i4l_page_target(insn, addr_byte) else { return .None }
+    let .Some(fall) = i4l_fall(insn) else { return .None }
+    let b = i4l_set_mask("", "pc", i4l_imm(fall), I4L_PC_MASK)
+    let b = i4l_set(b, "__v", "0")
+    // C2 (0x4) accumulator == 0
+    if (cond & 4) != 0 {
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "a")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "0")
+        b = i4l_add(b, "==")
+        b = i4l_add(b, "|")
+        b = i4l_add(b, "=")
+    }
+    // C3 (0x2) carry == 1
+    if (cond & 2) != 0 {
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "cy")
+        b = i4l_add(b, "0x1")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "|")
+        b = i4l_add(b, "=")
+    }
+    // C4 (0x1) test pin == 0
+    if (cond & 1) != 0 {
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "test")
+        b = i4l_add(b, "0")
+        b = i4l_add(b, "==")
+        b = i4l_add(b, "|")
+        b = i4l_add(b, "=")
+    }
+    // C1 (0x8) invert the combined condition
+    if (cond & 8) != 0 {
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "__v")
+        b = i4l_add(b, "!")
+        b = i4l_add(b, "=")
+    }
+    b = i4l_add(b, "__v")
+    b = i4l_add(b, "?{")
+    b = i4l_set_mask(b, "pc", i4l_imm(target), I4L_PC_MASK)
+    .Some(i4l_add(b, "}"))
+}
+
+priv fn i4l_lift_isz(insn: Instruction, ops: [str]) -> Option<str> {
+    if insn.size != 2 || ops.len() != 2 {
+        return .None
+    }
+    let .Some(r) = i4l_parse_reg(ops[0]) else { return .None }
+    let .Some(addr_byte) = i4l_parse_hex(ops[1]) else { return .None }
+    if addr_byte > 0xff {
+        return .None
+    }
+    let .Some(target) = i4l_page_target(insn, addr_byte) else { return .None }
+    let .Some(fall) = i4l_fall(insn) else { return .None }
+    let rn = i4l_reg_name(r)
+    let b = i4l_add("", rn)
+    b = i4l_add(b, rn)
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "1")
+    b = i4l_add(b, "+")
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "=")
+    let b = i4l_set_mask(b, "pc", i4l_imm(fall), I4L_PC_MASK)
+    b = i4l_add(b, rn)
+    b = i4l_add(b, "0xf")
+    b = i4l_add(b, "&")
+    b = i4l_add(b, "0")
+    b = i4l_add(b, "!=")
+    b = i4l_add(b, "?{")
+    b = i4l_set_mask(b, "pc", i4l_imm(target), I4L_PC_MASK)
+    .Some(i4l_add(b, "}"))
+}
+
+priv fn i4l_lift_bbl(ops: [str]) -> Option<str> {
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(v) = i4l_parse_hex(ops[0]) else { return .None }
+    if v > 0xf {
+        return .None
+    }
+    let b = i4l_pop_pc("")
+    .Some(i4l_set(b, "a", i4l_imm(v)))
+}
+
+priv fn i4l_lift_io(m: str, insn: Instruction) -> Option<str> {
+    let ops = i4l_split_ops(insn.operands)?
+    if ops.len() != 0 {
+        return .None
+    }
+    if m == "wrm" {
+        let b = i4l_ram_addr("")
+        b = i4l_add(b, "a")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        return .Some(i4l_add(b, "=[__e]"))
+    }
+    if m == "rdm" {
+        let b = i4l_ram_addr("")
+        b = i4l_add(b, "a")
+        b = i4l_add(b, "[__e]")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        return .Some(i4l_add(b, "="))
+    }
+    if m == "adm" {
+        let b = i4l_ram_addr("")
+        b = i4l_add(b, "__m")
+        b = i4l_add(b, "[__e]")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "=")
+        return .Some(i4l_emit_add(b, "__m"))
+    }
+    if m == "sbm" {
+        let b = i4l_ram_addr("")
+        b = i4l_add(b, "__m")
+        b = i4l_add(b, "[__e]")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "=")
+        return .Some(i4l_emit_sub(b, "__m"))
+    }
+    if m == "wmp" {
+        return .Some(i4l_set_mask("", "ramp", "a", I4L_NIBBLE_MASK))
+    }
+    if m == "wrr" {
+        return .Some(i4l_set_mask("", "romp", "a", I4L_NIBBLE_MASK))
+    }
+    if m == "rdr" {
+        return .Some(i4l_set_mask("", "a", "romp", I4L_NIBBLE_MASK))
+    }
+    if m == "wpm" {
+        let b = i4l_set_mask("", "__e", "src", 0xff)
+        b = i4l_add(b, "a")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        return .Some(i4l_add(b, "=[__e]"))
+    }
+    if m.len() == 3 && (m[0..2] == "wr" || m[0..2] == "rd") {
+        let last = m.byte(2)
+        if last < '0' || last > '3' {
+            return .None
+        }
+        let n = (last - '0').to_u64()
+        let b = i4l_status_addr("", n)
+        if m[0..2] == "wr" {
+            b = i4l_add(b, "a")
+            b = i4l_add(b, "0xf")
+            b = i4l_add(b, "&")
+            return .Some(i4l_add(b, "=[__e]"))
+        }
+        b = i4l_add(b, "a")
+        b = i4l_add(b, "[__e]")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        return .Some(i4l_add(b, "="))
+    }
+    .None
+}
+
+priv fn i4l_lift_acc(m: str, insn: Instruction) -> Option<str> {
+    let ops = i4l_split_ops(insn.operands)?
+    if ops.len() != 0 {
+        return .None
+    }
+    if m == "clb" {
+        let b = i4l_set("", "a", "0")
+        return .Some(i4l_set_cy_const(b, 0))
+    }
+    if m == "clc" {
+        return .Some(i4l_set_cy_const("", 0))
+    }
+    if m == "stc" {
+        return .Some(i4l_set_cy_const("", 1))
+    }
+    if m == "cmc" {
+        // cy = 1 - (cy & 1)
+        let b = i4l_add("", "cy")
+        b = i4l_add(b, "0x1")
+        b = i4l_add(b, "cy")
+        b = i4l_add(b, "0x1")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "-")
+        b = i4l_add(b, "=")
+        return .Some(i4l_set(b, "c", "cy"))
+    }
+    if m == "iac" {
+        return .Some(i4l_lift_iac())
+    }
+    if m == "dac" {
+        return .Some(i4l_lift_dac())
+    }
+    if m == "cma" {
+        // a = (a ^ 0xf) & 0xf
+        let b = i4l_add("", "a")
+        b = i4l_add(b, "a")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "0xf")
+        b = i4l_add(b, "^")
+        return .Some(i4l_add(b, "="))
+    }
+    if m == "ral" {
+        return .Some(i4l_lift_ral())
+    }
+    if m == "rar" {
+        return .Some(i4l_lift_rar())
+    }
+    if m == "tcc" {
+        // a = cy & 1; cy = 0
+        let b = i4l_set_mask("", "a", "cy", 1)
+        return .Some(i4l_set_cy_const(b, 0))
+    }
+    if m == "tcs" {
+        // a = 9 + (cy & 1); cy = 0
+        let b = i4l_add("", "a")
+        b = i4l_add(b, "9")
+        b = i4l_add(b, "cy")
+        b = i4l_add(b, "1")
+        b = i4l_add(b, "&")
+        b = i4l_add(b, "+")
+        b = i4l_add(b, "=")
+        return .Some(i4l_set_cy_const(b, 0))
+    }
+    if m == "daa" {
+        return .Some(i4l_lift_daa())
+    }
+    if m == "kbp" {
+        return .Some(i4l_lift_kbp())
+    }
+    if m == "dcl" {
+        return .Some(i4l_set_mask("", "bank", "a", 0x7))
+    }
+    .None
+}
+
+/// Lifts one decoded Intel 4004 instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_i4004(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > I4L_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > I4L_MAX_TEXT {
+        return .None
+    }
+    if insn.size < 1 || insn.size > 2 {
+        return .None
+    }
+    if i4l_two_byte_mnemonic(m) {
+        if insn.size != 2 {
+            return .None
+        }
+    } else {
+        if insn.size != 1 {
+            return .None
+        }
+    }
+    let ops = i4l_split_ops(insn.operands)?
+    if m == "nop" {
+        if ops.len() == 0 {
+            return .Some("")
+        }
+        return .None
+    }
+    if m == "ldm" {
+        return i4l_lift_ldm_ops(ops)
+    }
+    if m == "ld" {
+        return i4l_lift_ld(ops)
+    }
+    if m == "xch" {
+        return i4l_lift_xch(ops)
+    }
+    if m == "inc" {
+        return i4l_lift_inc(ops)
+    }
+    if m == "bbl" {
+        return i4l_lift_bbl(ops)
+    }
+    if m == "fim" {
+        return i4l_lift_fim(insn, ops)
+    }
+    if m == "src" {
+        return i4l_lift_src(ops)
+    }
+    if m == "fin" {
+        return i4l_lift_fin(insn, ops)
+    }
+    if m == "jin" {
+        return i4l_lift_jin(insn, ops)
+    }
+    if m == "jun" {
+        return i4l_lift_jun(insn, ops)
+    }
+    if m == "jms" {
+        return i4l_lift_jms(insn, ops)
+    }
+    if m == "jcn" {
+        return i4l_lift_jcn(insn, ops)
+    }
+    if m == "isz" {
+        return i4l_lift_isz(insn, ops)
+    }
+    if m == "add" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(r) = i4l_parse_reg(ops[0]) else { return .None }
+        return .Some(i4l_emit_add("", i4l_reg_name(r)))
+    }
+    if m == "sub" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(r) = i4l_parse_reg(ops[0]) else { return .None }
+        return .Some(i4l_emit_sub("", i4l_reg_name(r)))
+    }
+    if m == "wrm" || m == "rdm" || m == "adm" || m == "sbm" || m == "wmp" || m == "wrr"
+        || m == "rdr" || m == "wpm" || (m.len() == 3 && (m[0..2] == "wr" || m[0..2] == "rd")) {
+        return i4l_lift_io(m, insn)
+    }
+    if m == "clb" || m == "clc" || m == "stc" || m == "cmc" || m == "iac" || m == "dac"
+        || m == "cma" || m == "ral" || m == "rar" || m == "tcc" || m == "tcs" || m == "daa"
+        || m == "kbp" || m == "dcl" {
+        return i4l_lift_acc(m, insn)
+    }
+    .None
+}
+
+/// Decodes and lifts one instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_i4004_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    let .Some(insn) = decode_i4004(buf.view_of(), addr) else { return .None }
+    lift_i4004(insn)
+}
