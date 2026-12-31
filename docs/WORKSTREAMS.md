@@ -407,6 +407,23 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-40.10 | `WS-40.10-tui-integration-v.md` | TUI `--raw` new archs, bounded PDB lines pane + `:pdb`/`:pdblines` | DONE |
 | WS-40.11 | `WS-40.11-emulate-new-archs.md` | 13 new archs wired into `emulate_any` | DONE |
 
+### Wave 41 — Phase 2 breadth batch E (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-41.1 | `WS-41.1-chip8-decoder.md` | CHIP-8/SCHIP disassembler (`engine/chip8.blood`) | DONE |
+| WS-41.2 | `WS-41.2-i4004-decoder.md` | Intel 4004 disassembler (`engine/i4004.blood`) | DONE |
+| WS-41.3 | `WS-41.3-ebpf-decoder.md` | eBPF/eBPF-BE disassembler (`engine/ebpf.blood`) | DONE |
+| WS-41.4 | `WS-41.4-alpha-decoder.md` | DEC Alpha disassembler (`engine/alpha.blood`) | DONE |
+| WS-41.5 | `WS-41.5-rx-decoder.md` | Renesas RX disassembler (`engine/rx.blood`) | DONE |
+| WS-41.6 | `WS-41.6-propeller-decoder.md` | Parallax Propeller P1 disassembler (`engine/propeller.blood`) | DONE |
+| WS-41.7 | `WS-41.7-mcore-decoder.md` | Motorola M*CORE disassembler (`engine/mcore.blood`) | DONE |
+| WS-41.8 | `WS-41.8-mcs51-assembler.md` | Intel 8051 mini assembler (`engine/mcs51_asm.blood`) | DONE |
+| WS-41.9 | `WS-41.9-avr-assembler.md` | AVR mini assembler (`engine/avr_asm.blood`) | DONE |
+| WS-41.10 | `WS-41.10-m68k-assembler.md` | Motorola 68000 mini assembler (`engine/m68k_asm.blood`) | DONE |
+| WS-41.11 | `WS-41.11-switch-multiarch.md` | Multi-arch switch table recovery (`engine/switch_multi.blood`) | DONE |
+| WS-41.12 | `WS-41.12-rom-loader-integration.md` | ROM/cartridge detection in `Image.from_bytes` + `BinFormat.Rom` | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

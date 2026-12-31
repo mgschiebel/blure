@@ -35,7 +35,7 @@ DTOs).
 
 | Package | Kind | Deps | Purpose |
 |---|---|---|---|
-| `packages/engine` | library | `binfmt` | Binary model, ELF64/ELF32/PE/Mach-O loaders, formatting |
+| `packages/engine` | library | `binfmt` | Binary model, ELF64/ELF32/PE/Mach-O/ROM loaders, formatting |
 | `packages/blure.mcp` | binary (`blure.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
 | `packages/blure.tui` | binary (`blure.tui.main`) | `engine`, `tui` | Terminal UI shell |
 
@@ -115,7 +115,9 @@ Landed in Wave 1: `Reloc`, `Xref`, `XrefKind`, `Analysis`, `Instruction.target`,
 fields `relocs`, `needed_libs`, `interp`, `soname`. Keep all types owned values (no borrowed
 views in stored models); use `.clone()` or `std.slice.to_vec` at boundaries.
 
-`Image.from_bytes(path, move data)` detects format from magic; `engine.load(path)` reads a file
+`Image.from_bytes(path, move data)` detects format from magic (ELF/PE/Mach-O/COFF/DEX/WASM/Java/
+IHEX/SREC plus validated GB/NES/SNES/GBA/Genesis ROM/cartridge headers via `rom.blood`, yielding
+`BinFormat.Rom`); `engine.load(path)` reads a file
 via `std.sys.Fs`. `Image.section_at(addr)` and `Image.read_at(addr, len)` map virtual
 addresses to bytes through sections (NWB/NOBITS sections have no file bytes and return `.None`).
 
@@ -137,7 +139,7 @@ to keep parallel workstreams conflict-free.
 | IL | `lift_instruction` (done; single instruction to ESIL for x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/Xtensa); `emulate`/`eval_esil` (done; `emulate_any` covers the same archs except Dalvik/WASM/X86/V850/S390) |
 | Data | `hexdump`, `search_bytes`, `search_strings`, `search_signature`, `search_flirt`, `search_flirt_sig`, `read_bytes`, `inquiry`, `diff_file`, `patch_bytes`, `list_archive` (done; in-memory image only, capped at 4096 bytes); `search_rop` (planned) |
 | Disassembly | `disassemble`, `disassemble_dalvik`, `list_functions`, `function_at`, `function_info`, `pseudocode`, `x86_flags` (done); `blocks` (covered by `function_info`) |
-| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `stack_frames`, `dataflow`, `list_loops`, `list_noreturn`, `demangle` (done); `rename_function`, `set_type` (planned) |
+| Analysis | `analyze`, `xrefs_to`, `xrefs_from`, `call_graph`, `callers`, `callees`, `reachable_from`, `call_cycles`, `resolve_indirect_calls`, `switch_tables`, `stack_frames`, `dataflow`, `list_loops`, `list_noreturn`, `demangle` (done; multi-arch switch engine support in `switch_multi.blood` pending frontend wiring); `rename_function`, `set_type` (planned) |
 | Annotations | `add_comment`, `list_comments`, `remove_comment`, `add_flag`, `list_flags`, `remove_flag`, `add_bookmark`, `list_bookmarks`, `remove_bookmark` (done; session-level, works without an open binary) |
 | Types | `parse_type`, `list_types`, `apply_type`, `format_type` (done; engine C parser subset, session type store/address associations, C declaration formatter) |
 | Config | `get_config`, `set_config`, `save_config`, `load_config` (done; session default sizes/counts plus JSON config file persistence via `engine.Config`) |

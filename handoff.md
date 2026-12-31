@@ -9,14 +9,14 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-40 integrated on `main` (post-v0.5.0); Wave 40 is the latest integrated wave.
+- Waves 25-41 integrated on `main` (post-v0.5.0); Wave 41 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-40 are post-v0.5.0 on main.
-- Gates passing after Wave 40: `blood check`, `blood lint` (0 findings), `blood test`
-  (**2718 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-41 are post-v0.5.0 on main.
+- Gates passing after Wave 41: `blood check`, `blood lint` (0 findings), `blood test`
+  (**2827 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (191 tools, 1181 calls, server alive/state unchanged) + secret scan (927 files) pass.
+  (191 tools, 1181 calls, server alive/state unchanged) + secret scan (961 files) pass.
 - MCP catalog: **191 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
@@ -86,6 +86,12 @@ documentation.
   archs wired into `emulate_any`; MCP `lift_instruction` covers every lifted arch and `open_raw`
   accepts all new arch names (191 tools); TUI `--raw` new arch names and bounded PDB lines pane
   (`:pdb`/`:pdblines`/`:pane pdb`); lint cleanup for 40.3 lift helpers.
+- **Wave 41**: Phase 2 breadth batch E: CHIP-8/SCHIP, Intel 4004, eBPF (LE+BE), DEC Alpha,
+  Renesas RX, Parallax Propeller P1, Motorola M*CORE decoders; 8051, AVR and M68K mini
+  assemblers; multi-architecture switch-table recovery (`switch_multi.blood`);
+  GB/NES/SNES/GBA/Genesis ROM detection in `Image.from_bytes` with `BinFormat.Rom` and magic
+  inquiry. New decoders/assemblers are not yet wired into shared dispatch/MCP/TUI (Wave 42
+  integration).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -243,11 +249,13 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Phase 2 depth: remaining rizin arches (alpha, arc, bpf/chip8/c166/cr16/etc. as feasible),
-   assemblers (8051/AVR/m68k/embedded + new archs), raw/BIOS/ROM/archive loader integration
-   into `Image.from_bytes`/TUI CLI, complete PDB/.NET/DEX/WASM details, multi-arch switch
-   tables, decompiler quality/coverage (embedded/new archs, WASM), TUI panes/dialogs/
-   preferences, projects/multi-binary, plugin native runtime.
+1. Wave 42 integration: dispatch/analysis/ABI + lifters + MCP/TUI (`open_raw`, `--raw`,
+   `lift_instruction`, `emulate`, assembler tools, `switch_tables` multi-arch, corpus) for
+   Wave 41 decoders/assemblers/switch/ROM loader. Then Phase 2 depth: remaining rizin arches
+   (arc, c166, cr16, ebc, hexagon, m680x, prop done, tms320, tricore, vax, xcore, etc.),
+   embedded/new-arch assemblers, complete PDB/.NET/DEX/WASM details, decompiler quality/
+   coverage (embedded/new archs, WASM), TUI panes/dialogs/preferences, projects/multi-binary,
+   plugin native runtime.
 2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
    files, watchpoints.
 3. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.
@@ -281,7 +289,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (2718 tests / 191 tools expected).
+2. Run the full gate above to confirm baseline (2827 tests / 191 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.

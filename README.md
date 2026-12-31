@@ -16,8 +16,8 @@ for the full scope, phases, and workstreams.
 > `0.0.25`. The repo currently ships ELF64/ELF32 (LE+BE)/PE/Mach-O (thin/fat)/COFF/DEX/WASM/Java-class/
 > Intel-HEX/S-record/ROM-cartridge-header loaders, x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/6502/Z80/
 > m68k/8051/SuperH/V850/S390/XAP/MSP430/Game Boy/i8080/H8/300H/6809/V810/SPC700/RL78/H8/500/MCS-96/
-> OpenRISC/LoongArch/Xtensa/65816/6800 + JVM + .NET CIL decoders with ESIL lifters (all decoders) and
-> `emulate_any` straight-line emulation,
+> OpenRISC/LoongArch/Xtensa/65816/6800/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE + JVM + .NET CIL
+> decoders with ESIL lifters for dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
 > xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 191 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
@@ -38,12 +38,15 @@ for the full scope, phases, and workstreams.
   ARM/Thumb (16-bit + Thumb-2, mini assembler), RISC-V (32/64 + RVC + atomics, mini
   assembler), MIPS/PPC (LE+BE, mini assemblers), SPARC (mini assembler), 6502, Z80, m68k,
   8051, SuperH, V850, S390, XAP, MSP430, Game Boy LR35902, Intel 8080, H8/300H, 6809, V810,
-  SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800
-  decoders and .NET CIL bytecode; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for
-  every decoded architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/
-  8051/Game Boy/SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/
-  OR1K/LoongArch/Xtensa) and bounded multi-arch emulation (`emulate_any`); 6502/Z80 mini
-  assemblers; pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
+  SPC700, RL78, H8/500, MCS-96, OpenRISC 1000, LoongArch, Xtensa, WDC 65816, Motorola 6800,
+  CHIP-8/SCHIP, Intel 4004, eBPF, DEC Alpha, Renesas RX, Parallax Propeller, Motorola M*CORE
+  decoders and .NET CIL bytecode; ROM/cartridge (GB/NES/SNES/GBA/Genesis) detection in
+  `Image.from_bytes`; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for every dispatched
+  architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/
+  SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/
+  Xtensa) and bounded multi-arch emulation (`emulate_any`); 6502/Z80/8051/AVR/m68k mini
+  assemblers; multi-arch switch-table recovery (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC);
+  pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
   with CFG structuring, type recovery and expression simplification; static analysis
   (function discovery, blocks,
   xrefs, callgraph, CFG, dataflow, SSA IR, stack vars, switch tables, noreturn,
