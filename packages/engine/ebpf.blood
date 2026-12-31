@@ -1,0 +1,412 @@
+/// Pure-Blood eBPF disassembler (little-endian default, big-endian variant).
+///
+/// Encoding: each instruction is 8 bytes `{u8 opcode, u8 dst:4 | src:4, s16 off,
+/// s32 imm}`. `decode_ebpf` decodes little-endian `off`/`imm`; `decode_ebpf_be` decodes
+/// big-endian `off`/`imm` (the register byte keeps `dst` in the low nibble and `src` in
+/// the high nibble in both variants). `lddw` (`LD | IMM | DW`, opcode 0x18) is two
+/// 8-byte slots: the 16-byte instruction is assembled from the first slot's low 32-bit
+/// immediate and the second slot's high 32-bit immediate.
+///
+/// Coverage: the documented eBPF instruction classes `LD`/`LDX`, `ST`/`STX` (memory and
+/// atomic operations), `ALU`/`ALU64`, and `JMP`/`JMP32`, including legacy packet-access
+/// loads (`ldabsw`/`ldabsh`/`ldabsb` and `ldindw`/`ldindh`/`ldindb`). Classic 16-bit
+/// `sock_filter` instructions have a different layout and are not decoded here.
+///
+/// Formatting:
+/// - Lowercase mnemonics. ALU operations carry a width suffix (`add64`/`add32`, `mov64`,
+///   `neg32`, etc.); `end` byte swaps are `le16`/`le32`/`le64` and `be16`/`be32`/`be64`.
+/// - `JMP` (64-bit) jumps use the plain mnemonic (`ja`, `jeq`, ...); `JMP32` jumps add a
+///   `32` suffix (`ja32`, `jeq32`, ...). `call` and `exit` have `.target == .None`.
+/// - Loads use `ldxb`/`ldxh`/`ldxw`/`ldxdw rD, [rS+off]`; immediate stores use
+///   `stb`/`sth`/`stw`/`stdw [rD+off], imm`; register stores use
+///   `stxb`/`stxh`/`stxw`/`stxdw [rD+off], rS`. Memory offsets are signed decimal
+///   (`+0`, `+8`, `-8`). Registers are `r0`-`r15` (4-bit fields are printed numerically).
+/// - Atomic stores (`STX | ATOMIC | W/DW`) use `atomadd`/`atomor`/`atomand`/`atomxor`
+///   (with `atomfetch...` for the fetch bit), `atomxchg`, and `atomcmpxchg`, with a `w`
+///   or `dw` width suffix and operands `[rD+off], rS`; `cmpxchg` compares against implicit
+///   `r0`. Unknown atomic immediate ops fall back to `atomicw`/`atomicdw` with the raw
+///   immediate as a third operand.
+/// - Immediates are unsigned lowercase hex (`0x...`, 32-bit fields masked to 32 bits;
+///   `lddw` prints the full 64-bit value). Jump targets are absolute lowercase hex and
+///   computed modulo 2^64 as `addr + 8 + 8 * off`; `Instruction.target` is populated for
+///   every jump form and `.None` for `call`/`exit`.
+///
+/// Malformed input: fewer than 8 bytes returns `.None` (and fewer than 16 bytes for
+/// `lddw`). Unknown opcodes decode as an 8-byte `???` whose operands are the 8 encoded
+/// bytes as space-separated lowercase hex, so linear disassembly always advances. All
+/// reads are bounds-checked and no input can trap.
+namespace engine
+
+priv fn ebpf_reg(r: u64) -> str {
+    let n = r & 0xF
+    "r${n}"
+}
+
+priv fn ebpf_u16(bytes: [u8], at: u64, be: bool) -> u64 {
+    if be {
+        (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+    } else {
+        bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8)
+    }
+}
+
+priv fn ebpf_u32(bytes: [u8], at: u64, be: bool) -> u64 {
+    if be {
+        (bytes[at].to_u64() << 24)
+            | (bytes[at + 1].to_u64() << 16)
+            | (bytes[at + 2].to_u64() << 8)
+            | bytes[at + 3].to_u64()
+    } else {
+        bytes[at].to_u64()
+            | (bytes[at + 1].to_u64() << 8)
+            | (bytes[at + 2].to_u64() << 16)
+            | (bytes[at + 3].to_u64() << 24)
+    }
+}
+
+priv fn ebpf_s16(raw: u64) -> i64 {
+    if raw >= 0x8000 {
+        raw.to_i64() - 0x10000
+    } else {
+        raw.to_i64()
+    }
+}
+
+priv fn ebpf_signed_dec(v: i64) -> str {
+    if v >= 0 {
+        "+${v}"
+    } else {
+        "${v}"
+    }
+}
+
+priv fn ebpf_hex32(v: u64) -> str {
+    "0x${hex_u64(v & 0xFFFFFFFF)}"
+}
+
+priv fn ebpf_mem(reg: u64, off: i64) -> str {
+    "[${ebpf_reg(reg)}${ebpf_signed_dec(off)}]"
+}
+
+priv fn ebpf_target_str(t: u64) -> str {
+    "0x${hex_u64(t)}"
+}
+
+priv fn ebpf_jump_target(addr: u64, off: i64) -> u64 {
+    let base = addr.wrapping_add(8)
+    if off < 0 {
+        let mag = (0 - (off + 1)).to_u64() + 1
+        base.wrapping_sub(mag.wrapping_mul(8))
+    } else {
+        base.wrapping_add(off.to_u64().wrapping_mul(8))
+    }
+}
+
+priv fn ebpf_make(bytes: [u8], addr: u64, size: u64, mnemonic: str, operands: str, target: Option<u64>) -> Instruction {
+    Instruction {
+        addr,
+        size,
+        bytes: std.slice.to_vec(bytes[0..size]),
+        mnemonic: mnemonic.clone(),
+        operands: operands.clone(),
+        target,
+    }
+}
+
+priv fn ebpf_unknown(bytes: [u8], addr: u64) -> Option<Instruction> {
+    let ops = format_bytes_hex(bytes[0..8])
+    .Some(ebpf_make(bytes, addr, 8, "???", ops, .None))
+}
+
+priv fn ebpf_alu_name(op: u64) -> Option<str> {
+    if op == 0x00 {
+        .Some("add")
+    } else if op == 0x10 {
+        .Some("sub")
+    } else if op == 0x20 {
+        .Some("mul")
+    } else if op == 0x30 {
+        .Some("div")
+    } else if op == 0x40 {
+        .Some("or")
+    } else if op == 0x50 {
+        .Some("and")
+    } else if op == 0x60 {
+        .Some("lsh")
+    } else if op == 0x70 {
+        .Some("rsh")
+    } else if op == 0x80 {
+        .Some("neg")
+    } else if op == 0x90 {
+        .Some("mod")
+    } else if op == 0xA0 {
+        .Some("xor")
+    } else if op == 0xB0 {
+        .Some("mov")
+    } else if op == 0xC0 {
+        .Some("arsh")
+    } else {
+        .None
+    }
+}
+
+priv fn ebpf_jmp_name(op: u64) -> Option<str> {
+    if op == 0x10 {
+        .Some("jeq")
+    } else if op == 0x20 {
+        .Some("jgt")
+    } else if op == 0x30 {
+        .Some("jge")
+    } else if op == 0x40 {
+        .Some("jset")
+    } else if op == 0x50 {
+        .Some("jne")
+    } else if op == 0x60 {
+        .Some("jsgt")
+    } else if op == 0x70 {
+        .Some("jsge")
+    } else if op == 0xA0 {
+        .Some("jlt")
+    } else if op == 0xB0 {
+        .Some("jle")
+    } else if op == 0xC0 {
+        .Some("jslt")
+    } else if op == 0xD0 {
+        .Some("jsle")
+    } else {
+        .None
+    }
+}
+
+priv fn ebpf_atomic_base(op: u64) -> Option<(str, bool)> {
+    if op == 0x00 {
+        .Some(("add", false))
+    } else if op == 0x01 {
+        .Some(("add", true))
+    } else if op == 0x40 {
+        .Some(("or", false))
+    } else if op == 0x41 {
+        .Some(("or", true))
+    } else if op == 0x50 {
+        .Some(("and", false))
+    } else if op == 0x51 {
+        .Some(("and", true))
+    } else if op == 0xA0 {
+        .Some(("xor", false))
+    } else if op == 0xA1 {
+        .Some(("xor", true))
+    } else if op == 0xE1 {
+        .Some(("xchg", false))
+    } else if op == 0xF1 {
+        .Some(("cmpxchg", false))
+    } else {
+        .None
+    }
+}
+
+priv fn ebpf_decode(bytes: [u8], addr: u64, be: bool) -> Option<Instruction> {
+    if bytes.len() < 8 {
+        return .None
+    }
+    let code = bytes[0].to_u64()
+    let regs = bytes[1].to_u64()
+    let dst = regs & 0xF
+    let src = (regs >> 4) & 0xF
+    let off = ebpf_s16(ebpf_u16(bytes, 2, be))
+    let imm = ebpf_u32(bytes, 4, be)
+    if code == 0x18 {
+        if bytes.len() < 16 {
+            return .None
+        }
+        let hi = ebpf_u32(bytes, 12, be)
+        let imm64 = (hi << 32) | imm
+        let ops = "${ebpf_reg(dst)}, 0x${hex_u64(imm64)}"
+        return .Some(ebpf_make(bytes, addr, 16, "lddw", ops, .None))
+    }
+    let cls = code & 0x07
+    if cls == 0x04 || cls == 0x07 {
+        let op = code & 0xF0
+        let x = (code & 0x08) != 0
+        if cls == 0x04 && op == 0xD0 {
+            let endian = if x { "be" } else { "le" }
+            let mn = "${endian}${imm & 0xFFFFFFFF}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, ebpf_reg(dst), .None))
+        }
+        let .Some(name) = ebpf_alu_name(op) else { return ebpf_unknown(bytes, addr) }
+        let suffix = if cls == 0x07 { "64" } else { "32" }
+        let mn = "${name}${suffix}"
+        if name == "neg" {
+            if x {
+                return ebpf_unknown(bytes, addr)
+            }
+            return .Some(ebpf_make(bytes, addr, 8, mn, ebpf_reg(dst), .None))
+        }
+        let rhs = if x {
+            ebpf_reg(src)
+        } else {
+            ebpf_hex32(imm)
+        }
+        let ops = "${ebpf_reg(dst)}, ${rhs}"
+        return .Some(ebpf_make(bytes, addr, 8, mn, ops, .None))
+    }
+    if cls == 0x00 {
+        let size_bits = code & 0x18
+        let mode = code & 0xE0
+        if mode == 0x20 && (size_bits == 0x00 || size_bits == 0x08 || size_bits == 0x10) {
+            let mn = if size_bits == 0x00 {
+                "ldabsw"
+            } else if size_bits == 0x08 {
+                "ldabsh"
+            } else {
+                "ldabsb"
+            }
+            return .Some(ebpf_make(bytes, addr, 8, mn, ebpf_hex32(imm), .None))
+        }
+        if mode == 0x40 && (size_bits == 0x00 || size_bits == 0x08 || size_bits == 0x10) {
+            let mn = if size_bits == 0x00 {
+                "ldindw"
+            } else if size_bits == 0x08 {
+                "ldindh"
+            } else {
+                "ldindb"
+            }
+            let ops = "${ebpf_reg(src)}, ${ebpf_hex32(imm)}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, ops, .None))
+        }
+        return ebpf_unknown(bytes, addr)
+    }
+    if cls == 0x01 {
+        let size_bits = code & 0x18
+        let mode = code & 0xE0
+        if mode == 0x60 {
+            let mn = if size_bits == 0x00 {
+                "ldxw"
+            } else if size_bits == 0x08 {
+                "ldxh"
+            } else if size_bits == 0x10 {
+                "ldxb"
+            } else {
+                "ldxdw"
+            }
+            let ops = "${ebpf_reg(dst)}, ${ebpf_mem(src, off)}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, ops, .None))
+        }
+        return ebpf_unknown(bytes, addr)
+    }
+    if cls == 0x02 {
+        let size_bits = code & 0x18
+        let mode = code & 0xE0
+        if mode == 0x60 {
+            let mn = if size_bits == 0x00 {
+                "stw"
+            } else if size_bits == 0x08 {
+                "sth"
+            } else if size_bits == 0x10 {
+                "stb"
+            } else {
+                "stdw"
+            }
+            let ops = "${ebpf_mem(dst, off)}, ${ebpf_hex32(imm)}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, ops, .None))
+        }
+        return ebpf_unknown(bytes, addr)
+    }
+    if cls == 0x03 {
+        let size_bits = code & 0x18
+        let mode = code & 0xE0
+        if mode == 0x60 {
+            let mn = if size_bits == 0x00 {
+                "stxw"
+            } else if size_bits == 0x08 {
+                "stxh"
+            } else if size_bits == 0x10 {
+                "stxb"
+            } else {
+                "stxdw"
+            }
+            let ops = "${ebpf_mem(dst, off)}, ${ebpf_reg(src)}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, ops, .None))
+        }
+        if mode == 0xC0 && (size_bits == 0x00 || size_bits == 0x18) {
+            let size_suffix = if size_bits == 0x18 { "dw" } else { "w" }
+            let base_ops = "${ebpf_mem(dst, off)}, ${ebpf_reg(src)}"
+            let .Some(found) = ebpf_atomic_base(imm) else {
+                let mn = "atomic${size_suffix}"
+                let ops = "${base_ops}, ${ebpf_hex32(imm)}"
+                return .Some(ebpf_make(bytes, addr, 8, mn, ops, .None))
+            }
+            let (base, fetch) = found
+            let fetch_prefix = if fetch { "fetch" } else { "" }
+            let mn = "atom${fetch_prefix}${base}${size_suffix}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, base_ops, .None))
+        }
+        return ebpf_unknown(bytes, addr)
+    }
+    if cls == 0x05 || cls == 0x06 {
+        let is32 = cls == 0x06
+        let suffix = if is32 { "32" } else { "" }
+        let op = code & 0xF0
+        let x = (code & 0x08) != 0
+        if op == 0x00 {
+            if x {
+                return ebpf_unknown(bytes, addr)
+            }
+            let t = ebpf_jump_target(addr, off)
+            let mn = "ja${suffix}"
+            return .Some(ebpf_make(bytes, addr, 8, mn, ebpf_target_str(t), .Some(t)))
+        }
+        if !is32 && op == 0x80 {
+            if x {
+                return ebpf_unknown(bytes, addr)
+            }
+            return .Some(ebpf_make(bytes, addr, 8, "call", ebpf_hex32(imm), .None))
+        }
+        if !is32 && op == 0x90 {
+            if x {
+                return ebpf_unknown(bytes, addr)
+            }
+            return .Some(ebpf_make(bytes, addr, 8, "exit", "", .None))
+        }
+        let .Some(name) = ebpf_jmp_name(op) else { return ebpf_unknown(bytes, addr) }
+        let t = ebpf_jump_target(addr, off)
+        let rhs = if x {
+            ebpf_reg(src)
+        } else {
+            ebpf_hex32(imm)
+        }
+        let mn = "${name}${suffix}"
+        let ops = "${ebpf_reg(dst)}, ${rhs}, ${ebpf_target_str(t)}"
+        return .Some(ebpf_make(bytes, addr, 8, mn, ops, .Some(t)))
+    }
+    ebpf_unknown(bytes, addr)
+}
+
+/// Decodes one little-endian eBPF instruction from `bytes` at virtual address `addr`.
+pub fn decode_ebpf(bytes: [u8], addr: u64) -> Option<Instruction> {
+    ebpf_decode(bytes, addr, false)
+}
+
+/// Decodes one big-endian eBPF instruction from `bytes` at virtual address `addr`.
+pub fn decode_ebpf_be(bytes: [u8], addr: u64) -> Option<Instruction> {
+    ebpf_decode(bytes, addr, true)
+}
+
+/// Disassembles up to `count` eBPF instructions starting at `addr` from the image.
+pub fn disassemble_ebpf(img: Image, addr: u64, count: u64) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let cur = addr
+    let done: u64 = 0
+    let be = !img.info.little_endian
+    while done < count {
+        let .Some(buf) = img.read_upto(cur, 16) else { break }
+        let .Some(insn) = ebpf_decode(buf.view_of(), cur, be) else { break }
+        if insn.size != 8 && insn.size != 16 {
+            break
+        }
+        let step = insn.size
+        out.push(insn)
+        cur = cur.wrapping_add(step)
+        done += 1
+    }
+    out
+}
