@@ -1,0 +1,1853 @@
+/// Structured pseudo-C control-flow renderer for analyzed IBM S/390 functions.
+///
+/// S/390 counterpart to `decompile.blood`/`decompile_h8300.blood`: decodes variable-length
+/// big-endian instructions (2/4/6 bytes) with `decode_s390`, translates common integer loads/
+/// stores, ALU/logic/compare, shifts/multiply/divide, branches/calls/returns and byte-string
+/// operations into C-like statements, structures simple if/if-else diamonds and natural loops
+/// from the CFG, and falls back to `goto loc_<hex>;` labels for irreducible flow and missing
+/// targets. Reuses `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `s390.blood`:
+/// - Registers `r0`-`r15` (a leading `%` is accepted and normalized) render as `rN`.
+/// - Immediates `0x...`/`-0x...` render as decoded.
+/// - Memory operands render as `mem[<addr>]`: `disp(rBase)`, `disp(rIndex,rBase)` and absolute
+///   `disp` become `rBase +/- 0x<disp>`, `rBase + rIndex +/- 0x<disp>` and `0x<disp>`; a base or
+///   index of `r0` is treated as absent (S/390 field-zero convention). SS length operands
+///   `disp(len,rBase)` parse the byte length and keep it in byte-string pseudo-calls.
+/// - `l`/`ly`/`lg`/`ic`/`lr`/`lgr`/`ltgr`/`lpr`/`lhi`/`lghi`/`lgfi`/`llihf`/`llilf`/`larl`
+///   and `la`/`lay` render assignments; `lnr`/`lcr`/`lcgr` render negation; `st`/`sty`/`stg`/
+///   `stc`/`mvi` render memory stores; `lm`/`stm` render pseudo-calls.
+/// - RR/RRE and immediate add/sub/and/or/xor/multiply/divide render compound assignments;
+///   shift mnemonics render `<<=`/`>>=` (common RS shift forms `0x88`-`0x8F` absent from
+///   `s390.blood` are decoded locally).
+/// - `cr`/`cgr`/`cli`/`clc`/`tm`/`tmh`/`tml`/`tmhh`/`tmhl` emit no statement and fold into an
+///   immediately following conditional branch using the S/390 condition-code mask (equality,
+///   ordered comparisons for compares; bit-test expressions for test-under-mask).
+/// - `j`/`jg`/`b` are direct gotos, `bras`/`brasl`/`balr`/`basr` render `call`, `br r14` renders
+///   `return;`, `br rN` is an indirect `goto rN;`, `bctr` decrements and conditionally jumps,
+///   `svc`/`trap` render pseudo-calls, and `bcr`/`bc` indirect/memory forms render conditional
+///   gotos. Conditional masks without a recovered compare degrade to the branch mnemonic with a
+///   `// <mnemonic> 0x<target>` comment.
+///
+/// Unsupported instructions and `???` opcodes become comment lines; malformed/truncated bytes
+/// become `<undecodable>` comments and never trap. Non-`.S390` images, missing addresses and
+/// empty functions return `.None`. Caps and truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DS390_MAX_TEXT: u64 = 192
+priv const DS390_MAX_OPERAND: u64 = 96
+priv const DS390_MAX_NUM: u64 = 24
+
+@derive(Copy, Eq)
+priv enum DS390CmpKind {
+    Signed
+    Unsigned
+    Mask
+}
+
+/// One recovered condition-code producer usable for branch folding.
+priv struct DS390Cmp {
+    kind: DS390CmpKind
+    lhs: str
+    rhs: str
+}
+
+/// One parsed S/390 memory operand; `len` is only present for SS `disp(len,rBase)` forms.
+priv struct DS390Mem {
+    addr: str
+    has_len: bool
+    len: u64
+}
+
+priv fn ds390_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn ds390_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Parses an unsigned decimal/`0x` magnitude capped at 32 bits.
+priv fn ds390_parse_mag(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DS390_MAX_NUM {
+        return .None
+    }
+    let .Some(v) = dc_parse_imm(t) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses a signed decimal/`0x` immediate into `(magnitude, negative)`.
+priv fn ds390_parse_signed(t: str) -> Option<(u64, bool)> {
+    let s = t.trim().clone()
+    let n = s.len()
+    if n == 0 || n > DS390_MAX_NUM {
+        return .None
+    }
+    let neg = s.byte(0) == '-'
+    let start: u64 = if neg || s.byte(0) == '+' { 1 } else { 0 }
+    if start >= n {
+        return .None
+    }
+    let body = s[start..n].trim().clone()
+    let .Some(v) = ds390_parse_mag(body) else { return .None }
+    .Some((v, neg))
+}
+
+priv fn ds390_imm_text(text: str) -> str {
+    if ds390_parse_signed(text) is .Some(pair) {
+        if pair.1 {
+            if pair.0 == 0 {
+                return "0";
+            }
+            return "-0x${hex_u64(pair.0)}";
+        }
+        return "0x${hex_u64(pair.0)}";
+    }
+    pc_sanitize(text.trim().clone(), DS390_MAX_OPERAND)
+}
+
+/// Parses a decoder register name into canonical `r0`-`r15` (accepts an optional `%`).
+priv fn ds390_parse_reg(text: str) -> Option<str> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > 4 {
+        return .None
+    }
+    let start: u64 = if t.byte(0) == '%' { 1 } else { 0 }
+    if start + 1 >= n || t.byte(start) != 'r' {
+        return .None
+    }
+    let digits = n - start - 1
+    if digits == 0 || digits > 2 {
+        return .None
+    }
+    let val: u64 = 0
+    let i = start + 1
+    while i < n {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some("r${val}")
+}
+
+/// Splits top-level comma-separated operand text, respecting parentheses.
+priv fn ds390_split_top(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let raw = text.trim().clone()
+    if raw.len() > DS390_MAX_TEXT {
+        return .None
+    }
+    if raw.is_empty() {
+        return .Some(out)
+    }
+    let t = pc_sanitize(raw, DS390_MAX_TEXT)
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = t[start..i].trim().clone()
+            if part.is_empty() || part.len() > DS390_MAX_OPERAND {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= max_parts {
+        return .None
+    }
+    let last = t[start..t.len()].trim().clone()
+    if last.is_empty() || last.len() > DS390_MAX_OPERAND {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn ds390_ops_n(insn: Instruction, n: u64) -> Option<Vec<str>> {
+    if n == 0 {
+        return .None
+    }
+    let .Some(ops) = ds390_split_top(insn.operands.trim().clone(), n) else { return .None }
+    if ops.len() != n {
+        return .None
+    }
+    .Some(ops)
+}
+
+/// Parses one memory operand in decoder forms `disp`, `disp(rBase)`, `disp(rIndex,rBase)`
+/// and SS `disp(len,rBase)`.
+priv fn ds390_parse_mem(text: str) -> Option<DS390Mem> {
+    let raw = text.trim().clone()
+    if raw.len() == 0 || raw.len() > DS390_MAX_TEXT {
+        return .None
+    }
+    let t = pc_sanitize(raw, DS390_MAX_TEXT)
+    let n = t.len()
+    if n == 0 {
+        return .None
+    }
+    let base = ""
+    let index = ""
+    let has_len = false
+    let len: u64 = 0
+    let disp_text = ""
+    if t.byte(n - 1) == ')' {
+        let open = t.find("(") ?? 9999
+        if open >= n || open == 0 {
+            return .None
+        }
+        let inner = t[open + 1..n - 1].trim().clone()
+        if inner.is_empty() || inner.len() > DS390_MAX_OPERAND {
+            return .None
+        }
+        if (inner.find("(") ?? 9999) < inner.len() || (inner.find(")") ?? 9999) < inner.len() {
+            return .None
+        }
+        let .Some(parts) = ds390_split_top(inner, 2) else { return .None }
+        if parts.len() == 1 {
+            let .Some(b) = ds390_parse_reg(parts[0]) else { return .None }
+            if b != "r0" {
+                base = b
+            }
+        } else if parts.len() == 2 {
+            if ds390_parse_reg(parts[0]) is .Some(idx) {
+                let .Some(b) = ds390_parse_reg(parts[1]) else { return .None }
+                if idx != "r0" {
+                    index = idx
+                }
+                if b != "r0" {
+                    base = b
+                }
+            } else {
+                let .Some(l) = ds390_parse_mag(parts[0]) else { return .None }
+                let .Some(b) = ds390_parse_reg(parts[1]) else { return .None }
+                has_len = true
+                len = l
+                if b != "r0" {
+                    base = b
+                }
+            }
+        } else {
+            return .None
+        }
+        disp_text = t[0..open].trim().clone()
+    } else {
+        if (t.find("(") ?? 9999) < n || (t.find(")") ?? 9999) < n {
+            return .None
+        }
+        disp_text = t.clone()
+    }
+    let .Some(pair) = ds390_parse_signed(disp_text) else { return .None }
+    let dmag = pair.0
+    let dneg = pair.1
+    let addr = ""
+    if base.is_empty() && index.is_empty() {
+        if dneg && dmag != 0 {
+            addr = "-0x${hex_u64(dmag)}"
+        } else {
+            addr = "0x${hex_u64(dmag)}"
+        }
+    } else {
+        if !base.is_empty() {
+            addr.push(base)
+        }
+        if !index.is_empty() {
+            if !addr.is_empty() {
+                addr.push(" + ")
+            }
+            addr.push(index)
+        }
+        if dmag != 0 {
+            if dneg {
+                addr.push(" - 0x")
+            } else {
+                addr.push(" + 0x")
+            }
+            addr.push(hex_u64(dmag))
+        }
+    }
+    .Some(DS390Mem { addr, has_len, len })
+}
+
+priv fn ds390_mem_expr(text: str) -> Option<str> {
+    let .Some(m) = ds390_parse_mem(text) else { return .None }
+    .Some("mem[${m.addr}]")
+}
+
+/// Direct control-flow target from `Instruction.target`, else a trailing `0x...` operand.
+priv fn ds390_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = dc_split_ops(insn.operands)
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.len() < 3 || last.byte(0) != '0' || (last.byte(1) != 'x' && last.byte(1) != 'X') {
+        return .None
+    }
+    ds390_parse_mag(last)
+}
+
+/// Recognizes condition-code compare/test instructions and extracts their operands.
+priv fn ds390_parse_compare(insn: Instruction) -> Option<DS390Cmp> {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        return .None
+    }
+    if raw_m == "cr" || raw_m == "cgr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else { return .None }
+        let .Some(lhs) = ds390_parse_reg(ops[0]) else { return .None }
+        let .Some(rhs) = ds390_parse_reg(ops[1]) else { return .None }
+        return .Some(DS390Cmp { kind: .Signed, lhs, rhs })
+    }
+    if raw_m == "cli" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else { return .None }
+        let .Some(lhs) = ds390_mem_expr(ops[0]) else { return .None }
+        let rhs = ds390_imm_text(ops[1])
+        return .Some(DS390Cmp { kind: .Unsigned, lhs, rhs })
+    }
+    if raw_m == "clc" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else { return .None }
+        let .Some(lhs) = ds390_mem_expr(ops[0]) else { return .None }
+        let .Some(rhs) = ds390_mem_expr(ops[1]) else { return .None }
+        return .Some(DS390Cmp { kind: .Unsigned, lhs, rhs })
+    }
+    if raw_m == "tm" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else { return .None }
+        let .Some(lhs) = ds390_mem_expr(ops[0]) else { return .None }
+        let rhs = ds390_imm_text(ops[1])
+        return .Some(DS390Cmp { kind: .Mask, lhs, rhs })
+    }
+    if raw_m == "tmh" || raw_m == "tml" || raw_m == "tmhh" || raw_m == "tmhl" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else { return .None }
+        let lhs = if ds390_parse_reg(ops[0]) is .Some(r) {
+            r
+        } else {
+            pc_sanitize(ops[0].trim().clone(), DS390_MAX_OPERAND)
+        }
+        let rhs = ds390_imm_text(ops[1])
+        return .Some(DS390Cmp { kind: .Mask, lhs, rhs })
+    }
+    .None
+}
+
+/// Parses the S/390 condition mask from a conditional branch instruction or `j*` alias.
+priv fn ds390_branch_mask(insn: Instruction) -> Option<u64> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m == "bc" || m == "brc" || m == "brcl" || m == "bcr" {
+        let .Some(ops) = ds390_split_top(insn.operands.trim().clone(), 3) else { return .None }
+        if ops.len() == 0 {
+            return .None
+        }
+        let .Some(mask) = ds390_parse_mag(ops[0]) else { return .None }
+        if mask > 15 {
+            return .None
+        }
+        return .Some(mask)
+    }
+    if m == "je" || m == "jz" || m == "be" || m == "beq" {
+        return .Some(8)
+    }
+    if m == "jne" || m == "jnz" || m == "bne" {
+        return .Some(7)
+    }
+    if m == "jl" || m == "blt" {
+        return .Some(4)
+    }
+    if m == "jh" || m == "bgt" {
+        return .Some(2)
+    }
+    if m == "jle" || m == "ble" {
+        return .Some(12)
+    }
+    if m == "jhe" || m == "jge" || m == "bge" {
+        return .Some(10)
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a conditional branch using a recovered comparison.
+priv fn ds390_pair_from_mask(cmp: DS390Cmp, mask: u64) -> Option<(str, str)> {
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if cmp.kind is .Mask {
+        let masked = "(${lhs} & ${rhs})"
+        if mask == 8 || mask == 9 {
+            return .Some(("${masked} == 0", "${masked} != 0"))
+        }
+        if mask == 7 {
+            return .Some(("${masked} != 0", "${masked} == 0"))
+        }
+        if mask == 6 {
+            return .Some(("${masked} != 0", "${masked} == 0"))
+        }
+        if mask == 2 || mask == 3 {
+            return .Some(("${masked} == ${rhs}", "${masked} != ${rhs}"))
+        }
+        if mask == 12 || mask == 13 {
+            return .Some(("${masked} != ${rhs}", "${masked} == ${rhs}"))
+        }
+        if mask == 10 || mask == 11 {
+            let c = "(${masked} == 0) || (${masked} == ${rhs})"
+            let inv = "(${masked} != 0) && (${masked} != ${rhs})"
+            return .Some((c, inv))
+        }
+        if mask == 5 {
+            let c = "(${masked} != 0) && (${masked} != ${rhs})"
+            let inv = "(${masked} == 0) || (${masked} == ${rhs})"
+            return .Some((c, inv))
+        }
+        return .None
+    }
+    if mask == 8 || mask == 9 {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if mask == 7 || mask == 6 {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if mask == 4 || mask == 5 {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if mask == 2 || mask == 3 {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if mask == 12 || mask == 13 {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    if mask == 10 || mask == 11 {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare/test (skipping only nops).
+priv fn ds390_find_compare(before: [Instruction], term_i: u64) -> Option<DS390Cmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if ds390_parse_compare(insn) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn ds390_branch_cond(insn: Instruction, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let .Some(mask) = ds390_branch_mask(insn) else { return .None }
+    let .Some(cmp) = ds390_find_compare(before, term_i) else { return .None }
+    ds390_pair_from_mask(cmp, mask)
+}
+
+/// Translates one decoded S/390 instruction into pseudo-C statements.
+priv fn ds390_emit_stmt(
+    mut st: DCState,
+    before: [Instruction],
+    idx: u64,
+    indent: u64,
+) {
+    let insn = before[idx]
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    if raw_m == "cr" || raw_m == "cgr" || raw_m == "cli" || raw_m == "clc"
+        || raw_m == "tm" || raw_m == "tmh" || raw_m == "tml" || raw_m == "tmhh"
+        || raw_m == "tmhl" {
+        return
+    }
+    if raw_m == "br" || raw_m == "b" {
+        let .Some(ops) = ds390_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ds390_parse_reg(ops[0]) is .Some(r) {
+            if r == "r14" {
+                ds390_line(mut st, indent, "return;")
+            } else {
+                ds390_line(mut st, indent, "goto ${r};")
+                st.structured = false
+            }
+            return
+        }
+        if ds390_target(insn) is .Some(t) {
+            ds390_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "bcr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(reg) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ds390_branch_cond(insn, before, idx) is .Some(pair) {
+            ds390_line(mut st, indent, "if (${pair.0}) goto ${reg};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            ds390_line(mut st, indent, "if (${raw_m}) goto ${reg};")
+        }
+        st.structured = false
+        return
+    }
+    if raw_m == "bc" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_mem_expr(ops[1]) else {
+            if ds390_target(insn) is .Some(t) {
+                let cond = if ds390_branch_cond(insn, before, idx) is .Some(pair) {
+                    pair.0
+                } else {
+                    raw_m.clone()
+                }
+                ds390_line(mut st, indent, "if (${cond}) goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+            } else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+            }
+            return
+        }
+        if ds390_branch_cond(insn, before, idx) is .Some(pair) {
+            ds390_line(mut st, indent, "if (${pair.0}) goto ${mem};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            ds390_line(mut st, indent, "if (${raw_m}) goto ${mem};")
+        }
+        st.structured = false
+        return
+    }
+    if raw_m == "j" || raw_m == "jg" {
+        if ds390_target(insn) is .Some(t) {
+            ds390_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "brc" || raw_m == "brcl" || raw_m == "je" || raw_m == "jz"
+        || raw_m == "jne" || raw_m == "jnz" || raw_m == "jl" || raw_m == "jh"
+        || raw_m == "jle" || raw_m == "jhe" || raw_m == "jge" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "bras" || raw_m == "brasl" {
+        if ds390_target(insn) is .Some(t) {
+            ds390_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "balr" || raw_m == "basr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(target) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "call ${target};")
+        return
+    }
+    if raw_m == "bctr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r1) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r2) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "${r1} -= 0x1;")
+        ds390_line(mut st, indent, "if (${r1} != 0) goto ${r2};")
+        st.structured = false
+        return
+    }
+    if raw_m == "svc" || raw_m == "trap" {
+        let ops = pc_sanitize(insn.operands.trim().clone(), DS390_MAX_OPERAND)
+        if ops.is_empty() {
+            ds390_line(mut st, indent, "${raw_m}();")
+        } else if ds390_parse_signed(ops) is .Some(_) {
+            ds390_line(mut st, indent, "${raw_m}(${ds390_imm_text(ops)});")
+        } else {
+            ds390_line(mut st, indent, "${raw_m}(${ops});")
+        }
+        return
+    }
+    if raw_m == "l" || raw_m == "ly" || raw_m == "lg" || raw_m == "ic" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_mem_expr(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, dst, mem, indent)
+        return
+    }
+    if raw_m == "la" || raw_m == "lay" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_parse_mem(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, dst, mem.addr, indent)
+        return
+    }
+    if raw_m == "larl" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let value = if ds390_target(insn) is .Some(t) {
+            "0x${hex_u64(t)}"
+        } else {
+            ds390_imm_text(ops[1])
+        }
+        dc_emit_assign(mut st, dst, value, indent)
+        return
+    }
+    if raw_m == "lhi" || raw_m == "lghi" || raw_m == "lgfi" || raw_m == "llihf"
+        || raw_m == "llilf" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, dst, ds390_imm_text(ops[1]), indent)
+        return
+    }
+    if raw_m == "lr" || raw_m == "lgr" || raw_m == "ltgr" || raw_m == "lpr"
+        || raw_m == "ltr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst != src {
+            dc_emit_assign(mut st, dst, src, indent)
+        }
+        return
+    }
+    if raw_m == "lnr" || raw_m == "lcr" || raw_m == "lcgr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, dst, "-${src}", indent)
+        return
+    }
+    if raw_m == "st" || raw_m == "sty" || raw_m == "stg" || raw_m == "stc" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_mem_expr(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "${mem} = ${src};")
+        return
+    }
+    if raw_m == "mvi" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_mem_expr(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "${mem} = ${ds390_imm_text(ops[1])};")
+        return
+    }
+    if raw_m == "lm" || raw_m == "stm" {
+        let .Some(ops) = ds390_ops_n(insn, 3) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r1) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r3) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_mem_expr(ops[2]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "${raw_m}(${r1}, ${r3}, ${mem});")
+        return
+    }
+    if raw_m == "mvc" || raw_m == "nc" || raw_m == "oc" || raw_m == "xc" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_mem(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = ds390_parse_mem(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.has_len {
+            ds390_line(
+                mut st,
+                indent,
+                "${raw_m}(mem[${dst.addr}], mem[${src.addr}], 0x${hex_u64(dst.len)});",
+            )
+        } else {
+            ds390_line(mut st, indent, "${raw_m}(mem[${dst.addr}], mem[${src.addr}]);")
+        }
+        return
+    }
+    if raw_m == "cs" || raw_m == "cds" {
+        let .Some(ops) = ds390_ops_n(insn, 3) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r1) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r2) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = ds390_mem_expr(ops[2]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "${raw_m}(${r1}, ${r2}, ${mem});")
+        return
+    }
+    if raw_m == "mvcl" || raw_m == "clcl" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r1) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(r2) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        ds390_line(mut st, indent, "${raw_m}(${r1}, ${r2});")
+        return
+    }
+    if raw_m == "ar" || raw_m == "alr" || raw_m == "agr" || raw_m == "algr"
+        || raw_m == "sr" || raw_m == "slr" || raw_m == "sgr" || raw_m == "slgr"
+        || raw_m == "nr" || raw_m == "ngr" || raw_m == "or" || raw_m == "ogr"
+        || raw_m == "xr" || raw_m == "xgr" || raw_m == "mr" || raw_m == "dr" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = ds390_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let sym = if raw_m == "ar" || raw_m == "alr" || raw_m == "agr" || raw_m == "algr" {
+            "+"
+        } else if raw_m == "sr" || raw_m == "slr" || raw_m == "sgr" || raw_m == "slgr" {
+            "-"
+        } else if raw_m == "nr" || raw_m == "ngr" {
+            "&"
+        } else if raw_m == "or" || raw_m == "ogr" {
+            "|"
+        } else if raw_m == "xr" || raw_m == "xgr" {
+            "^"
+        } else if raw_m == "mr" {
+            "*"
+        } else {
+            "/"
+        }
+        if dst == src && (raw_m == "sr" || raw_m == "slr" || raw_m == "sgr"
+            || raw_m == "slgr" || raw_m == "xr" || raw_m == "xgr") {
+            dc_emit_assign(mut st, dst, "0", indent)
+            return
+        }
+        ds390_line(mut st, indent, "${dst} ${sym}= ${src};")
+        return
+    }
+    if raw_m == "ahi" || raw_m == "aghi" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(pair) = ds390_parse_signed(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if pair.0 == 0 {
+            return
+        }
+        if pair.1 {
+            ds390_line(mut st, indent, "${dst} -= 0x${hex_u64(pair.0)};")
+        } else {
+            ds390_line(mut st, indent, "${dst} += 0x${hex_u64(pair.0)};")
+        }
+        return
+    }
+    if raw_m == "sll" || raw_m == "sla" || raw_m == "sldl" || raw_m == "slda"
+        || raw_m == "sllg" || raw_m == "slag" || raw_m == "srl" || raw_m == "sra"
+        || raw_m == "srdl" || raw_m == "srda" || raw_m == "srlg" || raw_m == "srag" {
+        let .Some(ops) = ds390_ops_n(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = ds390_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(count) = ds390_parse_signed(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if count.1 || count.0 > 63 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let sym = if raw_m == "sll" || raw_m == "sla" || raw_m == "sldl"
+            || raw_m == "slda" || raw_m == "sllg" || raw_m == "slag" {
+            "<<="
+        } else {
+            ">>="
+        }
+        ds390_line(mut st, indent, "${dst} ${sym} 0x${hex_u64(count.0)};")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+/// Decodes one instruction; RS shift forms (`0x88`-`0x8F`) missing from the shared decoder are
+/// decoded locally so shift source still translates instead of becoming an `???` comment.
+priv fn ds390_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 6) else { return .None }
+    let .Some(insn) = decode_s390(buf.view_of(), addr) else { return .None }
+    if insn.mnemonic != "???" {
+        return .Some(insn)
+    }
+    let b0 = buf[0].to_u64()
+    if b0 >= 0x88 && b0 <= 0x8F && insn.size == 4 && buf.len() >= 4 {
+        let r1 = buf[1].to_u64() >> 4
+        let raw = ((buf[2].to_u64() & 15) << 8) | buf[3].to_u64()
+        let count = raw & 0x3f
+        let mn = if b0 == 0x88 {
+            "srl"
+        } else if b0 == 0x89 {
+            "sll"
+        } else if b0 == 0x8A {
+            "sra"
+        } else if b0 == 0x8B {
+            "sla"
+        } else if b0 == 0x8C {
+            "srdl"
+        } else if b0 == 0x8D {
+            "sldl"
+        } else if b0 == 0x8E {
+            "srda"
+        } else {
+            "slda"
+        }
+        let ops = "r${r1}, 0x${hex_u64(count)}"
+        return .Some(Instruction {
+            addr,
+            size: 4,
+            bytes: std.slice.to_vec(buf[0..4]),
+            mnemonic: mn,
+            operands: ops,
+            target: .None,
+        })
+    }
+    .Some(insn)
+}
+
+priv fn ds390_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m == "j" || m == "jg" || m == "b" || m == "br" || m == "bctr" {
+        return true
+    }
+    if m == "bc" && insn.operands.trim().starts_with("15, ") {
+        return true
+    }
+    if m == "brc" || m == "brcl" {
+        if ds390_branch_mask(insn) is .Some(15) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ds390_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = ds390_decode_insn(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "br" {
+            if ds390_ops_n(last, 1) is .Some(ops) {
+                if ds390_parse_reg(ops[0]) is .Some(r) && r == "r14" {
+                    term = DC_TERM_RET
+                    term_idx = last_i
+                }
+            }
+        } else if m == "j" || m == "jg" || m == "b" {
+            if ds390_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if m == "bc" {
+            if ds390_target(last) is .Some(t) {
+                term_idx = last_i
+                target = .Some(t)
+                let mask = ds390_branch_mask(last)
+                if mask is .Some(15) {
+                    term = DC_TERM_JMP
+                } else {
+                    term = DC_TERM_JCC
+                    if ds390_branch_cond(last, insns.view_of(), last_i) is .Some(pair) {
+                        cond = pair.0
+                        inv_cond = pair.1
+                    } else {
+                        cond = m.clone()
+                        inv_cond = dc_not(cond)
+                        cond_comment = "// ${m} 0x${hex_u64(t)}"
+                    }
+                }
+            }
+        } else if m == "brc" || m == "brcl" || ds390_branch_mask(last) is .Some(_) {
+            if m != "bcr" && ds390_target(last) is .Some(t) {
+                term_idx = last_i
+                target = .Some(t)
+                let mask = ds390_branch_mask(last)
+                if mask is .Some(15) {
+                    term = DC_TERM_JMP
+                } else {
+                    term = DC_TERM_JCC
+                    if ds390_branch_cond(last, insns.view_of(), last_i) is .Some(pair) {
+                        cond = pair.0
+                        inv_cond = pair.1
+                    } else {
+                        cond = m.clone()
+                        inv_cond = dc_not(cond)
+                        cond_comment = "// ${m} 0x${hex_u64(t)}"
+                    }
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn ds390_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            ds390_emit_stmt(mut st, code.insns.view_of(), i, indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn ds390_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && ds390_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_h8300.blood).
+// ---------------------------------------------------------------------------
+
+priv fn ds390_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = ds390_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            ds390_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = ds390_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = ds390_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            ds390_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            ds390_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            ds390_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            ds390_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                ds390_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        ds390_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            ds390_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        ds390_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        ds390_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        ds390_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn ds390_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = ds390_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && ds390_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = ds390_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        ds390_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        ds390_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = ds390_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    ds390_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    ds390_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn ds390_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = ds390_decode_block(img, b.addr, b.size)
+        ds390_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn ds390_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    ds390_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        ds390_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn ds390_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn ds390_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn ds390_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn ds390_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = ds390_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = ds390_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn ds390_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// S/390-aware counterpart to `build_flow_graphs` so unconditional branches and returns stop
+/// fallthrough edges despite variable instruction lengths.
+priv fn ds390_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = ds390_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = ds390_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = ds390_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = ds390_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > ds390_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if ds390_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: ds390_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed S/390 function into bounded, structured pseudo-C.
+pub fn decompile_s390_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .S390) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = ds390_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = ds390_render_once(img, ctx, f, seed0)
+    let res = ds390_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the S/390 function containing `addr` (convenience wrapper).
+pub fn decompile_s390_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .S390) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_s390_function(img, analysis, i)
+}
