@@ -1,0 +1,1802 @@
+/// Structured pseudo-C control-flow renderer for analyzed AVR (ATmega/ATtiny) functions.
+///
+/// AVR counterpart to `decompile.blood`/`decompile_gb.blood`: decodes little-endian 16-bit AVR
+/// instructions (JMP/CALL/LDS/STS consume a second word) with `decode_avr`, translates common
+/// data-transfer, ALU/logic/compare, shift/rotate, stack, I/O and branch/call instructions into
+/// C-like statements, structures simple if/if-else diamonds and natural loops from the CFG, and
+/// falls back to `goto loc_<hex>;` labels for irreducible flow and missing targets. Reuses
+/// `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand forms follow `avr.blood`:
+/// - registers `r0`..`r31`; 16-bit register pairs render as `r<hi>:r<lo>` (`r25:r24`, and the
+///   multiply result pair `r1:r0`). Immediates `$NN`/`$NNNN` render as `0x<hex>`.
+/// - memory operands render as `mem[<pointer>]` (X/Y/Z, with `+ 0x<disp>` for `ldd`/`std`);
+///   pre-decrement and post-increment emit `X -= 0x1;` / `X += 0x1;` side statements around the
+///   access. `lds`/`sts` use absolute `mem[0x<addr>]`; `lpm`/`elpm` use `pmem[...]`/`epmem[...]`;
+///   `in`/`out` use `io[0x<addr>]`.
+/// - control-flow targets are the decoder's byte addresses (`insn.target`), so labels and calls
+///   use `loc_<hex>`/`0x<hex>` in byte units. Indirect `ijmp`/`icall` use Z's word address
+///   shifted left once (`goto (Z << 1);`/`call (Z << 1);`).
+/// - compare-only `cp`/`cpc`/`cpi` emit no statement and fold into a following conditional branch
+///   (`breq`/`brne`/`brcs`/`brcc`/`brlt`/`brge`/`brmi`/`brpl`); zero-setting ALU/inc/dec results
+///   fold for `breq`/`brne`. Other branches render their mnemonic with a comment.
+/// - `cpse`/`sbrc`/`sbrs` render a `skip_next()` guard; unsupported instructions become comment
+///   lines and malformed/truncated bytes become `<undecodable>` comments. Caps and truncation
+///   markers are the shared decompiler limits.
+namespace engine
+
+priv const DAVR_MAX_OPERAND: u64 = 96
+priv const DAVR_MAX_TEXT: u64 = 128
+priv const DAVR_MAX_NUM: u64 = 24
+
+/// Deferred pre/post side-effect statements for one instruction.
+priv struct DavrEff {
+    pre: Vec<str>
+    post: Vec<str>
+}
+
+/// Parsed AVR pointer memory operand (`X`/`Y`/`Z`, `-X`, `Y+`, `Y+$05`, ...).
+priv struct DavrMem {
+    base: str
+    disp: u64
+    pre_dec: bool
+    post_inc: bool
+}
+
+/// Recovered flags from a preceding compare or zero-setting instruction.
+priv struct DavrFlags {
+    lhs: str
+    rhs: str
+    zero_only: bool
+}
+
+priv fn davr_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn davr_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > DAVR_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if davr_is_digit(b) {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `$hex`, `0xhex` or decimal text (bounded).
+priv fn davr_parse_unsigned(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DAVR_MAX_NUM {
+        return .None
+    }
+    if t.byte(0) == '$' {
+        return davr_parse_digits(t[1..], 16)
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return davr_parse_digits(t[2..], 16)
+    }
+    davr_parse_digits(t, 10)
+}
+
+/// Splits formatted operands on top-level commas into owned trimmed pieces.
+priv fn davr_ops(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let raw = text.trim().clone()
+    if raw.is_empty() || raw.len() > DAVR_MAX_TEXT {
+        return out
+    }
+    let t = pc_sanitize(raw, DAVR_MAX_TEXT)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == ',' {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(t[start..t.len()].trim().clone())
+    out
+}
+
+/// Parses the decoder's `r0`..`r31` register names.
+priv fn davr_parse_reg(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() < 2 || t.len() > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    let .Some(v) = davr_parse_digits(t[1..], 10) else { return .None }
+    if v > 31 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn davr_reg(n: u64) -> str {
+    "r${n}"
+}
+
+priv fn davr_pair(lo: u64) -> str {
+    "r${lo + 1}:r${lo}"
+}
+
+priv fn davr_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Parses one AVR pointer memory operand (`X`/`X+`/`-X`, `Y`/`Y+`/`-Y`/`Y+$NN`, ...).
+priv fn davr_parse_mem(text: str) -> Option<DavrMem> {
+    let t = pc_sanitize(text.trim().clone(), DAVR_MAX_OPERAND)
+    let n = t.len()
+    if n < 1 || n > DAVR_MAX_OPERAND {
+        return .None
+    }
+    if t.byte(0) == '-' {
+        if n != 2 {
+            return .None
+        }
+        let c = t.byte(1)
+        if c != 'X' && c != 'Y' && c != 'Z' {
+            return .None
+        }
+        return .Some(DavrMem {
+            base: t[1..2].clone(),
+            disp: 0,
+            pre_dec: true,
+            post_inc: false,
+        })
+    }
+    let c = t.byte(0)
+    if c != 'X' && c != 'Y' && c != 'Z' {
+        return .None
+    }
+    let base = t[0..1].clone()
+    if n == 1 {
+        return .Some(DavrMem { base, disp: 0, pre_dec: false, post_inc: false })
+    }
+    if t.byte(1) != '+' {
+        return .None
+    }
+    if n == 2 {
+        return .Some(DavrMem { base, disp: 0, pre_dec: false, post_inc: true })
+    }
+    let rest = t[2..n].trim().clone()
+    let .Some(disp) = davr_parse_unsigned(rest) else { return .None }
+    if disp > 0xffff {
+        return .None
+    }
+    .Some(DavrMem { base, disp, pre_dec: false, post_inc: false })
+}
+
+priv fn davr_mem_addr(m: DavrMem) -> str {
+    if m.disp == 0 {
+        return m.base.clone()
+    }
+    "${m.base} + 0x${hex_u64(m.disp)}"
+}
+
+/// Renders a data-memory operand, recording pre-decrement/post-increment side effects.
+priv fn davr_mem_expr(m: DavrMem, mut eff: DavrEff) -> str {
+    let out = "mem[${davr_mem_addr(m)}]"
+    if m.pre_dec {
+        eff.pre.push("${m.base} -= 0x1;")
+    }
+    if m.post_inc {
+        eff.post.push("${m.base} += 0x1;")
+    }
+    out
+}
+
+/// Renders a program-memory operand (`pmem`/`epmem`) with pointer side effects.
+priv fn davr_pmem_expr(m: DavrMem, space: str, mut eff: DavrEff) -> str {
+    let out = "${space}[${davr_mem_addr(m)}]"
+    if m.pre_dec {
+        eff.pre.push("${m.base} -= 0x1;")
+    }
+    if m.post_inc {
+        eff.post.push("${m.base} += 0x1;")
+    }
+    out
+}
+
+priv fn davr_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn davr_emit_eff_pre(mut st: DCState, eff: DavrEff, indent: u64) {
+    for i in 0..eff.pre.len() {
+        davr_line(mut st, indent, eff.pre[i])
+    }
+}
+
+priv fn davr_emit_eff_post(mut st: DCState, eff: DavrEff, indent: u64) {
+    for i in 0..eff.post.len() {
+        davr_line(mut st, indent, eff.post[i])
+    }
+}
+
+priv fn davr_emit_assign_eff(
+    mut st: DCState,
+    dst: str,
+    rhs: str,
+    eff: DavrEff,
+    indent: u64,
+) {
+    davr_emit_eff_pre(mut st, eff, indent)
+    dc_emit_assign(mut st, dst, rhs, indent)
+    davr_emit_eff_post(mut st, eff, indent)
+}
+
+/// Direct control-flow target from `Instruction.target`, else a plain `$`-address operand.
+priv fn davr_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = davr_ops(insn.operands)
+    if ops.len() == 0 {
+        return .None
+    }
+    davr_parse_unsigned(ops[0])
+}
+
+/// Instructions that leave Z/C flags unchanged for compare-folding lookback.
+priv fn davr_flag_neutral(m: str) -> bool {
+    if m == "nop" || m == "mov" || m == "movw" || m == "ldi" || m == "lds" || m == "ld"
+        || m == "ldd" || m == "lpm" || m == "elpm" || m == "st" || m == "sts" || m == "std"
+        || m == "push" || m == "pop" || m == "in" || m == "out" || m == "bld" || m == "bst"
+        || m == "sbrc" || m == "sbrs" || m == "cpse" || m == "rjmp" || m == "jmp"
+        || m == "rcall" || m == "call" || m == "ijmp" || m == "icall" || m == "eijmp"
+        || m == "eicall" || m == "ret" || m == "reti" {
+        return true
+    }
+    false
+}
+
+/// Extracts the explicit compare pair from `cp`/`cpc`/`cpi`.
+priv fn davr_parse_compare(insn: Instruction) -> Option<DavrFlags> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = davr_ops(insn.operands)
+    if m == "cp" || m == "cpc" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else { return .None }
+        let .Some(rr) = davr_parse_reg(ops[1]) else { return .None }
+        return .Some(DavrFlags {
+            lhs: davr_reg(rd),
+            rhs: davr_reg(rr),
+            zero_only: false,
+        })
+    }
+    if m == "cpi" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else { return .None }
+        let .Some(k) = davr_parse_unsigned(ops[1]) else { return .None }
+        if k > 0xff {
+            return .None
+        }
+        return .Some(DavrFlags {
+            lhs: davr_reg(rd),
+            rhs: davr_imm(k),
+            zero_only: false,
+        })
+    }
+    .None
+}
+
+/// Extracts a zero-result flag test from an ALU/logic/inc/dec/mul destination.
+priv fn davr_parse_zero_flags(insn: Instruction) -> Option<DavrFlags> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = davr_ops(insn.operands)
+    if m == "add" || m == "adc" || m == "sub" || m == "sbc" || m == "and" || m == "or"
+        || m == "eor" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else { return .None }
+        return .Some(DavrFlags { lhs: davr_reg(rd), rhs: "0", zero_only: true })
+    }
+    if m == "subi" || m == "sbci" || m == "andi" || m == "ori" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else { return .None }
+        return .Some(DavrFlags { lhs: davr_reg(rd), rhs: "0", zero_only: true })
+    }
+    if m == "com" || m == "neg" || m == "inc" || m == "dec" || m == "asr" || m == "lsr"
+        || m == "ror" || m == "swap" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else { return .None }
+        return .Some(DavrFlags { lhs: davr_reg(rd), rhs: "0", zero_only: true })
+    }
+    if m == "adiw" || m == "sbiw" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else { return .None }
+        if rd > 30 || (rd & 1) != 0 {
+            return .None
+        }
+        return .Some(DavrFlags { lhs: davr_pair(rd), rhs: "0", zero_only: true })
+    }
+    if m == "mul" || m == "muls" || m == "mulsu" || m == "fmul" || m == "fmuls"
+        || m == "fmulsu" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(_) = davr_parse_reg(ops[0]) else { return .None }
+        let .Some(_) = davr_parse_reg(ops[1]) else { return .None }
+        return .Some(DavrFlags { lhs: "r1:r0", rhs: "0", zero_only: true })
+    }
+    .None
+}
+
+/// Finds the immediately preceding flag-setting instruction (skipping nops and flag-neutral ops).
+priv fn davr_find_flags(before: [Instruction], term_i: u64) -> Option<DavrFlags> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if davr_flag_neutral(m) {
+            continue
+        }
+        if davr_parse_compare(insn) is .Some(f) {
+            return .Some(f)
+        }
+        if davr_parse_zero_flags(insn) is .Some(f) {
+            return .Some(f)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn davr_is_cond_branch(m: str) -> bool {
+    m == "breq" || m == "brne" || m == "brcs" || m == "brcc" || m == "brmi" || m == "brpl"
+        || m == "brvs" || m == "brvc" || m == "brlt" || m == "brge" || m == "brhs"
+        || m == "brhc" || m == "brts" || m == "brtc" || m == "brie" || m == "brid"
+        || m == "brlo" || m == "brsh" || m == "brbs" || m == "brbc"
+}
+
+priv fn davr_invert_branch(m: str) -> str {
+    if m == "breq" {
+        return "brne"
+    }
+    if m == "brne" {
+        return "breq"
+    }
+    if m == "brcs" || m == "brlo" {
+        return "brcc"
+    }
+    if m == "brcc" || m == "brsh" {
+        return "brcs"
+    }
+    if m == "brmi" {
+        return "brpl"
+    }
+    if m == "brpl" {
+        return "brmi"
+    }
+    if m == "brvs" {
+        return "brvc"
+    }
+    if m == "brvc" {
+        return "brvs"
+    }
+    if m == "brlt" {
+        return "brge"
+    }
+    if m == "brge" {
+        return "brlt"
+    }
+    if m == "brhs" {
+        return "brhc"
+    }
+    if m == "brhc" {
+        return "brhs"
+    }
+    if m == "brts" {
+        return "brtc"
+    }
+    if m == "brtc" {
+        return "brts"
+    }
+    if m == "brie" {
+        return "brid"
+    }
+    if m == "brid" {
+        return "brie"
+    }
+    ""
+}
+
+/// Builds `(condition, inverse)` for a conditional branch from recovered flags.
+priv fn davr_branch_cond(base: str, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let .Some(flags) = davr_find_flags(before, term_i) else { return .None }
+    let lhs = flags.lhs
+    let rhs = flags.rhs
+    if base == "breq" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if base == "brne" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if flags.zero_only {
+        return .None
+    }
+    if base == "brcs" || base == "brlo" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if base == "brcc" || base == "brsh" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    if base == "brlt" || base == "brmi" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if base == "brge" || base == "brpl" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    .None
+}
+
+priv fn davr_cond_text(cc: str, before: [Instruction], idx: u64) -> str {
+    if davr_branch_cond(cc, before, idx) is .Some(pair) {
+        return pair.0
+    }
+    cc.clone()
+}
+
+priv fn davr_is_flag_alias(m: str) -> bool {
+    m == "sec" || m == "sez" || m == "sen" || m == "sev" || m == "ses" || m == "seh"
+        || m == "set" || m == "sei" || m == "clc" || m == "clz" || m == "cln" || m == "clv"
+        || m == "cls" || m == "clh" || m == "clt" || m == "cli"
+}
+
+/// Translates one decoded AVR instruction into pseudo-C statements.
+priv fn davr_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    before: [Instruction],
+    idx: u64,
+) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    let ops = davr_ops(insn.operands)
+    if raw_m == "ret" || raw_m == "reti" {
+        davr_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "rjmp" || raw_m == "jmp" {
+        if davr_target(insn) is .Some(t) {
+            davr_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if davr_is_cond_branch(raw_m) {
+        if davr_target(insn) is .Some(t) {
+            let cond = davr_cond_text(raw_m, before, idx)
+            davr_line(mut st, indent, "if (${cond}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "rcall" || raw_m == "call" {
+        if davr_target(insn) is .Some(t) {
+            davr_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "ijmp" || raw_m == "eijmp" {
+        davr_line(mut st, indent, "goto (Z << 1);")
+        st.structured = false
+        return
+    }
+    if raw_m == "icall" || raw_m == "eicall" {
+        davr_line(mut st, indent, "call (Z << 1);")
+        return
+    }
+    if raw_m == "cp" || raw_m == "cpc" || raw_m == "cpi" {
+        return
+    }
+    if raw_m == "cpse" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rr) = davr_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        davr_line(mut st, indent, "if (${davr_reg(rd)} == ${davr_reg(rr)}) skip_next();")
+        return
+    }
+    if raw_m == "sbrc" || raw_m == "sbrs" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(bit) = davr_parse_unsigned(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if bit > 7 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let r = davr_reg(rd)
+        if raw_m == "sbrc" {
+            davr_line(mut st, indent, "if ((${r} & (1 << ${bit})) == 0) skip_next();")
+        } else {
+            davr_line(mut st, indent, "if ((${r} & (1 << ${bit})) != 0) skip_next();")
+        }
+        return
+    }
+    if raw_m == "ldi" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(k) = davr_parse_unsigned(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if k > 0xff {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, davr_reg(rd), davr_imm(k), indent)
+        return
+    }
+    if raw_m == "mov" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rr) = davr_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if rd == rr {
+            return
+        }
+        dc_emit_assign(mut st, davr_reg(rd), davr_reg(rr), indent)
+        return
+    }
+    if raw_m == "movw" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rr) = davr_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if rd > 30 || rr > 30 || (rd & 1) != 0 || (rr & 1) != 0 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if rd == rr {
+            return
+        }
+        dc_emit_assign(mut st, davr_pair(rd), davr_pair(rr), indent)
+        return
+    }
+    if raw_m == "ld" || raw_m == "ldd" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = davr_parse_mem(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DavrEff { pre: Vec.new(), post: Vec.new() }
+        let mem_text = davr_mem_expr(mem, mut eff)
+        davr_emit_assign_eff(mut st, davr_reg(rd), mem_text, eff, indent)
+        return
+    }
+    if raw_m == "st" || raw_m == "std" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = davr_parse_mem(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rr) = davr_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DavrEff { pre: Vec.new(), post: Vec.new() }
+        let mem_text = davr_mem_expr(mem, mut eff)
+        davr_emit_assign_eff(mut st, mem_text, davr_reg(rr), eff, indent)
+        return
+    }
+    if raw_m == "lds" || raw_m == "sts" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let is_lds = raw_m == "lds"
+        let reg_i: u64 = if is_lds { 0 } else { 1 }
+        let addr_i: u64 = if is_lds { 1 } else { 0 }
+        let .Some(rd) = davr_parse_reg(ops[reg_i]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(addr) = davr_parse_unsigned(ops[addr_i]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if addr > 0xffff {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = if is_lds { davr_reg(rd) } else { "mem[0x${hex_u64(addr)}]" }
+        let src = if is_lds { "mem[0x${hex_u64(addr)}]" } else { davr_reg(rd) }
+        dc_emit_assign(mut st, dst, src, indent)
+        return
+    }
+    if raw_m == "lpm" || raw_m == "elpm" {
+        let space = if raw_m == "lpm" { "pmem" } else { "epmem" }
+        if ops.len() == 0 {
+            dc_emit_assign(mut st, "r0", "${space}[Z]", indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mem) = davr_parse_mem(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if mem.disp != 0 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DavrEff { pre: Vec.new(), post: Vec.new() }
+        let mem_text = davr_pmem_expr(mem, space, mut eff)
+        davr_emit_assign_eff(mut st, davr_reg(rd), mem_text, eff, indent)
+        return
+    }
+    if raw_m == "push" || raw_m == "pop" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        davr_line(mut st, indent, "${raw_m}(${davr_reg(rd)});")
+        return
+    }
+    if raw_m == "in" || raw_m == "out" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let is_in = raw_m == "in"
+        let reg_i: u64 = if is_in { 0 } else { 1 }
+        let io_i: u64 = if is_in { 1 } else { 0 }
+        let .Some(rd) = davr_parse_reg(ops[reg_i]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(io) = davr_parse_unsigned(ops[io_i]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if io > 0x3f {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = if is_in { davr_reg(rd) } else { "io[0x${hex_u64(io)}]" }
+        let src = if is_in { "io[0x${hex_u64(io)}]" } else { davr_reg(rd) }
+        dc_emit_assign(mut st, dst, src, indent)
+        return
+    }
+    if raw_m == "add" || raw_m == "adc" || raw_m == "sub" || raw_m == "sbc" || raw_m == "and"
+        || raw_m == "or" || raw_m == "eor" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rr) = davr_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let d = davr_reg(rd)
+        let s = davr_reg(rr)
+        if raw_m == "add" {
+            davr_line(mut st, indent, "${d} += ${s};")
+        } else if raw_m == "adc" {
+            davr_line(mut st, indent, "${d} += ${s} + carry;")
+        } else if raw_m == "sub" {
+            davr_line(mut st, indent, "${d} -= ${s};")
+        } else if raw_m == "sbc" {
+            davr_line(mut st, indent, "${d} -= ${s} + carry;")
+        } else if raw_m == "and" {
+            if d != s {
+                davr_line(mut st, indent, "${d} &= ${s};")
+            }
+        } else if raw_m == "or" {
+            if d != s {
+                davr_line(mut st, indent, "${d} |= ${s};")
+            }
+        } else if d == s {
+            dc_emit_assign(mut st, d, "0", indent)
+        } else {
+            davr_line(mut st, indent, "${d} ^= ${s};")
+        }
+        return
+    }
+    if raw_m == "subi" || raw_m == "sbci" || raw_m == "andi" || raw_m == "ori"
+        || raw_m == "sbr" || raw_m == "cbr" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(k) = davr_parse_unsigned(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if k > 0xff {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let d = davr_reg(rd)
+        let kk = davr_imm(k)
+        if raw_m == "subi" {
+            davr_line(mut st, indent, "${d} -= ${kk};")
+        } else if raw_m == "sbci" {
+            davr_line(mut st, indent, "${d} -= ${kk} + carry;")
+        } else if raw_m == "andi" {
+            davr_line(mut st, indent, "${d} &= ${kk};")
+        } else if raw_m == "ori" || raw_m == "sbr" {
+            davr_line(mut st, indent, "${d} |= ${kk};")
+        } else {
+            davr_line(mut st, indent, "${d} &= ~${kk};")
+        }
+        return
+    }
+    if raw_m == "adiw" || raw_m == "sbiw" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(k) = davr_parse_unsigned(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if rd < 24 || rd > 30 || (rd & 1) != 0 || k > 0x3f {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let pair = davr_pair(rd)
+        if raw_m == "adiw" {
+            davr_line(mut st, indent, "${pair} += ${davr_imm(k)};")
+        } else {
+            davr_line(mut st, indent, "${pair} -= ${davr_imm(k)};")
+        }
+        return
+    }
+    if raw_m == "com" || raw_m == "neg" || raw_m == "inc" || raw_m == "dec" || raw_m == "asr"
+        || raw_m == "lsr" || raw_m == "ror" || raw_m == "swap" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let d = davr_reg(rd)
+        if raw_m == "com" {
+            dc_emit_assign(mut st, d, "~${d}", indent)
+        } else if raw_m == "neg" {
+            dc_emit_assign(mut st, d, "-${d}", indent)
+        } else if raw_m == "inc" {
+            davr_line(mut st, indent, "${d} += 0x1;")
+        } else if raw_m == "dec" {
+            davr_line(mut st, indent, "${d} -= 0x1;")
+        } else if raw_m == "asr" || raw_m == "lsr" {
+            davr_line(mut st, indent, "${d} >>= 0x1;")
+        } else if raw_m == "ror" {
+            dc_emit_assign(mut st, d, "ror8_carry(${d})", indent)
+        } else {
+            dc_emit_assign(mut st, d, "swap8(${d})", indent)
+        }
+        return
+    }
+    if raw_m == "mul" || raw_m == "muls" || raw_m == "mulsu" || raw_m == "fmul"
+        || raw_m == "fmuls" || raw_m == "fmulsu" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rr) = davr_parse_reg(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let d = davr_reg(rd)
+        let s = davr_reg(rr)
+        let is_frac = raw_m == "fmul" || raw_m == "fmuls" || raw_m == "fmulsu"
+        if is_frac {
+            davr_line(mut st, indent, "r1:r0 = (${d} * ${s}) << 1;")
+        } else {
+            davr_line(mut st, indent, "r1:r0 = ${d} * ${s};")
+        }
+        return
+    }
+    if davr_is_flag_alias(raw_m) {
+        davr_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    if raw_m == "bld" || raw_m == "bst" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rd) = davr_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(bit) = davr_parse_unsigned(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if bit > 7 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let d = davr_reg(rd)
+        if raw_m == "bld" {
+            davr_line(mut st, indent, "${d} = (${d} & ~(1 << ${bit})) | ((t & 1) << ${bit});")
+        } else {
+            davr_line(mut st, indent, "t = (${d} >> ${bit}) & 1;")
+        }
+        return
+    }
+    if raw_m == "sleep" || raw_m == "wdr" || raw_m == "break" || raw_m == "spm" {
+        davr_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn davr_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(buf) = img.read_upto(cur, 4) else {
+            undecodable = .Some(cur)
+            break
+        }
+        let .Some(insn) = decode_avr(buf.view_of(), cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "ret" || m == "reti" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "rjmp" || m == "jmp" {
+            if davr_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if davr_is_cond_branch(m) {
+            if davr_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if davr_branch_cond(m, insns.view_of(), last_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = m.clone()
+                    let inv_m = davr_invert_branch(m)
+                    if inv_m.is_empty() {
+                        inv_cond = dc_not(cond)
+                    } else {
+                        inv_cond = inv_m
+                    }
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn davr_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    decode_avr(buf.view_of(), addr)
+}
+
+priv fn davr_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "ret" || m == "reti" || m == "rjmp" || m == "jmp" || m == "ijmp" || m == "eijmp"
+}
+
+priv fn davr_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    } else if code.term == DC_TERM_JMP && code.target is .Some(_) {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            davr_emit_stmt(mut st, code.insns[i], indent, code.insns.view_of(), i)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn davr_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && davr_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_sparc.blood).
+// ---------------------------------------------------------------------------
+
+priv fn davr_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = davr_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            davr_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = davr_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = davr_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            davr_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            davr_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            davr_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            davr_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                davr_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        davr_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            davr_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        davr_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        davr_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        davr_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn davr_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = davr_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && davr_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = davr_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        davr_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        davr_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = davr_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    davr_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    davr_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn davr_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = davr_decode_block(img, b.addr, b.size)
+        davr_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn davr_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    davr_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        davr_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn davr_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn davr_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn davr_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn davr_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = davr_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = davr_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn davr_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// AVR-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges.
+priv fn davr_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = davr_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = davr_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = davr_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = davr_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > davr_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if davr_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: davr_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed AVR function into bounded, structured pseudo-C.
+pub fn decompile_avr_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Avr) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = davr_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = davr_render_once(img, ctx, f, seed0)
+    let res = davr_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the AVR function containing `addr` (convenience wrapper).
+pub fn decompile_avr_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_avr_function(img, analysis, i)
+}
