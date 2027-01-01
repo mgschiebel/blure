@@ -1,0 +1,594 @@
+/// Bounded post-mortem backtrace walker over ELF core dumps.
+///
+/// `core_backtrace` / `core_backtrace_thread` combine the `CoreDebug` model
+/// (`core_debug.blood`) with the DWARF CFI parser/evaluator
+/// (`dwarf_cfi.blood`/`dwarf_unwind.blood`) and the shared `Backtrace` result types.
+/// Unlike `unwind_backtrace_image`, stack reads go through `core_debug_read` so
+/// `PT_LOAD` core memory segments and sparse sections are read safely.
+///
+/// Initial register mapping:
+/// - x86-64: `rip` is PC / DWARF return-address column 16, `rsp` is SP (7), and
+///   the other core registers map to their DWARF numbers (rax=0, rdx=1, rcx=2, ...).
+/// - AArch64: `pc` is PC, `sp` is SP (31), `x30`/`lr` is the link register/RA (30).
+/// - x86: `eip` is PC / RA column 8, `esp` is SP (4).
+///
+/// CFI comes from `.eh_frame`, falling back to `.debug_frame` when `.eh_frame`
+/// has no FDEs. If no CFI covers the current PC, the walk stops with `MissingFde`.
+/// Unsupported architectures/registers/CFI stop with `UnsupportedRule`, failed
+/// stack memory reads stop with `MemoryRead`, repeated PCs stop with `Cycle`, and
+/// the frame cap stops with `Cap`/`truncated = true`. Invalid/empty/non-core
+/// models return an empty `UnsupportedRule` result without trapping; PC 0 returns
+/// `Complete` with no frames (mirroring `unwind_backtrace`).
+namespace engine
+
+/// Hard cap on frames produced by `core_backtrace` (same as `unwind_backtrace`).
+pub const CORE_BACKTRACE_MAX_FRAMES: u64 = 256
+
+/// Initial per-thread PC/SP/RA values recovered from a core register set.
+@derive(Copy, Eq, Show)
+pub struct CoreThreadRegs {
+    pub pc: u64
+    pub sp: u64
+    /// Return-address column register (`rip`/`eip` on x86, `x30` on AArch64).
+    pub ra: u64
+}
+
+/// Reads per-thread initial PC/SP/RA registers by thread index. Returns `.None`
+/// for an invalid core, an out-of-range thread, or an unsupported/missing
+/// register set (for example an architecture without parsed core registers).
+pub fn core_thread_regs(core: CoreDebug, thread: u64) -> Option<CoreThreadRegs> {
+    if !core.valid || thread >= core.threads.len() {
+        return .None
+    }
+    let t = core.threads[thread]
+    let arch = core.arch
+    if arch is .X86_64 {
+        let .Some(pc) = cb_thread_reg(t.registers.view_of(), "rip") else { return .None }
+        let .Some(sp) = cb_thread_reg(t.registers.view_of(), "rsp") else { return .None }
+        .Some(CoreThreadRegs { pc, sp, ra: pc })
+    } else if arch is .AArch64 {
+        let .Some(pc) = cb_thread_reg(t.registers.view_of(), "pc") else { return .None }
+        let .Some(sp) = cb_thread_reg(t.registers.view_of(), "sp") else { return .None }
+        let lr = cb_thread_reg(t.registers.view_of(), "x30")
+        if lr.is_none() {
+            lr = cb_thread_reg(t.registers.view_of(), "lr")
+        }
+        let .Some(ra) = lr else { return .None }
+        .Some(CoreThreadRegs { pc, sp, ra })
+    } else if arch is .X86 {
+        let .Some(pc) = cb_thread_reg(t.registers.view_of(), "eip") else { return .None }
+        let .Some(sp) = cb_thread_reg(t.registers.view_of(), "esp") else { return .None }
+        .Some(CoreThreadRegs { pc, sp, ra: pc })
+    } else {
+        .None
+    }
+}
+
+/// Convenience wrapper that looks up a thread by `tid` before reading registers.
+pub fn core_thread_regs_by_tid(core: CoreDebug, tid: u32) -> Option<CoreThreadRegs> {
+    let .Some(idx) = core_debug_thread(core, tid) else { return .None }
+    core_thread_regs(core, idx)
+}
+
+/// Walks the first core thread with usable PC/SP registers.
+pub fn core_backtrace(img: Image, core: CoreDebug, max_frames: u64) -> Backtrace {
+    if !core.valid {
+        return cb_empty(.UnsupportedRule)
+    }
+    for i in 0..core.threads.len() {
+        let .Some(init) = cb_thread_init(img, core, i) else { continue }
+        return cb_walk(img, core, init, max_frames)
+    }
+    cb_empty(.UnsupportedRule)
+}
+
+/// Walks one core thread by index (`core_debug_thread` returns this index).
+pub fn core_backtrace_thread(
+    img: Image,
+    core: CoreDebug,
+    thread: u64,
+    max_frames: u64,
+) -> Backtrace {
+    if !core.valid || thread >= core.threads.len() {
+        return cb_empty(.UnsupportedRule)
+    }
+    let .Some(init) = cb_thread_init(img, core, thread) else {
+        return cb_empty(.UnsupportedRule)
+    }
+    cb_walk(img, core, init, max_frames)
+}
+
+/// Convenience wrapper that walks a core thread selected by `tid`.
+pub fn core_backtrace_tid(
+    img: Image,
+    core: CoreDebug,
+    tid: u32,
+    max_frames: u64,
+) -> Backtrace {
+    let .Some(idx) = core_debug_thread(core, tid) else {
+        return cb_empty(.UnsupportedRule)
+    }
+    core_backtrace_thread(img, core, idx, max_frames)
+}
+
+priv struct CbInit {
+    pc: u64
+    regs: Vec<(u16, u64)>
+}
+
+priv fn cb_empty(stop: BacktraceStop) -> Backtrace {
+    Backtrace {
+        frames: Vec.new(),
+        stop,
+        truncated: false,
+    }
+}
+
+priv fn cb_walk(
+    img: Image,
+    core: CoreDebug,
+    init: CbInit,
+    max_frames: u64,
+) -> Backtrace {
+    let frames: Vec<BacktraceFrame> = Vec.new()
+    if init.pc == 0 {
+        return Backtrace {
+            frames,
+            stop: .Complete,
+            truncated: false,
+        }
+    }
+    let limit = if max_frames > CORE_BACKTRACE_MAX_FRAMES {
+        CORE_BACKTRACE_MAX_FRAMES
+    } else {
+        max_frames
+    }
+    if limit == 0 {
+        return Backtrace {
+            frames,
+            stop: .Cap,
+            truncated: true,
+        }
+    }
+    let table = cb_table(img)
+    let regs: Vec<(u16, u64)> = init.regs.clone()
+    let seen: Vec<u64> = Vec.new()
+    let pc = init.pc
+    let stop: BacktraceStop = .Complete
+    let truncated = false
+    let done = false
+    while !done {
+        if frames.len() >= limit {
+            stop = .Cap
+            truncated = true
+            break
+        }
+        if cb_seen_pc(seen.view_of(), pc) {
+            stop = .Cycle
+            break
+        }
+        seen.push(pc)
+        let .Some(fi) = cb_find_fde(table, pc) else {
+            stop = .MissingFde
+            break
+        }
+        let fde = table.fdes[fi].clone()
+        let .Some(ci) = cb_find_cie(table, fde) else {
+            stop = .MissingFde
+            break
+        }
+        let cie = table.cies[ci].clone()
+        let .Some(row) = eval_cfa_row(cie, fde, pc) else {
+            stop = .UnsupportedRule
+            break
+        }
+        if !cb_row_supported(row) {
+            stop = .UnsupportedRule
+            break
+        }
+        let .Some(loc) = eval_cfa_location(cie, fde, pc, regs) else {
+            stop = .UnsupportedRule
+            break
+        }
+        if !cb_rule_usable(loc.ra_rule, loc.ra_register, regs.view_of()) {
+            stop = .UnsupportedRule
+            break
+        }
+        let .Some(uf) = cb_apply_row(img, core, cie, row, regs, loc.ra_register) else {
+            stop = .MemoryRead
+            break
+        }
+        frames.push(BacktraceFrame {
+            index: frames.len(),
+            pc,
+            cfa: uf.cfa,
+            ra: uf.ra,
+        })
+        if uf.ra == 0 {
+            stop = .Complete
+            break
+        }
+        regs = cb_caller_regs(cie, uf)
+        pc = uf.ra
+    }
+    Backtrace {
+        frames,
+        stop,
+        truncated,
+    }
+}
+
+priv fn cb_table(img: Image) -> CfiTable {
+    let eh = parse_eh_frame(img)
+    if eh.fdes.len() > 0 {
+        return eh
+    }
+    let df = parse_debug_frame(img)
+    if df.fdes.len() > 0 {
+        return df
+    }
+    eh
+}
+
+priv fn cb_find_fde(table: CfiTable, pc: u64) -> Option<u64> {
+    for i in 0..table.fdes.len() {
+        let f = table.fdes[i]
+        if pc >= f.pc_begin && (f.pc_range == 0 || pc - f.pc_begin < f.pc_range) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cb_find_cie(table: CfiTable, fde: CfiFde) -> Option<u64> {
+    if fde.cie_index is .Some(_) {
+        let ci = fde.cie_index ?? 0
+        if ci < table.cies.len() {
+            return .Some(ci)
+        }
+    }
+    for i in 0..table.cies.len() {
+        if table.cies[i].offset == fde.cie_offset {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cb_seen_pc(seen: [u64], pc: u64) -> bool {
+    for i in 0..seen.len() {
+        if seen[i] == pc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cb_row_supported(row: CfaRow) -> bool {
+    match row.cfa_rule {
+        .Expression => false,
+        .Undefined => false,
+        _ => true,
+    }
+}
+
+priv fn cb_rule_usable(rule: CfaRule, ra_reg: u16, regs: [(u16, u64)]) -> bool {
+    match rule {
+        .Undefined => false,
+        .Expression => false,
+        .SameValue => cb_has_reg(regs, ra_reg),
+        .Register(r) => cb_has_reg(regs, r),
+        .Offset(_) => true,
+        .ValOffset(_) => true,
+    }
+}
+
+priv fn cb_has_reg(regs: [(u16, u64)], reg: u16) -> bool {
+    for i in 0..regs.len() {
+        if regs[i].0 == reg {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cb_find_reg(regs: [(u16, u64)], reg: u16) -> Option<u64> {
+    for i in 0..regs.len() {
+        if regs[i].0 == reg {
+            return .Some(regs[i].1)
+        }
+    }
+    .None
+}
+
+priv fn cb_sp_reg(cie: CfiCie) -> u16 {
+    if cie.return_reg == 16 {
+        7
+    } else if cie.return_reg == 30 {
+        31
+    } else if cie.return_reg == 8 {
+        4
+    } else {
+        7
+    }
+}
+
+priv fn cb_caller_regs(cie: CfiCie, uf: UnwindedFrame) -> Vec<(u16, u64)> {
+    let out: Vec<(u16, u64)> = uf.registers.clone()
+    let sp = cb_sp_reg(cie)
+    if !cb_has_reg(out.view_of(), sp) {
+        out.push((sp, uf.cfa))
+    }
+    out
+}
+
+priv fn cb_apply_row(
+    img: Image,
+    core: CoreDebug,
+    cie: CfiCie,
+    row: CfaRow,
+    regs: Vec<(u16, u64)>,
+    ra_reg: u16,
+) -> Option<UnwindedFrame> {
+    let addr_size = cie.address_size.to_u64()
+    if addr_size != 4 && addr_size != 8 {
+        return .None
+    }
+    match row.cfa_rule {
+        .Expression => return .None,
+        .Undefined => return .None,
+        _ => {}
+    }
+    let base = cb_find_reg(regs.view_of(), row.cfa_register)?
+    let cfa = cb_add_signed(base, row.cfa_offset)?
+    let out_regs: Vec<(u16, u64)> = Vec.new()
+    for i in 0..row.rules.len() {
+        let reg = row.rules[i].0
+        let rule = row.rules[i].1
+        let .Some(v) = cb_resolve_rule(
+            img,
+            core,
+            rule,
+            reg,
+            cfa,
+            addr_size,
+            regs.view_of(),
+        ) else {
+            continue
+        }
+        out_regs.push((reg, v))
+    }
+    let ra_rule = CfaRow.rule(row, ra_reg)
+    let ra = cb_resolve_rule(img, core, ra_rule, ra_reg, cfa, addr_size, regs.view_of())?
+    if !cb_has_reg(out_regs.view_of(), ra_reg) {
+        out_regs.push((ra_reg, ra))
+    }
+    .Some(UnwindedFrame {
+        cfa,
+        ra,
+        cfa_register: row.cfa_register,
+        cfa_offset: row.cfa_offset,
+        registers: out_regs,
+    })
+}
+
+priv fn cb_resolve_rule(
+    img: Image,
+    core: CoreDebug,
+    rule: CfaRule,
+    reg: u16,
+    cfa: u64,
+    addr_size: u64,
+    regs: [(u16, u64)],
+) -> Option<u64> {
+    match rule {
+        .Undefined => .None,
+        .Expression => .None,
+        .SameValue => cb_find_reg(regs, reg),
+        .Register(r) => cb_find_reg(regs, r),
+        .ValOffset(n) => cb_add_signed(cfa, n),
+        .Offset(n) => {
+            let addr = cb_add_signed(cfa, n)?
+            cb_read_word(img, core, addr, addr_size)
+        }
+    }
+}
+
+priv fn cb_read_word(
+    img: Image,
+    core: CoreDebug,
+    addr: u64,
+    width: u64,
+) -> Option<u64> {
+    if width != 4 && width != 8 {
+        return .None
+    }
+    let bytes = core_debug_read(img, core, addr, width)?
+    if bytes.len() < width {
+        return .None
+    }
+    let raw = bytes.view_of()
+    let v: u64 = 0
+    let i: u64 = 0
+    if img.info.little_endian {
+        while i < width {
+            v = v | (raw[i].to_u64() << (i * 8))
+            i += 1
+        }
+    } else {
+        while i < width {
+            v = (v << 8) | raw[i].to_u64()
+            i += 1
+        }
+    }
+    .Some(v)
+}
+
+priv fn cb_abs_i64(v: i64) -> u64 {
+    if v < 0 {
+        (0 - (v + 1)).to_u64() + 1
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn cb_add_signed(base: u64, off: i64) -> Option<u64> {
+    if off < 0 {
+        let mag = cb_abs_i64(off)
+        if base < mag {
+            .None
+        } else {
+            .Some(base - mag)
+        }
+    } else {
+        let delta = off.to_u64()
+        if delta > std.u64.MAX - base {
+            .None
+        } else {
+            .Some(base + delta)
+        }
+    }
+}
+
+priv fn cb_thread_reg(regs: [(str, u64)], name: str) -> Option<u64> {
+    for i in 0..regs.len() {
+        if regs[i].0 == name {
+            return .Some(regs[i].1)
+        }
+    }
+    .None
+}
+
+priv fn cb_dwarf_reg(arch: Arch, name: str) -> Option<u16> {
+    if arch is .X86_64 {
+        if name == "rax" {
+            return .Some(0)
+        } else if name == "rdx" {
+            return .Some(1)
+        } else if name == "rcx" {
+            return .Some(2)
+        } else if name == "rbx" {
+            return .Some(3)
+        } else if name == "rsi" {
+            return .Some(4)
+        } else if name == "rdi" {
+            return .Some(5)
+        } else if name == "rbp" {
+            return .Some(6)
+        } else if name == "rsp" {
+            return .Some(7)
+        } else if name == "r8" {
+            return .Some(8)
+        } else if name == "r9" {
+            return .Some(9)
+        } else if name == "r10" {
+            return .Some(10)
+        } else if name == "r11" {
+            return .Some(11)
+        } else if name == "r12" {
+            return .Some(12)
+        } else if name == "r13" {
+            return .Some(13)
+        } else if name == "r14" {
+            return .Some(14)
+        } else if name == "r15" {
+            return .Some(15)
+        } else if name == "rip" {
+            return .Some(16)
+        }
+        .None
+    } else if arch is .X86 {
+        if name == "eax" {
+            return .Some(0)
+        } else if name == "ecx" {
+            return .Some(1)
+        } else if name == "edx" {
+            return .Some(2)
+        } else if name == "ebx" {
+            return .Some(3)
+        } else if name == "esp" {
+            return .Some(4)
+        } else if name == "ebp" {
+            return .Some(5)
+        } else if name == "esi" {
+            return .Some(6)
+        } else if name == "edi" {
+            return .Some(7)
+        } else if name == "eip" {
+            return .Some(8)
+        }
+        .None
+    } else if arch is .AArch64 {
+        if name == "sp" {
+            return .Some(31)
+        } else if name == "pc" {
+            return .Some(32)
+        } else if name == "lr" {
+            return .Some(30)
+        }
+        let i: u64 = 0
+        while i < 31 {
+            if name == "x${i}" {
+                return .Some(i.to_u16())
+            }
+            i += 1
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn cb_thread_init(
+    img: Image,
+    core: CoreDebug,
+    thread: u64,
+) -> Option<CbInit> {
+    if !core.valid || thread >= core.threads.len() {
+        return .None
+    }
+    let arch = if core.arch is .Unknown {
+        img.info.arch
+    } else {
+        core.arch
+    }
+    let t = core.threads[thread]
+    let regs: Vec<(u16, u64)> = Vec.new()
+    let pc: u64 = 0
+    let has_pc = false
+    let has_sp = false
+    for i in 0..t.registers.len() {
+        let name = t.registers[i].0
+        let value = t.registers[i].1
+        if arch is .X86_64 {
+            if name == "rip" {
+                pc = value
+                has_pc = true
+            } else if name == "rsp" {
+                has_sp = true
+            }
+        } else if arch is .X86 {
+            if name == "eip" {
+                pc = value
+                has_pc = true
+            } else if name == "esp" {
+                has_sp = true
+            }
+        } else if arch is .AArch64 {
+            if name == "pc" {
+                pc = value
+                has_pc = true
+            } else if name == "sp" {
+                has_sp = true
+            }
+        }
+        let .Some(dreg) = cb_dwarf_reg(arch, name) else { continue }
+        if !cb_has_reg(regs.view_of(), dreg) {
+            regs.push((dreg, value))
+        }
+    }
+    if !has_pc || !has_sp {
+        return .None
+    }
+    .Some(CbInit { pc, regs })
+}
