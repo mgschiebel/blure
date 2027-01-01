@@ -1,0 +1,780 @@
+/// Microsoft PDB DBI detail parser (module info, section contributions, optional debug header).
+///
+/// Complements the existing PDB child parsers: `pdb.blood` validates the MSF 7.0 container and
+/// summarizes the PDB info stream (GUID/age) and DBI header; `pdb_symbols.blood` parses the
+/// legacy 52-byte module descriptor subset plus CodeView symbol records; `pdb_types.blood`
+/// parses the TPI type stream; and `pdb_lines.blood` parses C13 line information. This module
+/// models the remaining DBI detail: the 64-byte module info header (with the legacy 52-byte
+/// layout as a fallback), each module's embedded/section contribution and flags, the section
+/// contribution substream (`Ver60`/`V2`), and the optional debug header stream-index array.
+/// The MSF container and GUID/age summary are reused from `parse_pdb`. All reads are
+/// bounds-checked and capped; malformed or truncated input returns an invalid/partial result
+/// instead of trapping.
+namespace engine
+
+/// One DBI section contribution entry.
+@derive(Copy, Eq, Show)
+pub struct PdbSectionContrib {
+    pub section: u32
+    pub offset: u32
+    pub size: u32
+    pub characteristics: u32
+    pub module_index: u16
+    pub data_crc: u32
+    pub reloc_crc: u32
+    /// COFF section number (`ISectCoff`); zero for `Ver60` records.
+    pub coff_section: u32
+}
+
+/// One parsed DBI module info record.
+@derive(Eq, Show)
+pub struct PdbDetailModule {
+    pub name: str
+    pub obj_name: str
+    pub flags: u16
+    pub stream: u16
+    pub sym_byte_size: u32
+    pub c11_byte_size: u32
+    pub c13_byte_size: u32
+    pub source_file_count: u16
+    pub source_file_name_index: u32
+    pub pdb_file_path_name_index: u32
+    /// The module's first (embedded) section contribution.
+    pub section_contrib: Option<PdbSectionContrib>
+}
+
+/// DBI header detail plus optional debug header stream indexes.
+@derive(Eq, Show)
+pub struct PdbDbiDetail {
+    pub version: u32
+    pub age: u32
+    pub machine: u16
+    pub flags: u16
+    pub global_symbol_stream: u16
+    pub public_symbol_stream: u16
+    pub symbol_record_stream: u16
+    pub mod_info_size: u32
+    pub section_contrib_size: u32
+    pub section_map_size: u32
+    pub source_info_size: u32
+    pub type_server_size: u32
+    pub mfc_type_server_index: u32
+    pub optional_dbg_header_size: u32
+    pub ec_substream_size: u32
+    pub optional_dbg_streams: Vec<u16>
+}
+
+/// Parsed PDB DBI detail.
+@derive(Eq, Show)
+pub struct PdbDetail {
+    /// True when the container, DBI header and all parsed detail substreams are well-formed.
+    pub valid: bool
+    /// PDB info stream summary (GUID, age, path) when stream 1 is present and valid.
+    pub info: Option<PdbInfo>
+    pub dbi: Option<PdbDbiDetail>
+    pub modules: Vec<PdbDetailModule>
+    pub contributions: Vec<PdbSectionContrib>
+}
+
+priv const PD_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024
+priv const PD_MAX_DBI_STREAM: u64 = 16 * 1024 * 1024
+priv const PD_MAX_MODULES: u64 = 1024
+priv const PD_MAX_CONTRIBS: u64 = 16384
+priv const PD_MAX_STR: u64 = 4096
+priv const PD_MAX_OPTIONAL_STREAMS: u64 = 32
+priv const PD_MAX_STREAMS: u64 = 4096
+priv const PD_NIL_STREAM: u32 = 0xFFFF_FFFF
+priv const PD_DBI_HEADER: u64 = 64
+priv const PD_DBI_SIGNATURE: u32 = 0xFFFF_FFFF
+priv const PD_MODULE_REAL_HEADER: u64 = 64
+priv const PD_MODULE_LEGACY_HEADER: u64 = 52
+priv const PD_SC_SIZE: u64 = 28
+priv const PD_SC2_SIZE: u64 = 32
+priv const PD_SC_VER60: u32 = 0xF12EBA2D
+priv const PD_SC_V2: u32 = 0xF13151E4
+priv const PD_OPTIONAL_DBG_ENTRY: u64 = 2
+
+@derive(Copy)
+priv struct PdMsf {
+    block_size: u64
+    num_blocks: u64
+    map_pages: u64
+    compact: bool
+    block_map_addr: u32
+    dir_bytes: u64
+}
+
+priv fn pd_empty() -> PdbDetail {
+    PdbDetail {
+        valid: false,
+        info: .None,
+        dbi: .None,
+        modules: Vec.new(),
+        contributions: Vec.new(),
+    }
+}
+
+priv fn pd_u16(b: [u8], at: u64) -> Option<u16> {
+    if at > b.len() || b.len() - at < 2 {
+        return .None
+    }
+    .Some(b[at].to_u16() | (b[at + 1].to_u16() << 8))
+}
+
+priv fn pd_u32(b: [u8], at: u64) -> Option<u32> {
+    if at > b.len() || b.len() - at < 4 {
+        return .None
+    }
+    .Some(
+        b[at].to_u32()
+            | (b[at + 1].to_u32() << 8)
+            | (b[at + 2].to_u32() << 16)
+            | (b[at + 3].to_u32() << 24),
+    )
+}
+
+priv fn pd_magic_at(data: [u8], at: u64, pat: [u8]) -> bool {
+    if at > data.len() || pat.len() > data.len() - at {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[at + i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pd_all_zero(raw: [u8], start: u64, end: u64) -> bool {
+    if start > end || end > raw.len() {
+        return false
+    }
+    let i = start
+    while i < end {
+        if raw[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pd_align4(x: u64) -> u64 {
+    let r = x % 4
+    if r == 0 { x } else { x + (4 - r) }
+}
+
+priv fn pd_pages(size: u32, block_size: u64) -> u64 {
+    if size == 0 || size == PD_NIL_STREAM {
+        return 0
+    }
+    let n = size.to_u64()
+    (n + block_size - 1) / block_size
+}
+
+priv fn pd_map_page(
+    data: [u8],
+    compact: bool,
+    block_map_addr: u32,
+    map_index: u64,
+) -> Option<u32> {
+    if compact {
+        if map_index != 0 {
+            return .None
+        }
+        return .Some(block_map_addr)
+    }
+    pd_u32(data, 0x34 + map_index * 4)
+}
+
+priv fn pd_dir_page(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_block: u64,
+) -> Option<u32> {
+    let entries = block_size / 4
+    if entries == 0 {
+        return .None
+    }
+    let map_index = dir_block / entries
+    let slot = dir_block % entries
+    if map_index >= map_pages {
+        return .None
+    }
+    let .Some(map_page_raw) = pd_map_page(data, compact, block_map_addr, map_index) else {
+        return .None
+    }
+    let map_page = map_page_raw.to_u64()
+    if map_page >= num_blocks {
+        return .None
+    }
+    let map_off = map_page * block_size
+    if map_off > data.len() || block_size > data.len() - map_off {
+        return .None
+    }
+    let .Some(dir_page_raw) = pd_u32(data, map_off + slot * 4) else {
+        return .None
+    }
+    if dir_page_raw.to_u64() >= num_blocks {
+        return .None
+    }
+    .Some(dir_page_raw)
+}
+
+priv fn pd_dir_u32(
+    data: [u8],
+    block_size: u64,
+    num_blocks: u64,
+    map_pages: u64,
+    compact: bool,
+    block_map_addr: u32,
+    dir_bytes: u64,
+    off: u64,
+) -> Option<u32> {
+    if off > dir_bytes || dir_bytes - off < 4 {
+        return .None
+    }
+    let dir_block = off / block_size
+    let in_block = off % block_size
+    if block_size - in_block < 4 {
+        return .None
+    }
+    let .Some(page_raw) = pd_dir_page(
+        data,
+        block_size,
+        num_blocks,
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_block,
+    ) else {
+        return .None
+    }
+    let at = page_raw.to_u64() * block_size + in_block
+    if at > data.len() || data.len() - at < 4 {
+        return .None
+    }
+    pd_u32(data, at)
+}
+
+/// Derives MSF block-directory geometry from the already-validated `PdbFile`.
+priv fn pd_msf_from_parsed(data: [u8], pdb: PdbFile) -> Option<PdMsf> {
+    let standard = pd_magic_at(
+        data,
+        0,
+        b"Microsoft C/C++ MSF 7.00\x0d\x0a\x1aDS\x00\x00\x00",
+    )
+    let compact = !standard && pd_magic_at(data, 0, b"MSF\x00")
+    if !standard && !compact {
+        return .None
+    }
+    let bs = pdb.block_size.to_u64()
+    if bs == 0 {
+        return .None
+    }
+    let block_map_addr = if standard {
+        pd_u32(data, 0x34) ?? 0
+    } else {
+        pd_u32(data, 16) ?? 0
+    }
+    let dir_bytes_raw = if standard {
+        pd_u32(data, 0x2C) ?? 0
+    } else {
+        pd_u32(data, 12) ?? 0
+    }
+    let dir_bytes = dir_bytes_raw.to_u64()
+    let dir_blocks = (dir_bytes + bs - 1) / bs
+    let entries_per_map = bs / 4
+    if entries_per_map == 0 {
+        return .None
+    }
+    let map_pages = (dir_blocks + entries_per_map - 1) / entries_per_map
+    .Some(PdMsf {
+        block_size: bs,
+        num_blocks: pdb.num_blocks.to_u64(),
+        map_pages,
+        compact,
+        block_map_addr,
+        dir_bytes,
+    })
+}
+
+priv fn pd_stream_read(
+    data: [u8],
+    pdb: PdbFile,
+    msf: PdMsf,
+    index: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if index >= pdb.streams.len() {
+        return .None
+    }
+    let size = pdb.streams[index]
+    if size == PD_NIL_STREAM {
+        return .None
+    }
+    if size == 0 {
+        return .Some(Vec.new())
+    }
+    let size_u64 = size.to_u64()
+    if size_u64 > max_bytes {
+        return .None
+    }
+    let pages_before: u64 = 0
+    let j: u64 = 0
+    while j < index {
+        pages_before += pd_pages(pdb.streams[j], msf.block_size)
+        j += 1
+    }
+    let page_list_at = 4 + 4 * pdb.streams.len() + 4 * pages_before
+    let out = std.bytes.Bytes.with_capacity(size_u64)
+    let taken: u64 = 0
+    let p: u64 = 0
+    while taken < size_u64 {
+        let .Some(page_raw) = pd_dir_u32(
+            data,
+            msf.block_size,
+            msf.num_blocks,
+            msf.map_pages,
+            msf.compact,
+            msf.block_map_addr,
+            msf.dir_bytes,
+            page_list_at + p * 4,
+        ) else {
+            return .None
+        }
+        let page = page_raw.to_u64()
+        if page >= msf.num_blocks {
+            return .None
+        }
+        let page_off = page * msf.block_size
+        if page_off > data.len() || msf.block_size > data.len() - page_off {
+            return .None
+        }
+        let remaining = size_u64 - taken
+        let take = if remaining < msf.block_size { remaining } else { msf.block_size }
+        out.push_bytes(data[page_off..page_off + take])
+        taken += take
+        p += 1
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reads a bounded NUL-terminated string, returning the text and the byte after the NUL.
+priv fn pd_cstr(raw: [u8], start: u64, limit: u64) -> Option<(str, u64)> {
+    let end_limit = if limit < raw.len() { limit } else { raw.len() }
+    if start >= end_limit {
+        return .None
+    }
+    let i = start
+    while i < end_limit && i - start <= PD_MAX_STR {
+        if raw[i] == 0 {
+            let text = std.text.from_utf8_lossy(raw[start..i])
+            return .Some((text, i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pd_sc_base(raw: [u8], at: u64) -> Option<PdbSectionContrib> {
+    if at > raw.len() || raw.len() - at < PD_SC_SIZE {
+        return .None
+    }
+    .Some(PdbSectionContrib {
+        section: (pd_u16(raw, at) ?? 0).to_u32(),
+        offset: pd_u32(raw, at + 4) ?? 0,
+        size: pd_u32(raw, at + 8) ?? 0,
+        characteristics: pd_u32(raw, at + 12) ?? 0,
+        module_index: pd_u16(raw, at + 16) ?? 0,
+        data_crc: pd_u32(raw, at + 20) ?? 0,
+        reloc_crc: pd_u32(raw, at + 24) ?? 0,
+        coff_section: 0,
+    })
+}
+
+priv fn pd_parse_contribs(
+    raw: [u8],
+    start: u64,
+    size: u64,
+) -> (Vec<PdbSectionContrib>, bool) {
+    let out: Vec<PdbSectionContrib> = Vec.new()
+    if size == 0 {
+        return (out, true)
+    }
+    if size < 4 {
+        return (out, false)
+    }
+    let .Some(version) = pd_u32(raw, start) else {
+        return (out, false)
+    }
+    let rec_size: u64 = 0
+    let is_v2 = false
+    if version == PD_SC_VER60 {
+        rec_size = PD_SC_SIZE
+    } else if version == PD_SC_V2 {
+        rec_size = PD_SC2_SIZE
+        is_v2 = true
+    } else {
+        return (out, false)
+    }
+    let payload = size - 4
+    let count = payload / rec_size
+    let ok = payload % rec_size == 0
+    let base = start + 4
+    let i: u64 = 0
+    while i < count && out.len() < PD_MAX_CONTRIBS {
+        let entry = base + i * rec_size
+        let .Some(sc) = pd_sc_base(raw, entry) else {
+            return (out, false)
+        }
+        let coff = if is_v2 { pd_u32(raw, entry + PD_SC_SIZE) ?? 0 } else { 0 }
+        out.push(PdbSectionContrib {
+            section: sc.section,
+            offset: sc.offset,
+            size: sc.size,
+            characteristics: sc.characteristics,
+            module_index: sc.module_index,
+            data_crc: sc.data_crc,
+            reloc_crc: sc.reloc_crc,
+            coff_section: coff,
+        })
+        i += 1
+    }
+    (out, ok)
+}
+
+priv fn pd_module_ok(raw: [u8], at: u64, end: u64, real: bool) -> bool {
+    if real {
+        if at >= end || end - at < PD_MODULE_REAL_HEADER {
+            return false
+        }
+        let .Some(p1) = pd_cstr(raw, at + PD_MODULE_REAL_HEADER, end) else {
+            return false
+        }
+        let (_, after_mod) = p1
+        pd_cstr(raw, after_mod, end).is_some()
+    } else {
+        if at >= end || end - at < PD_MODULE_LEGACY_HEADER {
+            return false
+        }
+        let source_count = pd_u16(raw, at + 44) ?? 0
+        let need = PD_MODULE_LEGACY_HEADER + source_count.to_u64() * 4
+        if need > end - at {
+            return false
+        }
+        let .Some(p1) = pd_cstr(raw, at + need, end) else {
+            return false
+        }
+        let (_, after_mod) = p1
+        pd_cstr(raw, after_mod, end).is_some()
+    }
+}
+
+priv fn pd_parse_modules_layout(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    real: bool,
+) -> (Vec<PdbDetailModule>, bool) {
+    let out: Vec<PdbDetailModule> = Vec.new()
+    let ok = true
+    let pos = start
+    let header_size = if real { PD_MODULE_REAL_HEADER } else { PD_MODULE_LEGACY_HEADER }
+    while pos < end {
+        if out.len() >= PD_MAX_MODULES {
+            break
+        }
+        if end - pos < header_size {
+            if pd_all_zero(raw, pos, end) {
+                break
+            }
+            ok = false
+            break
+        }
+        let sc_at = if real { pos + 4 } else { pos }
+        let flags_at = if real { pos + 32 } else { pos + 28 }
+        let stream_at = flags_at + 2
+        let sym_at = stream_at + 2
+        let c11_at = sym_at + 4
+        let c13_at = c11_at + 4
+        let source_at = c13_at + 4
+        let source_count = pd_u16(raw, source_at) ?? 0
+        let source_name_idx = if real { pd_u32(raw, pos + 56) ?? 0 } else { 0 }
+        let pdb_path_idx = if real { pd_u32(raw, pos + 60) ?? 0 } else { 0 }
+        let names_at = if real {
+            pos + PD_MODULE_REAL_HEADER
+        } else {
+            pos + PD_MODULE_LEGACY_HEADER + source_count.to_u64() * 4
+        }
+        if names_at > end {
+            ok = false
+            break
+        }
+        let .Some(p_mod) = pd_cstr(raw, names_at, end) else {
+            ok = false
+            break
+        }
+        let (name, after_mod) = p_mod
+        let .Some(p_obj) = pd_cstr(raw, after_mod, end) else {
+            ok = false
+            break
+        }
+        let (obj_name, after_obj) = p_obj
+        let .Some(sc) = pd_sc_base(raw, sc_at) else {
+            ok = false
+            break
+        }
+        out.push(PdbDetailModule {
+            name,
+            obj_name,
+            flags: pd_u16(raw, flags_at) ?? 0,
+            stream: pd_u16(raw, stream_at) ?? 0,
+            sym_byte_size: pd_u32(raw, sym_at) ?? 0,
+            c11_byte_size: pd_u32(raw, c11_at) ?? 0,
+            c13_byte_size: pd_u32(raw, c13_at) ?? 0,
+            source_file_count: source_count,
+            source_file_name_index: source_name_idx,
+            pdb_file_path_name_index: pdb_path_idx,
+            section_contrib: .Some(sc),
+        })
+        if after_obj >= end {
+            break
+        }
+        let aligned = pd_align4(after_obj)
+        let aligned_ok = aligned <= end && pd_module_ok(raw, aligned, end, real)
+        let raw_ok = pd_module_ok(raw, after_obj, end, real)
+        if aligned_ok && raw_ok {
+            if pd_all_zero(raw, after_obj, aligned) {
+                pos = aligned
+            } else {
+                pos = after_obj
+            }
+        } else if aligned_ok {
+            pos = aligned
+        } else if raw_ok {
+            pos = after_obj
+        } else if pd_all_zero(raw, after_obj, end) {
+            break
+        } else {
+            ok = false
+            break
+        }
+    }
+    (out, ok)
+}
+
+priv fn pd_c13_sum(mods: Vec<PdbDetailModule>) -> u64 {
+    let sum: u64 = 0
+    for i in 0..mods.len() {
+        sum += mods[i].c13_byte_size.to_u64()
+    }
+    sum
+}
+
+priv fn pd_parse_modules(
+    raw: [u8],
+    start: u64,
+    end: u64,
+) -> (Vec<PdbDetailModule>, bool) {
+    let real = pd_parse_modules_layout(raw, start, end, true)
+    let legacy = pd_parse_modules_layout(raw, start, end, false)
+    if real.1 && legacy.1 {
+        if legacy.0.len() > real.0.len() {
+            return legacy
+        }
+        if legacy.0.len() == real.0.len() && pd_c13_sum(legacy.0) > pd_c13_sum(real.0) {
+            return legacy
+        }
+        if real.0.len() > 0 {
+            return real
+        }
+        return legacy
+    }
+    if real.1 && real.0.len() > 0 {
+        return real
+    }
+    if legacy.1 && legacy.0.len() > 0 {
+        return legacy
+    }
+    if real.1 {
+        return real
+    }
+    if legacy.1 {
+        return legacy
+    }
+    if real.0.len() > 0 {
+        return real
+    }
+    legacy
+}
+
+priv fn pd_parse_optional_dbg(
+    raw: [u8],
+    start: u64,
+    size: u64,
+) -> (Vec<u16>, bool) {
+    let out: Vec<u16> = Vec.new()
+    if size == 0 {
+        return (out, true)
+    }
+    if start > raw.len() || size > raw.len() - start {
+        return (out, false)
+    }
+    let ok = size % PD_OPTIONAL_DBG_ENTRY == 0
+    let count = size / PD_OPTIONAL_DBG_ENTRY
+    let i: u64 = 0
+    while i < count && out.len() < PD_MAX_OPTIONAL_STREAMS {
+        let at = start + i * PD_OPTIONAL_DBG_ENTRY
+        out.push(pd_u16(raw, at) ?? 0xFFFF)
+        i += 1
+    }
+    (out, ok)
+}
+
+/// Parses a PDB/MSF 7.0 image's DBI module, contribution and optional-debug detail. Never traps.
+pub fn parse_pdb_detail(data: [u8]) -> PdbDetail {
+    if data.len() > PD_MAX_FILE_BYTES {
+        return pd_empty()
+    }
+    let container = parse_pdb(data)
+    if !container.valid {
+        return pd_empty()
+    }
+    let info: Option<PdbInfo> = .None
+    if container.info is .Some(pi) {
+        info = .Some(pi.clone())
+    }
+    let .Some(msf) = pd_msf_from_parsed(data, container) else {
+        return PdbDetail {
+            valid: false,
+            info,
+            dbi: .None,
+            modules: Vec.new(),
+            contributions: Vec.new(),
+        }
+    }
+    let .Some(dbi_raw) = pd_stream_read(data, container, msf, 3, PD_MAX_DBI_STREAM) else {
+        return PdbDetail {
+            valid: false,
+            info,
+            dbi: .None,
+            modules: Vec.new(),
+            contributions: Vec.new(),
+        }
+    }
+    if dbi_raw.len() < PD_DBI_HEADER || (pd_u32(dbi_raw, 0) ?? 0) != PD_DBI_SIGNATURE {
+        return PdbDetail {
+            valid: false,
+            info,
+            dbi: .None,
+            modules: Vec.new(),
+            contributions: Vec.new(),
+        }
+    }
+    let mod_info_size = pd_u32(dbi_raw, 24) ?? 0
+    let sec_contrib_size = pd_u32(dbi_raw, 28) ?? 0
+    let sec_map_size = pd_u32(dbi_raw, 32) ?? 0
+    let source_info_size = pd_u32(dbi_raw, 36) ?? 0
+    let type_server_size = pd_u32(dbi_raw, 40) ?? 0
+    let mfc_type_server_index = pd_u32(dbi_raw, 44) ?? 0
+    let optional_dbg_size = pd_u32(dbi_raw, 48) ?? 0
+    let ec_size = pd_u32(dbi_raw, 52) ?? 0
+    let total_sub = mod_info_size.to_u64()
+        + sec_contrib_size.to_u64()
+        + sec_map_size.to_u64()
+        + source_info_size.to_u64()
+        + type_server_size.to_u64()
+        + optional_dbg_size.to_u64()
+        + ec_size.to_u64()
+    if PD_DBI_HEADER + total_sub > dbi_raw.len() {
+        return PdbDetail {
+            valid: false,
+            info,
+            dbi: .None,
+            modules: Vec.new(),
+            contributions: Vec.new(),
+        }
+    }
+    let mod_start = PD_DBI_HEADER
+    let mod_end = mod_start + mod_info_size.to_u64()
+    let sec_start = mod_end
+    let sec_end = sec_start + sec_contrib_size.to_u64()
+    let sec_map_end = sec_end + sec_map_size.to_u64()
+    let source_end = sec_map_end + source_info_size.to_u64()
+    let type_server_end = source_end + type_server_size.to_u64()
+    let ec_end = type_server_end + ec_size.to_u64()
+    let optional_start = ec_end
+    let parsed_mods = pd_parse_modules(dbi_raw, mod_start, mod_end)
+    let parsed_contribs = pd_parse_contribs(dbi_raw, sec_start, sec_contrib_size.to_u64())
+    let parsed_opt = pd_parse_optional_dbg(
+        dbi_raw,
+        optional_start,
+        optional_dbg_size.to_u64(),
+    )
+    let detail = PdbDbiDetail {
+        version: pd_u32(dbi_raw, 4) ?? 0,
+        age: pd_u32(dbi_raw, 8) ?? 0,
+        machine: pd_u16(dbi_raw, 58) ?? 0,
+        flags: pd_u16(dbi_raw, 56) ?? 0,
+        global_symbol_stream: pd_u16(dbi_raw, 12) ?? 0,
+        public_symbol_stream: pd_u16(dbi_raw, 16) ?? 0,
+        symbol_record_stream: pd_u16(dbi_raw, 20) ?? 0,
+        mod_info_size,
+        section_contrib_size: sec_contrib_size,
+        section_map_size: sec_map_size,
+        source_info_size,
+        type_server_size,
+        mfc_type_server_index,
+        optional_dbg_header_size: optional_dbg_size,
+        ec_substream_size: ec_size,
+        optional_dbg_streams: parsed_opt.0,
+    }
+    let valid = parsed_mods.1 && parsed_contribs.1 && parsed_opt.1
+    PdbDetail {
+        valid,
+        info,
+        dbi: .Some(detail),
+        modules: parsed_mods.0,
+        contributions: parsed_contribs.0,
+    }
+}
+
+/// Returns a copy of the 0-based DBI module descriptor, or `.None` when out of range.
+pub fn pdb_detail_module(detail: PdbDetail, index: u64) -> Option<PdbDetailModule> {
+    if index < detail.modules.len() {
+        return .Some(detail.modules[index].clone())
+    }
+    .None
+}
+
+/// Returns the first DBI module descriptor with the exact name, or `.None`.
+pub fn pdb_detail_find_module(detail: PdbDetail, name: str) -> Option<PdbDetailModule> {
+    let i: u64 = 0
+    while i < detail.modules.len() {
+        if detail.modules[i].name == name {
+            return .Some(detail.modules[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Reads a bounded PDB file from the host filesystem and parses its DBI detail.
+pub fn pdb_detail_file(path: str) -> Result<PdbDetail, str> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read_regular_bounded(path, PD_MAX_FILE_BYTES + 1)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("pdb_detail: cannot read ${path}: ${kind.message()}"),
+    }
+    if data.len() > PD_MAX_FILE_BYTES {
+        return .Err("pdb_detail: ${path}: file exceeds cap")
+    }
+    let detail = parse_pdb_detail(data.view_of())
+    if !detail.valid {
+        return .Err("pdb_detail: ${path}: invalid or malformed PDB")
+    }
+    .Ok(detail)
+}
