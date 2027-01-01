@@ -577,6 +577,15 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-50.11 | `WS-50.11-tui-integration-xiii.md` | TUI Pseudo panes for Wave 50 archs | DONE |
 | WS-50.12 | `WS-50.12-mcp-integration-xiv.md` | MCP decompile dispatch for Wave 50 archs | DONE |
 
+### Wave 51 — Phase 2 final polish: corpus/fuzz, data xrefs, hardening, TUI diagnostics (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-51.1 | `WS-51.1-data-xrefs-multi-extension.md` | Multi-arch data xref extension to Wave 40-50 archs | DONE |
+| WS-51.2 | `WS-51.2-corpus-fuzz-expansion.md` | Corpus 170 fixtures/180 checks; parser fuzz 31 fixtures/744 mutations | DONE |
+| WS-51.3 | `WS-51.3-tui-diagnostics-commands.md` | TUI `:dex`/`:dotnet`/`:wasm`/`:pdblookup` diagnostics commands | DONE |
+| WS-51.4 | `WS-51.4-parser-hardening-tests.md` | Malformed-input hardening sweeps across Wave 40-50 parsers | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
