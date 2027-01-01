@@ -218,7 +218,8 @@ Backend:
   frames for debug sessions (local-only for maps/threads; backtrace local/remote). The Dwarf pane (`:pane
   dwarf`/`:dwarf`) renders bounded `.debug_info` types; the Dataflow pane (`:pane
   dataflow`/`:dataflow`) shows per-block register dataflow for x86-64/AArch64/RISC-V. Pseudo
-  covers x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM; Structs and Callconv panes
+  covers x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM/6502/6800/65816/6809/Z80/
+  Game Boy; Structs and Callconv panes
   show recovered aggregate layouts and calling conventions; the PDB pane shows bounded C13
   line tables from `:pdb <path>` (local only). Local CLI accepts `--raw <arch>
   [--base ADDR] [--bits N] [--big-endian] FILE` for raw firmware images (all decoded archs,

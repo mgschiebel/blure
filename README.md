@@ -119,7 +119,7 @@ for the full scope, phases, and workstreams.
   summary (`:hash`), PDB C13 lines pane (`:pdb <path>`, `:pane pdb`/`:pdblines`), console mini
   assembler (`:asm <arch> <instruction>` including 6809/65816/6800), debug maps/threads/stack
   views (`:maps`, `:threads`, `:stack`/`:pane stack`), preferences (`:prefs`/`:pane prefs`),
-  local `:open <path>`, config
+  Help/Welcome/About overlays (`?`, `:help`, `:welcome`, `:about`), local `:open <path>`, config
   updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
   N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
   the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel

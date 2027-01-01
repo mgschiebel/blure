@@ -226,7 +226,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   plugins manifest/JSON/registry; config/project v3 annotations/types/persistence.
 - `packages/protocol`: Snapshot/Instruction/Function/Xref/Project DTOs, SSE framing, debug RPC
   DTOs (`debug.blood`), analysis DTOs (`analysis.blood`).
-- `packages/blure.mcp`: 199 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
+- `packages/blure.mcp`: 206 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
   resources/prompts, stdio + TLS HTTP `/mcp` (JSON + one-shot SSE, sessions isolated/capped 64)
   + `/rpc/*` (snapshot/disasm/read/functions/xrefs/data_xrefs + live `/rpc/debug/*` incl.
   backtrace), bearer auth.
@@ -268,9 +268,9 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Wave 45: remaining Phase 2 depth — decompilers for embedded/new archs (6502/Z80/6800/6809/
-   65816/6510/arc etc), PDB/.NET/DEX/WASM detail completion, TUI dialogs/projects/multi-binary,
-   plugin host wiring into MCP/TUI, plus Phase 3 AArch64 live-debug backend / GDB remote
+1. Wave 46: remaining Phase 2 depth — TUI multi-binary project UI using `project_multi.blood`,
+   plugin host TUI wiring, remaining embedded/new-arch decompilers (ARC/xcore/SPC700/etc),
+   PDB/.NET/DEX/WASM detail polish, plus Phase 3 AArch64 live-debug backend / GDB remote
    network transport/server wiring `gdb_debug`/`gdb_transport`, core-dump TUI/CLI integration,
    MCP gdb debug tools. Then Phase 4/5.
 2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
@@ -306,7 +306,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3240 tests / 199 tools expected).
+2. Run the full gate above to confirm baseline (3358 tests / 206 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.
