@@ -1,0 +1,1052 @@
+/// Unified WASM module detail, validation and name-resolution layer.
+///
+/// Sits over the existing WASM parsers (`wasm.blood`, `wasm_types.blood`,
+/// `wasm_data.blood`, `wasm_names.blood`) without changing them. It adds:
+/// - bounded summaries of all imports (function/table/memory/global/tag), all exports,
+///   defined memories/tables/globals/elements/data, custom sections, the start function and
+///   the parsed types/names;
+/// - validation for section framing/order, import/export/start/element/data/global index
+///   bounds, limits flags/order/ranges, data-count agreement and custom-name index bounds;
+/// - bounds-checked lookup helpers for imports, exports and function/type/table/memory/global
+///   names and function type indices.
+///
+/// `parse_wasm_sections` remains the authority for defined table/memory/global/element/data
+/// bodies (and its `WASM_*_MAX_*` caps). This layer parses imports/exports/custom sections and
+/// the start section itself with the same bounded u32 LEB/name rules, and caps its own summary
+/// lists at `WASM_DETAIL_MAX_ENTRIES` / `WASM_DETAIL_MAX_CUSTOM`. Malformed or truncated input
+/// keeps the entries parsed before the failure, records bounded issues (at most
+/// `WASM_DETAIL_MAX_ISSUES`) and never traps.
+///
+/// Documented limits:
+/// - tag definitions (section 13) are not parsed; unknown section ids are reported as
+///   `unknown_section` and skipped;
+/// - element expression payloads are counted by the existing parser, not inspected here;
+/// - local-name maps do not retain their function index in `WasmNames`, so their indices are
+///   not bounds-checked.
+namespace engine
+
+/// Largest accepted summary entry count per list (imports, exports, types, sections, etc.).
+pub const WASM_DETAIL_MAX_ENTRIES: u64 = 4096
+/// Largest accepted custom-section summary count.
+pub const WASM_DETAIL_MAX_CUSTOM: u64 = 256
+/// Largest accepted issue count recorded during validation.
+pub const WASM_DETAIL_MAX_ISSUES: u64 = 256
+/// Largest accepted import/export/custom name length, in bytes.
+pub const WASM_DETAIL_MAX_NAME: u64 = 4096
+/// Maximum bytes in a u32 LEB128 field.
+priv const WDSMD_MAX_LEB32: u64 = 5
+/// Maximum memory32 pages (65536 pages of 64 KiB).
+priv const WDSMD_MAX_MEMORY_PAGES: u64 = 65536
+
+/// One imported item with its kind-specific descriptor.
+///
+/// `kind`: 0 function (`type_index`), 1 table (`elem_type`, `limits`),
+/// 2 memory (`limits`), 3 global (`valtype`, `mutable`), 4 tag (`type_index`).
+@derive(Eq, Show)
+pub struct WasmDetailImport {
+    pub module: str
+    pub field: str
+    pub kind: u8
+    pub type_index: Option<u32>
+    pub limits: Option<WasmLimits>
+    pub elem_type: u8
+    pub valtype: u8
+    pub mutable: bool
+}
+
+/// One exported item with its kind (`0` function, `1` table, `2` memory, `3` global, `4` tag).
+@derive(Eq, Show)
+pub struct WasmDetailExport {
+    pub name: str
+    pub kind: u8
+    pub index: u32
+}
+
+/// One custom section: its decoded name and payload range within the module bytes.
+@derive(Eq, Show)
+pub struct WasmCustomSection {
+    pub name: str
+    pub offset: u64
+    pub size: u64
+}
+
+/// One validation issue; `code` is a stable lowercase token, `section` the WASM section id
+/// (0 for header/name issues) and `index` the offending entry index or out-of-range index.
+@derive(Eq, Show)
+pub struct WasmIssue {
+    pub code: str
+    pub section: u8
+    pub index: u32
+}
+
+/// Result of validating a module.
+@derive(Eq, Show)
+pub struct WasmValidation {
+    pub ok: bool
+    pub issues: Vec<WasmIssue>
+}
+
+/// Unified bounded view of a WASM module.
+@derive(Eq, Show)
+pub struct WasmModuleDetail {
+    pub header_ok: bool
+    pub sections_valid: bool
+    pub valid: bool
+    pub module_name: str
+    pub start: Option<u32>
+    pub types: Vec<WasmFuncType>
+    pub func_type_indices: Vec<u32>
+    pub imports: Vec<WasmDetailImport>
+    pub exports: Vec<WasmDetailExport>
+    pub memories: Vec<WasmMemory>
+    pub tables: Vec<WasmTable>
+    pub globals: Vec<WasmGlobal>
+    pub elements: Vec<WasmElement>
+    pub data: Vec<WasmDataSegment>
+    pub data_count: Option<u32>
+    pub custom_sections: Vec<WasmCustomSection>
+    pub names: WasmNames
+    pub issues: Vec<WasmIssue>
+}
+
+/// Empty detail (also returned for non-WASM images).
+pub fn WasmModuleDetail.new() -> WasmModuleDetail {
+    WasmModuleDetail {
+        header_ok: false,
+        sections_valid: false,
+        valid: false,
+        module_name: "",
+        start: .None,
+        types: Vec.new(),
+        func_type_indices: Vec.new(),
+        imports: Vec.new(),
+        exports: Vec.new(),
+        memories: Vec.new(),
+        tables: Vec.new(),
+        globals: Vec.new(),
+        elements: Vec.new(),
+        data: Vec.new(),
+        data_count: .None,
+        custom_sections: Vec.new(),
+        names: WasmNames.new(),
+        issues: Vec.new(),
+    }
+}
+
+/// Empty validation result.
+pub fn WasmValidation.new() -> WasmValidation {
+    WasmValidation { ok: false, issues: Vec.new() }
+}
+
+/// Parses a full WASM module into a bounded detail summary with validation issues.
+///
+/// Bad headers return an empty invalid detail with a `bad_header`/`bad_version` issue.
+/// Malformed or truncated sections keep whatever was parsed before the failure. Never traps.
+pub fn wasm_module_detail(data: [u8]) -> WasmModuleDetail {
+    let b = data
+    let issues: Vec<WasmIssue> = Vec.new()
+    if b.len() < 8 || b[0] != 0 || b[1] != 0x61 || b[2] != 0x73 || b[3] != 0x6d {
+        wsmd_add_issue(mut issues, "bad_header", 0, 0)
+        return wsmd_empty_detail(move issues)
+    }
+    if b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+        wsmd_add_issue(mut issues, "bad_version", 0, 0)
+        return wsmd_empty_detail(move issues)
+    }
+
+    let parsed_sections = parse_wasm_sections(b)
+    let parsed_types = parse_wasm_types(b)
+    let parsed_names = parse_wasm_names(b)
+
+    let imports: Vec<WasmDetailImport> = Vec.new()
+    let exports: Vec<WasmDetailExport> = Vec.new()
+    let custom_sections: Vec<WasmCustomSection> = Vec.new()
+    let start: Option<u32> = .None
+
+    let total = b.len()
+    let pos: u64 = 8
+    let last_rank: u64 = 0
+    let scan_ok = true
+    while pos < total && scan_ok {
+        let id = b[pos]
+        let .Some(head) = wsmd_uleb32(b, pos + 1, total) else {
+            wsmd_add_issue(mut issues, "truncated_section", id, 0)
+            scan_ok = false
+            break
+        }
+        let payload = head.1
+        if head.0 > total - payload {
+            wsmd_add_issue(mut issues, "truncated_section", id, 0)
+            scan_ok = false
+            break
+        }
+        let end = payload + head.0
+        if id == 0 {
+            let parsed_name = wsmd_name(b, payload, end)
+            if parsed_name is .Some(nm) {
+                if custom_sections.len() >= WASM_DETAIL_MAX_CUSTOM {
+                    wsmd_add_issue(mut issues, "over_cap", 0, wsmd_u32_sat(custom_sections.len()))
+                } else {
+                    custom_sections.push(WasmCustomSection {
+                        name: nm.0,
+                        offset: payload,
+                        size: head.0,
+                    })
+                }
+            } else {
+                wsmd_add_issue(mut issues, "bad_custom_name", 0, wsmd_u32_sat(custom_sections.len()))
+                if custom_sections.len() < WASM_DETAIL_MAX_CUSTOM {
+                    custom_sections.push(WasmCustomSection {
+                        name: "",
+                        offset: payload,
+                        size: head.0,
+                    })
+                }
+            }
+            pos = end
+            continue
+        }
+        if id > 12 {
+            wsmd_add_issue(mut issues, "unknown_section", id, 0)
+            pos = end
+            continue
+        }
+        let rank = wsmd_section_rank(id)
+        if rank <= last_rank {
+            if rank == last_rank {
+                wsmd_add_issue(mut issues, "duplicate_section", id, 0)
+            } else {
+                wsmd_add_issue(mut issues, "section_order", id, 0)
+            }
+            scan_ok = false
+            break
+        }
+        last_rank = rank
+        if id == 2 {
+            wsmd_import_section(b, payload, end, mut imports, mut issues)
+        } else if id == 7 {
+            wsmd_export_section(b, payload, end, mut exports, mut issues)
+        } else if id == 8 {
+            let parsed_start = wsmd_parse_start(b, payload, end)
+            if parsed_start is .Some(si) {
+                start = .Some(si)
+            } else {
+                wsmd_add_issue(mut issues, "bad_start", 8, 0)
+            }
+        }
+        pos = end
+    }
+
+    let total_types = parsed_types.types.len()
+    let total_funcs = wsmd_import_count(imports, 0) + parsed_types.func_type_indices.len()
+    let total_tables = wsmd_import_count(imports, 1) + parsed_sections.tables.len()
+    let total_memories = wsmd_import_count(imports, 2) + parsed_sections.memories.len()
+    let total_globals = wsmd_import_count(imports, 3) + parsed_sections.globals.len()
+    let total_tags = wsmd_import_count(imports, 4)
+    let total_elems = parsed_sections.elements.len()
+    let total_data = parsed_sections.data.len()
+
+    if !parsed_sections.valid {
+        wsmd_add_issue(mut issues, "sections_invalid", 0, 0)
+    }
+
+    for i in 0..imports.len() {
+        let imp = imports[i]
+        if imp.kind == 0 || imp.kind == 4 {
+            if imp.type_index is .Some(ti) {
+                if ti.to_u64() >= total_types {
+                    wsmd_add_issue(mut issues, "type_index_oob", 2, wsmd_u32_sat(i))
+                }
+            }
+        } else if imp.kind == 1 {
+            if imp.limits is .Some(lp) {
+                wsmd_check_limits(lp, false, 2, wsmd_u32_sat(i), mut issues)
+            }
+        } else if imp.kind == 2 {
+            if imp.limits is .Some(lp) {
+                wsmd_check_limits(lp, true, 2, wsmd_u32_sat(i), mut issues)
+            }
+        }
+    }
+
+    for i in 0..parsed_types.func_type_indices.len() {
+        if parsed_types.func_type_indices[i].to_u64() >= total_types {
+            wsmd_add_issue(mut issues, "type_index_oob", 3, wsmd_u32_sat(i))
+        }
+    }
+
+    for i in 0..exports.len() {
+        let ex = exports[i]
+        if ex.kind == 0 {
+            if ex.index.to_u64() >= total_funcs {
+                wsmd_add_issue(mut issues, "func_index_oob", 7, ex.index)
+            }
+        } else if ex.kind == 1 {
+            if ex.index.to_u64() >= total_tables {
+                wsmd_add_issue(mut issues, "table_index_oob", 7, ex.index)
+            }
+        } else if ex.kind == 2 {
+            if ex.index.to_u64() >= total_memories {
+                wsmd_add_issue(mut issues, "memory_index_oob", 7, ex.index)
+            }
+        } else if ex.kind == 3 {
+            if ex.index.to_u64() >= total_globals {
+                wsmd_add_issue(mut issues, "global_index_oob", 7, ex.index)
+            }
+        } else if ex.kind == 4 {
+            if ex.index.to_u64() >= total_tags {
+                wsmd_add_issue(mut issues, "tag_index_oob", 7, ex.index)
+            }
+        } else {
+            wsmd_add_issue(mut issues, "bad_export_kind", 7, wsmd_u32_sat(i))
+        }
+    }
+
+    if start is .Some(si) {
+        if si.to_u64() >= total_funcs {
+            wsmd_add_issue(mut issues, "start_index_oob", 8, si)
+        }
+    }
+
+    for i in 0..parsed_sections.tables.len() {
+        let t = parsed_sections.tables[i]
+        wsmd_check_limits(t.limits, false, 4, wsmd_u32_sat(i), mut issues)
+    }
+    for i in 0..parsed_sections.memories.len() {
+        let m = parsed_sections.memories[i]
+        wsmd_check_limits(m.limits, true, 5, wsmd_u32_sat(i), mut issues)
+    }
+    for i in 0..parsed_sections.globals.len() {
+        let g = parsed_sections.globals[i]
+        if g.init_opcode == 0x23 {
+            if g.init_value >= total_globals {
+                wsmd_add_issue(mut issues, "global_index_oob", 6, wsmd_u32_sat(g.init_value))
+            }
+        }
+    }
+    for i in 0..parsed_sections.elements.len() {
+        let e = parsed_sections.elements[i]
+        if e.flags == 0 || e.flags == 2 || e.flags == 4 || e.flags == 6 {
+            if e.table_index.to_u64() >= total_tables {
+                wsmd_add_issue(mut issues, "table_index_oob", 9, e.table_index)
+            }
+        }
+        if e.flags < 4 {
+            for j in 0..e.func_indices.len() {
+                if e.func_indices[j].to_u64() >= total_funcs {
+                    wsmd_add_issue(mut issues, "func_index_oob", 9, e.func_indices[j])
+                }
+            }
+        }
+    }
+    for i in 0..parsed_sections.data.len() {
+        let d = parsed_sections.data[i]
+        if !d.passive {
+            if d.memory_index.to_u64() >= total_memories {
+                wsmd_add_issue(mut issues, "memory_index_oob", 11, d.memory_index)
+            }
+        }
+    }
+    if parsed_sections.data_count is .Some(dc) {
+        if dc.to_u64() != total_data {
+            wsmd_add_issue(mut issues, "data_count_mismatch", 12, dc)
+        }
+    }
+
+    wsmd_check_name_map(parsed_names.functions, total_funcs, 0, mut issues)
+    wsmd_check_name_map(parsed_names.types, total_types, 0, mut issues)
+    wsmd_check_name_map(parsed_names.tables, total_tables, 0, mut issues)
+    wsmd_check_name_map(parsed_names.memories, total_memories, 0, mut issues)
+    wsmd_check_name_map(parsed_names.globals, total_globals, 0, mut issues)
+    wsmd_check_name_map(parsed_names.elems, total_elems, 0, mut issues)
+    wsmd_check_name_map(parsed_names.data, total_data, 0, mut issues)
+
+    let types: Vec<WasmFuncType> = Vec.new()
+    for i in 0..parsed_types.types.len() {
+        if types.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 1, wsmd_u32_sat(types.len()))
+            break
+        }
+        let t = parsed_types.types[i]
+        types.push(WasmFuncType { params: t.params.clone(), results: t.results.clone() })
+    }
+    let func_type_indices: Vec<u32> = Vec.new()
+    for i in 0..parsed_types.func_type_indices.len() {
+        if func_type_indices.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 3, wsmd_u32_sat(func_type_indices.len()))
+            break
+        }
+        func_type_indices.push(parsed_types.func_type_indices[i])
+    }
+    let tables: Vec<WasmTable> = Vec.new()
+    for i in 0..parsed_sections.tables.len() {
+        if tables.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 4, wsmd_u32_sat(tables.len()))
+            break
+        }
+        let t = parsed_sections.tables[i]
+        tables.push(WasmTable { elem_type: t.elem_type, limits: t.limits })
+    }
+    let memories: Vec<WasmMemory> = Vec.new()
+    for i in 0..parsed_sections.memories.len() {
+        if memories.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 5, wsmd_u32_sat(memories.len()))
+            break
+        }
+        let m = parsed_sections.memories[i]
+        memories.push(WasmMemory { limits: m.limits })
+    }
+    let globals: Vec<WasmGlobal> = Vec.new()
+    for i in 0..parsed_sections.globals.len() {
+        if globals.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 6, wsmd_u32_sat(globals.len()))
+            break
+        }
+        let g = parsed_sections.globals[i]
+        globals.push(WasmGlobal {
+            valtype: g.valtype,
+            mutable: g.mutable,
+            init_opcode: g.init_opcode,
+            init_value: g.init_value,
+        })
+    }
+    let elements: Vec<WasmElement> = Vec.new()
+    for i in 0..parsed_sections.elements.len() {
+        if elements.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 9, wsmd_u32_sat(elements.len()))
+            break
+        }
+        let e = parsed_sections.elements[i]
+        let func_indices: Vec<u32> = Vec.new()
+        let truncated = e.func_indices.len() > WASM_DETAIL_MAX_ENTRIES
+        for j in 0..e.func_indices.len() {
+            if func_indices.len() >= WASM_DETAIL_MAX_ENTRIES {
+                break
+            }
+            func_indices.push(e.func_indices[j])
+        }
+        if truncated {
+            wsmd_add_issue(mut issues, "over_cap", 9, wsmd_u32_sat(i))
+        }
+        elements.push(WasmElement {
+            flags: e.flags,
+            table_index: e.table_index,
+            offset: e.offset,
+            func_indices,
+            expr_count: e.expr_count,
+        })
+    }
+    let data_segments: Vec<WasmDataSegment> = Vec.new()
+    for i in 0..parsed_sections.data.len() {
+        if data_segments.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 11, wsmd_u32_sat(data_segments.len()))
+            break
+        }
+        let d = parsed_sections.data[i]
+        data_segments.push(WasmDataSegment {
+            passive: d.passive,
+            memory_index: d.memory_index,
+            offset: d.offset,
+            data_len: d.data_len,
+        })
+    }
+
+    let valid = parsed_sections.valid && issues.len() == 0
+    let module_name = parsed_names.module.clone()
+    WasmModuleDetail {
+        header_ok: true,
+        sections_valid: parsed_sections.valid,
+        valid,
+        module_name,
+        start,
+        types,
+        func_type_indices,
+        imports,
+        exports,
+        memories,
+        tables,
+        globals,
+        elements,
+        data: data_segments,
+        data_count: parsed_sections.data_count,
+        custom_sections,
+        names: parsed_names,
+        issues,
+    }
+}
+
+/// Builds the detail summary from a loaded image; non-WASM images return an empty detail.
+pub fn wasm_detail_from_image(img: Image) -> WasmModuleDetail {
+    if img.info.format is .Wasm {
+        let bytes = img.data.view_of()
+        return wasm_module_detail(bytes)
+    }
+    WasmModuleDetail.new()
+}
+
+/// Validates module bytes and returns the validity flag plus bounded issues.
+pub fn wasm_validate(data: [u8]) -> WasmValidation {
+    let detail = wasm_module_detail(data)
+    WasmValidation { ok: detail.valid, issues: detail.issues.clone() }
+}
+
+/// Returns a validation result for an already-built detail summary.
+pub fn wasm_validate_detail(detail: WasmModuleDetail) -> WasmValidation {
+    WasmValidation { ok: detail.valid, issues: detail.issues.clone() }
+}
+
+/// Number of functions in the function index space (imported functions plus defined functions).
+pub fn wasm_function_count(detail: WasmModuleDetail) -> u64 {
+    wsmd_import_count(detail.imports, 0) + detail.func_type_indices.len()
+}
+
+/// Number of tables in the table index space (imported plus defined).
+pub fn wasm_table_count(detail: WasmModuleDetail) -> u64 {
+    wsmd_import_count(detail.imports, 1) + detail.tables.len()
+}
+
+/// Number of memories in the memory index space (imported plus defined).
+pub fn wasm_memory_count(detail: WasmModuleDetail) -> u64 {
+    wsmd_import_count(detail.imports, 2) + detail.memories.len()
+}
+
+/// Number of globals in the global index space (imported plus defined).
+pub fn wasm_global_count(detail: WasmModuleDetail) -> u64 {
+    wsmd_import_count(detail.imports, 3) + detail.globals.len()
+}
+
+/// Full `module.field` import name at an all-imports index, or `.None` when out of bounds.
+pub fn wasm_resolve_import_name(detail: WasmModuleDetail, index: u32) -> Option<str> {
+    if index.to_u64() >= detail.imports.len() {
+        return .None
+    }
+    let imp = detail.imports[index.to_u64()]
+    .Some(wsmd_import_full_name(imp))
+}
+
+/// Resolves a function name: custom name map first, then import full name, then export name.
+/// Returns `.None` when the function index is out of bounds; in-range unnamed functions give `""`.
+pub fn wasm_resolve_function_name(detail: WasmModuleDetail, index: u32) -> Option<str> {
+    if index.to_u64() >= wasm_function_count(detail) {
+        return .None
+    }
+    let custom = wsmd_lookup_name(detail.names.functions, index)
+    if !custom.is_empty() {
+        return .Some(custom)
+    }
+    let from_import = wsmd_imported_kind_name(detail, 0, index.to_u64())
+    if from_import is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    let from_export = wsmd_export_name_for(detail, 0, index)
+    if from_export is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    .Some("")
+}
+
+/// Resolves a type name from the name section; `.None` when out of bounds, else name or `""`.
+pub fn wasm_resolve_type_name(detail: WasmModuleDetail, index: u32) -> Option<str> {
+    if index.to_u64() >= detail.types.len() {
+        return .None
+    }
+    .Some(wsmd_lookup_name(detail.names.types, index))
+}
+
+/// Resolves a table name: custom name map first, then import full name, then export name.
+pub fn wasm_resolve_table_name(detail: WasmModuleDetail, index: u32) -> Option<str> {
+    if index.to_u64() >= wasm_table_count(detail) {
+        return .None
+    }
+    let custom = wsmd_lookup_name(detail.names.tables, index)
+    if !custom.is_empty() {
+        return .Some(custom)
+    }
+    let from_import = wsmd_imported_kind_name(detail, 1, index.to_u64())
+    if from_import is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    let from_export = wsmd_export_name_for(detail, 1, index)
+    if from_export is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    .Some("")
+}
+
+/// Resolves a memory name: custom name map first, then import full name, then export name.
+pub fn wasm_resolve_memory_name(detail: WasmModuleDetail, index: u32) -> Option<str> {
+    if index.to_u64() >= wasm_memory_count(detail) {
+        return .None
+    }
+    let custom = wsmd_lookup_name(detail.names.memories, index)
+    if !custom.is_empty() {
+        return .Some(custom)
+    }
+    let from_import = wsmd_imported_kind_name(detail, 2, index.to_u64())
+    if from_import is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    let from_export = wsmd_export_name_for(detail, 2, index)
+    if from_export is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    .Some("")
+}
+
+/// Resolves a global name: custom name map first, then import full name, then export name.
+pub fn wasm_resolve_global_name(detail: WasmModuleDetail, index: u32) -> Option<str> {
+    if index.to_u64() >= wasm_global_count(detail) {
+        return .None
+    }
+    let custom = wsmd_lookup_name(detail.names.globals, index)
+    if !custom.is_empty() {
+        return .Some(custom)
+    }
+    let from_import = wsmd_imported_kind_name(detail, 3, index.to_u64())
+    if from_import is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    let from_export = wsmd_export_name_for(detail, 3, index)
+    if from_export is .Some(nm) {
+        return .Some(nm.clone())
+    }
+    .Some("")
+}
+
+/// Finds an export by exact name; returns an owned copy or `.None`.
+pub fn wasm_resolve_export(detail: WasmModuleDetail, name: str) -> Option<WasmDetailExport> {
+    for i in 0..detail.exports.len() {
+        let ex = detail.exports[i]
+        if ex.name == name {
+            return .Some(WasmDetailExport { name: ex.name.clone(), kind: ex.kind, index: ex.index })
+        }
+    }
+    .None
+}
+
+/// Finds the export name for an index of `kind`; `.None` when the index is out of bounds or
+/// that item is not exported.
+pub fn wasm_resolve_export_name(detail: WasmModuleDetail, kind: u8, index: u32) -> Option<str> {
+    if !wsmd_index_in_bounds(detail, kind, index) {
+        return .None
+    }
+    wsmd_export_name_for(detail, kind, index)
+}
+
+/// Resolves a function index (imported or defined) to its type-section index.
+/// `.None` when the function index is out of bounds or its type index is out of range.
+pub fn wasm_resolve_function_type_index(detail: WasmModuleDetail, func_index: u32) -> Option<u32> {
+    let imported = wsmd_import_count(detail.imports, 0)
+    let idx = func_index.to_u64()
+    let total = imported + detail.func_type_indices.len()
+    if idx >= total {
+        return .None
+    }
+    let ti: u32 = 0
+    if idx < imported {
+        let seen: u64 = 0
+        let found: Option<u32> = .None
+        for i in 0..detail.imports.len() {
+            let imp = detail.imports[i]
+            if imp.kind == 0 {
+                if seen == idx {
+                    found = imp.type_index
+                    break
+                }
+                seen += 1
+            }
+        }
+        let .Some(t) = found else { return .None }
+        ti = t
+    } else {
+        ti = detail.func_type_indices[idx - imported]
+    }
+    if ti.to_u64() >= detail.types.len() {
+        return .None
+    }
+    .Some(ti)
+}
+
+priv fn wsmd_empty_detail(move issues: Vec<WasmIssue>) -> WasmModuleDetail {
+    WasmModuleDetail {
+        header_ok: false,
+        sections_valid: false,
+        valid: false,
+        module_name: "",
+        start: .None,
+        types: Vec.new(),
+        func_type_indices: Vec.new(),
+        imports: Vec.new(),
+        exports: Vec.new(),
+        memories: Vec.new(),
+        tables: Vec.new(),
+        globals: Vec.new(),
+        elements: Vec.new(),
+        data: Vec.new(),
+        data_count: .None,
+        custom_sections: Vec.new(),
+        names: WasmNames.new(),
+        issues,
+    }
+}
+
+priv fn wsmd_add_issue(mut issues: Vec<WasmIssue>, code: str, section: u8, index: u32) {
+    if issues.len() >= WASM_DETAIL_MAX_ISSUES {
+        return
+    }
+    issues.push(WasmIssue { code: code.clone(), section, index })
+}
+
+priv fn wsmd_u32_sat(v: u64) -> u32 {
+    if v > 0xffffffff {
+        0xffffffff
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn wsmd_section_rank(id: u8) -> u64 {
+    if id == 1 {
+        1
+    } else if id == 2 {
+        2
+    } else if id == 3 {
+        3
+    } else if id == 4 {
+        4
+    } else if id == 5 {
+        5
+    } else if id == 6 {
+        6
+    } else if id == 7 {
+        7
+    } else if id == 8 {
+        8
+    } else if id == 9 {
+        9
+    } else if id == 12 {
+        10
+    } else if id == 10 {
+        11
+    } else if id == 11 {
+        12
+    } else {
+        0
+    }
+}
+
+priv fn wsmd_uleb32(b: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    if at >= end || at >= b.len() {
+        return .None
+    }
+    let pos = at
+    let result: u64 = 0
+    let shift: u64 = 0
+    let count: u64 = 0
+    while count < WDSMD_MAX_LEB32 {
+        if pos >= end || pos >= b.len() {
+            return .None
+        }
+        let byte = b[pos]
+        pos += 1
+        result = result | ((byte & 0x7f).to_u64() << shift)
+        if (byte & 0x80) == 0 {
+            if shift == 28 && (byte & 0x70) != 0 {
+                return .None
+            }
+            return .Some((result, pos))
+        }
+        shift += 7
+        count += 1
+    }
+    .None
+}
+
+priv fn wsmd_name(b: [u8], at: u64, end: u64) -> Option<(str, u64)> {
+    let .Some(head) = wsmd_uleb32(b, at, end) else { return .None }
+    let len = head.0
+    if len > WASM_DETAIL_MAX_NAME {
+        return .None
+    }
+    let pos = head.1
+    if pos > end || pos > b.len() || len > end - pos {
+        return .None
+    }
+    let text = std.text.from_utf8_slice(b[pos..pos + len]) ?? ""
+    .Some((text, pos + len))
+}
+
+priv fn wsmd_limits(b: [u8], at: u64, end: u64) -> Option<(WasmLimits, u64)> {
+    let .Some(fp) = wsmd_uleb32(b, at, end) else { return .None }
+    let flags = fp.0
+    if flags > 3 {
+        return .None
+    }
+    let .Some(minp) = wsmd_uleb32(b, fp.1, end) else { return .None }
+    let max: Option<u64> = .None
+    let pos = minp.1
+    if (flags & 1) != 0 {
+        let .Some(maxp) = wsmd_uleb32(b, pos, end) else { return .None }
+        max = .Some(maxp.0)
+        pos = maxp.1
+    }
+    .Some((WasmLimits { flags: flags.to_u8(), min: minp.0, max }, pos))
+}
+
+priv fn wsmd_elemtype_ok(v: u8) -> bool {
+    v == 0x70 || v == 0x6f
+}
+
+priv fn wsmd_valtype_ok(v: u8) -> bool {
+    v == 0x7f || v == 0x7e || v == 0x7d || v == 0x7c || v == 0x7b
+        || v == 0x70 || v == 0x6f || v == 0x6e
+}
+
+priv fn wsmd_parse_start(b: [u8], at: u64, end: u64) -> Option<u32> {
+    let .Some(sp) = wsmd_uleb32(b, at, end) else { return .None }
+    if sp.1 != end || sp.0 > 0xffffffff {
+        return .None
+    }
+    .Some(sp.0.to_u32())
+}
+
+priv fn wsmd_parse_import(b: [u8], at: u64, end: u64) -> Option<(WasmDetailImport, u64)> {
+    let .Some(mp) = wsmd_name(b, at, end) else { return .None }
+    let .Some(fp) = wsmd_name(b, mp.1, end) else { return .None }
+    if fp.1 >= end {
+        return .None
+    }
+    let kind = b[fp.1]
+    let desc = fp.1 + 1
+    let type_index: Option<u32> = .None
+    let limits: Option<WasmLimits> = .None
+    let elem_type: u8 = 0
+    let valtype: u8 = 0
+    let mutable = false
+    let pos = desc
+    if kind == 0 || kind == 4 {
+        if kind == 4 {
+            if desc >= end || b[desc] != 0 {
+                return .None
+            }
+            pos = desc + 1
+        }
+        let .Some(tp) = wsmd_uleb32(b, pos, end) else { return .None }
+        if tp.0 > 0xffffffff {
+            return .None
+        }
+        type_index = .Some(tp.0.to_u32())
+        pos = tp.1
+    } else if kind == 1 {
+        if desc >= end {
+            return .None
+        }
+        let et = b[desc]
+        if !wsmd_elemtype_ok(et) {
+            return .None
+        }
+        elem_type = et
+        let .Some(lp) = wsmd_limits(b, desc + 1, end) else { return .None }
+        limits = .Some(lp.0)
+        pos = lp.1
+    } else if kind == 2 {
+        let .Some(lp) = wsmd_limits(b, desc, end) else { return .None }
+        limits = .Some(lp.0)
+        pos = lp.1
+    } else if kind == 3 {
+        if desc + 1 >= end {
+            return .None
+        }
+        let vt = b[desc]
+        if !wsmd_valtype_ok(vt) {
+            return .None
+        }
+        let mut_byte = b[desc + 1]
+        if mut_byte > 1 {
+            return .None
+        }
+        valtype = vt
+        mutable = mut_byte == 1
+        pos = desc + 2
+    } else {
+        return .None
+    }
+    .Some((WasmDetailImport {
+        module: mp.0,
+        field: fp.0,
+        kind,
+        type_index,
+        limits,
+        elem_type,
+        valtype,
+        mutable,
+    }, pos))
+}
+
+priv fn wsmd_import_section(b: [u8], at: u64, end: u64, mut out: Vec<WasmDetailImport>, mut issues: Vec<WasmIssue>) {
+    let .Some(head) = wsmd_uleb32(b, at, end) else {
+        wsmd_add_issue(mut issues, "bad_import", 2, 0)
+        return
+    }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count {
+        if out.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 2, wsmd_u32_sat(out.len()))
+            return
+        }
+        let .Some(entry) = wsmd_parse_import(b, pos, end) else {
+            wsmd_add_issue(mut issues, "bad_import", 2, wsmd_u32_sat(i))
+            return
+        }
+        out.push(entry.0)
+        pos = entry.1
+        i += 1
+    }
+    if pos != end {
+        wsmd_add_issue(mut issues, "bad_import", 2, wsmd_u32_sat(i))
+    }
+}
+
+priv fn wsmd_parse_export(b: [u8], at: u64, end: u64) -> Option<(WasmDetailExport, u64)> {
+    let .Some(np) = wsmd_name(b, at, end) else { return .None }
+    if np.1 >= end {
+        return .None
+    }
+    let kind = b[np.1]
+    let .Some(ip) = wsmd_uleb32(b, np.1 + 1, end) else { return .None }
+    if ip.0 > 0xffffffff {
+        return .None
+    }
+    .Some((WasmDetailExport { name: np.0, kind, index: ip.0.to_u32() }, ip.1))
+}
+
+priv fn wsmd_export_section(b: [u8], at: u64, end: u64, mut out: Vec<WasmDetailExport>, mut issues: Vec<WasmIssue>) {
+    let .Some(head) = wsmd_uleb32(b, at, end) else {
+        wsmd_add_issue(mut issues, "bad_export", 7, 0)
+        return
+    }
+    let count = head.0
+    let pos = head.1
+    let i: u64 = 0
+    while i < count {
+        if out.len() >= WASM_DETAIL_MAX_ENTRIES {
+            wsmd_add_issue(mut issues, "over_cap", 7, wsmd_u32_sat(out.len()))
+            return
+        }
+        let .Some(entry) = wsmd_parse_export(b, pos, end) else {
+            wsmd_add_issue(mut issues, "bad_export", 7, wsmd_u32_sat(i))
+            return
+        }
+        out.push(entry.0)
+        pos = entry.1
+        i += 1
+    }
+    if pos != end {
+        wsmd_add_issue(mut issues, "bad_export", 7, wsmd_u32_sat(i))
+    }
+}
+
+priv fn wsmd_check_limits(lp: WasmLimits, is_memory: bool, section: u8, index: u32, mut issues: Vec<WasmIssue>) {
+    if is_memory {
+        if (lp.flags & 0x02) != 0 && lp.max is .None {
+            wsmd_add_issue(mut issues, "limits_flags", section, index)
+        }
+        if lp.min > WDSMD_MAX_MEMORY_PAGES {
+            wsmd_add_issue(mut issues, "limits_range", section, index)
+        }
+        if lp.max is .Some(m) {
+            if m < lp.min {
+                wsmd_add_issue(mut issues, "limits_order", section, index)
+            }
+            if m > WDSMD_MAX_MEMORY_PAGES {
+                wsmd_add_issue(mut issues, "limits_range", section, index)
+            }
+        }
+    } else {
+        if (lp.flags & 0xfe) != 0 {
+            wsmd_add_issue(mut issues, "limits_flags", section, index)
+        }
+        if lp.max is .Some(m) {
+            if m < lp.min {
+                wsmd_add_issue(mut issues, "limits_order", section, index)
+            }
+        }
+    }
+}
+
+priv fn wsmd_check_name_map(map: Vec<(u32, str)>, total: u64, section: u8, mut issues: Vec<WasmIssue>) {
+    for i in 0..map.len() {
+        if map[i].0.to_u64() >= total {
+            wsmd_add_issue(mut issues, "name_index_oob", section, map[i].0)
+        }
+    }
+}
+
+priv fn wsmd_import_count(imports: Vec<WasmDetailImport>, kind: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..imports.len() {
+        if imports[i].kind == kind {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn wsmd_import_full_name(imp: WasmDetailImport) -> str {
+    if imp.module.is_empty() {
+        imp.field.clone()
+    } else {
+        "${imp.module}.${imp.field}"
+    }
+}
+
+priv fn wsmd_lookup_name(map: Vec<(u32, str)>, index: u32) -> str {
+    for i in 0..map.len() {
+        if map[i].0 == index {
+            return map[i].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn wsmd_imported_kind_name(detail: WasmModuleDetail, kind: u8, ordinal: u64) -> Option<str> {
+    let seen: u64 = 0
+    for i in 0..detail.imports.len() {
+        let imp = detail.imports[i]
+        if imp.kind == kind {
+            if seen == ordinal {
+                return .Some(wsmd_import_full_name(imp))
+            }
+            seen += 1
+        }
+    }
+    .None
+}
+
+priv fn wsmd_export_name_for(detail: WasmModuleDetail, kind: u8, index: u32) -> Option<str> {
+    for i in 0..detail.exports.len() {
+        let ex = detail.exports[i]
+        if ex.kind == kind && ex.index == index {
+            return .Some(ex.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn wsmd_index_in_bounds(detail: WasmModuleDetail, kind: u8, index: u32) -> bool {
+    if kind == 0 {
+        index.to_u64() < wasm_function_count(detail)
+    } else if kind == 1 {
+        index.to_u64() < wasm_table_count(detail)
+    } else if kind == 2 {
+        index.to_u64() < wasm_memory_count(detail)
+    } else if kind == 3 {
+        index.to_u64() < wasm_global_count(detail)
+    } else if kind == 4 {
+        index.to_u64() < wsmd_import_count(detail.imports, 4)
+    } else {
+        false
+    }
+}
