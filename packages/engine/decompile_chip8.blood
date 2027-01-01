@@ -1,0 +1,1399 @@
+/// Structured pseudo-C control-flow renderer for analyzed CHIP-8/SCHIP functions.
+///
+/// CHIP-8 counterpart to `decompile.blood`/`decompile_i4004.blood`: decodes big-endian 2-byte
+/// instruction words with `decode_chip8`, translates register/immediate loads, additions, ALU
+/// `8xy*`, timers, font/pointer operations and control transfers into C-like statements,
+/// structures simple if/if-else diamonds and natural loops from the CFG, and falls back to
+/// `goto loc_<hex>;` labels for irreducible flow and missing targets. Reuses `DecompiledFunction`
+/// and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `chip8.blood`/`chip8_lift.blood`:
+/// - Registers are `v0`-`vf`; `i` is the index/pointer register, `dt`/`st` the delay/sound
+///   timers, `k` the key register, `f`/`hf` the low/high-resolution font address registers,
+///   `r` the SCHIP RPL flag register and `pc` the program counter. Immediates render as `0x<hex>`.
+/// - `ld vx,0xKK` -> `vx = 0x<KK>;`, `ld vx,vy` -> `vx = vy;` (self-copies dropped),
+///   `add vx,0xKK` -> `vx += 0x<KK>;`, `add i,vx` -> `i += vx;`.
+/// - Font loads compute the glyph address (`f = 0x50 + (vx & 0xf) * 5;`,
+///   `hf = 0xa0 + (vx & 0xf) * 10;`). `ld f/hf/dt/st/r` copy the source register; `ld i,0xNNN`
+///   loads the 12-bit address.
+/// - Range loads/stores (`ld [i],vx` / `ld vx,[i]`) expand to explicit `mem[i + 0x<n>]` transfers
+///   for `v0..vx` followed by `i += 0x<count>;` (classic pointer increment).
+/// - ALU `8xy*`: `or`/`and`/`xor` use compound assignments; `add`/`sub`/`subn`/`shr`/`shl`
+///   update `vx` and the `vf` flag using the decoder/lifter semantics (source is `vy` for
+///   shifts; a temporary `t` keeps flags correct when `vx` is `vf`).
+/// - `se`/`sne` (register-immediate and register-register) and `skp`/`sknp` are skip
+///   instructions: the condition collapses into an `if` block (`k == vx`/`k != vx` for
+///   `skp`/`sknp`; equality/inequality comparisons for `se`/`sne`), including compare folding.
+/// - `jp 0xNNN` renders `goto loc_<hex>;`, `call 0xNNN` renders `call 0x<hex>;`, `ret` renders
+///   `return;`, and `jp v0,0xNNN` renders `goto (v0 + 0x<NNN>);` (marked unstructured).
+/// - `drw`, `rnd`, `ld vx,k` (`Fx0A`) and `ld b,vx` (BCD) render as comments, as do unsupported
+///   or SCHIP system instructions (`clr`, `scr`, `scl`, `exit`, `lores`, `hires`, `sys`, `???`).
+///   `nop` emits nothing. Malformed/truncated bytes become `<undecodable>` comments and never
+///   trap.
+///
+/// Output format, caps and truncation markers match the shared decompiler (`DC_MAX_*`): header
+/// `// <name> @ 0x<addr> size=0x<size>`, `<name>(...) {`, four-space indentation, `}` closing.
+/// Non-`.Chip8` images, out-of-range indexes and empty functions return `.None`.
+namespace engine
+
+priv const DCH8_MAX_TEXT: u64 = 192
+priv const DCH8_MAX_OPERAND: u64 = 64
+
+priv fn dch8_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dch8_op_text(op: str) -> str {
+    pc_sanitize(op.trim().clone(), DCH8_MAX_OPERAND)
+}
+
+/// Splits decoder operand text on commas (bounded, sanitized).
+priv fn dch8_ops(text: str) -> Vec<str> {
+    let raw = text.trim().clone()
+    if raw.is_empty() || raw.len() > DCH8_MAX_TEXT {
+        return Vec.new()
+    }
+    dc_split_ops(pc_sanitize(raw, DCH8_MAX_TEXT))
+}
+
+/// Parses `0xhex` or decimal text (bounded, no traps, no overflow).
+priv fn dch8_parse_num(text: str) -> Option<u64> {
+    let t = dch8_op_text(text)
+    if t.is_empty() || t.len() > 18 {
+        return .None
+    }
+    dc_parse_imm(t)
+}
+
+/// Parses `v0`..`vf` into a register index 0..15.
+priv fn dch8_reg_index(text: str) -> Option<u64> {
+    let t = dch8_op_text(text)
+    if t.len() != 2 || t.byte(0) != 'v' {
+        return .None
+    }
+    let .Some(nib) = std.enc.hex_nibble(t.byte(1)) else { return .None }
+    .Some(nib.to_u64())
+}
+
+priv fn dch8_reg_name(idx: u64) -> str {
+    "v${hex_u64(idx & 0xf)}"
+}
+
+priv fn dch8_imm_text(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Parses a 12-bit absolute address operand.
+priv fn dch8_op_addr(text: str) -> Option<u64> {
+    let .Some(v) = dch8_parse_num(text) else { return .None }
+    if v > 0xfff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Direct control-flow target from `Instruction.target`, else a single address operand.
+priv fn dch8_jump_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        if t <= 0xfff {
+            return .Some(t)
+        }
+        return .None
+    }
+    let ops = dch8_ops(insn.operands)
+    if ops.len() != 1 {
+        return .None
+    }
+    dch8_op_addr(ops[0])
+}
+
+priv fn dch8_is_skip_mnemonic(m: str) -> bool {
+    m == "se" || m == "sne" || m == "skp" || m == "sknp"
+}
+
+/// True for instructions that end a block without fallthrough (`ret`, unconditional `jp`).
+priv fn dch8_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "ret" || m == "jp"
+}
+
+/// Skip target address (the instruction after the skipped one), guarded against overflow.
+priv fn dch8_skip_target(insn: Instruction) -> Option<u64> {
+    if insn.addr > std.u64.MAX - 4 {
+        return .None
+    }
+    .Some(insn.addr + 4)
+}
+
+/// Builds `(condition_for_skipping, inverse)` for `se`/`sne`/`skp`/`sknp`.
+priv fn dch8_skip_cond(insn: Instruction) -> Option<(str, str)> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = dch8_ops(insn.operands)
+    if m == "skp" || m == "sknp" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(x) = dch8_reg_index(ops[0]) else { return .None }
+        let vx = dch8_reg_name(x)
+        if m == "skp" {
+            return .Some(("k == ${vx}", "k != ${vx}"))
+        }
+        return .Some(("k != ${vx}", "k == ${vx}"))
+    }
+    if m != "se" && m != "sne" {
+        return .None
+    }
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(x) = dch8_reg_index(ops[0]) else { return .None }
+    let vx = dch8_reg_name(x)
+    let rhs = if dch8_reg_index(ops[1]) is .Some(y) {
+        dch8_reg_name(y)
+    } else {
+        let .Some(imm) = dch8_parse_num(ops[1]) else { return .None }
+        if imm > 0xff {
+            return .None
+        }
+        dch8_imm_text(imm)
+    }
+    if m == "se" {
+        return .Some(("${vx} == ${rhs}", "${vx} != ${rhs}"))
+    }
+    .Some(("${vx} != ${rhs}", "${vx} == ${rhs}"))
+}
+
+/// Emits `v0..vx` transfers to/from `mem[i + n]` and increments `i` by `x + 1`.
+priv fn dch8_emit_range(mut st: DCState, x: u64, indent: u64, store: bool) {
+    let n: u64 = 0
+    while n <= x {
+        let addr = if n == 0 {
+            "mem[i]"
+        } else {
+            "mem[i + 0x${hex_u64(n)}]"
+        }
+        let reg = dch8_reg_name(n)
+        if store {
+            dch8_line(mut st, indent, "${addr} = ${reg};")
+        } else {
+            dch8_line(mut st, indent, "${reg} = ${addr};")
+        }
+        n += 1
+    }
+    dch8_line(mut st, indent, "i += 0x${hex_u64(x + 1)};")
+}
+
+/// Translates one decoded CHIP-8/SCHIP instruction into pseudo-C statements.
+priv fn dch8_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        if insn.operands.trim().is_empty() {
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let ops = dch8_ops(insn.operands)
+    if raw_m == "ret" {
+        if ops.len() == 0 {
+            dch8_line(mut st, indent, "return;")
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "jp" {
+        if ops.len() == 2 && ops[0].trim() == "v0" {
+            if dch8_op_addr(ops[1]) is .Some(base) {
+                dch8_line(mut st, indent, "goto (v0 + 0x${hex_u64(base)});")
+                st.structured = false
+                return
+            }
+        }
+        if ops.len() == 1 && dch8_jump_target(insn) is .Some(t) {
+            dch8_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "call" {
+        if ops.len() == 1 && dch8_jump_target(insn) is .Some(t) {
+            dch8_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dch8_is_skip_mnemonic(raw_m) {
+        if dch8_skip_cond(insn) is .Some(pair) {
+            if dch8_skip_target(insn) is .Some(t) {
+                dch8_line(mut st, indent, "if (${pair.0}) goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ld" {
+        dch8_emit_ld(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    if raw_m == "add" {
+        dch8_emit_add(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    if raw_m == "or" || raw_m == "and" || raw_m == "xor" || raw_m == "sub" || raw_m == "subn"
+        || raw_m == "shr" || raw_m == "shl" {
+        dch8_emit_alu(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    // drw, rnd, clr, scr, scl, exit, lores, hires, sys and unsupported opcodes.
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn dch8_emit_ld(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let dst = ops[0].trim().clone()
+    let src = ops[1].trim().clone()
+    if dst == "i" {
+        if dch8_op_addr(src) is .Some(v) {
+            dch8_line(mut st, indent, "i = 0x${hex_u64(v)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dst == "[i]" {
+        if dch8_reg_index(src) is .Some(x) {
+            dch8_emit_range(mut st, x, indent, true)
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if src == "[i]" {
+        if dch8_reg_index(dst) is .Some(x) {
+            dch8_emit_range(mut st, x, indent, false)
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dst == "dt" || dst == "st" {
+        if dch8_reg_index(src) is .Some(y) {
+            dch8_line(mut st, indent, "${dst} = ${dch8_reg_name(y)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dst == "f" || dst == "hf" {
+        if dch8_reg_index(src) is .Some(y) {
+            let vy = dch8_reg_name(y)
+            if dst == "f" {
+                dch8_line(mut st, indent, "f = 0x50 + (${vy} & 0xf) * 5;")
+            } else {
+                dch8_line(mut st, indent, "hf = 0xa0 + (${vy} & 0xf) * 10;")
+            }
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dst == "r" {
+        if dch8_reg_index(src) is .Some(y) {
+            dch8_line(mut st, indent, "r = ${dch8_reg_name(y)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dst == "b" {
+        // BCD conversion (Fx33): comment only.
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(x) = dch8_reg_index(dst) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let vx = dch8_reg_name(x)
+    if src == "dt" || src == "st" || src == "r" {
+        dch8_line(mut st, indent, "${vx} = ${src};")
+        return
+    }
+    if src == "k" {
+        // Blocking key input (Fx0A): comment only.
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dch8_reg_index(src) is .Some(y) {
+        let vy = dch8_reg_name(y)
+        if x != y {
+            dch8_line(mut st, indent, "${vx} = ${vy};")
+        }
+        return
+    }
+    if dch8_parse_num(src) is .Some(imm) && imm <= 0xff {
+        dch8_line(mut st, indent, "${vx} = 0x${hex_u64(imm)};")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn dch8_emit_add(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let dst = ops[0].trim().clone()
+    let src = ops[1].trim().clone()
+    if dst == "i" {
+        if dch8_reg_index(src) is .Some(y) {
+            dch8_line(mut st, indent, "i += ${dch8_reg_name(y)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    let .Some(x) = dch8_reg_index(dst) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    };
+    let vx = dch8_reg_name(x)
+    if dch8_reg_index(src) is .Some(y) {
+        let vy = dch8_reg_name(y)
+        dch8_line(mut st, indent, "t = ${vx} + ${vy};")
+        dch8_line(mut st, indent, "${vx} = t & 0xff;")
+        dch8_line(mut st, indent, "vf = t > 0xff;")
+        return
+    }
+    if dch8_parse_num(src) is .Some(imm) && imm <= 0xff {
+        dch8_line(mut st, indent, "${vx} += 0x${hex_u64(imm)};")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn dch8_emit_alu(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(x) = dch8_reg_index(ops[0]) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    };
+    let .Some(y) = dch8_reg_index(ops[1]) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    };
+    let vx = dch8_reg_name(x)
+    let vy = dch8_reg_name(y)
+    if raw_m == "or" {
+        dch8_line(mut st, indent, "${vx} |= ${vy};")
+        return
+    }
+    if raw_m == "and" {
+        dch8_line(mut st, indent, "${vx} &= ${vy};")
+        return
+    }
+    if raw_m == "xor" {
+        dch8_line(mut st, indent, "${vx} ^= ${vy};")
+        return
+    }
+    if raw_m == "sub" {
+        dch8_line(mut st, indent, "t = ${vx} - ${vy};")
+        dch8_line(mut st, indent, "u = ${vx} >= ${vy};")
+        dch8_line(mut st, indent, "${vx} = t & 0xff;")
+        dch8_line(mut st, indent, "vf = u;")
+        return
+    }
+    if raw_m == "subn" {
+        dch8_line(mut st, indent, "t = ${vy} - ${vx};")
+        dch8_line(mut st, indent, "u = ${vy} >= ${vx};")
+        dch8_line(mut st, indent, "${vx} = t & 0xff;")
+        dch8_line(mut st, indent, "vf = u;")
+        return
+    }
+    if raw_m == "shr" {
+        dch8_line(mut st, indent, "t = ${vy};")
+        dch8_line(mut st, indent, "${vx} = (t >> 1) & 0xff;")
+        dch8_line(mut st, indent, "vf = t & 1;")
+        return
+    }
+    // shl: source is vy per decoder/lifter semantics.
+    dch8_line(mut st, indent, "t = ${vy};")
+    dch8_line(mut st, indent, "${vx} = (t << 1) & 0xff;")
+    dch8_line(mut st, indent, "vf = (t >> 7) & 1;")
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dch8_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    decode_chip8(buf.view_of(), addr)
+}
+
+priv fn dch8_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dch8_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size != 2 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "ret" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "jp" {
+            term = DC_TERM_JMP
+            term_idx = last_i
+            target = dch8_jump_target(last)
+        } else if dch8_is_skip_mnemonic(m) {
+            if dch8_skip_cond(last) is .Some(pair) {
+                if dch8_skip_target(last) is .Some(t) {
+                    term = DC_TERM_JCC
+                    term_idx = last_i
+                    target = .Some(t)
+                    cond = pair.0
+                    inv_cond = pair.1
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dch8_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    } else if code.term == DC_TERM_JMP && code.target is .Some(_) {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dch8_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dch8_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as the shared decompiler).
+// ---------------------------------------------------------------------------
+
+priv fn dch8_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dch8_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dch8_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dch8_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dch8_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dch8_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dch8_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dch8_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dch8_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dch8_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dch8_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dch8_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dch8_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dch8_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dch8_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dch8_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dch8_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dch8_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dch8_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dch8_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dch8_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dch8_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dch8_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dch8_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dch8_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dch8_decode_block(img, b.addr, b.size)
+        dch8_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dch8_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dch8_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dch8_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dch8_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dch8_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr >= b.addr && addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dch8_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dch8_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 || step != 2 {
+            return true
+        }
+        term = dch8_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dch8_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Last decoded instruction in a block (bounded), used to add branch edges without xrefs.
+priv fn dch8_block_last_insn(img: Image, b: FlowBlock) -> Option<Instruction> {
+    let cur = b.addr
+    let end = dch8_sat_add(b.addr, b.size)
+    let last: Option<Instruction> = .None
+    let steps: u64 = 0
+    while cur < end && steps < 4096 {
+        let .Some(insn) = dch8_decode_at(img, cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        cur += insn.size
+        last = .Some(insn)
+        steps += 1
+    }
+    last
+}
+
+/// Collects in-function branch targets (jp targets and skip targets) for block splitting.
+priv fn dch8_collect_targets(img: Image, blocks: [FlowBlock]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let seen = Set.new<u64>()
+    for bi in 0..blocks.len() {
+        let b = blocks[bi]
+        let end = dch8_sat_add(b.addr, b.size)
+        let cur = b.addr
+        let steps: u64 = 0
+        while cur < end && steps < 4096 {
+            let .Some(insn) = dch8_decode_at(img, cur) else { break }
+            if insn.size != 2 || insn.size > std.u64.MAX - cur {
+                break
+            }
+            let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+            if m == "jp" {
+                if dch8_jump_target(insn) is .Some(t) && !seen.contains(t) {
+                    seen.insert(t)
+                    out.push(t)
+                }
+            } else if dch8_is_skip_mnemonic(m) {
+                if dch8_skip_target(insn) is .Some(t) && !seen.contains(t) {
+                    seen.insert(t)
+                    out.push(t)
+                }
+            }
+            cur += insn.size
+            steps += 1
+        }
+    }
+    out
+}
+
+priv fn dch8_targets_has(targets: [u64], addr: u64) -> bool {
+    for i in 0..targets.len() {
+        if targets[i] == addr {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits one analyzed block at internal branch targets and after control-flow instructions.
+priv fn dch8_split_block(
+    img: Image,
+    b: FlowBlock,
+    targets: [u64],
+    mut pieces: Vec<FlowBlock>,
+) {
+    let end = dch8_sat_add(b.addr, b.size)
+    if end <= b.addr {
+        return
+    }
+    let start = b.addr
+    let cur = b.addr
+    let steps: u64 = 0
+    let done = false
+    while !done && cur < end && steps < 4096 {
+        if cur != start && dch8_targets_has(targets, cur) {
+            pieces.push(FlowBlock { addr: start, size: cur - start })
+            start = cur
+        }
+        let .Some(insn) = dch8_decode_at(img, cur) else { break }
+        if insn.size != 2 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        cur += 2
+        steps += 1
+        if dch8_is_skip_mnemonic(m) || dch8_terminates_insn(insn) {
+            if cur > start {
+                pieces.push(FlowBlock { addr: start, size: cur - start })
+                start = cur
+            }
+        }
+    }
+    if start < end {
+        pieces.push(FlowBlock { addr: start, size: end - start })
+    }
+}
+
+/// CHIP-8-aware counterpart to `build_flow_graphs`: splits skip/branch blocks, models skips as
+/// conditional branches to `addr + 4`, and stops fallthrough at `jp`/`ret`.
+priv fn dch8_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let raw: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        for bi in 0..src.len() {
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if raw.len() > 0 && raw[raw.len() - 1].addr == b.addr {
+                continue
+            }
+            raw.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let targets = dch8_collect_targets(img, raw.view_of())
+        let pieces: Vec<FlowBlock> = Vec.new()
+        for bi in 0..raw.len() {
+            dch8_split_block(img, raw[bi], targets.view_of(), mut pieces)
+        }
+        pieces.sort_by_key { b => b.addr }
+        let blocks: Vec<FlowBlock> = Vec.new()
+        for bi in 0..pieces.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let p = pieces[bi]
+            if p.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == p.addr {
+                continue
+            }
+            blocks.push(p)
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            for bi in 0..blocks.len() {
+                let b = blocks[bi]
+                if dch8_block_last_insn(img, b) is .Some(li) {
+                    let m = pc_sanitize(li.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if m == "jp" {
+                        if dch8_jump_target(li) is .Some(t) {
+                            if dch8_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                edges.push((b.addr, blocks[toi].addr))
+                            }
+                        }
+                    } else if dch8_is_skip_mnemonic(m) {
+                        if dch8_skip_target(li) is .Some(t) {
+                            if dch8_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                edges.push((b.addr, blocks[toi].addr))
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dch8_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dch8_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dch8_dedup_edges(edges) })
+    }
+    out
+}
+
+priv fn dch8_decompile_index(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Chip8) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dch8_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dch8_render_once(img, ctx, f, seed0)
+    let res = dch8_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles one analyzed CHIP-8/SCHIP function into bounded, structured pseudo-C.
+pub fn decompile_chip8_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    dch8_decompile_index(img, analysis, func_index)
+}
+
+/// Decompiles the CHIP-8/SCHIP function containing `addr`.
+pub fn decompile_chip8_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    dch8_decompile_index(img, analysis, i)
+}
