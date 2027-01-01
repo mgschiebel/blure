@@ -2,11 +2,13 @@
 """Run generated binary fixtures through blure-mcp over stdio.
 
 Valid fixtures open and exercise format-appropriate MCP tools (including
-big-endian ELF, Java class, Intel HEX, S-record, Mach-O fat64, rich WASM and
-the wave 25-29 tools); malformed, corrupt-header, and truncated fixtures must
-fail gracefully (or parse partially for truncations) without taking the server
-down. After every negative input the runner checks tools/list, then reopens a
-valid fixture at the end.
+big-endian ELF, Java class, Intel HEX, S-record, Mach-O fat64 and Objective-C
+metadata, rich/detail WASM, ROM/cartridge headers, ELF core dumps, PDB/MSF 7.0,
+.NET metadata/method bodies, DEX annotations and the wave 25-48 tools);
+malformed, corrupt-header, and truncated fixtures must fail gracefully (or
+parse partially for truncations) without taking the server down. After every
+negative input the runner checks tools/list, then reopens a valid fixture at the
+end.
 
 Usage: python3 tests/corpus_check.py [--mcp PATH] [--fixtures DIR]
        python3 tests/corpus_check.py [--mcp PATH] [FIXTURE_DIR]
@@ -275,6 +277,29 @@ EXPECT_SECTIONS = {
     ],
     "firmware.ihex": ["segment_0"],
     "firmware.srec": ["segment_0", "segment_1", "segment_2"],
+    "gb_rom_valid.gb": ["ROM"],
+    "nes_rom_valid.nes": ["PRG", "PRG_MIRROR", "CHR"],
+    "snes_rom_valid.sfc": ["ROM"],
+    "gba_rom_valid.gba": ["ROM"],
+    "genesis_rom_valid.md": ["ROM"],
+    "dotnet_valid.exe": [".text"],
+    "dex_annotations_valid.bin": [
+        "header", "string_ids", "type_ids", "class_defs", "data",
+    ],
+    "wasm_detail_valid.bin": [
+        "type", "import", "function", "export", "start", "code", "custom:name",
+    ],
+    "macho_objc_valid.macho": [
+        "__objc_classlist", "__objc_catlist", "__objc_protolist", "__objc_data",
+    ],
+}
+
+EXPECT_ROM_ENTRY = {
+    "gb_rom_valid.gb": 0x00,
+    "nes_rom_valid.nes": 0x11,
+    "snes_rom_valid.sfc": 0x5A,
+    "gba_rom_valid.gba": 0x00,
+    "genesis_rom_valid.md": 0x4E,
 }
 
 EXPECT_SYMBOLS = {
@@ -286,8 +311,10 @@ EXPECT_SYMBOLS = {
     "macho64_valid.bin": ["_main", "_printf"],
     "coff_valid.bin": ["main", "puts", "very_long_symbol"],
     "dex_valid.bin": ["Lcom/Example;", "Lcom/Example;->main"],
+    "dex_annotations_valid.bin": ["Lcom/Example;"],
     "wasm_valid.bin": ["env.print", "main"],
     "wasm_rich_valid.bin": ["env.print", "main", "mem"],
+    "wasm_detail_valid.bin": ["env.print", "main"],
 }
 
 
@@ -313,6 +340,12 @@ def check_valid_binary(client, spec, path):
     if "little_endian" in spec:
         require(info.get("little_endian") is spec["little_endian"],
                 f"expected little_endian {spec['little_endian']!r}, got {info.get('little_endian')!r}")
+    if "entry" in spec:
+        require(info.get("entry") == spec["entry"],
+                f"expected entry {spec['entry']!r}, got {info.get('entry')!r}")
+    if "image_base" in spec:
+        require(info.get("image_base") == spec["image_base"],
+                f"expected image_base {spec['image_base']!r}, got {info.get('image_base')!r}")
     if spec["kind"] != "java":
         require(isinstance(info.get("sections"), int) and info["sections"] > 0,
                 "open info reported no sections")
@@ -356,7 +389,8 @@ def check_valid_binary(client, spec, path):
                 return True
         return False
 
-    if spec.get("little_endian", True) and info.get("arch") != "unknown":
+    if (spec.get("little_endian", True) and info.get("arch") != "unknown"
+            and not spec.get("skip_disasm")):
         exec_section = next(
             (sec for sec in sections if sec.get("exec") and sec["size"] > 0), None
         )
@@ -454,6 +488,62 @@ def check_valid_binary(client, spec, path):
             else:
                 require(len(slices) == 1 and slices[0].get("cpu_name") == "x86_64",
                         f"macho_fat fat32 slices wrong: {slices!r}")
+        if expected_fat:
+            # Fat fixtures keep the whole fat container as image data; the ObjC tool rejects it
+            # cleanly as a non-thin Mach-O image.
+            require(is_tool_error(client.call_tool("macho_objc_meta", {})),
+                    "macho_objc_meta accepted fat Mach-O container bytes")
+        else:
+            meta = call_tool_json(client, "macho_objc_meta", {})
+            for key in ("classes", "categories", "protocols"):
+                require(isinstance(meta.get(key), list),
+                        f"macho_objc_meta missing {key} array")
+            require(meta.get("entries_truncated") is False
+                    and meta.get("strings_truncated") is False
+                    and meta.get("truncated") is False,
+                    f"macho_objc_meta unexpectedly truncated: {meta!r}")
+        if name == "macho_objc_valid.macho":
+            classes = meta["classes"]
+            require(len(classes) == 2, f"macho_objc_meta classes wrong: {classes!r}")
+            cls_a = classes[0]
+            require(cls_a.get("name") == "ClassA"
+                    and cls_a.get("superclass") == "ClassB",
+                    f"macho_objc_meta ClassA wrong: {cls_a!r}")
+            methods = {m.get("name"): m for m in cls_a.get("methods", [])}
+            require(methods.get("-init", {}).get("types") == "v16@0:8"
+                    and methods.get("-init", {}).get("imp") == 28672
+                    and "doThing:" in methods,
+                    f"macho_objc_meta ClassA methods wrong: {methods!r}")
+            props = {p.get("name"): p for p in cls_a.get("properties", [])}
+            require("prop1" in props and "prop2" in props
+                    and 'T@"NSString",C,N,V_name' in props["prop1"].get("attrs", ""),
+                    f"macho_objc_meta ClassA properties wrong: {props!r}")
+            ivars = {i.get("name"): i for i in cls_a.get("ivars", [])}
+            require(ivars.get("ivarName", {}).get("type_name") == "^{NSString=@}"
+                    and ivars.get("ivarName", {}).get("offset") == 8
+                    and ivars.get("ivarCount", {}).get("offset") == 16,
+                    f"macho_objc_meta ClassA ivars wrong: {ivars!r}")
+            require(cls_a.get("protocols") == ["ProtoA"],
+                    f"macho_objc_meta ClassA protocols wrong: {cls_a!r}")
+            require(classes[1].get("name") == "ClassB"
+                    and any(m.get("name") == "relMethod"
+                            for m in classes[1].get("methods", [])),
+                    f"macho_objc_meta ClassB wrong: {classes[1]!r}")
+            cats = meta["categories"]
+            require(isinstance(cats, list) and len(cats) == 1
+                    and cats[0].get("name") == "CatA"
+                    and cats[0].get("class_name") == "ClassA"
+                    and any(m.get("name") == "+catClass"
+                            for m in cats[0].get("methods", [])),
+                    f"macho_objc_meta categories wrong: {cats!r}")
+            protos = {p.get("name"): p for p in meta["protocols"]}
+            require(set(protos) == {"ProtoA", "ProtoB"}
+                    and protos["ProtoA"].get("protocols") == ["ProtoB", "ProtoA"]
+                    and any(m.get("name") == "optMethod"
+                            for m in protos["ProtoA"].get("methods", []))
+                    and any(m.get("name") == "oldMethod"
+                            for m in protos["ProtoB"].get("methods", [])),
+                    f"macho_objc_meta protocols wrong: {protos!r}")
     elif kind == "dex":
         verified = call_tool_json(client, "verify_dex", {})
         for key in ("header_ok", "size_ok", "checksum_ok", "signature_ok"):
@@ -514,6 +604,53 @@ def check_valid_binary(client, spec, path):
             require(len(sections_out["data"]) == 1, "wasm_sections missing data segment")
             require(sections_out.get("data_count") == 1,
                     f"wasm_sections data_count wrong: {sections_out.get('data_count')!r}")
+        detail = call_tool_json(client, "wasm_detail", {})
+        require(detail.get("header_ok") is True, f"wasm_detail header not ok: {detail!r}")
+        require(isinstance(detail.get("valid"), bool), f"wasm_detail missing valid flag: {detail!r}")
+        require(isinstance(detail.get("counts"), dict), f"wasm_detail missing counts: {detail!r}")
+        require(any(i.get("resolved_name") == "env.print"
+                    for i in detail.get("imports", [])),
+                f"wasm_detail missing env.print import: {detail!r}")
+        if name in ("wasm_rich_valid.bin", "wasm_detail_valid.bin"):
+            require(detail.get("valid") is True and detail.get("sections_valid") is True,
+                    f"wasm_detail sections invalid: {detail!r}")
+            require(detail.get("issues") == [], f"wasm_detail issues present: {detail!r}")
+        if name == "wasm_detail_valid.bin":
+            require(detail.get("module_name") == "fixture"
+                    and detail.get("start") == 1
+                    and detail.get("counts", {}).get("functions") == 2
+                    and detail.get("counts", {}).get("imports") == 1
+                    and detail.get("counts", {}).get("exports") == 2
+                    and detail.get("counts", {}).get("custom_sections") == 1,
+                    f"wasm_detail counts/module wrong: {detail!r}")
+            names = detail.get("names", {})
+            require(names.get("module") == "fixture"
+                    and any(f.get("index") == 1 and f.get("name") == "main"
+                            for f in names.get("functions", [])),
+                    f"wasm_detail names wrong: {names!r}")
+            functions = detail.get("functions", [])
+            require(len(functions) == 2 and functions[1].get("name") == "main"
+                    and functions[1].get("type_index") == 0,
+                    f"wasm_detail functions wrong: {functions!r}")
+            by_path = call_tool_json(client, "wasm_detail", {"path": path})
+            require(by_path.get("valid") is True
+                    and by_path.get("module_name") == "fixture",
+                    f"wasm_detail by path wrong: {by_path!r}")
+            bad_path = os.path.join(os.path.dirname(path), "wasm_detail_bad.bin")
+            bad_resp = client.call_tool("wasm_detail", {"path": bad_path})
+            require(not is_tool_error(bad_resp), f"wasm_detail bad fixture errored: {bad_resp!r}")
+            bad_data = structured_content(bad_resp)
+            require(isinstance(bad_data, dict) and bad_data.get("valid") is False
+                    and bad_data.get("sections_valid") is False,
+                    f"wasm_detail bad fixture result wrong: {bad_resp!r}")
+            for arguments, needle in (
+                ({"path": path + ".missing"}, "cannot read WASM file"),
+                ({"path": "", }, "path must be between"),
+                ({"path": path, "bogus": 1}, "invalid arguments"),
+            ):
+                resp = client.call_tool("wasm_detail", arguments)
+                require(is_tool_error(resp) and needle in error_text(resp),
+                        f"wasm_detail {arguments!r} expected {needle!r}: {resp!r}")
     elif kind == "java":
         jc = call_tool_json(client, "java_class_info", {"path": path})
         require(jc.get("valid") is True, f"java_class_info not valid: {jc!r}")
@@ -563,6 +700,299 @@ def check_valid_binary(client, spec, path):
             {"addr": 0x123456, "size": 2},
             {"addr": 0x08000000, "size": 1},
         ], f"parse_srec segments wrong: {sr.get('segments')!r}")
+    elif kind == "rom":
+        expected_byte = EXPECT_ROM_ENTRY.get(name)
+        require(expected_byte is not None, f"missing ROM entry expectation for {name}")
+        rb = call_tool_json(client, "read_bytes", {"addr": info["entry"], "len": 1})
+        require(rb.get("data") == [expected_byte],
+                f"ROM entry byte wrong: {rb.get('data')!r} != [{expected_byte}]")
+    elif kind == "dotnet":
+        tables = call_tool_json(client, "dotnet_tables", {})
+        require(tables.get("valid") is True, f"dotnet_tables not valid: {tables!r}")
+        module = tables.get("module")
+        require(isinstance(module, dict) and module.get("name") == "Test.dll",
+                f"dotnet module wrong: {module!r}")
+        types = tables.get("types")
+        require(isinstance(types, list)
+                and any(t.get("full_name") == "Demo.Program" for t in types),
+                f"dotnet types wrong: {types!r}")
+        fields = tables.get("fields")
+        require(isinstance(fields, list)
+                and any(f.get("name") == "count"
+                        and f.get("owner_type_name") == "Demo.Program" for f in fields),
+                f"dotnet fields wrong: {fields!r}")
+        methods = tables.get("methods")
+        require(isinstance(methods, list) and len(methods) == 2,
+                f"dotnet methods wrong: {methods!r}")
+        method_by_name = {m.get("name"): m for m in methods}
+        require(method_by_name.get("Main", {}).get("rva") == 0x2400,
+                f"dotnet Main rva wrong: {methods!r}")
+        require(method_by_name.get("Helper", {}).get("rva") == 0x2600,
+                f"dotnet Helper rva wrong: {methods!r}")
+        require(method_by_name.get("Main", {}).get("owner_type_name") == "Demo.Program",
+                f"dotnet Main owner wrong: {methods!r}")
+        refs = tables.get("member_refs")
+        require(isinstance(refs, list)
+                and any(r.get("name") == "ToString"
+                        and r.get("resolved_class") == "Demo.Program" for r in refs),
+                f"dotnet member_refs wrong: {refs!r}")
+        assemblies = tables.get("assemblies")
+        require(isinstance(assemblies, list)
+                and any(a.get("name") == "TestAsm" for a in assemblies),
+                f"dotnet assemblies wrong: {assemblies!r}")
+        asm_refs = tables.get("assembly_refs")
+        require(isinstance(asm_refs, list)
+                and any(a.get("name") == "System.Runtime" for a in asm_refs),
+                f"dotnet assembly_refs wrong: {asm_refs!r}")
+        counts = tables.get("counts")
+        require(isinstance(counts, dict) and counts.get("types") == 1
+                and counts.get("methods") == 2 and counts.get("fields") == 1
+                and counts.get("member_refs") == 1,
+                f"dotnet table counts wrong: {counts!r}")
+        require(tables.get("truncated") is False, "dotnet_tables unexpectedly truncated")
+
+        bodies_out = call_tool_json(client, "dotnet_method_bodies", {})
+        summary = bodies_out.get("summary")
+        require(isinstance(summary, dict) and summary.get("total") == 2
+                and summary.get("tiny") == 1 and summary.get("fat") == 1
+                and summary.get("total_code_size") == 14
+                and summary.get("total_il_bytes") == 14
+                and summary.get("with_exception_clauses") == 1,
+                f"dotnet method body summary wrong: {summary!r}")
+        bodies = bodies_out.get("bodies")
+        require(isinstance(bodies, list) and len(bodies) == 2,
+                f"dotnet method bodies wrong: {bodies!r}")
+        tiny = next((b for b in bodies if b.get("header_kind") == "tiny"), None)
+        fat = next((b for b in bodies if b.get("header_kind") == "fat"), None)
+        require(tiny is not None and tiny.get("rva") == 0x2400
+                and tiny.get("il_hex") == "1718582a",
+                f"dotnet tiny body wrong: {tiny!r}")
+        require(fat is not None and fat.get("rva") == 0x2600
+                and fat.get("il_hex") == "001718582a001718582a"
+                and len(fat.get("exception_clauses", [])) == 1,
+                f"dotnet fat body wrong: {fat!r}")
+        require(bodies_out.get("truncated") is False, "dotnet bodies unexpectedly truncated")
+        limited = call_tool_json(client, "dotnet_method_bodies", {"limit": 1})
+        require(len(limited.get("bodies", [])) == 1 and limited.get("truncated") is True,
+                f"dotnet limit handling wrong: {limited!r}")
+        for tool, arguments in (
+            ("dotnet_method_bodies", {"limit": 0}),
+            ("dotnet_method_bodies", {"bogus": 1}),
+            ("dotnet_tables", {"bogus": 1}),
+        ):
+            require(is_tool_error(client.call_tool(tool, arguments)),
+                    f"{tool} accepted invalid arguments {arguments!r}")
+    elif kind == "dex_anno":
+        verified = call_tool_json(client, "verify_dex", {})
+        for key in ("header_ok", "size_ok", "checksum_ok", "signature_ok"):
+            require(verified.get(key) is True, f"dex annotations verify_dex {key} not true")
+        class0 = call_tool_json(client, "dex_annotations", {"class_idx": 0})
+        require(class0.get("class_idx") == 0, f"dex_annotations class_idx wrong: {class0!r}")
+        anns = class0.get("annotations")
+        require(isinstance(anns, list) and len(anns) == 2,
+                f"dex class annotations wrong: {anns!r}")
+        first = anns[0]
+        require(first.get("visibility") == 1 and first.get("visibility_name") == "runtime",
+                f"dex annotation visibility wrong: {first!r}")
+        require(first.get("type_name") == "Lcom/Example/Anno;",
+                f"dex annotation type name wrong: {first!r}")
+        elems = first.get("elements")
+        require(isinstance(elems, list) and len(elems) == 5,
+                f"dex annotation elements wrong: {elems!r}")
+        require(elems[0].get("name") == "value"
+                and elems[0].get("value", {}).get("kind") == "int"
+                and elems[0].get("value", {}).get("int_value") == 42,
+                f"dex int element wrong: {elems[0]!r}")
+        require(elems[1].get("value", {}).get("kind") == "string"
+                and elems[1].get("value", {}).get("string_value") == "hello",
+                f"dex string element wrong: {elems[1]!r}")
+        require(elems[2].get("name") == "I"
+                and elems[2].get("value", {}).get("kind") == "type"
+                and elems[2].get("value", {}).get("type_value") == "Lcom/Example/Anno;",
+                f"dex type element wrong: {elems[2]!r}")
+        arr = elems[3].get("value", {})
+        require(arr.get("kind") == "array" and len(arr.get("array", [])) == 2
+                and arr["array"][0].get("kind") == "int"
+                and arr["array"][0].get("int_value") == 7
+                and arr["array"][1].get("kind") == "null",
+                f"dex array element wrong: {arr!r}")
+        nested = elems[4].get("value", {}).get("annotation", {})
+        require(elems[4].get("value", {}).get("kind") == "annotation"
+                and nested.get("visibility_name") == "build"
+                and nested.get("type_name") == "Lcom/Example;"
+                and nested.get("elements", [{}])[0].get("value", {}).get("int_value") == 9,
+                f"dex nested annotation wrong: {nested!r}")
+        require(class0.get("truncated") is False, "dex class annotations truncated")
+        dirs = call_tool_json(client, "dex_annotations", {})
+        entries = dirs.get("directories")
+        require(isinstance(entries, list) and len(entries) == 1,
+                f"dex annotation directories wrong: {dirs!r}")
+        entry = entries[0]
+        require(entry.get("name") == "Lcom/Example;"
+                and entry.get("class_idx") == 0
+                and [f.get("idx") for f in entry.get("fields", [])] == [5]
+                and [m.get("idx") for m in entry.get("methods", [])] == [7]
+                and [p.get("idx") for p in entry.get("parameters", [])] == [7],
+                f"dex annotation directory entry wrong: {entry!r}")
+        for arguments, needle in (
+            ({"class_idx": 2}, "cannot parse annotations"),
+            ({"class_idx": 3}, "out of range"),
+            ({"class_idx": 999}, "out of range"),
+            ({"bogus": 1}, "invalid arguments"),
+        ):
+            resp = client.call_tool("dex_annotations", arguments)
+            require(is_tool_error(resp) and needle in error_text(resp),
+                    f"dex_annotations {arguments!r} expected {needle!r}: {resp!r}")
+
+
+def check_valid_core(client, spec, path):
+    info = call_tool_json(client, "open", {"path": path})
+    require(info.get("format") == "ELF64", f"core open format wrong: {info!r}")
+    require(info.get("arch") == "x86-64", f"core open arch wrong: {info!r}")
+    require(info.get("bits") == 64, f"core open bits wrong: {info!r}")
+    require(info.get("little_endian") is True, f"core open endianness wrong: {info!r}")
+    require(info.get("sections") == 0, f"core open expected no sections: {info!r}")
+    require(info.get("segments") == 2, f"core open expected 2 segments: {info!r}")
+
+    core = call_tool_json(client, "core_debug_info", {"path": path})
+    for key, value in (
+        ("valid", True),
+        ("format", "ELF64"),
+        ("arch", "x86-64"),
+        ("bits", 64),
+        ("little_endian", True),
+        ("pc", 272),
+        ("truncated", False),
+    ):
+        require(core.get(key) == value,
+                f"core_debug_info {key} wrong: {core.get(key)!r} != {value!r}")
+    threads = core.get("threads")
+    require(isinstance(threads, list) and len(threads) == 1,
+            f"core_debug_info threads wrong: {threads!r}")
+    thread = threads[0]
+    require(thread.get("tid") == 1234 and thread.get("pid") == 1234,
+            f"core_debug_info thread ids wrong: {thread!r}")
+    registers = {r.get("name"): r.get("value") for r in thread.get("registers", [])}
+    require(registers.get("r15") == 256 and registers.get("rip") == 272
+            and registers.get("rsp") == 275,
+            f"core_debug_info registers wrong: {registers!r}")
+    maps = core.get("maps")
+    require(isinstance(maps, list) and len(maps) == 1
+            and maps[0].get("start") == 0x400000 and maps[0].get("end") == 0x400040
+            and maps[0].get("read") is True and maps[0].get("write") is True
+            and maps[0].get("exec") is False,
+            f"core_debug_info maps wrong: {maps!r}")
+    require(core.get("auxv") == [{"kind": 3, "value": 4096}],
+            f"core_debug_info auxv wrong: {core.get('auxv')!r}")
+    nt_file = core.get("nt_file")
+    require(isinstance(nt_file, list) and len(nt_file) == 1
+            and nt_file[0].get("start") == 0x400000
+            and nt_file[0].get("end") == 0x401000
+            and nt_file[0].get("path") == "/bin/cat",
+            f"core_debug_info nt_file wrong: {nt_file!r}")
+
+    read0 = call_tool_json(client, "core_debug_read",
+                           {"path": path, "addr": 0x400000, "len": 4})
+    require(read0.get("bytes_hex") == "10111213" and read0.get("size") == 4,
+            f"core_debug_read first read wrong: {read0!r}")
+    read1 = call_tool_json(client, "core_debug_read",
+                           {"path": path, "addr": 0x400010, "len": 4})
+    require(read1.get("bytes_hex") == "20212223" and read1.get("size") == 4,
+            f"core_debug_read second read wrong: {read1!r}")
+    for arguments, needle in (
+        ({"path": path, "addr": 0x500000, "len": 4}, "cannot read"),
+        ({"path": path, "addr": 0xFFFFFFFFFFFFFFFF, "len": 4}, "from core dump"),
+        ({"path": path, "addr": 0x400000, "len": 0}, "len must be between"),
+        ({"path": path, "addr": 0x400000, "len": 1048577}, "len must be between"),
+        ({"path": path, "addr": 0x400000, "len": 4, "bogus": 1}, "invalid arguments"),
+        ({"path": path + ".missing"}, "cannot read"),
+    ):
+        tool = "core_debug_info" if "addr" not in arguments else "core_debug_read"
+        resp = client.call_tool(tool, arguments)
+        require(is_tool_error(resp) and needle in error_text(resp),
+                f"{tool} {arguments!r} expected {needle!r}: {resp!r}")
+
+
+def check_valid_pdb(client, spec, path):
+    lookup = call_tool_json(client, "pdb_lookup", {"path": path, "rva": 4112})
+    require(lookup.get("valid") is True and lookup.get("rva") == 4112,
+            f"pdb_lookup basic result wrong: {lookup!r}")
+    require(lookup.get("module") == "main.obj", f"pdb_lookup module wrong: {lookup!r}")
+    sc = lookup.get("section_contribution")
+    require(isinstance(sc, dict) and sc.get("section") == 1
+            and sc.get("offset") == 4096 and sc.get("size") == 512,
+            f"pdb_lookup section contribution wrong: {sc!r}")
+    line = lookup.get("line")
+    require(isinstance(line, dict) and line.get("file") == "C:/src/main.c"
+            and line.get("line") == 11 and line.get("address") == 4112,
+            f"pdb_lookup line wrong: {line!r}")
+    functions = lookup.get("functions")
+    require(isinstance(functions, list)
+            and any(f.get("name") == "main" and f.get("kind_name") == "S_GPROC32"
+                    for f in functions),
+            f"pdb_lookup functions wrong: {functions!r}")
+    publics = lookup.get("public_symbols")
+    require(isinstance(publics, list)
+            and any(p.get("name") == "pub_fn" and p.get("kind_name") == "S_PUB32"
+                    for p in publics),
+            f"pdb_lookup public symbols wrong: {publics!r}")
+    types = lookup.get("types")
+    require(isinstance(types, list)
+            and any(t.get("name") == "MyStruct" and t.get("kind_name") == "LF_STRUCTURE"
+                    for t in types),
+            f"pdb_lookup types wrong: {types!r}")
+    require(lookup.get("truncated") is False, "pdb_lookup unexpectedly truncated")
+
+    miss = call_tool_json(client, "pdb_lookup", {"path": path, "rva": 0x100000})
+    require(miss.get("valid") is True and miss.get("rva") == 0x100000
+            and miss.get("module") == "" and miss.get("line") is None
+            and miss.get("functions") == [] and miss.get("types") == []
+            and miss.get("truncated") is False,
+            f"pdb_lookup unmatched rva wrong: {miss!r}")
+
+    summary = call_tool_json(client, "pdb_summary", {"path": path})
+    for key, value in (
+        ("valid", True),
+        ("stream_count", 6),
+        ("detail_valid", True),
+        ("symbols_valid", True),
+        ("types_valid", True),
+        ("lines_valid", True),
+        ("module_count", 1),
+        ("contribution_count", 1),
+        ("symbol_module_count", 1),
+        ("line_module_count", 1),
+        ("file_count", 1),
+        ("line_block_count", 1),
+        ("line_count", 2),
+        ("symbol_count", 2),
+        ("function_count", 1),
+        ("public_symbol_count", 1),
+        ("type_count", 1),
+        ("truncated", False),
+    ):
+        require(summary.get(key) == value,
+                f"pdb_summary {key} wrong: {summary.get(key)!r} != {value!r}")
+    info = summary.get("info")
+    require(isinstance(info, dict)
+            and info.get("guid_hex") == "112233445566778899aabbccddeeff00"
+            and info.get("path") == "C:/build/lookup.pdb",
+            f"pdb_summary info wrong: {info!r}")
+    dbi = summary.get("dbi")
+    require(isinstance(dbi, dict) and dbi.get("version") == 20091201
+            and dbi.get("machine") == 34404,
+            f"pdb_summary dbi wrong: {dbi!r}")
+    for tool, arguments, needle in (
+        ("pdb_lookup", {"path": path, "rva": -1}, "invalid arguments"),
+        ("pdb_lookup", {"path": path, "rva": 4112, "bogus": 1}, "invalid arguments"),
+        ("pdb_lookup", {"path": path}, "invalid arguments"),
+        ("pdb_lookup", {"path": path + ".missing", "rva": 0}, "cannot read"),
+        ("pdb_summary", {"path": path + ".missing"}, "cannot read"),
+        ("pdb_summary", {"path": path, "bogus": 1}, "invalid arguments"),
+    ):
+        resp = client.call_tool(tool, arguments)
+        require(is_tool_error(resp) and needle in error_text(resp),
+                f"{tool} {arguments!r} expected {needle!r}: {resp!r}")
 
 
 def check_valid_archive(client, spec, path):
@@ -643,18 +1073,87 @@ def check_extra_tools(client, fixture_dir, record):
                 require(key in gadget, f"search_rop gadget missing {key!r}")
         return "decompiles entry0 and finds ROP gadgets"
 
+    def assemble_new_archs():
+        cases = [
+            ("assemble_8051", "nop", "00", 1),
+            ("assemble_avr", "nop", "0000", 2),
+            ("assemble_m68k", "nop", "4e71", 2),
+            ("assemble_gb", "ld a,0x55", "3e55", 2),
+            ("assemble_spc700", "mov a,#0x55", "e855", 2),
+            ("assemble_6809", "nop", "12", 1),
+            ("assemble_65816", "nop", "ea", 1),
+            ("assemble_6800", "nop", "01", 1),
+        ]
+        for tool, text, hexbytes, size in cases:
+            out = call_tool_json(client, tool, {"text": text})
+            require(out.get("bytes_hex") == hexbytes and out.get("size") == size,
+                    f"{tool} result wrong: {out!r}")
+            resp = client.call_tool(tool, {"text": "bogus"})
+            require(is_tool_error(resp), f"{tool} accepted invalid text")
+        return f"assembles {len(cases)} Wave 40-50 architectures; rejects invalid text"
+
+    def decompile_new_archs():
+        cases = [
+            ("mcore", b"\x60\x51\x00\xcf", "r1 = 0x5;"),
+            ("arc", b"\x34\xda\xe0\x7e", "r2 = 0x34;"),
+            ("v810", b"\x41\x00\x00\x64", "r2 = r1;"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="blure-corpus-raw-") as tmpdir:
+            for arch, code, needle in cases:
+                raw = os.path.join(tmpdir, f"{arch}.bin")
+                with open(raw, "wb") as fh:
+                    fh.write(code)
+                opened = call_tool_json(client, "open_raw", {
+                    "path": raw, "arch": arch, "base": 0x1000,
+                })
+                require(opened.get("arch") == arch,
+                        f"open_raw {arch} arch mismatch: {opened!r}")
+                dec = call_tool_json(client, "decompile", {"addr": 0x1000})
+                require(dec.get("structured") is True
+                        and needle in str(dec.get("text", "")),
+                        f"decompile {arch} wrong: {dec!r}")
+        return f"open_raw + decompile for {len(cases)} Wave 47-49 architectures"
+
+    def cross_format_errors():
+        elf = os.path.join(fixture_dir, "elf64_valid.bin")
+        pe = os.path.join(fixture_dir, "pe32plus_valid.bin")
+        call_tool_json(client, "open", {"path": elf})
+        for tool, arguments in (
+            ("dotnet_tables", {}),
+            ("dotnet_method_bodies", {}),
+            ("macho_objc_meta", {}),
+            ("dex_annotations", {}),
+        ):
+            resp = client.call_tool(tool, arguments)
+            require(is_tool_error(resp), f"{tool} accepted ELF64 image")
+        call_tool_json(client, "open", {"path": pe})
+        for tool, arguments in (
+            ("dotnet_tables", {}),
+            ("dotnet_method_bodies", {}),
+        ):
+            resp = client.call_tool(tool, arguments)
+            require(is_tool_error(resp), f"{tool} accepted non-.NET PE image")
+        return "state tools reject wrong image formats"
+
     def malformed_path_tools():
         checks = [
-            ("parse_ihex", "firmware_bad.ihex"),
-            ("parse_srec", "firmware_bad.srec"),
-            ("java_class_info", "java_bad.class"),
-            ("pdb_info", "firmware_malformed.ihex"),
-            ("macho_fat", "macho_fat_bad.bin"),
+            ("parse_ihex", "firmware_bad.ihex", None),
+            ("parse_srec", "firmware_bad.srec", None),
+            ("java_class_info", "java_bad.class", None),
+            ("pdb_info", "firmware_malformed.ihex", None),
+            ("pdb_lookup", "firmware_malformed.ihex", {"rva": 0}),
+            ("pdb_summary", "firmware_malformed.ihex", None),
+            ("core_debug_info", "firmware_malformed.ihex", None),
+            ("wasm_detail", "firmware_malformed.ihex", None),
+            ("macho_fat", "macho_fat_bad.bin", None),
         ]
         details = []
-        for tool, fname in checks:
+        for tool, fname, extra in checks:
             path = os.path.join(fixture_dir, fname)
-            resp = client.call_tool(tool, {"path": path})
+            arguments = {"path": path}
+            if extra:
+                arguments.update(extra)
+            resp = client.call_tool(tool, arguments)
             if is_tool_error(resp):
                 details.append(f"{tool}:error")
                 continue
@@ -667,6 +1166,9 @@ def check_extra_tools(client, fixture_dir, record):
 
     run("tool_demangle_rust", demangle)
     run("tool_assemble", assemble)
+    run("tool_assemble_new_archs", assemble_new_archs)
+    run("tool_decompile_new_archs", decompile_new_archs)
+    run("tool_cross_format_errors", cross_format_errors)
     run("tool_dwarf_expr_eval", dwarf_expr)
     run("tool_decompile_search_rop", decompile_rop)
     run("tool_malformed_path_tools", malformed_path_tools)
@@ -735,6 +1237,12 @@ def main():
                     if spec["kind"] in ("ar", "zip"):
                         check_valid_archive(client, spec, path)
                         detail = f"valid {spec['kind']} archive and format tools"
+                    elif spec["kind"] == "core":
+                        check_valid_core(client, spec, path)
+                        detail = "valid ELF core and core_debug tools"
+                    elif spec["kind"] == "pdb":
+                        check_valid_pdb(client, spec, path)
+                        detail = "valid PDB/MSF and pdb_lookup/pdb_summary tools"
                     else:
                         check_valid_binary(client, spec, path)
                         detail = f"valid {spec['format']} and format tools"
@@ -755,7 +1263,12 @@ def main():
                 continue
 
             # Malformed, corrupt-header, and truncated fixtures.
-            tool = "list_archive" if spec["kind"] in ("ar", "zip") else "open"
+            if spec["kind"] in ("ar", "zip"):
+                tool = "list_archive"
+            elif spec.get("path_tool"):
+                tool = spec["path_tool"]
+            else:
+                tool = "open"
             try:
                 resp = client.call_tool(tool, {"path": path})
             except Exception as exc:
@@ -774,8 +1287,12 @@ def main():
                 if spec.get("truncated") and isinstance(data, dict):
                     if tool == "open":
                         ok_partial = data.get("format") == spec["format"]
-                    else:
+                    elif tool == "list_archive":
                         ok_partial = isinstance(data.get("entries"), list)
+                    elif tool in ("core_debug_info", "pdb_summary", "pdb_lookup"):
+                        ok_partial = data.get("valid") is True
+                    else:
+                        ok_partial = True
                     if not ok_partial:
                         record(False, name, f"truncated returned unexpected result {resp!r}")
                         continue

@@ -5,7 +5,10 @@ Generates a fixed number of deterministic mutations per valid corpus fixture
 (random truncation, header bit/byte flips, zeroed blocks, and 0xFF blocks),
 writes each to a temp file, and sends it to one persistent blure-mcp process.
 Binary fixtures go through `open`; archive fixtures go through `list_archive`
-because archives are path-based tools, not openable images.
+and path-tool fixtures (ELF core, PDB) go through their path-based MCP tool.
+Fixtures with `post_tools` additionally exercise those tools on the opened
+image (for example dotnet_tables/dotnet_method_bodies, dex_annotations,
+wasm_detail and macho_objc_meta) when `open` succeeds.
 
 Every response must be valid JSON-RPC (a tool error or a structured success)
 and the server must stay alive. Fixed RNG seed: repeated runs are identical.
@@ -69,6 +72,22 @@ def mutate(rng, data, index):
     return kind, bytes(out)
 
 
+def steps_for(spec, path):
+    kind = spec["kind"]
+    if kind in ("ar", "zip"):
+        return [("list_archive", {"path": path})]
+    if spec.get("path_tool"):
+        tool = spec["path_tool"]
+        arguments = {"path": path}
+        if tool == "pdb_lookup":
+            arguments["rva"] = 4112
+        return [(tool, arguments)]
+    steps = [("open", {"path": path})]
+    for tool in spec.get("post_tools", []):
+        steps.append((tool, {}))
+    return steps
+
+
 def validate_response(resp, tool):
     require(isinstance(resp, dict), "response is not a JSON object")
     require(resp.get("jsonrpc") == "2.0", f"bad jsonrpc version: {resp.get('jsonrpc')!r}")
@@ -86,8 +105,23 @@ def validate_response(resp, tool):
     require(isinstance(data, dict), f"{tool}: success result missing structured content")
     if tool == "open":
         require(isinstance(data.get("format"), str), "open success missing format")
-    else:
+    elif tool == "list_archive":
         require(isinstance(data.get("entries"), list), "list_archive success missing entries")
+    elif tool in ("core_debug_info", "pdb_lookup", "pdb_summary", "dotnet_tables"):
+        require(data.get("valid") is True, f"{tool}: success result not valid")
+    elif tool == "wasm_detail":
+        require(isinstance(data.get("valid"), bool), "wasm_detail success missing valid flag")
+    elif tool == "dotnet_method_bodies":
+        require(isinstance(data.get("summary"), dict)
+                and isinstance(data.get("bodies"), list),
+                "dotnet_method_bodies success missing summary/bodies")
+    elif tool == "dex_annotations":
+        require(isinstance(data.get("annotations"), list)
+                or isinstance(data.get("directories"), list),
+                "dex_annotations success missing annotation arrays")
+    elif tool == "macho_objc_meta":
+        require(isinstance(data.get("classes"), list),
+                "macho_objc_meta success missing classes")
     return "ok"
 
 
@@ -143,17 +177,22 @@ def main():
                 name = spec["name"]
                 with open(os.path.join(fixture_dir, name), "rb") as fh:
                     original = fh.read()
-                tool = "list_archive" if spec["kind"] in ("ar", "zip") else "open"
                 mutated_path = os.path.join(tmpdir, name)
+                steps = steps_for(spec, mutated_path)
                 fixture_ok = 0
                 fixture_errors = 0
                 for i in range(args.iterations):
                     kind, mutated = mutate(rng, original, i)
                     with open(mutated_path, "wb") as fh:
                         fh.write(mutated)
+                    outcome = "ok"
                     try:
-                        resp = client.call_tool(tool, {"path": mutated_path})
-                        outcome = validate_response(resp, tool)
+                        for tool, arguments in steps:
+                            resp = client.call_tool(tool, arguments)
+                            step_outcome = validate_response(resp, tool)
+                            if step_outcome != "ok":
+                                outcome = step_outcome
+                                break
                     except Exception as exc:
                         raise FuzzFailure(
                             f"{name} iteration {i} ({kind}, {len(mutated)} bytes) via {tool}: {exc}"
