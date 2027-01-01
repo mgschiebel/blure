@@ -1,0 +1,1398 @@
+/// Structured pseudo-C control-flow renderer for analyzed Cambridge XAP functions.
+///
+/// XAP counterpart to `decompile.blood`/`decompile_sh.blood`: decodes little-endian 16-bit words
+/// with `decode_xap`, translates data transfers, ALU/logic/compare, multiply/divide/shift
+/// operations and branches/calls/returns into C-like statements, structures simple if/if-else
+/// diamonds and natural loops from the CFG, and falls back to `goto loc_<hex>;` labels for
+/// irreducible flow and missing targets. Reuses `DecompiledFunction` and the shared CFG/state
+/// helpers from `decompile.blood`.
+///
+/// Operand conventions follow `xap.blood`:
+/// - Registers render by name: `ah`, `al`, `x`, `y`, `ux`, `uy`, `xh`, `flags`.
+/// - Immediates `#$xxxx` render as `0x<hex>` (the decoder's 16-bit sign-extended field).
+/// - Memory operands render as `mem[0x<addr>]` for `@$xxxx` and `mem[0x<addr> + x|y]` for the
+///   indexed `@($xxxx, x)`/`@($xxxx, y)` forms.
+/// - `cmp`/`tst` emit no statement and fold into an immediately following conditional branch:
+///   `beq`/`bne` render `==`/`!=`, `blt`/`bmi`/`bcs` render `<`, `bpl`/`bcc` render `>=`, and
+///   `tst` renders `(al & rhs) == 0` (with the matching inverse). A branch with no recognized
+///   compare renders its mnemonic with a `// <m> 0x<target>` comment.
+/// - `ld`/`st` render assignments; `add`/`addc`/`sub`/`subc`/`nadd`/`and`/`or`/`xor` update the
+///   destination register, `smult`/`sdiv`/`asl`/`asr`/`rol`/`ror` operate on implicit `al`.
+/// - `bra` renders `goto loc_<hex>;`, conditional branches render structured conditions or
+///   `goto loc_<hex>;`, `bsr` renders `call 0x<hex>;`, and `rts`/`rti` render `return;`.
+///   Indirect branch/call forms are unsupported and become comments.
+/// - Unsupported instructions and illegal `???` opcodes become comment lines; malformed/truncated
+///   bytes become `<undecodable>` comments. Non-`.Xap` images, missing addresses and empty
+///   functions return `.None`. Caps and truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DXAP_MAX_TEXT: u64 = 128
+priv const DXAP_MAX_OPERAND: u64 = 96
+
+@derive(Copy, Eq)
+priv enum DXapKind {
+    Reg
+    Imm
+    Direct
+    IdxX
+    IdxY
+}
+
+/// One parsed XAP operand.
+priv struct DXapOp {
+    kind: DXapKind
+    reg: str
+    value: u64
+}
+
+@derive(Copy, Eq)
+priv enum DXapCmpKind {
+    Cmp
+    Tst
+}
+
+/// One recovered flag producer usable for branch folding.
+priv struct DXapCmp {
+    kind: DXapCmpKind
+    lhs: str
+    rhs: str
+}
+
+priv fn dxap_is_reg(text: str) -> bool {
+    text == "ah" || text == "al" || text == "x" || text == "y" || text == "ux"
+        || text == "uy" || text == "xh" || text == "flags"
+}
+
+priv fn dxap_is_gp_reg(text: str) -> bool {
+    text == "ah" || text == "al" || text == "x" || text == "y"
+}
+
+priv fn dxap_is_cond_branch(m: str) -> bool {
+    m == "blt" || m == "bpl" || m == "bmi" || m == "bne" || m == "beq" || m == "bcc"
+        || m == "bcs"
+}
+
+priv fn dxap_parse_hex4(text: str) -> Option<u64> {
+    if text.len() != 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | n.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `$xxxx` (decoder form) or `0xhex`.
+priv fn dxap_parse_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > 24 {
+        return .None
+    }
+    if t.byte(0) == '$' {
+        return dxap_parse_hex4(t[1..n])
+    }
+    if n > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return dxap_parse_hex4(t[2..n])
+    }
+    .None
+}
+
+/// Parses one data operand: `#$xxxx`, `@$xxxx`, `@($xxxx, x)` or `@($xxxx, y)`.
+priv fn dxap_parse_data(text: str) -> Option<DXapOp> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 6 || n > DXAP_MAX_OPERAND {
+        return .None
+    }
+    let first = t.byte(0)
+    if first == '#' {
+        if n != 6 || t.byte(1) != '$' {
+            return .None
+        }
+        let .Some(v) = dxap_parse_hex4(t[2..6]) else { return .None }
+        return .Some(DXapOp { kind: .Imm, reg: "", value: v })
+    }
+    if first == '@' {
+        if n == 6 {
+            if t.byte(1) != '$' {
+                return .None
+            }
+            let .Some(v) = dxap_parse_hex4(t[2..6]) else { return .None }
+            return .Some(DXapOp { kind: .Direct, reg: "", value: v })
+        }
+        if n != 11 {
+            return .None
+        }
+        if t.byte(1) != '(' || t.byte(2) != '$' || t.byte(7) != ',' || t.byte(8) != ' '
+            || t.byte(10) != ')' {
+            return .None
+        }
+        let idx = t.byte(9)
+        if idx != 'x' && idx != 'y' {
+            return .None
+        }
+        let .Some(v) = dxap_parse_hex4(t[3..7]) else { return .None }
+        if idx == 'x' {
+            return .Some(DXapOp { kind: .IdxX, reg: "", value: v })
+        }
+        return .Some(DXapOp { kind: .IdxY, reg: "", value: v })
+    }
+    .None
+}
+
+priv fn dxap_is_mem(op: DXapOp) -> bool {
+    op.kind is .Direct || op.kind is .IdxX || op.kind is .IdxY
+}
+
+/// Renders a parsed data operand as a C-like expression.
+priv fn dxap_op_expr(op: DXapOp) -> Option<str> {
+    if op.kind is .Imm {
+        return .Some("0x${hex_u64(op.value)}")
+    }
+    if op.kind is .Direct {
+        return .Some("mem[0x${hex_u64(op.value)}]")
+    }
+    if op.kind is .IdxX {
+        return .Some("mem[0x${hex_u64(op.value)} + x]")
+    }
+    if op.kind is .IdxY {
+        return .Some("mem[0x${hex_u64(op.value)} + y]")
+    }
+    .None
+}
+
+/// Splits operand text on top-level commas (parentheses group indexed operands), max two parts.
+priv fn dxap_split_ops(text: str) -> Option<Vec<str>> {
+    let raw = text.trim().clone()
+    let out: Vec<str> = Vec.new()
+    if raw.is_empty() {
+        return .Some(out)
+    }
+    if raw.len() > DXAP_MAX_TEXT {
+        return .None
+    }
+    let t = pc_sanitize(raw, DXAP_MAX_TEXT)
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 1 {
+                return .None
+            }
+            let part = t[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    let last = t[start..t.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Direct branch/call target from `Instruction.target`, else a `$hex` operand.
+priv fn dxap_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t & 0xffff)
+    }
+    let op = pc_sanitize(insn.operands.trim().clone(), DXAP_MAX_OPERAND)
+    if op.len() < 2 || op.len() > 17 || op.byte(0) != '$' {
+        return .None
+    }
+    dxap_parse_num(op)
+}
+
+/// Recognizes `cmp`/`tst` flag producers and extracts the logical `(lhs, rhs)` operands.
+priv fn dxap_parse_compare(insn: Instruction) -> Option<DXapCmp> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let .Some(ops) = dxap_split_ops(insn.operands) else { return .None }
+    if m == "cmp" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let lhs = ops[0].trim().clone()
+        if !dxap_is_gp_reg(lhs) {
+            return .None
+        }
+        let .Some(src) = dxap_parse_data(ops[1]) else { return .None }
+        let .Some(rhs) = dxap_op_expr(src) else { return .None }
+        return .Some(DXapCmp { kind: .Cmp, lhs, rhs })
+    }
+    if m == "tst" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(src) = dxap_parse_data(ops[0]) else { return .None }
+        let .Some(rhs) = dxap_op_expr(src) else { return .None }
+        return .Some(DXapCmp { kind: .Tst, lhs: "al", rhs })
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare/tst (skipping only nops).
+priv fn dxap_find_compare(before: [Instruction], term_i: u64) -> Option<DXapCmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dxap_parse_compare(insn) is .Some(cmp) {
+            return .Some(cmp)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Builds `(true_cond, false_cond)` for a conditional branch using a recovered compare.
+priv fn dxap_branch_pair(m: str, cmp: DXapCmp) -> Option<(str, str)> {
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if cmp.kind is .Cmp {
+        if m == "beq" {
+            return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+        }
+        if m == "bne" {
+            return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+        }
+        if m == "blt" || m == "bmi" || m == "bcs" {
+            return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+        }
+        if m == "bpl" || m == "bcc" {
+            return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+        }
+        return .None
+    }
+    let zero = "(${lhs} & ${rhs}) == 0"
+    let nz = "(${lhs} & ${rhs}) != 0"
+    if m == "beq" {
+        return .Some((zero, nz))
+    }
+    if m == "bne" {
+        return .Some((nz, zero))
+    }
+    if m == "bmi" {
+        return .Some(("((${lhs} & ${rhs}) & 0x80) != 0", "((${lhs} & ${rhs}) & 0x80) == 0"))
+    }
+    if m == "bpl" {
+        return .Some(("((${lhs} & ${rhs}) & 0x80) == 0", "((${lhs} & ${rhs}) & 0x80) != 0"))
+    }
+    .None
+}
+
+priv fn dxap_invert_branch(m: str) -> str {
+    if m == "beq" {
+        "bne"
+    } else if m == "bne" {
+        "beq"
+    } else if m == "bcc" {
+        "bcs"
+    } else if m == "bcs" {
+        "bcc"
+    } else if m == "bpl" {
+        "bmi"
+    } else if m == "bmi" {
+        "bpl"
+    } else {
+        ""
+    }
+}
+
+priv fn dxap_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+/// Translates one decoded XAP instruction into pseudo-C statements.
+priv fn dxap_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    if raw_m == "rts" || raw_m == "rti" {
+        dxap_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "bra" {
+        if dxap_target(insn) is .Some(t) {
+            dxap_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "bsr" {
+        if dxap_target(insn) is .Some(t) {
+            dxap_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dxap_is_cond_branch(raw_m) {
+        if dxap_target(insn) is .Some(t) {
+            dxap_line(mut st, indent, "if (${raw_m}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "cmp" || raw_m == "tst" {
+        if dxap_parse_compare(insn) is .Some(_) {
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ld" {
+        let .Some(ops) = dxap_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = ops[0].trim().clone()
+        if !dxap_is_reg(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dxap_parse_data(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = dxap_op_expr(src) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, dst, rhs, indent)
+        return
+    }
+    if raw_m == "st" {
+        let .Some(ops) = dxap_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let src = ops[0].trim().clone()
+        if !dxap_is_reg(src) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dxap_parse_data(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !dxap_is_mem(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dxap_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, dst_text, src, indent)
+        return
+    }
+    if raw_m == "add" || raw_m == "addc" || raw_m == "sub" || raw_m == "subc"
+        || raw_m == "nadd" || raw_m == "and" || raw_m == "or" || raw_m == "xor" {
+        let .Some(ops) = dxap_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = ops[0].trim().clone()
+        if !dxap_is_gp_reg(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dxap_parse_data(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = dxap_op_expr(src) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if (src.kind is .Imm) && (src.value == 0) {
+            if raw_m == "and" {
+                dc_emit_assign(mut st, dst, "0", indent)
+            }
+            return
+        }
+        if (src.kind is .Reg) && (src.reg == dst) {
+            if raw_m == "xor" {
+                dc_emit_assign(mut st, dst, "0", indent)
+                return
+            }
+            if raw_m == "and" || raw_m == "or" {
+                return
+            }
+        }
+        if raw_m == "sub" && (ops[0].trim() == ops[1].trim()) {
+            dc_emit_assign(mut st, dst, "0", indent)
+            return
+        }
+        if raw_m == "nadd" {
+            dc_emit_assign(mut st, dst, "${rhs} - ${dst}", indent)
+            return
+        }
+        if raw_m == "addc" {
+            dxap_line(mut st, indent, "${dst} += ${rhs} + (flags & 1);")
+            return
+        }
+        if raw_m == "subc" {
+            dxap_line(mut st, indent, "${dst} -= ${rhs} + (flags & 1);")
+            return
+        }
+        if raw_m == "add" {
+            dxap_line(mut st, indent, "${dst} += ${rhs};")
+            return
+        }
+        if raw_m == "sub" {
+            dxap_line(mut st, indent, "${dst} -= ${rhs};")
+            return
+        }
+        let sym = if raw_m == "and" {
+            "&"
+        } else if raw_m == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        dxap_line(mut st, indent, "${dst} ${sym}= ${rhs};")
+        return
+    }
+    if raw_m == "smult" || raw_m == "sdiv" || raw_m == "asl" || raw_m == "asr"
+        || raw_m == "rol" || raw_m == "ror" {
+        let .Some(ops) = dxap_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dxap_parse_data(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = dxap_op_expr(src) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "smult" {
+            dxap_line(mut st, indent, "al *= ${rhs};")
+        } else if raw_m == "sdiv" {
+            dxap_line(mut st, indent, "al /= ${rhs};")
+        } else if raw_m == "asl" {
+            dxap_line(mut st, indent, "al <<= ${rhs};")
+        } else if raw_m == "asr" {
+            dxap_line(mut st, indent, "al >>= ${rhs};")
+        } else if raw_m == "rol" {
+            dxap_line(mut st, indent, "al = rol8(al, ${rhs});")
+        } else {
+            dxap_line(mut st, indent, "al = ror8(al, ${rhs});")
+        }
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dxap_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    decode_xap(buf.view_of(), addr)
+}
+
+priv fn dxap_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "bra" || m == "rts" || m == "rti" || m == "brk"
+}
+
+priv fn dxap_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dxap_decode_insn(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "rts" || m == "rti" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "bra" {
+            if dxap_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if dxap_is_cond_branch(m) {
+            if dxap_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                let matched = false
+                if dxap_find_compare(insns.view_of(), last_i) is .Some(cmp) {
+                    if dxap_branch_pair(m, cmp) is .Some(pair) {
+                        cond = pair.0
+                        inv_cond = pair.1
+                        matched = true
+                    }
+                }
+                if !matched {
+                    cond = m.clone()
+                    let inv_m = dxap_invert_branch(m)
+                    if inv_m.is_empty() {
+                        inv_cond = dc_not(cond)
+                    } else {
+                        inv_cond = inv_m
+                    }
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dxap_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dxap_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dxap_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dxap_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_sh.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dxap_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dxap_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dxap_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dxap_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dxap_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dxap_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dxap_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dxap_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dxap_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dxap_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dxap_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dxap_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dxap_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dxap_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dxap_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dxap_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dxap_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dxap_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dxap_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dxap_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dxap_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: conditional latch/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dxap_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dxap_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dxap_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dxap_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dxap_decode_block(img, b.addr, b.size)
+        dxap_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dxap_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dxap_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dxap_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dxap_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dxap_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dxap_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dxap_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dxap_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dxap_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dxap_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// XAP-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges.
+priv fn dxap_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dxap_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dxap_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dxap_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dxap_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dxap_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dxap_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dxap_dedup_edges(edges) })
+    }
+    out
+}
+
+priv fn dxap_decompile_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Xap) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dxap_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dxap_render_once(img, ctx, f, seed0)
+    let res = dxap_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the XAP function containing `addr` (convenience wrapper).
+pub fn decompile_xap_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Xap) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    dxap_decompile_function(img, analysis, i)
+}
