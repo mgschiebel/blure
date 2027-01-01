@@ -515,6 +515,20 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-46.8 | `WS-46.8-tui-integration-ix.md` | TUI Pseudo panes for new archs + `:project` multi-binary commands | DONE |
 | WS-46.9 | `WS-46.9-mcp-integration-x.md` | MCP decompile dispatch, save/load multi-project, plugin host lifecycle (211 tools) | DONE |
 
+### Wave 47 — Phase 2 depth: embedded decompilers, .NET/PDB detail, plugin host TUI (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-47.1 | `WS-47.1-decompile-xcore.md` | Structured XCore decompiler (`decompile_xcore.blood`) | DONE |
+| WS-47.2 | `WS-47.2-decompile-arc.md` | Structured ARC decompiler (`decompile_arc.blood`) | DONE |
+| WS-47.3 | `WS-47.3-decompile-msp430.md` | Structured MSP430 decompiler (`decompile_msp430.blood`) | DONE |
+| WS-47.4 | `WS-47.4-decompile-v850.md` | Structured V850 decompiler (`decompile_v850.blood`) | DONE |
+| WS-47.5 | `WS-47.5-decompile-h8300.md` | Structured H8/300H decompiler (`decompile_h8300.blood`) | DONE |
+| WS-47.6 | `WS-47.6-dotnet-tables.md` | Full .NET metadata table parser (`dotnet_tables.blood`) | DONE |
+| WS-47.7 | `WS-47.7-pdb-lookup.md` | PDB address lookup/aggregate summary (`pdb_lookup.blood`) | DONE |
+| WS-47.8 | `WS-47.8-tui-integration-x.md` | TUI Pseudo panes + plugin host console commands | DONE |
+| WS-47.9 | `WS-47.9-mcp-integration-xi.md` | MCP decompile new archs, pdb_lookup, wasm_detail, dotnet_tables (215 tools) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
