@@ -1,0 +1,499 @@
+/// Bounded GDB Remote Serial Protocol TCP bridge for `blure-mcp --gdb-listen`.
+///
+/// `GdbNetSession` wraps the sans-I/O `engine.GdbServer` with per-connection input/output
+/// byte caps and a bounded backend. `gdb_net_serve_conn` / `gdb_net_serve_once` / `gdb_net_run`
+/// drive blocking sockets with `std.sys.Poll` read/idle timeouts.
+///
+/// Backend semantics are static, not a live process:
+/// - Core dumps expose the first thread's register array (core/kernel order, target endian) and
+///   a single contiguous memory window over the mapped segments (bounded by
+///   `GDB_NET_MAX_BACKEND_MEMORY`). Images expose their loadable segments/sections in the same
+///   bounded window and no register state. Core/ELF layouts without registers leave `g` empty.
+/// - `c`/`s`/`vCont` only update `GdbServerBackend` counters and return a syntactically valid
+///   stop reply; there is no process to run.
+/// - Breakpoints are tracked in the backend only. Memory writes mutate the connection's
+///   in-memory window and are not written back to the input file.
+///
+/// GDB RSP has no authentication or encryption. The CLI refuses non-loopback binds unless
+/// `--gdb-allow-remote` is passed explicitly.
+namespace blure.mcp
+
+/// Default total connections served by `gdb_net_run`.
+pub const GDB_NET_DEFAULT_MAX_CONNECTIONS: u64 = 16
+/// Default per-read frame/byte cap (matches `engine.MAX_GDB_SERVER_BUFFER`).
+pub const GDB_NET_DEFAULT_MAX_FRAME_BYTES: u64 = 1048576
+/// Default per-connection input cap.
+pub const GDB_NET_DEFAULT_MAX_TOTAL_BYTES: u64 = 16777216
+/// Default accept/read idle timeout in milliseconds.
+pub const GDB_NET_DEFAULT_TIMEOUT_MS: u64 = 30000
+/// Maximum backend memory window size mapped from an image/core dump.
+pub const GDB_NET_MAX_BACKEND_MEMORY: u64 = 16777216
+/// Maximum input file size loaded by `gdb_net_load_backend`.
+pub const GDB_NET_MAX_BACKEND_FILE: u64 = 67108864
+/// Socket read chunk size.
+priv const GDB_NET_READ_CHUNK: u64 = 4096
+
+/// Connection/timing limits for the GDB network bridge.
+@derive(Copy, Eq, Show)
+pub struct GdbNetConfig {
+    pub max_connections: u64
+    pub max_frame_bytes: u64
+    pub max_total_bytes: u64
+    pub timeout_ms: u64
+}
+
+pub fn GdbNetConfig.default() -> GdbNetConfig {
+    GdbNetConfig {
+        max_connections: GDB_NET_DEFAULT_MAX_CONNECTIONS,
+        max_frame_bytes: GDB_NET_DEFAULT_MAX_FRAME_BYTES,
+        max_total_bytes: GDB_NET_DEFAULT_MAX_TOTAL_BYTES,
+        timeout_ms: GDB_NET_DEFAULT_TIMEOUT_MS,
+    }
+}
+
+/// Aggregate counters returned by `gdb_net_run`.
+@derive(Copy, Eq, Show)
+pub struct GdbNetStats {
+    pub connections: u64
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub packets_out: u64
+}
+
+/// One bounded RSP connection: GDB server state plus transport counters/limits.
+pub struct GdbNetSession {
+    pub server: engine.GdbServer
+    pub config: GdbNetConfig
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub packets_out: u64
+    pub closed: bool
+    pub close_reason: str
+}
+
+pub fn GdbNetSession.new(backend: engine.GdbServerBackend, config: GdbNetConfig) -> GdbNetSession {
+    GdbNetSession {
+        server: engine.GdbServer.new(backend),
+        config,
+        bytes_in: 0,
+        bytes_out: 0,
+        packets_out: 0,
+        closed: false,
+        close_reason: "",
+    }
+}
+
+/// Whether the session has reached a terminal RSP state or a transport error.
+pub fn gdb_net_done(s: GdbNetSession) -> bool {
+    if s.closed || s.server.closed {
+        return true
+    }
+    (s.server.state is .Detached) || (s.server.state is .Exited)
+}
+
+/// Feeds inbound bytes into the GDB server and drains outbound wire strings.
+/// Enforces frame/total-byte caps without trapping; oversized input closes the session.
+pub fn gdb_net_ingest(mut s: GdbNetSession, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s.closed {
+        return out
+    }
+    if s.server.closed {
+        s.closed = true
+        s.close_reason = "server closed"
+        return out
+    }
+    if bytes.len() == 0 {
+        return out
+    }
+    if bytes.len() > s.config.max_frame_bytes {
+        s.closed = true
+        s.close_reason = "frame too large"
+        s.server.closed = true
+        return out
+    }
+    if s.bytes_in > s.config.max_total_bytes
+        || bytes.len() > s.config.max_total_bytes - s.bytes_in {
+        s.closed = true
+        s.close_reason = "connection byte limit"
+        s.server.closed = true
+        return out
+    }
+    s.bytes_in += bytes.len()
+    let _ = engine.gdb_server_feed(mut s.server, bytes)
+    while engine.gdb_server_take_packet(mut s.server) is .Some(wire) {
+        s.packets_out += 1
+        s.bytes_out += wire.len()
+        out.push(wire)
+    }
+    if s.server.pending.len() > s.config.max_frame_bytes {
+        s.closed = true
+        s.close_reason = "frame too large"
+        s.server.closed = true
+    } else if s.server.closed {
+        s.closed = true
+        s.close_reason = "server closed"
+    }
+    out
+}
+
+priv fn gdb_net_timeout_ns(ms: u64) -> u64 {
+    // Cap at one day so the millisecond->nanosecond conversion cannot overflow.
+    if ms > 86_400_000 {
+        86_400_000_000_000
+    } else {
+        ms * 1_000_000
+    }
+}
+
+priv fn gdb_net_range_kind(kind: str) -> bool {
+    kind == "LOAD" || kind == "SECTION" || kind == "SEGMENT"
+}
+
+priv fn gdb_net_section_kind(kind: str) -> bool {
+    !(kind == "NOBITS") && !(kind == "ZEROFILL") && !(kind == "BSS") && !(kind == "NULL")
+}
+
+priv fn gdb_net_pack_registers(regs: Vec<(str, u64)>, le: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let max_count = engine.MAX_GDB_SERVER_REGISTERS / 8
+    let limit = if regs.len() > max_count { max_count } else { regs.len() }
+    let i: u64 = 0
+    while i < limit {
+        let value = regs[i].1
+        if le {
+            out.push_u64_le(value)
+        } else {
+            out.push_u64_be(value)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a static backend over a core dump's registers/threads and bounded mapped memory.
+pub fn gdb_net_backend_from_core(img: engine.Image, core: engine.CoreDebug) -> engine.GdbServerBackend {
+    let b = engine.GdbServerBackend.new()
+    if !core.valid {
+        return b
+    }
+    b.byte_order = if core.little_endian { .Little } else { .Big }
+    if core.threads.len() > 0 {
+        let threads: Vec<u32> = Vec.new()
+        for i in 0..core.threads.len() {
+            if threads.len() >= engine.MAX_GDB_SERVER_THREADS {
+                break
+            }
+            threads.push(core.threads[i].tid)
+        }
+        if threads.len() > 0 {
+            b.threads = threads
+            b.selected_thread = b.threads[0]
+        }
+    }
+    for i in 0..core.threads.len() {
+        let regs = core.threads[i].registers
+        if regs.len() > 0 {
+            b.registers = gdb_net_pack_registers(regs, core.little_endian)
+            break
+        }
+    }
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let have = false
+    for i in 0..core.maps.len() {
+        let m = core.maps[i]
+        if m.end <= m.start || m.offset >= img.data.len() {
+            continue
+        }
+        let file_len = img.data.len() - m.offset
+        let span = if m.end - m.start < file_len { m.end - m.start } else { file_len }
+        if span == 0 || m.start > std.u64.MAX - span {
+            continue
+        }
+        let end = m.start + span
+        if !have {
+            lo = m.start
+            hi = end
+            have = true
+        } else {
+            if m.start < lo { lo = m.start }
+            if end > hi { hi = end }
+        }
+    }
+    if !have {
+        return b
+    }
+    let want = hi - lo
+    let win = if want > GDB_NET_MAX_BACKEND_MEMORY { GDB_NET_MAX_BACKEND_MEMORY } else { want }
+    b.mem_base = lo
+    b.memory = Vec.filled<u8>(win, 0)
+    for i in 0..core.maps.len() {
+        let m = core.maps[i]
+        if m.end <= m.start || m.offset >= img.data.len() || m.start < lo {
+            continue
+        }
+        let dst = m.start - lo
+        if dst >= win {
+            continue
+        }
+        let file_len = img.data.len() - m.offset
+        let span = if m.end - m.start < file_len { m.end - m.start } else { file_len }
+        if span == 0 {
+            continue
+        }
+        let room = win - dst
+        let count = if span < room { span } else { room }
+        if count > 0 {
+            std.Vec.copy_from_slice(mut b.memory, dst, img.data.view_of(), m.offset, count)
+        }
+    }
+    b
+}
+
+/// Builds a static backend from an ELF core dump or a regular binary image.
+/// Core dumps use `gdb_net_backend_from_core`; other images expose loadable segments/sections
+/// in a bounded contiguous memory window and leave registers empty.
+pub fn gdb_net_backend_from_image(img: engine.Image) -> engine.GdbServerBackend {
+    let core = engine.load_core_debug(img)
+    if core.valid {
+        return gdb_net_backend_from_core(img, core)
+    }
+    let b = engine.GdbServerBackend.new()
+    let use_segments = img.segments.len() > 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let have = false
+    if use_segments {
+        for i in 0..img.segments.len() {
+            let seg = img.segments[i]
+            if seg.size == 0 || !gdb_net_range_kind(seg.kind) || seg.offset >= img.data.len() {
+                continue
+            }
+            let file_len = img.data.len() - seg.offset
+            let span = if seg.size < file_len { seg.size } else { file_len }
+            if span == 0 || seg.addr > std.u64.MAX - span {
+                continue
+            }
+            let end = seg.addr + span
+            if !have {
+                lo = seg.addr
+                hi = end
+                have = true
+            } else {
+                if seg.addr < lo { lo = seg.addr }
+                if end > hi { hi = end }
+            }
+        }
+    }
+    if !use_segments || !have {
+        lo = 0
+        hi = 0
+        have = false
+        for i in 0..img.sections.len() {
+            let sec = img.sections[i]
+            if sec.size == 0 || !gdb_net_section_kind(sec.kind) || sec.offset >= img.data.len() {
+                continue
+            }
+            let file_len = img.data.len() - sec.offset
+            let span = if sec.size < file_len { sec.size } else { file_len }
+            if span == 0 || sec.addr > std.u64.MAX - span {
+                continue
+            }
+            let end = sec.addr + span
+            if !have {
+                lo = sec.addr
+                hi = end
+                have = true
+            } else {
+                if sec.addr < lo { lo = sec.addr }
+                if end > hi { hi = end }
+            }
+        }
+    }
+    if !have {
+        return b
+    }
+    let want = hi - lo
+    let win = if want > GDB_NET_MAX_BACKEND_MEMORY { GDB_NET_MAX_BACKEND_MEMORY } else { want }
+    b.mem_base = lo
+    b.memory = Vec.filled<u8>(win, 0)
+    if use_segments {
+        for i in 0..img.segments.len() {
+            let seg = img.segments[i]
+            if seg.size == 0 || !gdb_net_range_kind(seg.kind) || seg.offset >= img.data.len() || seg.addr < lo {
+                continue
+            }
+            let dst = seg.addr - lo
+            if dst >= win {
+                continue
+            }
+            let file_len = img.data.len() - seg.offset
+            let span = if seg.size < file_len { seg.size } else { file_len }
+            if span == 0 {
+                continue
+            }
+            let room = win - dst
+            let count = if span < room { span } else { room }
+            if count > 0 {
+                std.Vec.copy_from_slice(mut b.memory, dst, img.data.view_of(), seg.offset, count)
+            }
+        }
+    } else {
+        for i in 0..img.sections.len() {
+            let sec = img.sections[i]
+            if sec.size == 0 || !gdb_net_section_kind(sec.kind) || sec.offset >= img.data.len() || sec.addr < lo {
+                continue
+            }
+            let dst = sec.addr - lo
+            if dst >= win {
+                continue
+            }
+            let file_len = img.data.len() - sec.offset
+            let span = if sec.size < file_len { sec.size } else { file_len }
+            if span == 0 {
+                continue
+            }
+            let room = win - dst
+            let count = if span < room { span } else { room }
+            if count > 0 {
+                std.Vec.copy_from_slice(mut b.memory, dst, img.data.view_of(), sec.offset, count)
+            }
+        }
+    }
+    b
+}
+
+/// Loads a bounded file from disk and builds the static GDB backend for it.
+pub fn gdb_net_load_backend(path: str) -> Result<engine.GdbServerBackend, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("gdb backend path is empty")
+    }
+    let data = try { std.sys.Fs.read_regular_bounded(path, GDB_NET_MAX_BACKEND_FILE + 1)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("cannot read ${path}: ${kind.message()}")
+        }
+    }
+    if data.len() > GDB_NET_MAX_BACKEND_FILE {
+        return .Err("${path} exceeds ${GDB_NET_MAX_BACKEND_FILE} byte cap")
+    }
+    let bytes = std.bytes.Bytes.into_vec(move data)
+    let img = engine.Image.from_bytes(path, move bytes)
+    .Ok(gdb_net_backend_from_image(img))
+}
+
+/// Serves one accepted connection until detach/exit/EOF/timeout/cap, then closes `conn`.
+pub fn gdb_net_serve_conn(
+    move conn: std.os.Fd,
+    backend: engine.GdbServerBackend,
+    config: GdbNetConfig,
+) -> GdbNetSession needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move conn)
+    let session = GdbNetSession.new(backend, config)
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(
+        mut poll,
+        conn.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let scratch = std.bytes.Bytes.with_capacity(GDB_NET_READ_CHUNK)
+    while !gdb_net_done(session) {
+        events.clear()
+        let ready = std.sys.Poll.wait(
+            mut poll,
+            mut events,
+            Option.Some(gdb_net_timeout_ns(config.timeout_ms)),
+        )?
+        if ready == 0 {
+            session.closed = true
+            session.close_reason = "idle timeout"
+            break
+        }
+        scratch.clear()
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(conn, mut scratch, GDB_NET_READ_CHUNK)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                session.closed = true
+                session.close_reason = kind.message()
+                Option.None
+            }
+        }
+        let .Some(n) = got else { break }
+        if n == 0 {
+            break
+        }
+        let out = gdb_net_ingest(mut session, scratch.view_of())
+        let keep_going = for wire in out {
+            let ok = try {
+                std.sys.Net.send(conn, wire)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    session.closed = true
+                    session.close_reason = kind.message()
+                    false
+                }
+            }
+            if !ok {
+                break false
+            }
+        } else {
+            true
+        }
+        if !keep_going {
+            break
+        }
+    }
+    session
+}
+
+/// Waits up to `config.timeout_ms` for one connection, serves it and returns its session.
+/// Returns `.None` when the accept poll times out.
+pub fn gdb_net_serve_once(
+    listener: std.os.Fd,
+    backend: engine.GdbServerBackend,
+    config: GdbNetConfig,
+) -> Option<GdbNetSession> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(
+        mut poll,
+        listener.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let ready = std.sys.Poll.wait(
+        mut poll,
+        mut events,
+        Option.Some(gdb_net_timeout_ns(config.timeout_ms)),
+    )?
+    if ready == 0 {
+        return .None
+    }
+    let conn = std.sys.Net.accept(listener)?
+    .Some(gdb_net_serve_conn(move conn, backend, config)?)
+}
+
+/// Accepts and serves up to `config.max_connections` connections sequentially.
+pub fn gdb_net_run(
+    listener: std.os.Fd,
+    backend: engine.GdbServerBackend,
+    config: GdbNetConfig,
+) -> GdbNetStats needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let totals = GdbNetStats { connections: 0, bytes_in: 0, bytes_out: 0, packets_out: 0 }
+    while totals.connections < config.max_connections {
+        let got = gdb_net_serve_once(listener, backend, config)?
+        if got is .Some(session) {
+            totals.connections += 1
+            totals.bytes_in += session.bytes_in
+            totals.bytes_out += session.bytes_out
+            totals.packets_out += session.packets_out
+        }
+    }
+    totals
+}
