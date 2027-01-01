@@ -1,0 +1,753 @@
+/// Pure Linux AArch64 live-debug backend model and Linux ptrace/regset/hardware-debug
+/// primitives, layered on the register helpers in `aarch64.blood`.
+///
+/// Linux AArch64 layouts assumed here (little-endian, 64-bit):
+/// - `user_pt_regs` / `PTRACE_GETREGSET(NT_PRSTATUS)` register block: `x0..x30`, `sp`, `pc`,
+///   `pstate` as 34 `u64` words = 272 bytes (`aarch64_prstatus_regs_encode`/`decode`).
+/// - ELF core note `NT_PRSTATUS` payload (`struct elf_prstatus`, 392 bytes):
+///   `elf_siginfo` (`si_signo`, `si_code`, `si_errno` i32s at 0/4/8), `pr_cursig` u16 at 12,
+///   2 pad bytes, `pr_sigpend`/`pr_sighold` u64 at 16/24, `pr_pid`/`pr_ppid`/`pr_pgrp`/`pr_sid`
+///   i32 at 32/36/40/44, four `timeval`s (two i64 each) at 48/64/80/96, `pr_reg` (272-byte
+///   register block) at 112, `pr_fpvalid` i32 at 384 and 4 zero pad bytes to 392.
+/// - Linux ptrace `PTRACE_GETREGSET`/`SETREGSET` take the note type as `addr` and a pointer to
+///   a 64-bit `struct iovec { void *iov_base; size_t iov_len }` (16 little-endian bytes) as
+///   `data`. `NT_FPREGSET` is note type 2; AArch64 hardware break/watch regsets use
+///   `NT_ARM_HW_BREAK`/`NT_ARM_HW_WATCH` (`user_hwdebug_state`, 16 register pairs).
+/// - Hardware debug controls: DBGBCR E bit 0, PMC bits 2:1, BAS bits 8:5 (`0b1111` = A64
+///   address match), BT bits 23:20 (0 = unlinked instruction address); DBGWCR E bit 0, PAC
+///   bits 2:1, LSC bits 4:3 (read 1 / write 2 / read-write 3), BAS bits 12:5 selecting bytes
+///   in the 8-byte window of DBGWVR. Privilege code 1 = EL1, 2 = EL0, 3 = EL0+EL1.
+///
+/// Everything in this file is pure and unit-testable on any host. Actual ptrace syscalls,
+/// `user_hwdebug_state` transfers and live AArch64 register reads still require an AArch64
+/// Linux host and a host-backed tracer; this layer only models the encodings and state.
+namespace blure.debug
+
+/// Linux `PTRACE_GETREGSET`.
+pub const PTRACE_GETREGSET: u32 = 0x4204
+/// Linux `PTRACE_SETREGSET`.
+pub const PTRACE_SETREGSET: u32 = 0x4205
+/// ELF note type for general-purpose registers.
+pub const NT_PRSTATUS: u32 = 1
+/// ELF note type for floating-point/SIMD registers.
+pub const NT_FPREGSET: u32 = 2
+/// AArch64 hardware breakpoint regset note type.
+pub const NT_ARM_HW_BREAK: u32 = 0x402
+/// AArch64 hardware watchpoint regset note type.
+pub const NT_ARM_HW_WATCH: u32 = 0x403
+
+/// Size of a Linux 64-bit `struct iovec` (`base` u64 + `len` u64).
+pub const AARCH64_IOVEC_BYTES: u64 = 16
+/// Size of the 272-byte AArch64 `user_pt_regs` register block.
+pub const AARCH64_PRSTATUS_REGS_BYTES: u64 = 272
+/// Size of the 392-byte 64-bit `struct elf_prstatus` payload.
+pub const AARCH64_PRSTATUS_BYTES: u64 = 392
+/// Number of hardware breakpoint/watchpoint register pairs in `user_hwdebug_state`.
+pub const AARCH64_HWDEBUG_SLOTS: u64 = 16
+
+/// The first 12 bytes of `elf_prstatus` (`struct elf_siginfo`).
+@derive(Copy, Eq, Show)
+pub struct Aarch64Siginfo {
+    pub signo: i32
+    pub code: i32
+    pub errno: i32
+}
+
+/// A 64-bit Linux `struct timeval` (`long tv_sec`, `long tv_usec`).
+@derive(Copy, Eq, Show)
+pub struct Aarch64Timeval {
+    pub sec: i64
+    pub usec: i64
+}
+
+/// Decoded Linux AArch64 `struct elf_prstatus` (392 bytes little-endian).
+@derive(Eq, Show)
+pub struct Aarch64Prstatus {
+    pub info: Aarch64Siginfo
+    pub cursig: u16
+    pub sigpend: u64
+    pub sighold: u64
+    pub pid: i32
+    pub ppid: i32
+    pub pgrp: i32
+    pub sid: i32
+    pub utime: Aarch64Timeval
+    pub stime: Aarch64Timeval
+    pub cutime: Aarch64Timeval
+    pub cstime: Aarch64Timeval
+    pub regs: Aarch64Regs
+    pub fpvalid: i32
+}
+
+/// A zeroed `elf_prstatus` with zeroed registers.
+pub fn aarch64_prstatus_zero() -> Aarch64Prstatus {
+    Aarch64Prstatus {
+        info: Aarch64Siginfo { signo: 0, code: 0, errno: 0 },
+        cursig: 0,
+        sigpend: 0,
+        sighold: 0,
+        pid: 0,
+        ppid: 0,
+        pgrp: 0,
+        sid: 0,
+        utime: Aarch64Timeval { sec: 0, usec: 0 },
+        stime: Aarch64Timeval { sec: 0, usec: 0 },
+        cutime: Aarch64Timeval { sec: 0, usec: 0 },
+        cstime: Aarch64Timeval { sec: 0, usec: 0 },
+        regs: aarch64_regs_zero(),
+        fpvalid: 0,
+    }
+}
+
+priv fn a64l_push_u16_le(mut out: Vec<u8>, value: u16) {
+    let v = value.to_u32()
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+}
+
+priv fn a64l_push_u32_le(mut out: Vec<u8>, value: u32) {
+    let v = value.to_u64()
+    let k: u64 = 0
+    while k < 4 {
+        out.push(((v >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+priv fn a64l_push_i32_le(mut out: Vec<u8>, value: i32) {
+    let raw = (value.to_i64().to_u64() & 0xffffffff).to_u32()
+    a64l_push_u32_le(mut out, raw)
+}
+
+priv fn a64l_push_u64_le(mut out: Vec<u8>, value: u64) {
+    let k: u64 = 0
+    while k < 8 {
+        out.push(((value >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+priv fn a64l_push_i64_le(mut out: Vec<u8>, value: i64) {
+    a64l_push_u64_le(mut out, value.to_u64())
+}
+
+priv fn a64l_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    let v = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+    v.to_u16()
+}
+
+priv fn a64l_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        v = v | (bytes[at + k].to_u32() << (k * 8).to_u32())
+        k += 1
+    }
+    v
+}
+
+priv fn a64l_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        v = v | (bytes[at + k].to_u64() << (k * 8))
+        k += 1
+    }
+    v
+}
+
+/// Encodes the 272-byte `user_pt_regs` register block (`x0..x30`, `sp`, `pc`, `pstate`).
+pub fn aarch64_prstatus_regs_encode(r: Aarch64Regs) -> Vec<u8> {
+    aarch64_serialize_regs(r)
+}
+
+/// Decodes exactly 272 bytes of the `user_pt_regs` register block; other lengths return `.None`.
+pub fn aarch64_prstatus_regs_decode(bytes: [u8]) -> Option<Aarch64Regs> {
+    aarch64_deserialize_regs(bytes)
+}
+
+/// Reads a register by name/alias (`xN`, `wN`, `sp`, `pc`, `pstate`, `lr`, `fp`, `xzr`, `wzr`)
+/// from the `prstatus` register block, following `aarch64.blood` naming rules.
+pub fn aarch64_prstatus_reg(ps: Aarch64Prstatus, name: str) -> Option<u64> {
+    aarch64_reg_by_name(ps.regs, name)
+}
+
+/// Returns a copy of `ps` with the named register updated (`wN` zeroes the upper 32 bits; zero
+/// registers and unknown names are rejected), leaving the input untouched.
+pub fn aarch64_prstatus_set_reg(ps: Aarch64Prstatus, name: str, value: u64) -> Result<Aarch64Prstatus, str> {
+    let regs = match aarch64_set_reg(ps.regs, name, value) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let out = ps
+    out.regs = regs
+    .Ok(out)
+}
+
+/// Serializes `ps` as the 392-byte little-endian Linux 64-bit `struct elf_prstatus` note payload.
+pub fn aarch64_prstatus_encode(ps: Aarch64Prstatus) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(AARCH64_PRSTATUS_BYTES)
+    a64l_push_i32_le(mut out, ps.info.signo)
+    a64l_push_i32_le(mut out, ps.info.code)
+    a64l_push_i32_le(mut out, ps.info.errno)
+    a64l_push_u16_le(mut out, ps.cursig)
+    a64l_push_u16_le(mut out, 0)
+    a64l_push_u64_le(mut out, ps.sigpend)
+    a64l_push_u64_le(mut out, ps.sighold)
+    a64l_push_i32_le(mut out, ps.pid)
+    a64l_push_i32_le(mut out, ps.ppid)
+    a64l_push_i32_le(mut out, ps.pgrp)
+    a64l_push_i32_le(mut out, ps.sid)
+    a64l_push_i64_le(mut out, ps.utime.sec)
+    a64l_push_i64_le(mut out, ps.utime.usec)
+    a64l_push_i64_le(mut out, ps.stime.sec)
+    a64l_push_i64_le(mut out, ps.stime.usec)
+    a64l_push_i64_le(mut out, ps.cutime.sec)
+    a64l_push_i64_le(mut out, ps.cutime.usec)
+    a64l_push_i64_le(mut out, ps.cstime.sec)
+    a64l_push_i64_le(mut out, ps.cstime.usec)
+    let regs = aarch64_prstatus_regs_encode(ps.regs)
+    let i: u64 = 0
+    while i < regs.len() {
+        out.push(regs[i])
+        i += 1
+    }
+    a64l_push_i32_le(mut out, ps.fpvalid)
+    a64l_push_u32_le(mut out, 0)
+    out
+}
+
+/// Decodes the 392-byte little-endian Linux 64-bit `struct elf_prstatus` note payload. Any
+/// other length returns `.None`; padding bytes are ignored on decode and written as zero.
+pub fn aarch64_prstatus_decode(bytes: [u8]) -> Option<Aarch64Prstatus> {
+    if bytes.len() != AARCH64_PRSTATUS_BYTES {
+        return .None
+    }
+    let regs = match aarch64_prstatus_regs_decode(bytes[112..384]) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let ps = Aarch64Prstatus {
+        info: Aarch64Siginfo {
+            signo: a64l_read_u32_le(bytes, 0).to_i32(),
+            code: a64l_read_u32_le(bytes, 4).to_i32(),
+            errno: a64l_read_u32_le(bytes, 8).to_i32(),
+        },
+        cursig: a64l_read_u16_le(bytes, 12),
+        sigpend: a64l_read_u64_le(bytes, 16),
+        sighold: a64l_read_u64_le(bytes, 24),
+        pid: a64l_read_u32_le(bytes, 32).to_i32(),
+        ppid: a64l_read_u32_le(bytes, 36).to_i32(),
+        pgrp: a64l_read_u32_le(bytes, 40).to_i32(),
+        sid: a64l_read_u32_le(bytes, 44).to_i32(),
+        utime: Aarch64Timeval { sec: a64l_read_u64_le(bytes, 48).to_i64(), usec: a64l_read_u64_le(bytes, 56).to_i64() },
+        stime: Aarch64Timeval { sec: a64l_read_u64_le(bytes, 64).to_i64(), usec: a64l_read_u64_le(bytes, 72).to_i64() },
+        cutime: Aarch64Timeval { sec: a64l_read_u64_le(bytes, 80).to_i64(), usec: a64l_read_u64_le(bytes, 88).to_i64() },
+        cstime: Aarch64Timeval { sec: a64l_read_u64_le(bytes, 96).to_i64(), usec: a64l_read_u64_le(bytes, 104).to_i64() },
+        regs,
+        fpvalid: a64l_read_u32_le(bytes, 384).to_i32(),
+    }
+    .Some(ps)
+}
+
+/// Linux 64-bit `struct iovec` (`iov_base`, `iov_len`).
+@derive(Copy, Eq, Show)
+pub struct Aarch64Iovec {
+    pub base: u64
+    pub len: u64
+}
+
+/// Encodes `iov` as the 16-byte little-endian 64-bit Linux iovec layout (`base`, then `len`).
+pub fn aarch64_iovec_encode(iov: Aarch64Iovec) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(AARCH64_IOVEC_BYTES)
+    a64l_push_u64_le(mut out, iov.base)
+    a64l_push_u64_le(mut out, iov.len)
+    out
+}
+
+/// Decodes exactly 16 little-endian iovec bytes; other lengths return `.None`.
+pub fn aarch64_iovec_decode(bytes: [u8]) -> Option<Aarch64Iovec> {
+    if bytes.len() != AARCH64_IOVEC_BYTES {
+        return .None
+    }
+    .Some(Aarch64Iovec { base: a64l_read_u64_le(bytes, 0), len: a64l_read_u64_le(bytes, 8) })
+}
+
+/// One modeled `PTRACE_GETREGSET`/`SETREGSET` call description.
+@derive(Copy, Eq, Show)
+pub struct Aarch64RegsetRequest {
+    pub request: u32
+    pub note: u32
+    pub pid: i32
+    pub iovec: Aarch64Iovec
+}
+
+priv fn a64l_note_supported(note: u32) -> bool {
+    note == NT_PRSTATUS || note == NT_FPREGSET || note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH
+}
+
+priv fn a64l_regset_request(
+    request: u32,
+    pid: i32,
+    note: u32,
+    iov: Aarch64Iovec,
+) -> Result<Aarch64RegsetRequest, str> {
+    if pid <= 0 {
+        return .Err("pid must be positive")
+    }
+    if !a64l_note_supported(note) {
+        return .Err("unsupported regset note type: ${note}")
+    }
+    if iov.base == 0 {
+        return .Err("regset iovec base must be nonzero")
+    }
+    if iov.len == 0 {
+        return .Err("regset iovec length must be nonzero")
+    }
+    .Ok(Aarch64RegsetRequest { request, note, pid, iovec: iov })
+}
+
+/// Builds a validated `PTRACE_GETREGSET` request for `pid`, note type and iovec.
+pub fn aarch64_regset_request_get(pid: i32, note: u32, iov: Aarch64Iovec) -> Result<Aarch64RegsetRequest, str> {
+    a64l_regset_request(PTRACE_GETREGSET, pid, note, iov)
+}
+
+/// Builds a validated `PTRACE_SETREGSET` request for `pid`, note type and iovec.
+pub fn aarch64_regset_request_set(pid: i32, note: u32, iov: Aarch64Iovec) -> Result<Aarch64RegsetRequest, str> {
+    a64l_regset_request(PTRACE_SETREGSET, pid, note, iov)
+}
+
+/// Deterministic 32-byte model encoding (not a kernel struct): little-endian `request` u32 at
+/// 0, `note` u32 at 4, `pid` i32 at 8, zero pad u32 at 12, `iovec.base` u64 at 16,
+/// `iovec.len` u64 at 24. Real ptrace calls pass the four values as register arguments instead.
+pub fn aarch64_regset_request_encode(req: Aarch64RegsetRequest) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    a64l_push_u32_le(mut out, req.request)
+    a64l_push_u32_le(mut out, req.note)
+    a64l_push_i32_le(mut out, req.pid)
+    a64l_push_u32_le(mut out, 0)
+    a64l_push_u64_le(mut out, req.iovec.base)
+    a64l_push_u64_le(mut out, req.iovec.len)
+    out
+}
+
+/// Decodes the 32-byte model encoding, validating request/note/pid/iovec and zero padding.
+pub fn aarch64_regset_request_decode(bytes: [u8]) -> Option<Aarch64RegsetRequest> {
+    if bytes.len() != 32 {
+        return .None
+    }
+    if a64l_read_u32_le(bytes, 12) != 0 {
+        return .None
+    }
+    let request = a64l_read_u32_le(bytes, 0)
+    if request != PTRACE_GETREGSET && request != PTRACE_SETREGSET {
+        return .None
+    }
+    let note = a64l_read_u32_le(bytes, 4)
+    if !a64l_note_supported(note) {
+        return .None
+    }
+    let pid = a64l_read_u32_le(bytes, 8).to_i32()
+    if pid <= 0 {
+        return .None
+    }
+    let base = a64l_read_u64_le(bytes, 16)
+    let len = a64l_read_u64_le(bytes, 24)
+    if base == 0 || len == 0 {
+        return .None
+    }
+    .Some(Aarch64RegsetRequest {
+        request,
+        note,
+        pid,
+        iovec: Aarch64Iovec { base, len },
+    })
+}
+
+/// AArch64 debug exception-level selection (DBGBCR.PMC / DBGWCR.PAC bits 2:1).
+@derive(Copy, Eq, Show)
+pub enum Aarch64Privilege {
+    El0
+    El1
+    Both
+}
+
+/// AArch64 watchpoint access type (DBGWCR.LSC bits 4:3).
+@derive(Copy, Eq, Show)
+pub enum Aarch64WatchAccess {
+    Read
+    Write
+    ReadWrite
+}
+
+/// One hardware breakpoint slot specification (`DBGBVRn`/`DBGBCRn` pair).
+@derive(Copy, Eq, Show)
+pub struct Aarch64BreakpointSpec {
+    pub slot: u8
+    pub enabled: bool
+    pub privilege: Aarch64Privilege
+    pub addr: u64
+}
+
+/// One hardware watchpoint slot specification (`DBGWVRn`/`DBGWCRn` pair).
+@derive(Copy, Eq, Show)
+pub struct Aarch64WatchpointSpec {
+    pub slot: u8
+    pub enabled: bool
+    pub privilege: Aarch64Privilege
+    pub access: Aarch64WatchAccess
+    pub length: u8
+    pub addr: u64
+}
+
+/// Encoded hardware debug slot: `address` is DBGBVR/DBGWVR and `control` is DBGBCR/DBGWCR.
+@derive(Copy, Eq, Show)
+pub struct Aarch64HwDebugReg {
+    pub slot: u8
+    pub address: u64
+    pub control: u32
+}
+
+priv fn a64l_priv_code(p: Aarch64Privilege) -> u32 {
+    match p {
+        .El0 => 2
+        .El1 => 1
+        .Both => 3
+    }
+}
+
+priv fn a64l_priv_decode(code: u32) -> Option<Aarch64Privilege> {
+    if code == 1 {
+        .Some(.El1)
+    } else if code == 2 {
+        .Some(.El0)
+    } else if code == 3 {
+        .Some(.Both)
+    } else {
+        .None
+    }
+}
+
+priv fn a64l_watch_access_code(access: Aarch64WatchAccess) -> u32 {
+    match access {
+        .Read => 1
+        .Write => 2
+        .ReadWrite => 3
+    }
+}
+
+priv fn a64l_watch_access_decode(code: u32) -> Option<Aarch64WatchAccess> {
+    if code == 1 {
+        .Some(.Read)
+    } else if code == 2 {
+        .Some(.Write)
+    } else if code == 3 {
+        .Some(.ReadWrite)
+    } else {
+        .None
+    }
+}
+
+/// Computes the 8-bit DBGWCR.BAS field for power-of-two length (1/2/4/8) and aligned address,
+/// rejecting unsupported lengths, misalignment and address-range overflow.
+priv fn a64l_watch_bas(length: u8, addr: u64) -> Option<u32> {
+    let ok = length == 1 || length == 2 || length == 4 || length == 8
+    if !ok {
+        return .None
+    }
+    let align = length.to_u64()
+    if (addr & (align - 1)) != 0 {
+        return .None
+    }
+    if addr > std.u64.MAX - (align - 1) {
+        return .None
+    }
+    let offset = (addr & 7).to_u32()
+    let one: u32 = 1
+    let bits = (one << length.to_u32()) - 1
+    let bas = (bits << offset) & 0xff
+    if bas == 0 {
+        return .None
+    }
+    .Some(bas)
+}
+
+/// Recovers the watch length from BAS and the watched address; rejects non-contiguous BAS,
+/// misaligned addresses and addresses that disagree with the selected byte window.
+priv fn a64l_watch_len_decode(bas: u32, addr: u64) -> Option<u8> {
+    let lens: [u8; 4] = [1, 2, 4, 8]
+    for len in lens {
+        let align = len.to_u64()
+        if (addr & (align - 1)) != 0 {
+            continue
+        }
+        if addr > std.u64.MAX - (align - 1) {
+            continue
+        }
+        let offset: u64 = addr & 7
+        if offset + align > 8 {
+            continue
+        }
+        let one: u32 = 1
+        let bits = (one << len.to_u32()) - 1
+        let expected = (bits << offset.to_u32()) & 0xff
+        if bas == expected && bas != 0 {
+            return .Some(len)
+        }
+    }
+    .None
+}
+
+/// Encodes an AArch64 hardware breakpoint control word (DBGBCR): E bit 0, PMC bits 2:1,
+/// BAS=0b1111 (A64 address match) at bits 8:5, with slot 0..=15 and 4-byte address alignment.
+pub fn aarch64_break_control_encode(spec: Aarch64BreakpointSpec) -> Result<u32, str> {
+    if spec.slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("breakpoint slot must be 0..=15")
+    }
+    if (spec.addr & 3) != 0 {
+        return .Err("breakpoint address must be 4-byte aligned")
+    }
+    let e: u32 = if spec.enabled { 1 } else { 0 }
+    let pmc = a64l_priv_code(spec.privilege)
+    let bas: u32 = 0xf << 5
+    .Ok(e | (pmc << 1) | bas)
+}
+
+/// Decodes a breakpoint control word/address/slot; rejects reserved bits, non-A64 BAS, bad
+/// privilege, unaligned address or out-of-range slot.
+pub fn aarch64_break_control_decode(control: u32, address: u64, slot: u8) -> Option<Aarch64BreakpointSpec> {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .None
+    }
+    if (address & 3) != 0 {
+        return .None
+    }
+    if (control & 0xfffffe18) != 0 {
+        return .None
+    }
+    if ((control >> 5) & 0xf) != 0xf {
+        return .None
+    }
+    let .Some(privilege) = a64l_priv_decode((control >> 1) & 3) else { return .None }
+    .Some(Aarch64BreakpointSpec {
+        slot,
+        enabled: (control & 1) != 0,
+        privilege,
+        addr: address,
+    })
+}
+
+/// Encodes an AArch64 hardware watchpoint control word (DBGWCR): E bit 0, PAC bits 2:1, LSC
+/// bits 4:3, BAS bits 12:5 for a power-of-two length (1/2/4/8) and aligned address in 0..=15.
+pub fn aarch64_watch_control_encode(spec: Aarch64WatchpointSpec) -> Result<u32, str> {
+    if spec.slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("watchpoint slot must be 0..=15")
+    }
+    let .Some(bas) = a64l_watch_bas(spec.length, spec.addr) else {
+        return .Err("invalid watchpoint length or address alignment")
+    }
+    let e: u32 = if spec.enabled { 1 } else { 0 }
+    let pac = a64l_priv_code(spec.privilege)
+    let lsc = a64l_watch_access_code(spec.access)
+    .Ok(e | (pac << 1) | (lsc << 3) | (bas << 5))
+}
+
+/// Decodes a watchpoint control word/address/slot; rejects reserved bits, bad privilege or
+/// access type, non-contiguous/mismatched BAS, unaligned/overflowing addresses and bad slots.
+pub fn aarch64_watch_control_decode(
+    control: u32,
+    address: u64,
+    slot: u8,
+) -> Option<Aarch64WatchpointSpec> {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .None
+    }
+    if (control & 0xffffe000) != 0 {
+        return .None
+    }
+    let .Some(privilege) = a64l_priv_decode((control >> 1) & 3) else { return .None }
+    let .Some(access) = a64l_watch_access_decode((control >> 3) & 3) else { return .None }
+    let bas = (control >> 5) & 0xff
+    let .Some(length) = a64l_watch_len_decode(bas, address) else { return .None }
+    .Some(Aarch64WatchpointSpec {
+        slot,
+        enabled: (control & 1) != 0,
+        privilege,
+        access,
+        length,
+        addr: address,
+    })
+}
+
+/// Encodes a breakpoint spec into its DBGBVR value and DBGBCR control pair.
+pub fn aarch64_breakpoint_encode(spec: Aarch64BreakpointSpec) -> Result<Aarch64HwDebugReg, str> {
+    let control = match aarch64_break_control_encode(spec) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(Aarch64HwDebugReg { slot: spec.slot, address: spec.addr, control })
+}
+
+/// Decodes a breakpoint value/control pair back into a validated breakpoint spec.
+pub fn aarch64_breakpoint_decode(reg: Aarch64HwDebugReg) -> Option<Aarch64BreakpointSpec> {
+    aarch64_break_control_decode(reg.control, reg.address, reg.slot)
+}
+
+/// Encodes a watchpoint spec into its DBGWVR value and DBGWCR control pair.
+pub fn aarch64_watchpoint_encode(spec: Aarch64WatchpointSpec) -> Result<Aarch64HwDebugReg, str> {
+    let control = match aarch64_watch_control_encode(spec) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(Aarch64HwDebugReg { slot: spec.slot, address: spec.addr, control })
+}
+
+/// Decodes a watchpoint value/control pair back into a validated watchpoint spec.
+pub fn aarch64_watchpoint_decode(reg: Aarch64HwDebugReg) -> Option<Aarch64WatchpointSpec> {
+    aarch64_watch_control_decode(reg.control, reg.address, reg.slot)
+}
+
+/// Pure AArch64 live-debug backend model: current thread register/prstatus snapshot plus the
+/// declared hardware breakpoint and watchpoint slots. Host ptrace I/O is intentionally separate.
+@derive(Eq, Show)
+pub struct Aarch64DebugBackend {
+    pub prstatus: Aarch64Prstatus
+    pub breakpoints: Vec<Aarch64BreakpointSpec>
+    pub watchpoints: Vec<Aarch64WatchpointSpec>
+}
+
+/// Zeroed backend model with no hardware debug slots configured.
+pub fn Aarch64DebugBackend.new() -> Aarch64DebugBackend {
+    Aarch64DebugBackend {
+        prstatus: aarch64_prstatus_zero(),
+        breakpoints: Vec.new(),
+        watchpoints: Vec.new(),
+    }
+}
+
+/// Builds a backend model from a decoded 392-byte NT_PRSTATUS payload; `.None` when malformed.
+pub fn aarch64_backend_from_prstatus(bytes: [u8]) -> Option<Aarch64DebugBackend> {
+    let .Some(ps) = aarch64_prstatus_decode(bytes) else { return .None }
+    .Some(Aarch64DebugBackend {
+        prstatus: ps,
+        breakpoints: Vec.new(),
+        watchpoints: Vec.new(),
+    })
+}
+
+/// Reads a register/alias from the backend's current prstatus register block.
+pub fn aarch64_backend_reg(b: Aarch64DebugBackend, name: str) -> Option<u64> {
+    aarch64_prstatus_reg(b.prstatus, name)
+}
+
+/// Returns a copy of the backend with the named register updated; rejects invalid names/widths.
+pub fn aarch64_backend_set_reg(
+    b: Aarch64DebugBackend,
+    name: str,
+    value: u64,
+) -> Result<Aarch64DebugBackend, str> {
+    let ps = match aarch64_prstatus_set_reg(b.prstatus, name, value) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let out = b.clone()
+    out.prstatus = ps
+    .Ok(out)
+}
+
+/// Returns a copy of the backend with `spec` placed in its hardware breakpoint slot. The spec
+/// is validated (slot 0..=15, 4-byte alignment), duplicate slots are rejected and state is
+/// never mutated on error.
+pub fn aarch64_backend_set_breakpoint(
+    b: Aarch64DebugBackend,
+    spec: Aarch64BreakpointSpec,
+) -> Result<Aarch64DebugBackend, str> {
+    match aarch64_break_control_encode(spec) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..b.breakpoints.len() {
+        if b.breakpoints[i].slot == spec.slot {
+            return .Err("breakpoint slot already in use")
+        }
+    }
+    if b.breakpoints.len() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("too many breakpoints")
+    }
+    let out = b.clone()
+    out.breakpoints.push(spec)
+    .Ok(out)
+}
+
+/// Returns a copy of the backend with the breakpoint in `slot` removed; missing slots are errors.
+pub fn aarch64_backend_clear_breakpoint(
+    b: Aarch64DebugBackend,
+    slot: u8,
+) -> Result<Aarch64DebugBackend, str> {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("breakpoint slot must be 0..=15")
+    }
+    let keep: Vec<Aarch64BreakpointSpec> = Vec.with_capacity(b.breakpoints.len())
+    let removed = false
+    for i in 0..b.breakpoints.len() {
+        if b.breakpoints[i].slot == slot {
+            removed = true
+        } else {
+            keep.push(b.breakpoints[i])
+        }
+    }
+    if !removed {
+        return .Err("no breakpoint in slot ${slot}")
+    }
+    let out = b.clone()
+    out.breakpoints = keep
+    .Ok(out)
+}
+
+/// Returns a copy of the backend with `spec` placed in its hardware watchpoint slot, with the
+/// same validation, duplicate-slot rejection and state-preservation rules as breakpoints.
+pub fn aarch64_backend_set_watchpoint(
+    b: Aarch64DebugBackend,
+    spec: Aarch64WatchpointSpec,
+) -> Result<Aarch64DebugBackend, str> {
+    match aarch64_watch_control_encode(spec) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..b.watchpoints.len() {
+        if b.watchpoints[i].slot == spec.slot {
+            return .Err("watchpoint slot already in use")
+        }
+    }
+    if b.watchpoints.len() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("too many watchpoints")
+    }
+    let out = b.clone()
+    out.watchpoints.push(spec)
+    .Ok(out)
+}
+
+/// Returns a copy of the backend with the watchpoint in `slot` removed; missing slots are errors.
+pub fn aarch64_backend_clear_watchpoint(
+    b: Aarch64DebugBackend,
+    slot: u8,
+) -> Result<Aarch64DebugBackend, str> {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("watchpoint slot must be 0..=15")
+    }
+    let keep: Vec<Aarch64WatchpointSpec> = Vec.with_capacity(b.watchpoints.len())
+    let removed = false
+    for i in 0..b.watchpoints.len() {
+        if b.watchpoints[i].slot == slot {
+            removed = true
+        } else {
+            keep.push(b.watchpoints[i])
+        }
+    }
+    if !removed {
+        return .Err("no watchpoint in slot ${slot}")
+    }
+    let out = b.clone()
+    out.watchpoints = keep
+    .Ok(out)
+}
