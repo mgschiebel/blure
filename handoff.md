@@ -9,15 +9,15 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-51 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
-  (long-tail depth remains as noted below). Wave 51 is the latest integrated wave.
+- Waves 25-52 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
+  (long-tail parked in Phase 6); Phase 3 debugger waves started. Wave 52 is the latest wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-51 are post-v0.5.0 on main.
-- Gates passing after Wave 51: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3854 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-52 are post-v0.5.0 on main.
+- Gates passing after Wave 52: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3892 tests**), both binaries build, both headless PTY scripts pass, corpus
   (170 fixtures, 180 checks) + parser fuzz (31 fixtures, 744 mutations) + MCP malformed-arg
-  fuzz (216 tools, 1339 calls, server alive/state unchanged) + secret scan (1274 files) pass.
+  fuzz (216 tools, 1339 calls, server alive/state unchanged) + secret scan (1288 files) pass.
 - MCP catalog: **216 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
@@ -131,6 +131,11 @@ documentation.
 - **Wave 51**: multi-arch data xref extension to Wave 40-50 archs; corpus expanded to 170
   fixtures/180 checks and parser fuzz to 31 fixtures/744 mutations; Wave 40-50 malformed-input
   hardening test sweeps; TUI diagnostics commands (`:dex`, `:dotnet`, `:wasm`, `:pdblookup`).
+- **Wave 52 (Phase 3)**: AArch64 Linux debug backend pure model/regset/DBGWCR helpers;
+  sans-I/O GDB RSP server state machine (`gdb_server.blood`); watchpoint model + x86-64
+  debug-register encoding (`blure.debug/watchpoint.blood`); TUI `--core` post-mortem
+  integration in Debug/Maps/Threads/Stack panes; core-dump DWARF CFI backtrace walker
+  (`core_backtrace.blood`).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -286,9 +291,9 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Phase 3 debugger waves: AArch64 live-debug backend, GDB remote network transport/server
-   wiring `gdb_debug`/`gdb_transport`, core-dump TUI/CLI integration + MCP gdb debug tools,
-   watchpoints/threads/stack polish, non-Linux backends.
+1. Phase 3 debugger waves: wire `gdb_server`/`aarch64_linux`/`watchpoint`/`core_backtrace`
+   into MCP/TUI/network transport (GDB RSP TCP/daemon; live watchpoint ptrace commands;
+   MCP core/gdb debug tools; AArch64 live backend host wiring; non-Linux backends).
 2. Phase 4 UX/plugin parity: remaining Cutter dialogs/widgets/preferences/layouts/help,
    multi-binary/project UX polish, native plugin runtime/scripting API expansion.
 3. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
@@ -324,7 +329,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3854 tests / 216 tools / 170 fixtures /
+2. Run the full gate above to confirm baseline (3892 tests / 216 tools / 170 fixtures /
    744 fuzz mutations expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,

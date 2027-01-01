@@ -43,8 +43,11 @@ for the full scope, phases, and workstreams.
   CHIP-8/SCHIP, Intel 4004, eBPF, DEC Alpha, Renesas RX, Parallax Propeller, Motorola M*CORE,
   Synopsys ARC, Infineon C166/XC16x, National CR16, EFI Byte Code, Qualcomm Hexagon, TI
   TMS320C54x, Infineon TriCore, DEC VAX, XMOS XCore, Motorola M680X decoders and .NET CIL
-  bytecode; ELF core-dump debugger loader (`core_debug.blood`) and sans-I/O GDB remote debug
-  session driver (`gdb_debug.blood`); ROM/cartridge (GB/NES/SNES/GBA/Genesis) detection in
+  bytecode; ELF core-dump debugger loader/backtrace (`core_debug.blood`, `core_backtrace.blood`),
+  sans-I/O GDB remote debug client/session (`gdb_debug.blood`) and server (`gdb_server.blood`),
+  AArch64 Linux debug regset/control model (`blure.debug/aarch64_linux.blood`) and x86-64
+  watchpoint/debug-register model (`blure.debug/watchpoint.blood`); ROM/cartridge
+  (GB/NES/SNES/GBA/Genesis) detection in
   `Image.from_bytes`; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for every dispatched
   architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/
   SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/

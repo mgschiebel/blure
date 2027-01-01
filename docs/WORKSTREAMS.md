@@ -594,6 +594,16 @@ decompiler fidelity, TUI/plugin/tooling polish, extra corpus/benchmarks) is park
 `docs/PORT_PLAN.md` Phase 6 for post-release expansion rather than blocking the next release
 train. Next active work is Phase 3 debugger parity.
 
+### Wave 52 — Phase 3 debugger: AArch64 backend model, GDB RSP server, watchpoints, core dump TUI/backtrace (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-52.1 | `WS-52.1-aarch64-linux-debug-backend.md` | AArch64 NT_PRSTATUS/regset/DBGWCR pure backend model (`blure.debug/aarch64_linux.blood`) | DONE |
+| WS-52.2 | `WS-52.2-gdb-rsp-server.md` | Sans-I/O GDB RSP server state machine (`engine/gdb_server.blood`) | DONE |
+| WS-52.3 | `WS-52.3-watchpoints-debugregs.md` | Watchpoint model + x86-64 DR0-DR7 encoding helpers (`blure.debug/watchpoint.blood`) | DONE |
+| WS-52.4 | `WS-52.4-tui-core-debug.md` | TUI `--core` post-mortem integration in Debug/Maps/Threads/Stack panes | DONE |
+| WS-52.5 | `WS-52.5-core-backtrace.md` | Core-dump DWARF CFI backtrace walker (`engine/core_backtrace.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
