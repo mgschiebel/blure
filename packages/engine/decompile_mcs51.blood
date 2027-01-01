@@ -1,0 +1,1541 @@
+/// Structured pseudo-C control-flow renderer for analyzed Intel 8051 (MCS-51) functions.
+///
+/// 8051 counterpart to `decompile.blood`/`decompile_gb.blood`: decodes byte-stream 8051
+/// instructions with `decode_mcs51`, translates moves, ALU/logic, inc/dec, shifts/rotates,
+/// multiply/divide/decimal-adjust, bit operations, stack operations and branches/calls into
+/// C-like statements, structures simple if/if-else diamonds and natural loops from the CFG, and
+/// falls back to `goto loc_<hex>;` labels for irreducible flow and missing targets. Reuses
+/// `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand forms follow `mcs51.blood`:
+/// - Registers/SFRs render by name: `a` (`acc` is an alias for `a`), `b`, `c` (carry), `dptr`,
+///   `sp`, `dpl`, `dph`, `psw`, `ab`, `r0`-`r7`, and symbolic SFRs (`p0`-`p3`, `pcon`, `tcon`,
+///   `tmod`, `scon`, `sbuf`, `ie`, `ip`).
+/// - Direct numeric addresses `$xx` render as `mem[0x<xx>]`; `@r0`/`@r1` render as
+///   `mem[r0]`/`mem[r1]`; immediates `#data` render as `0x<hex>`.
+/// - External data memory (`movx`) renders as `ext[...]` (`ext[dptr]`, `ext[r0]`, `ext[r1]`);
+///   program/code memory (`movc`) renders as `code[...]` (`code[a + dptr]` or
+///   `code[0x<fallthrough> + a]`).
+/// - Bit operands render as `p0.0`-`p3.7` or `bit[0x<addr>]`; `/bit` renders as `!bit`.
+///
+/// Approximations (documented, not exact flag models):
+/// - Only the carry bit `c` is modelled explicitly; AC/OV/P/RS0/RS1 are not tracked. `addc`/
+///   `subb` read `c`; `rlc8(a)`/`rrc8(a)` rotate through `c` and update it; `daa(a)` is the
+///   standard decimal-adjust helper; `mul ab` writes `ab = a * b` then splits `a`/`b`; `div ab`
+///   guards `b != 0` and uses temporary `t`; `xch`/`xchd` use `swap(...)`/temporary `t`.
+/// - `jbc(bit)` is a helper that tests and clears `bit`; `djnz` folds as `--x != 0` and `cjne`
+///   folds as `lhs != rhs` (compare folding). `jmp @a+dptr` renders `goto (a + dptr);`.
+/// - `reti` renders like `ret` (`return;`); interrupt state is not modelled.
+/// - Unsupported instructions become comment lines; malformed/truncated bytes become
+///   `<undecodable>` comments. Caps and truncation markers are the shared decompiler limits.
+namespace engine
+
+priv const DM51_MAX_OPERAND: u64 = 64
+priv const DM51_MAX_TEXT: u64 = 128
+priv const DM51_MAX_NUM: u64 = 24
+
+priv fn dm51_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dm51_ops(text: str) -> Vec<str> {
+    let raw = text.trim().clone()
+    if raw.is_empty() || raw.len() > DM51_MAX_TEXT {
+        return Vec.new()
+    }
+    dc_split_ops(pc_sanitize(raw, DM51_MAX_TEXT))
+}
+
+/// Parses `$hex`, `0xhex` or decimal text (bounded, no traps).
+priv fn dm51_parse_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DM51_MAX_NUM {
+        return .None
+    }
+    if t.byte(0) == '$' {
+        if t.len() < 2 {
+            return .None
+        }
+        let val: u64 = 0
+        let i: u64 = 1
+        while i < t.len() {
+            let .Some(n) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+            let d = n.to_u64()
+            if val > (std.u64.MAX - d) / 16 {
+                return .None
+            }
+            val = val * 16 + d
+            i += 1
+        }
+        return .Some(val)
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        let val: u64 = 0
+        let i: u64 = 2
+        while i < t.len() {
+            let .Some(n) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+            let d = n.to_u64()
+            if val > (std.u64.MAX - d) / 16 {
+                return .None
+            }
+            val = val * 16 + d
+            i += 1
+        }
+        return .Some(val)
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Renders a bit operand (`c`, `p0.0`-`p3.7`, or `$xx`) as an expression.
+priv fn dm51_bit_expr(text: str) -> Option<str> {
+    let t = pc_sanitize(text.trim().clone(), DM51_MAX_OPERAND)
+    if t.is_empty() || t.len() > DM51_MAX_OPERAND {
+        return .None
+    }
+    if t == "c" {
+        return .Some("c")
+    }
+    if t.len() == 4 && t.byte(0) == 'p' && t.byte(2) == '.' {
+        let p = t.byte(1)
+        let n = t.byte(3)
+        if p >= '0' && p <= '3' && n >= '0' && n <= '7' {
+            return .Some(t.clone())
+        }
+        return .None
+    }
+    if t.byte(0) == '$' {
+        let .Some(v) = dm51_parse_num(t) else { return .None }
+        if v > 0xff {
+            return .None
+        }
+        return .Some("bit[0x${hex_u64(v)}]")
+    }
+    .None
+}
+
+/// Parses a bit operand with optional leading `/` complement.
+priv fn dm51_bit_operand(text: str) -> Option<(str, bool)> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DM51_MAX_OPERAND {
+        return .None
+    }
+    let complemented = t.byte(0) == '/'
+    let raw = if complemented { t[1..].trim().clone() } else { t.clone() }
+    let .Some(bit) = dm51_bit_expr(raw) else { return .None }
+    .Some((bit, complemented))
+}
+
+/// Renders a direct/register/immediate/memory operand as a C-like expression.
+priv fn dm51_direct_expr(text: str, insn: Instruction) -> Option<str> {
+    let t = pc_sanitize(text.trim().clone(), DM51_MAX_OPERAND)
+    if t.is_empty() || t.len() > DM51_MAX_OPERAND {
+        return .None
+    }
+    if t.byte(0) == '#' {
+        let .Some(v) = dm51_parse_num(t[1..].trim().clone()) else { return .None }
+        if v > 0xffff {
+            return .None
+        }
+        return .Some("0x${hex_u64(v)}")
+    }
+    if t == "a" || t == "acc" {
+        return .Some("a")
+    }
+    if t == "b" || t == "dptr" || t == "sp" || t == "dpl" || t == "dph" || t == "psw"
+        || t == "ab" || t == "c" {
+        return .Some(t.clone())
+    }
+    if t == "p0" || t == "p1" || t == "p2" || t == "p3" || t == "pcon" || t == "tcon"
+        || t == "tmod" || t == "scon" || t == "sbuf" || t == "ie" || t == "ip" {
+        return .Some(t.clone())
+    }
+    if t == "@r0" {
+        return .Some("mem[r0]")
+    }
+    if t == "@r1" {
+        return .Some("mem[r1]")
+    }
+    if t.byte(0) == '@' {
+        if t == "@dptr" {
+            return .Some("ext[dptr]")
+        }
+        if t == "@a+dptr" {
+            return .Some("code[a + dptr]")
+        }
+        if t == "@a+pc" {
+            let fall = ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+            return .Some("code[0x${hex_u64(fall)} + a]")
+        }
+        return .None
+    }
+    if t.len() == 2 && t.byte(0) == 'r' && t.byte(1) >= '0' && t.byte(1) <= '7' {
+        return .Some(t.clone())
+    }
+    if t.byte(0) == '$' {
+        let .Some(v) = dm51_parse_num(t) else { return .None }
+        if v > 0xff {
+            return .None
+        }
+        return .Some("mem[0x${hex_u64(v)}]")
+    }
+    .None
+}
+
+/// Renders an external data-memory (`movx`) operand.
+priv fn dm51_ext_expr(text: str) -> Option<str> {
+    let t = pc_sanitize(text.trim().clone(), DM51_MAX_OPERAND)
+    if t == "@dptr" {
+        return .Some("ext[dptr]")
+    }
+    if t == "@r0" {
+        return .Some("ext[r0]")
+    }
+    if t == "@r1" {
+        return .Some("ext[r1]")
+    }
+    .None
+}
+
+/// Direct control-flow target from `Instruction.target`, else a trailing `$hex` operand.
+priv fn dm51_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        if t <= 0xffff {
+            return .Some(t)
+        }
+        return .None
+    }
+    let ops = dm51_ops(insn.operands)
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.is_empty() || last.byte(0) == '#' || last.byte(0) == '@' {
+        return .None
+    }
+    let .Some(v) = dm51_parse_num(last) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn dm51_is_cond_mnemonic(m: str) -> bool {
+    m == "jc" || m == "jnc" || m == "jz" || m == "jnz" || m == "jb" || m == "jnb"
+        || m == "jbc" || m == "cjne" || m == "djnz"
+}
+
+priv fn dm51_is_uncond_mnemonic(m: str) -> bool {
+    m == "ljmp" || m == "ajmp" || m == "sjmp" || m == "jmp"
+}
+
+priv fn dm51_is_ret_mnemonic(m: str) -> bool {
+    m == "ret" || m == "reti"
+}
+
+/// Builds `(condition, inverse)` for a conditional branch (including compare folding).
+priv fn dm51_branch_cond(insn: Instruction) -> Option<(str, str)> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = dm51_ops(insn.operands)
+    if m == "jc" {
+        return .Some(("c != 0", "c == 0"))
+    }
+    if m == "jnc" {
+        return .Some(("c == 0", "c != 0"))
+    }
+    if m == "jz" {
+        return .Some(("a == 0", "a != 0"))
+    }
+    if m == "jnz" {
+        return .Some(("a != 0", "a == 0"))
+    }
+    if m == "jb" || m == "jnb" || m == "jbc" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(bit) = dm51_bit_expr(ops[0]) else { return .None }
+        if m == "jb" {
+            return .Some(("${bit} != 0", "${bit} == 0"))
+        }
+        if m == "jnb" {
+            return .Some(("${bit} == 0", "${bit} != 0"))
+        }
+        return .Some(("jbc(${bit})", "!jbc(${bit})"))
+    }
+    if m == "cjne" {
+        if ops.len() != 3 {
+            return .None
+        }
+        let .Some(lhs) = dm51_direct_expr(ops[0], insn) else { return .None }
+        let .Some(rhs) = dm51_direct_expr(ops[1], insn) else { return .None }
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if m == "djnz" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(dst) = dm51_direct_expr(ops[0], insn) else { return .None }
+        return .Some(("--${dst} != 0", "--${dst} == 0"))
+    }
+    .None
+}
+
+/// Translates one decoded 8051 instruction into pseudo-C statements.
+priv fn dm51_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    if dm51_is_ret_mnemonic(raw_m) {
+        dm51_line(mut st, indent, "return;")
+        return
+    }
+    let ops = dm51_ops(insn.operands)
+    if dm51_is_uncond_mnemonic(raw_m) {
+        if raw_m == "jmp" {
+            if insn.operands.trim() == "@a+dptr" {
+                dm51_line(mut st, indent, "goto (a + dptr);")
+                st.structured = false
+                return
+            }
+            if dm51_target(insn) is .Some(t) {
+                dm51_line(mut st, indent, "goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+                return
+            }
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dm51_target(insn) is .Some(t) {
+            dm51_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if dm51_is_cond_mnemonic(raw_m) {
+        if dm51_target(insn) is .Some(t) {
+            let cond = if dm51_branch_cond(insn) is .Some(pair) {
+                pair.0
+            } else {
+                raw_m.clone()
+            }
+            dm51_line(mut st, indent, "if (${cond}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "lcall" || raw_m == "acall" {
+        if dm51_target(insn) is .Some(t) {
+            dm51_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "mov" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops[0].trim() == "c" {
+            let .Some(bit) = dm51_bit_expr(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dc_emit_assign(mut st, "c", bit, indent)
+            return
+        }
+        if ops[1].trim() == "c" {
+            let .Some(bit) = dm51_bit_expr(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dc_emit_assign(mut st, bit, "c", indent)
+            return
+        }
+        let .Some(dst) = dm51_direct_expr(ops[0], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm51_direct_expr(ops[1], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst == src {
+            return
+        }
+        dc_emit_assign(mut st, dst, src, indent)
+        return
+    }
+    if raw_m == "movc" {
+        if ops.len() != 2 || ops[0].trim() != "a" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dm51_direct_expr(ops[1], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, "a", src, indent)
+        return
+    }
+    if raw_m == "movx" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops[0].trim() == "a" {
+            let .Some(src) = dm51_ext_expr(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dc_emit_assign(mut st, "a", src, indent)
+            return
+        }
+        if ops[1].trim() == "a" {
+            let .Some(dst) = dm51_ext_expr(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dc_emit_assign(mut st, dst, "a", indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "xch" {
+        if ops.len() != 2 || ops[0].trim() != "a" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = dm51_direct_expr(ops[1], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if rhs == "a" {
+            return
+        }
+        dm51_line(mut st, indent, "swap(a, ${rhs});")
+        return
+    }
+    if raw_m == "xchd" {
+        if ops.len() != 2 || ops[0].trim() != "a" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(memexpr) = dm51_direct_expr(ops[1], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm51_line(mut st, indent, "t = a;")
+        dm51_line(mut st, indent, "a = (a & 0xf0) | (${memexpr} & 0x0f);")
+        dm51_line(mut st, indent, "${memexpr} = (${memexpr} & 0xf0) | (t & 0x0f);")
+        return
+    }
+    if raw_m == "push" || raw_m == "pop" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(expr) = dm51_direct_expr(ops[0], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm51_line(mut st, indent, "${raw_m}(${expr});")
+        return
+    }
+    if raw_m == "add" || raw_m == "addc" || raw_m == "subb" {
+        if ops.len() != 2 || ops[0].trim() != "a" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = dm51_direct_expr(ops[1], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "add" {
+            dm51_line(mut st, indent, "a += ${rhs};")
+        } else if raw_m == "addc" {
+            dm51_line(mut st, indent, "a += ${rhs} + c;")
+        } else {
+            dm51_line(mut st, indent, "a -= ${rhs} + c;")
+        }
+        return
+    }
+    if raw_m == "orl" || raw_m == "anl" || raw_m == "xrl" {
+        if ops.len() == 2 && ops[0].trim() == "c" {
+            let .Some(pair) = dm51_bit_operand(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let rhs = if pair.1 { "!${pair.0}" } else { pair.0.clone() }
+            let sym = if raw_m == "orl" {
+                "|"
+            } else if raw_m == "anl" {
+                "&"
+            } else {
+                "^"
+            }
+            dm51_line(mut st, indent, "c ${sym}= ${rhs};")
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let sym = if raw_m == "orl" {
+            "|"
+        } else if raw_m == "anl" {
+            "&"
+        } else {
+            "^"
+        }
+        if ops[0].trim() == "a" {
+            let .Some(rhs) = dm51_direct_expr(ops[1], insn) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dm51_line(mut st, indent, "a ${sym}= ${rhs};")
+            return
+        }
+        let .Some(dst) = dm51_direct_expr(ops[0], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops[1].trim() == "a" {
+            dm51_line(mut st, indent, "${dst} ${sym}= a;")
+            return
+        }
+        if ops[1].byte(0) == '#' {
+            let .Some(rhs) = dm51_direct_expr(ops[1], insn) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dm51_line(mut st, indent, "${dst} ${sym}= ${rhs};")
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "inc" || raw_m == "dec" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dm51_direct_expr(ops[0], insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "inc" {
+            dm51_line(mut st, indent, "${dst} += 0x1;")
+        } else {
+            dm51_line(mut st, indent, "${dst} -= 0x1;")
+        }
+        return
+    }
+    if raw_m == "clr" || raw_m == "setb" || raw_m == "cpl" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let arg = ops[0].trim().clone()
+        if arg == "a" {
+            if raw_m == "clr" {
+                dm51_line(mut st, indent, "a = 0;")
+                return
+            }
+            if raw_m == "cpl" {
+                dm51_line(mut st, indent, "a = ~a;")
+                return
+            }
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(bit) = dm51_bit_expr(arg) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "clr" {
+            dm51_line(mut st, indent, "${bit} = 0;")
+        } else if raw_m == "setb" {
+            dm51_line(mut st, indent, "${bit} = 1;")
+        } else {
+            dm51_line(mut st, indent, "${bit} = !${bit};")
+        }
+        return
+    }
+    if raw_m == "rl" || raw_m == "rr" || raw_m == "rlc" || raw_m == "rrc" || raw_m == "swap" {
+        if ops.len() != 1 || ops[0].trim() != "a" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "rl" {
+            dm51_line(mut st, indent, "a = (a << 0x1) | (a >> 0x7);")
+        } else if raw_m == "rr" {
+            dm51_line(mut st, indent, "a = (a >> 0x1) | (a << 0x7);")
+        } else if raw_m == "rlc" {
+            dm51_line(mut st, indent, "a = rlc8(a);")
+        } else if raw_m == "rrc" {
+            dm51_line(mut st, indent, "a = rrc8(a);")
+        } else {
+            dm51_line(mut st, indent, "a = (a << 0x4) | (a >> 0x4);")
+        }
+        return
+    }
+    if raw_m == "mul" {
+        if ops.len() != 1 || ops[0].trim() != "ab" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm51_line(mut st, indent, "ab = a * b;")
+        dm51_line(mut st, indent, "a = ab & 0xff;")
+        dm51_line(mut st, indent, "b = ab >> 0x8;")
+        return
+    }
+    if raw_m == "div" {
+        if ops.len() != 1 || ops[0].trim() != "ab" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm51_line(mut st, indent, "if (b != 0) {")
+        dm51_line(mut st, indent + 1, "t = a;")
+        dm51_line(mut st, indent + 1, "a = t / b;")
+        dm51_line(mut st, indent + 1, "b = t % b;")
+        dm51_line(mut st, indent, "}")
+        return
+    }
+    if raw_m == "da" {
+        if ops.len() != 1 || ops[0].trim() != "a" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dm51_line(mut st, indent, "a = daa(a);")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dm51_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 3) else { return .None }
+    decode_mcs51(buf.view_of(), addr)
+}
+
+priv fn dm51_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dm51_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if dm51_is_ret_mnemonic(m) {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if dm51_is_uncond_mnemonic(m) {
+            term = DC_TERM_JMP
+            term_idx = last_i
+            target = dm51_target(last)
+        } else if dm51_is_cond_mnemonic(m) {
+            if dm51_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if dm51_branch_cond(last) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = m.clone()
+                    inv_cond = dc_not(cond)
+                    let c = "// "
+                    c.push(m)
+                    c.push(" 0x")
+                    c.push(hex_u64(t))
+                    cond_comment = c
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dm51_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    dm51_is_ret_mnemonic(m) || dm51_is_uncond_mnemonic(m)
+}
+
+priv fn dm51_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    } else if code.term == DC_TERM_JMP && code.target is .Some(_) {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dm51_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dm51_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dm51_latch_is_do(code: DCBlockCode) -> bool {
+    if code.term_idx < code.insns.len() {
+        let m = pc_sanitize(code.insns[code.term_idx].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        return m == "djnz" || m == "cjne"
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_gb.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dm51_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dm51_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dm51_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dm51_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dm51_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dm51_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dm51_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dm51_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dm51_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dm51_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dm51_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dm51_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dm51_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dm51_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dm51_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dm51_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dm51_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dm51_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dm51_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dm51_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dm51_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while (djnz/cjne) or self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dm51_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    let is_do = dm51_latch_is_do(lcode)
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    if is_do {
+                        st.out.push("do {\n")
+                    } else {
+                        st.out.push("while (")
+                        st.out.push(cond)
+                        st.out.push(") {\n")
+                    }
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dm51_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        if is_do {
+                            st.out.push("} while (")
+                            st.out.push(cond)
+                            st.out.push(");\n")
+                        } else {
+                            st.out.push("}\n")
+                        }
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dm51_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dm51_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dm51_decode_block(img, b.addr, b.size)
+        dm51_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dm51_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dm51_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dm51_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dm51_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dm51_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dm51_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dm51_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dm51_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dm51_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dm51_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Last decoded instruction in a block (bounded), used to add branch edges without xrefs.
+priv fn dm51_block_last_insn(img: Image, b: FlowBlock) -> Option<Instruction> {
+    let cur = b.addr
+    let end = dm51_sat_add(b.addr, b.size)
+    let last: Option<Instruction> = .None
+    let steps: u64 = 0
+    while cur < end && steps < 4096 {
+        let .Some(insn) = dm51_decode_at(img, cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        cur += insn.size
+        last = .Some(insn)
+        steps += 1
+    }
+    last
+}
+
+/// 8051-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges and missing xrefs still get direct branch edges from decoded targets.
+priv fn dm51_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dm51_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dm51_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dm51_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dm51_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                let b = blocks[bi]
+                if dm51_block_last_insn(img, b) is .Some(li) {
+                    let m = pc_sanitize(li.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if dm51_is_uncond_mnemonic(m) || dm51_is_cond_mnemonic(m) {
+                        if dm51_target(li) is .Some(t) {
+                            if dm51_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                edges.push((b.addr, blocks[toi].addr))
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dm51_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dm51_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dm51_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed Intel 8051 function into bounded, structured pseudo-C.
+///
+/// Non-8051 images, out-of-range indexes and empty functions return `.None`; malformed or
+/// truncated bytes become `<undecodable>` comments and never trap.
+pub fn decompile_mcs51_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Mcs51) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dm51_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dm51_render_once(img, ctx, f, seed0)
+    let res = dm51_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the 8051 function containing `addr` (convenience wrapper).
+pub fn decompile_mcs51_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_mcs51_function(img, analysis, i)
+}
