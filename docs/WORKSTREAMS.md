@@ -529,6 +529,20 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-47.8 | `WS-47.8-tui-integration-x.md` | TUI Pseudo panes + plugin host console commands | DONE |
 | WS-47.9 | `WS-47.9-mcp-integration-xi.md` | MCP decompile new archs, pdb_lookup, wasm_detail, dotnet_tables (215 tools) | DONE |
 
+### Wave 48 — Phase 2 depth: remaining decompilers + Mach-O ObjC detail (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-48.1 | `WS-48.1-decompile-xap.md` | Structured XAP decompiler (`decompile_xap.blood`) | DONE |
+| WS-48.2 | `WS-48.2-decompile-i4004.md` | Structured i4004 decompiler (`decompile_i4004.blood`) | DONE |
+| WS-48.3 | `WS-48.3-decompile-m680x.md` | Structured M680X decompiler (`decompile_m680x.blood`) | DONE |
+| WS-48.4 | `WS-48.4-decompile-xtensa.md` | Structured Xtensa decompiler (`decompile_xtensa.blood`) | DONE |
+| WS-48.5 | `WS-48.5-decompile-s390.md` | Structured S390 decompiler (`decompile_s390.blood`) | DONE |
+| WS-48.6 | `WS-48.6-decompile-mcore.md` | Structured M*CORE decompiler (`decompile_mcore.blood`) | DONE |
+| WS-48.7 | `WS-48.7-macho-objc-extra.md` | Mach-O ObjC categories/protocols/properties/ivars parser (`macho_objc_extra.blood`) | DONE |
+| WS-48.8 | `WS-48.8-tui-integration-xi.md` | TUI Pseudo panes for Wave 48 archs | DONE |
+| WS-48.9 | `WS-48.9-mcp-integration-xii.md` | MCP decompile dispatch + macho_objc_meta (216 tools) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

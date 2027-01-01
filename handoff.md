@@ -9,15 +9,15 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-47 integrated on `main` (post-v0.5.0); Wave 47 is the latest integrated wave.
+- Waves 25-48 integrated on `main` (post-v0.5.0); Wave 48 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-47 are post-v0.5.0 on main.
-- Gates passing after Wave 47: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3524 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-48 are post-v0.5.0 on main.
+- Gates passing after Wave 48: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3603 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (215 tools, 1333 calls, server alive/state unchanged) + secret scan (1174 files) pass.
-- MCP catalog: **215 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  (216 tools, 1339 calls, server alive/state unchanged) + secret scan (1200 files) pass.
+- MCP catalog: **216 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr
@@ -118,7 +118,10 @@ documentation.
 - **Wave 47**: structured decompilers for XCore/ARC/MSP430/V850/H8/300H (MCP + TUI Pseudo);
   full .NET metadata table parser (`dotnet_tables.blood`); PDB address lookup/aggregate summary
   (`pdb_lookup.blood`); TUI plugin host console commands; MCP `pdb_lookup`, `wasm_detail`,
-  `dotnet_tables` tools (215 tools).
+  `dotnet_tables` tools.
+- **Wave 48**: structured decompilers for XAP/i4004/M680X/Xtensa/S390/M*CORE (MCP + TUI
+  Pseudo); Mach-O ObjC categories/protocols/properties/ivars parser (`macho_objc_extra.blood`);
+  MCP `macho_objc_meta` tool (216 tools).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -234,7 +237,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   plugins manifest/JSON/registry; config/project v3 annotations/types/persistence.
 - `packages/protocol`: Snapshot/Instruction/Function/Xref/Project DTOs, SSE framing, debug RPC
   DTOs (`debug.blood`), analysis DTOs (`analysis.blood`).
-- `packages/blure.mcp`: 215 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
+- `packages/blure.mcp`: 216 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
   resources/prompts, stdio + TLS HTTP `/mcp` (JSON + one-shot SSE, sessions isolated/capped 64)
   + `/rpc/*` (snapshot/disasm/read/functions/xrefs/data_xrefs + live `/rpc/debug/*` incl.
   backtrace), bearer auth.
@@ -276,11 +279,11 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Wave 48: finish Phase 2 depth — remaining decompilers (XAP/i4004/M680X/Xtensa/S390/
-   M*CORE/CHIP-8 etc), further PDB/.NET/DEX/WASM/TUI polish, and remaining analysis/search/
-   project features; then shift to Phase 3 (AArch64 live-debug backend, GDB remote network
-   transport/server wiring `gdb_debug`/`gdb_transport`, core-dump TUI/CLI integration, MCP gdb
-   debug tools) and Phase 4/5.
+1. Wave 49: wrap Phase 2 depth — remaining minor decompilers (CSKY?/CHIP-8/Propeller/EBPF/
+   Alpha/RX/VAX/TMS320/TriCore/Hexagon/EBC/C166/CR16 etc as feasible), further PDB/.NET/DEX/
+   WASM/TUI polish and analysis/search features; then shift to Phase 3 (AArch64 live-debug
+   backend, GDB remote network transport/server wiring `gdb_debug`/`gdb_transport`, core-dump
+   TUI/CLI integration, MCP gdb debug tools) and Phase 4/5.
 2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
    files, watchpoints.
 3. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.
@@ -314,7 +317,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3524 tests / 215 tools expected).
+2. Run the full gate above to confirm baseline (3603 tests / 216 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.

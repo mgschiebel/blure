@@ -20,7 +20,7 @@ for the full scope, phases, and workstreams.
 > EBC/Hexagon/TMS320/TriCore/VAX/XCore/M680X + JVM + .NET CIL decoders with ESIL lifters for
 > dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
-> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 215 structured tools,
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 216 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
 > metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
 
@@ -55,7 +55,8 @@ for the full scope, phases, and workstreams.
   parser; multi-arch switch-table recovery (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC,
   exposed via `switch_tables`);
   pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM/6502/6800/
-  65816/6809/Z80/Game Boy/SuperH/8051/AVR/SPC700/i8080/XCore/ARC/MSP430/V850/H8/300H);
+  65816/6809/Z80/Game Boy/SuperH/8051/AVR/SPC700/i8080/XCore/ARC/MSP430/V850/H8/300H/XAP/
+  i4004/M680X/Xtensa/S390/M*CORE); Mach-O ObjC categories/protocols/properties/methods metadata;
   PDB DBI/section detail + address lookup, unified WASM module detail/validation, and full
   .NET metadata table parsing;
   with CFG structuring, type recovery and expression simplification; static analysis
@@ -103,7 +104,8 @@ for the full scope, phases, and workstreams.
   `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`/`8051`/`avr`/`m68k`/`6809`/`65816`/`6800`/
   `gb`/`spc700`, `pdb_lines`, `core_debug_info`, `core_debug_read`, `dex_annotations`,
   `dotnet_method_bodies`, `plugin_host_load`/`list`/`enable`/`disable`/`remove`/`command`,
-  `save_multi_project`, `load_multi_project`, `pdb_lookup`, `wasm_detail`, `dotnet_tables`.
+  `save_multi_project`, `load_multi_project`, `pdb_lookup`, `wasm_detail`, `dotnet_tables`,
+  `macho_objc_meta`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
