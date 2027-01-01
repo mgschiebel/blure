@@ -1,0 +1,2601 @@
+/// Structured pseudo-C control-flow renderer for analyzed DEC VAX functions.
+///
+/// VAX counterpart to `decompile.blood`/`decompile_m68k.blood`: decodes little-endian
+/// variable-length VAX instructions with `decode_vax`, translates moves, ALU/logic/compare,
+/// shifts, multiply/divide, push/pop, branches/calls/returns and system instructions into
+/// C-like statements, structures simple if/if-else diamonds and natural loops from the CFG,
+/// and falls back to `goto loc_<hex>;` labels for irreducible flow and missing targets. Reuses
+/// `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `vax.blood`:
+/// - Registers `r0`-`r11`, `ap`, `fp`, `sp`, `pc` and `psl` render by name.
+/// - Immediates `#0x<hex>` render as `0x<hex>` (`#-0x...` as `-0x...`).
+/// - Memory renders as `mem[...]`: `(rN)` -> `mem[rN]`, `(rN)+` -> `mem[rN]` plus a
+///   postincrement `rN += <width>;`, `-(rN)` -> `mem[rN]` plus a predecrement
+///   `rN -= <width>;`, `disp(rN)` -> `mem[rN +/- 0x<disp>]`, `@disp(rN)` ->
+///   `mem[mem[rN +/- 0x<disp>]]`, `@(rN)+` -> `mem[mem[rN]]` plus `rN += 0x4;`,
+///   `@addr` -> `mem[0x<addr>]`, and indexed `base[rI]` -> `mem[base + rI]`. Width comes
+///   from the mnemonic byte/word/long/quad suffix (1/2/4/8).
+/// - `cmpb/w/l`, `tstb/w/l` and `bitb/w/l` emit no statement and fold into an immediately
+///   following conditional branch (`beq`/`bne`/`bgt`/`ble`/`bge`/`blt`/`bgtru`/`blequ`/`bcc`/
+///   `bcs`), with signedness not distinguished between signed and unsigned aliases. `blbs`/
+///   `blbc` test the low bit of their operand directly, and `bbs`/`bbc`/`bbss`/`bbcs`/`bbsc`/
+///   `bbcc` test a bit position. `sobgeq`/`sobgtr` emit the decrement and branch on the
+///   decremented register; `aoblss`/`aobleq` emit the increment and break before its limit.
+///   Other branches without a recognized flag producer render the mnemonic with a
+///   `// <mnemonic> 0x<target>` comment.
+/// - ALU/logic 2- and 3-operand forms render compound assignments or explicit expressions;
+///   `mneg`/`mcom` render unary negation/complement, `clr` zero, `inc`/`dec` +/-1, shifts
+///   render `<<`/`>>`/rotate formulas for immediate counts or `ashl`/`ashq`/`rotl` helpers,
+///   and `emul`/`ediv` render multiply-add and quotient/remainder assignments. `push*`/`popr`
+///   render `push(...)`/`pop(...)`.
+/// - Direct `brb`/`brw`/`jmp` render `goto loc_<hex>;`, `bsbb`/`bsbw`/`jsb`/`callg`/`calls`
+///   render `call 0x<hex>;` (or a register/memory target when indirect), `ret`/`rsb`/`rei`
+///   render `return;`, and `halt`/`bpt`/`chm*` render pseudo-calls.
+///
+/// Unsupported instructions and illegal `???` opcodes become comment lines; malformed/truncated
+/// bytes become `<undecodable>` comments. Non-`.Vax` images, missing addresses and empty
+/// functions return `.None`. Caps and truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DVAX_MAX_OPERAND: u64 = 96
+priv const DVAX_MAX_TEXT: u64 = 192
+priv const DVAX_MAX_NUM: u64 = 24
+
+@derive(Copy, Eq)
+priv enum DvaxMemKind {
+    Direct
+    PostInc
+    PreDec
+    Disp
+    DispDeferred
+    PostIncDeferred
+    Abs
+}
+
+@derive(Copy)
+priv struct DvaxMem {
+    kind: DvaxMemKind
+    base: u64
+    disp: i64
+    has_idx: bool
+    idx: u64
+}
+
+@derive(Copy, Eq)
+priv enum DvaxOpKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy)
+priv struct DvaxOp {
+    kind: DvaxOpKind
+    reg: u64
+    imm: u64
+    imm_neg: bool
+    mem: DvaxMem
+}
+
+/// Deferred predecrement/postincrement side-effect statements for one instruction.
+priv struct DvaxEff {
+    pre: Vec<str>
+    post: Vec<str>
+}
+
+/// One recovered flag producer usable for branch folding.
+priv struct DvaxCmp {
+    lhs: str
+    rhs: str
+    is_bit: bool
+}
+
+priv fn dvax_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+priv fn dvax_hex_digits(digits: str) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 || n > 16 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0xhex` or `$hex` unsigned text.
+priv fn dvax_parse_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > DVAX_MAX_NUM {
+        return .None
+    }
+    if t.byte(0) == '$' {
+        return dvax_hex_digits(t[1..n])
+    }
+    if n > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return dvax_hex_digits(t[2..n])
+    }
+    .None
+}
+
+/// Parses `#0xhex` / `#-0xhex` into `(magnitude, negative)`.
+priv fn dvax_parse_imm(text: str) -> Option<(u64, bool)> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 4 || n > DVAX_MAX_NUM || t.byte(0) != '#' {
+        return .None
+    }
+    let idx: u64 = 1
+    let neg = false
+    if idx < n && t.byte(idx) == '-' {
+        neg = true
+        idx += 1
+    }
+    if idx >= n {
+        return .None
+    }
+    let body = t[idx..n].trim().clone()
+    let .Some(v) = dvax_parse_num(body) else { return .None }
+    .Some((v, neg))
+}
+
+priv fn dvax_imm_text(v: u64, neg: bool) -> str {
+    if neg {
+        if v == 0 {
+            return "0"
+        }
+        "-0x${hex_u64(v)}"
+    } else {
+        "0x${hex_u64(v)}"
+    }
+}
+
+/// Parses a signed 32-bit displacement (`0x...` or `-0x...`).
+priv fn dvax_parse_disp(text: str) -> Option<i64> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 3 || n > DVAX_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    let body = if neg { t[1..n].trim().clone() } else { t.clone() }
+    if body.is_empty() || body.len() > DVAX_MAX_NUM {
+        return .None
+    }
+    let .Some(mag) = dvax_parse_num(body) else { return .None }
+    if mag > 0x7fffffff {
+        return .None
+    }
+    if neg {
+        if mag == 0 {
+            return .Some(0)
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    .Some(mag.to_i64())
+}
+
+/// Parses `r0`-`r11` and the named registers `ap`/`fp`/`sp`/`pc`/`psl`.
+priv fn dvax_parse_reg(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t == "ap" {
+        return .Some(12)
+    }
+    if t == "fp" {
+        return .Some(13)
+    }
+    if t == "sp" {
+        return .Some(14)
+    }
+    if t == "pc" {
+        return .Some(15)
+    }
+    if t == "psl" {
+        return .Some(16)
+    }
+    let n = t.len()
+    if n < 2 || n > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    if n == 3 && t.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn dvax_reg_text(r: u64) -> str {
+    if r == 12 {
+        return "ap"
+    }
+    if r == 13 {
+        return "fp"
+    }
+    if r == 14 {
+        return "sp"
+    }
+    if r == 15 {
+        return "pc"
+    }
+    if r == 16 {
+        return "psl"
+    }
+    "r${r}"
+}
+
+priv fn dvax_default_mem() -> DvaxMem {
+    DvaxMem { kind: .Direct, base: 0, disp: 0, has_idx: false, idx: 0 }
+}
+
+priv fn dvax_reg_op(r: u64) -> DvaxOp {
+    DvaxOp { kind: .Reg, reg: r, imm: 0, imm_neg: false, mem: dvax_default_mem() }
+}
+
+priv fn dvax_imm_op(v: u64, neg: bool) -> DvaxOp {
+    DvaxOp { kind: .Imm, reg: 0, imm: v, imm_neg: neg, mem: dvax_default_mem() }
+}
+
+priv fn dvax_mem_op(m: DvaxMem) -> DvaxOp {
+    DvaxOp { kind: .Mem, reg: 0, imm: 0, imm_neg: false, mem: m }
+}
+
+/// Parses one operand in the textual forms `decode_vax` emits.
+priv fn dvax_parse_op(text: str) -> Option<DvaxOp> {
+    let t = pc_sanitize(text.trim().clone(), DVAX_MAX_OPERAND)
+    let n = t.len()
+    if n == 0 || n > DVAX_MAX_OPERAND {
+        return .None
+    }
+    if t.byte(n - 1) == ']' {
+        let open = t.find("[") ?? 9999
+        if open == 0 || open + 1 >= n - 1 {
+            return .None
+        }
+        let i = open + 1
+        while i < n - 1 {
+            let b = t.byte(i)
+            if b == '[' || b == ']' {
+                return .None
+            }
+            i += 1
+        }
+        let idx_text = t[open + 1..n - 1].trim().clone()
+        let .Some(idx) = dvax_parse_reg(idx_text) else { return .None }
+        if idx > 15 {
+            return .None
+        }
+        let base_text = t[0..open].trim().clone()
+        if base_text.is_empty() {
+            return .None
+        }
+        let .Some(base) = dvax_parse_op(base_text) else { return .None }
+        if base.kind is .Mem {
+            let m = base.mem
+            if m.has_idx {
+                return .None
+            }
+            m.has_idx = true
+            m.idx = idx
+            return .Some(dvax_mem_op(m))
+        }
+        if base.kind is .Reg {
+            if base.reg > 15 {
+                return .None
+            }
+            let m = DvaxMem { kind: .Direct, base: base.reg, disp: 0, has_idx: true, idx }
+            return .Some(dvax_mem_op(m))
+        }
+        if base.imm > 0x7fffffff {
+            return .None
+        }
+        let m = DvaxMem { kind: .Abs, base: 15, disp: base.imm.to_i64(), has_idx: true, idx }
+        return .Some(dvax_mem_op(m))
+    }
+    let first = t.byte(0)
+    if first == '#' {
+        let .Some(pair) = dvax_parse_imm(t) else { return .None }
+        return .Some(dvax_imm_op(pair.0, pair.1))
+    }
+    if first == '@' {
+        if n >= 5 && t.byte(1) == '(' && t.ends_with(")+") {
+            let inner = t[2..n - 2].trim().clone()
+            let .Some(r) = dvax_parse_reg(inner) else { return .None }
+            if r > 15 {
+                return .None
+            }
+            let m = DvaxMem { kind: .PostIncDeferred, base: r, disp: 0, has_idx: false, idx: 0 }
+            return .Some(dvax_mem_op(m))
+        }
+        if n >= 4 && t.byte(n - 1) == ')' {
+            let open = t.find("(") ?? 9999
+            if open > 1 && open < n - 1 {
+                let prefix = t[1..open].trim().clone()
+                let inner = t[open + 1..n - 1].trim().clone()
+                if !prefix.is_empty() && !inner.is_empty() {
+                    let .Some(r) = dvax_parse_reg(inner) else { return .None }
+                    if r <= 15 {
+                        let .Some(d) = dvax_parse_disp(prefix) else { return .None }
+                        let m = DvaxMem {
+                            kind: .DispDeferred,
+                            base: r,
+                            disp: d,
+                            has_idx: false,
+                            idx: 0,
+                        }
+                        return .Some(dvax_mem_op(m))
+                    }
+                }
+            }
+        }
+        let rest = t[1..n].trim().clone()
+        let .Some(v) = dvax_parse_num(rest) else { return .None }
+        if v > 0xffffffff {
+            return .None
+        }
+        let m = DvaxMem { kind: .Abs, base: 15, disp: v.to_i64(), has_idx: false, idx: 0 }
+        return .Some(dvax_mem_op(m))
+    }
+    if first == '-' {
+        if n >= 5 && t.byte(1) == '(' && t.byte(n - 1) == ')' {
+            let inner = t[2..n - 1].trim().clone()
+            let .Some(r) = dvax_parse_reg(inner) else { return .None }
+            if r > 15 {
+                return .None
+            }
+            let m = DvaxMem { kind: .PreDec, base: r, disp: 0, has_idx: false, idx: 0 }
+            return .Some(dvax_mem_op(m))
+        }
+    }
+    if first == '(' {
+        if n >= 5 && t.byte(n - 1) == '+' && t.byte(n - 2) == ')' {
+            let inner = t[1..n - 2].trim().clone()
+            let .Some(r) = dvax_parse_reg(inner) else { return .None }
+            if r > 15 {
+                return .None
+            }
+            let m = DvaxMem { kind: .PostInc, base: r, disp: 0, has_idx: false, idx: 0 }
+            return .Some(dvax_mem_op(m))
+        }
+        if n >= 4 && t.byte(n - 1) == ')' {
+            let inner = t[1..n - 1].trim().clone()
+            let .Some(r) = dvax_parse_reg(inner) else { return .None }
+            if r > 15 {
+                return .None
+            }
+            let m = DvaxMem { kind: .Direct, base: r, disp: 0, has_idx: false, idx: 0 }
+            return .Some(dvax_mem_op(m))
+        }
+        return .None
+    }
+    if n >= 4 && t.byte(n - 1) == ')' {
+        let open = t.find("(") ?? 9999
+        if open > 0 && open < n - 1 {
+            let prefix = t[0..open].trim().clone()
+            let inner = t[open + 1..n - 1].trim().clone()
+            if !prefix.is_empty() && !inner.is_empty() {
+                let .Some(r) = dvax_parse_reg(inner) else { return .None }
+                if r <= 15 {
+                    let .Some(d) = dvax_parse_disp(prefix) else { return .None }
+                    let m = DvaxMem { kind: .Disp, base: r, disp: d, has_idx: false, idx: 0 }
+                    return .Some(dvax_mem_op(m))
+                }
+            }
+        }
+    }
+    let .Some(r) = dvax_parse_reg(t) else { return .None }
+    .Some(dvax_reg_op(r))
+}
+
+/// Splits top-level comma-separated operand text (parentheses group operands).
+priv fn dvax_split_ops(text: str) -> Option<Vec<str>> {
+    let raw = text.trim().clone()
+    let out: Vec<str> = Vec.new()
+    if raw.is_empty() {
+        return .Some(out)
+    }
+    if raw.len() > DVAX_MAX_TEXT {
+        return .None
+    }
+    let t = pc_sanitize(raw, DVAX_MAX_TEXT)
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 6 {
+                return .None
+            }
+            let part = t[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    let last = t[start..t.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn dvax_size_width(c: u8) -> u64 {
+    if c == 'b' {
+        1
+    } else if c == 'w' {
+        2
+    } else if c == 'q' {
+        8
+    } else {
+        4
+    }
+}
+
+/// Byte width implied by a VAX mnemonic's type suffix.
+priv fn dvax_width(m: str) -> u64 {
+    let n = m.len()
+    if n >= 2 {
+        let last = m.byte(n - 1)
+        if last == '2' || last == '3' {
+            return dvax_size_width(m.byte(n - 2))
+        }
+        if last == 'b' || last == 'w' || last == 'l' || last == 'q' {
+            return dvax_size_width(last)
+        }
+    }
+    4
+}
+
+/// Splits a mnemonic into its family root and type width (`addl3` -> (`add`, 4)).
+priv fn dvax_strip_size(m: str) -> (str, u64) {
+    let n = m.len()
+    if n >= 2 {
+        let last = m.byte(n - 1)
+        if last == '2' || last == '3' {
+            let c = m.byte(n - 2)
+            if c == 'b' || c == 'w' || c == 'l' || c == 'q' {
+                return (m[0..n - 2].clone(), dvax_size_width(c))
+            }
+        }
+        if last == 'b' || last == 'w' || last == 'l' || last == 'q' {
+            return (m[0..n - 1].clone(), dvax_size_width(last))
+        }
+    }
+    (m.clone(), 4)
+}
+
+priv fn dvax_append_disp(base: str, disp: i64) -> str {
+    let out = base.clone()
+    if disp < 0 {
+        out.push(" - 0x")
+        out.push(hex_u64(dvax_abs_i64(disp)))
+    } else if disp > 0 {
+        out.push(" + 0x")
+        out.push(hex_u64(disp.to_u64()))
+    }
+    out
+}
+
+/// Renders a memory operand as `mem[...]`, recording pre/post side effects.
+priv fn dvax_mem_expr(op: DvaxOp, width: u64, mut eff: DvaxEff) -> Option<str> {
+    if !(op.kind is .Mem) {
+        return .None
+    }
+    let mem = op.mem
+    let idx_name = if mem.has_idx { dvax_reg_text(mem.idx) } else { "" }
+    if mem.kind is .Abs {
+        let addr = "0x${hex_u64(dvax_abs_i64(mem.disp))}"
+        if mem.has_idx {
+            return .Some("mem[${addr} + ${idx_name}]")
+        }
+        return .Some("mem[${addr}]")
+    }
+    let base = dvax_reg_text(mem.base)
+    if mem.kind is .Direct {
+        let inner = if mem.has_idx { "${base} + ${idx_name}" } else { base }
+        return .Some("mem[${inner}]")
+    }
+    if mem.kind is .PostInc {
+        eff.post.push("${base} += 0x${hex_u64(width)};")
+        let inner = if mem.has_idx { "${base} + ${idx_name}" } else { base }
+        return .Some("mem[${inner}]")
+    }
+    if mem.kind is .PreDec {
+        eff.pre.push("${base} -= 0x${hex_u64(width)};")
+        let inner = if mem.has_idx { "${base} + ${idx_name}" } else { base }
+        return .Some("mem[${inner}]")
+    }
+    if mem.kind is .Disp {
+        let inner = dvax_append_disp(base, mem.disp)
+        let inner2 = if mem.has_idx { "${inner} + ${idx_name}" } else { inner }
+        return .Some("mem[${inner2}]")
+    }
+    if mem.kind is .DispDeferred {
+        let inner = dvax_append_disp(base, mem.disp)
+        let mid = if mem.has_idx { "${inner} + ${idx_name}" } else { inner }
+        return .Some("mem[mem[${mid}]]")
+    }
+    if mem.kind is .PostIncDeferred {
+        eff.post.push("${base} += 0x4;")
+        let mid = if mem.has_idx { "${base} + ${idx_name}" } else { base }
+        return .Some("mem[mem[${mid}]]")
+    }
+    .None
+}
+
+priv fn dvax_op_expr(op: DvaxOp, width: u64, mut eff: DvaxEff) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(dvax_reg_text(op.reg))
+    }
+    if op.kind is .Imm {
+        return .Some(dvax_imm_text(op.imm, op.imm_neg))
+    }
+    if op.kind is .Mem {
+        return dvax_mem_expr(op, width, mut eff)
+    }
+    .None
+}
+
+/// Address expression (no `mem[]` wrapper) for `mova*`, `pusha*`, `jmp` and friends.
+priv fn dvax_addr_expr(op: DvaxOp, width: u64, mut eff: DvaxEff) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(dvax_reg_text(op.reg))
+    }
+    if op.kind is .Imm {
+        return .Some(dvax_imm_text(op.imm, op.imm_neg))
+    }
+    if !(op.kind is .Mem) {
+        return .None
+    }
+    let mem = op.mem
+    let idx_name = if mem.has_idx { dvax_reg_text(mem.idx) } else { "" }
+    if mem.kind is .Abs {
+        let addr = "0x${hex_u64(dvax_abs_i64(mem.disp))}"
+        if mem.has_idx {
+            return .Some("${addr} + ${idx_name}")
+        }
+        return .Some(addr)
+    }
+    let base = dvax_reg_text(mem.base)
+    if mem.kind is .Direct {
+        if mem.has_idx {
+            return .Some("${base} + ${idx_name}")
+        }
+        return .Some(base)
+    }
+    if mem.kind is .PostInc {
+        eff.post.push("${base} += 0x${hex_u64(width)};")
+        if mem.has_idx {
+            return .Some("${base} + ${idx_name}")
+        }
+        return .Some(base)
+    }
+    if mem.kind is .PreDec {
+        eff.pre.push("${base} -= 0x${hex_u64(width)};")
+        if mem.has_idx {
+            return .Some("${base} + ${idx_name}")
+        }
+        return .Some(base)
+    }
+    if mem.kind is .Disp {
+        let inner = dvax_append_disp(base, mem.disp)
+        if mem.has_idx {
+            return .Some("${inner} + ${idx_name}")
+        }
+        return .Some(inner)
+    }
+    if mem.kind is .DispDeferred {
+        let inner = dvax_append_disp(base, mem.disp)
+        let mid = if mem.has_idx { "${inner} + ${idx_name}" } else { inner }
+        return .Some("mem[${mid}]")
+    }
+    if mem.kind is .PostIncDeferred {
+        eff.post.push("${base} += 0x4;")
+        let mid = if mem.has_idx { "${base} + ${idx_name}" } else { base }
+        return .Some("mem[${mid}]")
+    }
+    .None
+}
+
+/// Side-effect-free operand expression for compare conditions.
+priv fn dvax_pure_expr(text: str, width: u64) -> Option<str> {
+    let .Some(op) = dvax_parse_op(text) else { return .None }
+    if op.kind is .Mem {
+        if (op.mem.kind is .PostInc) || (op.mem.kind is .PreDec)
+            || (op.mem.kind is .PostIncDeferred) {
+            return .None
+        }
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    dvax_op_expr(op, width, mut eff)
+}
+
+/// Direct control-flow target from `Instruction.target`, else the last `0x` operand.
+priv fn dvax_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let .Some(ops) = dvax_split_ops(insn.operands) else { return .None }
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.is_empty() || last.byte(0) == '-' || last.byte(0) == '#' {
+        return .None
+    }
+    dvax_parse_num(last)
+}
+
+priv fn dvax_is_cond_branch(base: str) -> bool {
+    base == "bne" || base == "beq" || base == "bgt" || base == "ble" || base == "bge"
+        || base == "blt" || base == "bgtru" || base == "blequ" || base == "bvc"
+        || base == "bvs" || base == "bcc" || base == "bcs" || base == "bbs"
+        || base == "bbc" || base == "bbss" || base == "bbcs" || base == "bbsc"
+        || base == "bbcc" || base == "blbs" || base == "blbc" || base == "acbb"
+        || base == "acbw" || base == "acbl" || base == "aoblss" || base == "aobleq"
+        || base == "sobgeq" || base == "sobgtr"
+}
+
+priv fn dvax_is_chm(m: str) -> bool {
+    m == "chmk" || m == "chme" || m == "chms" || m == "chmu"
+}
+
+/// Recognizes compare/tst/bit flag producers and extracts the logical operands.
+priv fn dvax_parse_compare(insn: Instruction) -> Option<DvaxCmp> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let .Some(ops) = dvax_split_ops(insn.operands) else { return .None }
+    let width = dvax_width(m)
+    if m == "cmpb" || m == "cmpw" || m == "cmpl" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(lhs) = dvax_pure_expr(ops[1], width) else { return .None }
+        let .Some(rhs) = dvax_pure_expr(ops[0], width) else { return .None }
+        return .Some(DvaxCmp { lhs, rhs, is_bit: false })
+    }
+    if m == "tstb" || m == "tstw" || m == "tstl" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(lhs) = dvax_pure_expr(ops[0], width) else { return .None }
+        return .Some(DvaxCmp { lhs, rhs: "0", is_bit: false })
+    }
+    if m == "bitb" || m == "bitw" || m == "bitl" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(lhs) = dvax_pure_expr(ops[1], width) else { return .None }
+        let .Some(rhs) = dvax_pure_expr(ops[0], width) else { return .None }
+        return .Some(DvaxCmp { lhs, rhs, is_bit: true })
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a VAX condition code from a compare pair.
+priv fn dvax_cc_pair(base: str, cmp: DvaxCmp) -> Option<(str, str)> {
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if cmp.is_bit {
+        if base == "beq" {
+            return .Some(("(${lhs} & ${rhs}) == 0", "(${lhs} & ${rhs}) != 0"))
+        }
+        if base == "bne" {
+            return .Some(("(${lhs} & ${rhs}) != 0", "(${lhs} & ${rhs}) == 0"))
+        }
+        return .None
+    }
+    if base == "beq" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if base == "bne" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if base == "bgt" || base == "bgtru" {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if base == "ble" || base == "blequ" {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    if base == "bge" || base == "bcc" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    if base == "blt" || base == "bcs" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare/tst/bit (skipping only nops).
+priv fn dvax_find_compare(before: [Instruction], term_i: u64) -> Option<DvaxCmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dvax_parse_compare(insn) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a conditional branch, folding a compare when present.
+priv fn dvax_branch_cond(base: str, last: Instruction, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    if base == "blbs" || base == "blbc" {
+        let .Some(ops) = dvax_split_ops(last.operands) else { return .None }
+        if ops.len() < 2 {
+            return .None
+        }
+        let .Some(lhs) = dvax_pure_expr(ops[0], 1) else { return .None }
+        if base == "blbs" {
+            return .Some(("(${lhs} & 1) != 0", "(${lhs} & 1) == 0"))
+        }
+        return .Some(("(${lhs} & 1) == 0", "(${lhs} & 1) != 0"))
+    }
+    if base == "bbs" || base == "bbc" || base == "bbss" || base == "bbcs" || base == "bbsc"
+        || base == "bbcc" {
+        let .Some(ops) = dvax_split_ops(last.operands) else { return .None }
+        if ops.len() < 3 {
+            return .None
+        }
+        let .Some(pos) = dvax_pure_expr(ops[0], 4) else { return .None }
+        let .Some(targ) = dvax_pure_expr(ops[1], 1) else { return .None }
+        let is_set = base == "bbs" || base == "bbss" || base == "bbsc"
+        if is_set {
+            return .Some(("((${targ} >> ${pos}) & 1) != 0", "((${targ} >> ${pos}) & 1) == 0"))
+        }
+        return .Some(("((${targ} >> ${pos}) & 1) == 0", "((${targ} >> ${pos}) & 1) != 0"))
+    }
+    if base == "sobgeq" || base == "sobgtr" {
+        let .Some(ops) = dvax_split_ops(last.operands) else { return .None }
+        if ops.len() < 2 {
+            return .None
+        }
+        let .Some(lhs) = dvax_pure_expr(ops[0], 4) else { return .None }
+        if base == "sobgeq" {
+            return .Some(("${lhs} >= 0", "${lhs} < 0"))
+        }
+        return .Some(("${lhs} > 0", "${lhs} <= 0"))
+    }
+    if base == "aoblss" || base == "aobleq" {
+        let .Some(ops) = dvax_split_ops(last.operands) else { return .None }
+        if ops.len() < 3 {
+            return .None
+        }
+        let .Some(limit) = dvax_pure_expr(ops[0], 4) else { return .None }
+        let .Some(idx) = dvax_pure_expr(ops[1], 4) else { return .None }
+        if base == "aoblss" {
+            return .Some(("${idx} < ${limit}", "${idx} >= ${limit}"))
+        }
+        return .Some(("${idx} <= ${limit}", "${idx} > ${limit}"))
+    }
+    let .Some(cmp) = dvax_find_compare(before, term_i) else { return .None }
+    dvax_cc_pair(base, cmp)
+}
+
+priv fn dvax_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dvax_emit_eff_pre(mut st: DCState, eff: DvaxEff, indent: u64) {
+    for i in 0..eff.pre.len() {
+        dvax_line(mut st, indent, eff.pre[i])
+    }
+}
+
+priv fn dvax_emit_eff_post(mut st: DCState, eff: DvaxEff, indent: u64) {
+    for i in 0..eff.post.len() {
+        dvax_line(mut st, indent, eff.post[i])
+    }
+}
+
+priv fn dvax_emit_assign_eff(mut st: DCState, dst: str, rhs: str, eff: DvaxEff, indent: u64) {
+    dvax_emit_eff_pre(mut st, eff, indent)
+    dc_emit_assign(mut st, dst, rhs, indent)
+    dvax_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dvax_emit_op_assign_eff(
+    mut st: DCState,
+    dst: str,
+    op: str,
+    rhs: str,
+    eff: DvaxEff,
+    indent: u64,
+) {
+    dvax_emit_eff_pre(mut st, eff, indent)
+    dvax_line(mut st, indent, "${dst} ${op}= ${rhs};")
+    dvax_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dvax_operand_expr(text: str, width: u64, mut eff: DvaxEff) -> Option<str> {
+    let .Some(op) = dvax_parse_op(text) else { return .None }
+    dvax_op_expr(op, width, mut eff)
+}
+
+priv fn dvax_join_operands(ops: Vec<str>, width: u64, mut eff: DvaxEff) -> Option<str> {
+    let args = ""
+    for i in 0..ops.len() {
+        let .Some(e) = dvax_operand_expr(ops[i].clone(), width, mut eff) else { return .None }
+        if i > 0 {
+            args.push(", ")
+        }
+        args.push(e)
+    }
+    .Some(args)
+}
+
+priv fn dvax_emit_move(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    width: u64,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(src) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = dvax_parse_op(ops[1].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dst.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(rhs) = dvax_op_expr(src, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst_text) = dvax_op_expr(dst, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if (src.kind is .Reg) && (dst.kind is .Reg) && rhs == dst_text {
+        return
+    }
+    dvax_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+}
+
+priv fn dvax_emit_mova(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    width: u64,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(src) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = dvax_parse_op(ops[1].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dst.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(rhs) = dvax_addr_expr(src, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst_text) = dvax_op_expr(dst, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dvax_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+}
+
+priv fn dvax_emit_alu(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    width: u64,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    let split = dvax_strip_size(raw_m)
+    let root = split.0
+    let is_three = raw_m.ends_with("3")
+    if is_three {
+        if ops.len() != 3 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(a) = dvax_parse_op(ops[0].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dvax_parse_op(ops[1].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dvax_parse_op(ops[2].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(ae) = dvax_op_expr(a, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(be) = dvax_op_expr(b, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(de) = dvax_op_expr(dst, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rhs = if root == "add" {
+            "${ae} + ${be}"
+        } else if root == "sub" {
+            "${be} - ${ae}"
+        } else if root == "mul" {
+            "${ae} * ${be}"
+        } else if root == "div" {
+            "${be} / ${ae}"
+        } else if root == "bis" {
+            "${ae} | ${be}"
+        } else if root == "bic" {
+            "${be} & ~${ae}"
+        } else {
+            "${ae} ^ ${be}"
+        }
+        dvax_emit_assign_eff(mut st, de, rhs, eff, indent)
+        return
+    }
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(src) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = dvax_parse_op(ops[1].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dst.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(rhs) = dvax_op_expr(src, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst_text) = dvax_op_expr(dst, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if (src.kind is .Imm) && (src.imm == 0) && !src.imm_neg {
+        if root == "add" || root == "sub" || root == "bis" || root == "bic" || root == "xor" {
+            return
+        }
+        if root == "mul" {
+            dvax_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+            return
+        }
+    }
+    if (src.kind is .Reg) && (dst.kind is .Reg) && rhs == dst_text {
+        if root == "sub" || root == "xor" {
+            dvax_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+            return
+        }
+    }
+    if root == "bic" {
+        dvax_emit_op_assign_eff(mut st, dst_text, "&", "~${rhs}", eff, indent)
+        return
+    }
+    let sym = if root == "add" {
+        "+"
+    } else if root == "sub" {
+        "-"
+    } else if root == "mul" {
+        "*"
+    } else if root == "div" {
+        "/"
+    } else if root == "bis" {
+        "|"
+    } else {
+        "^"
+    }
+    dvax_emit_op_assign_eff(mut st, dst_text, sym, rhs, eff, indent)
+}
+
+priv fn dvax_emit_unary(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    root: str,
+    width: u64,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if root == "clr" || root == "inc" || root == "dec" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dvax_parse_op(ops[0].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst_text) = dvax_op_expr(dst, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if root == "clr" {
+            dvax_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+        } else if root == "inc" {
+            dvax_emit_op_assign_eff(mut st, dst_text, "+", "0x1", eff, indent)
+        } else {
+            dvax_emit_op_assign_eff(mut st, dst_text, "-", "0x1", eff, indent)
+        }
+        return
+    }
+    if root == "mneg" || root == "mcom" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dvax_parse_op(ops[0].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dvax_parse_op(ops[1].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(src_e) = dvax_op_expr(src, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_e) = dvax_op_expr(dst, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if root == "mneg" {
+            dvax_emit_assign_eff(mut st, dst_e, "-${src_e}", eff, indent)
+        } else {
+            dvax_emit_assign_eff(mut st, dst_e, "~${src_e}", eff, indent)
+        }
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn dvax_emit_convert(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let src_width: u64 = if raw_m == "cvtlb" || raw_m == "cvltw" {
+        4
+    } else if raw_m == "cvtwb" || raw_m == "cvtwl" || raw_m == "movzwl" {
+        2
+    } else {
+        1
+    }
+    let dst_width: u64 = if raw_m == "cvtwb" || raw_m == "cvtlb" {
+        1
+    } else if raw_m == "cvtbw" || raw_m == "cvltw" || raw_m == "movzbw" {
+        2
+    } else {
+        4
+    }
+    let cast = if raw_m == "movzbl" {
+        "(uint32_t)(uint8_t)"
+    } else if raw_m == "movzbw" {
+        "(uint16_t)(uint8_t)"
+    } else if raw_m == "movzwl" {
+        "(uint32_t)(uint16_t)"
+    } else if raw_m == "cvtbl" {
+        "(int32_t)(int8_t)"
+    } else if raw_m == "cvtbw" {
+        "(int16_t)(int8_t)"
+    } else if raw_m == "cvtwl" {
+        "(int32_t)(int16_t)"
+    } else if raw_m == "cvtwb" || raw_m == "cvtlb" {
+        "(uint8_t)"
+    } else {
+        "(uint16_t)"
+    }
+    let .Some(src) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = dvax_parse_op(ops[1].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dst.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(src_e) = dvax_op_expr(src, src_width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst_e) = dvax_op_expr(dst, dst_width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dvax_emit_assign_eff(mut st, dst_e, "${cast}${src_e}", eff, indent)
+}
+
+priv fn dvax_emit_shift(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 3 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let is_q = raw_m == "ashq"
+    let width: u64 = if is_q { 8 } else { 4 }
+    let .Some(count) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(src) = dvax_parse_op(ops[1].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = dvax_parse_op(ops[2].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dst.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(count_e) = dvax_op_expr(count, 1, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(src_e) = dvax_op_expr(src, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst_e) = dvax_op_expr(dst, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let rhs = ""
+    if raw_m == "rotl" {
+        if count.kind is .Imm && count.imm < 32 {
+            if count.imm == 0 {
+                rhs = src_e
+            } else {
+                let right: u64 = 32 - count.imm
+                rhs = "(${src_e} << ${count_e}) | (${src_e} >> 0x${hex_u64(right)})"
+            }
+        } else {
+            rhs = "rotl(${src_e}, ${count_e})"
+        }
+    } else if count.kind is .Imm {
+        let signed: i64 = if count.imm <= 127 {
+            count.imm.to_i64()
+        } else if count.imm <= 255 {
+            count.imm.to_i64() - 256
+        } else {
+            count.imm.to_i64()
+        }
+        if signed == 0 {
+            rhs = src_e
+        } else if signed > 0 {
+            rhs = "${src_e} << 0x${hex_u64(signed.to_u64())}"
+        } else {
+            rhs = "${src_e} >> 0x${hex_u64(dvax_abs_i64(signed))}"
+        }
+    } else {
+        let helper = if is_q { "ashq" } else { "ashl" }
+        rhs = "${helper}(${src_e}, ${count_e})"
+    }
+    dvax_emit_assign_eff(mut st, dst_e, rhs, eff, indent)
+}
+
+priv fn dvax_emit_muldiv64(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 4 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(a) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(b) = dvax_parse_op(ops[1].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(c) = dvax_parse_op(ops[2].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(d) = dvax_parse_op(ops[3].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if d.kind is .Imm || (raw_m == "ediv" && c.kind is .Imm) {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(ae) = dvax_op_expr(a, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(be) = dvax_op_expr(b, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(ce) = dvax_op_expr(c, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(de) = dvax_op_expr(d, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dvax_emit_eff_pre(mut st, eff, indent)
+    if raw_m == "emul" {
+        dc_emit_assign(mut st, de, "(int64_t)${ae} * ${be} + ${ce}", indent)
+    } else {
+        dc_emit_assign(mut st, ce, "${be} / ${ae}", indent)
+        dc_emit_assign(mut st, de, "${be} % ${ae}", indent)
+    }
+    dvax_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dvax_emit_push(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 1 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(op) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let width = if raw_m == "pushr" { 4 } else { dvax_width(raw_m) }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let is_addr = raw_m == "pushal" || raw_m == "pushab" || raw_m == "pushaw"
+        || raw_m == "pushaq"
+    let expr_opt: Option<str> = if is_addr {
+        dvax_addr_expr(op, width, mut eff)
+    } else {
+        dvax_op_expr(op, width, mut eff)
+    }
+    let .Some(expr) = expr_opt else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dvax_emit_eff_pre(mut st, eff, indent)
+    dvax_line(mut st, indent, "push(${expr});")
+    dvax_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dvax_emit_pop(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    ops: Vec<str>,
+    indent: u64,
+) {
+    if ops.len() != 1 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(op) = dvax_parse_op(ops[0].clone()) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if op.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(expr) = dvax_op_expr(op, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dvax_emit_eff_pre(mut st, eff, indent)
+    dvax_line(mut st, indent, "pop(${expr});")
+    dvax_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dvax_emit_control(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    indent: u64,
+) {
+    let is_jump = raw_m == "jmp"
+    let .Some(ops) = dvax_split_ops(insn.operands) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dvax_target(insn) is .Some(t) {
+        if is_jump {
+            dvax_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dvax_line(mut st, indent, "call 0x${hex_u64(t)};")
+        }
+        return
+    }
+    if ops.len() == 0 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    let .Some(op) = dvax_parse_op(last) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(addr) = dvax_addr_expr(op, 4, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dvax_emit_eff_pre(mut st, eff, indent)
+    if is_jump {
+        dvax_line(mut st, indent, "goto ${addr};")
+        st.structured = false
+    } else {
+        dvax_line(mut st, indent, "call ${addr};")
+    }
+    dvax_emit_eff_post(mut st, eff, indent)
+}
+
+/// Emits the register update that is part of a conditional loop/branch terminator.
+priv fn dvax_emit_branch_effect(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m != "sobgeq" && raw_m != "sobgtr" && raw_m != "aoblss" && raw_m != "aobleq" {
+        return
+    }
+    let .Some(ops) = dvax_split_ops(insn.operands) else { return }
+    let text_idx: u64 = if raw_m == "sobgeq" || raw_m == "sobgtr" { 0 } else { 1 }
+    if text_idx >= ops.len() {
+        return
+    }
+    let .Some(op) = dvax_parse_op(ops[text_idx].clone()) else { return }
+    if op.kind is .Imm {
+        return
+    }
+    let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(dst) = dvax_op_expr(op, 4, mut eff) else { return }
+    if raw_m == "sobgeq" || raw_m == "sobgtr" {
+        dvax_emit_op_assign_eff(mut st, dst, "-", "0x1", eff, indent)
+    } else {
+        dvax_emit_op_assign_eff(mut st, dst, "+", "0x1", eff, indent)
+    }
+}
+
+/// Translates one decoded VAX instruction into pseudo-C statements.
+priv fn dvax_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    if raw_m == "ret" || raw_m == "rsb" || raw_m == "rei" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "halt" {
+        dvax_line(mut st, indent, "halt();")
+        return
+    }
+    if raw_m == "bpt" {
+        dvax_line(mut st, indent, "bpt();")
+        return
+    }
+    if raw_m == "ldpctx" || raw_m == "svpctx" {
+        dvax_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    if raw_m == "brb" || raw_m == "brw" {
+        if dvax_target(insn) is .Some(t) {
+            dvax_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "bsbb" || raw_m == "bsbw" {
+        if dvax_target(insn) is .Some(t) {
+            dvax_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "jmp" || raw_m == "jsb" || raw_m == "callg" || raw_m == "calls" {
+        dvax_emit_control(mut st, insn, raw_m, indent)
+        return
+    }
+    if dvax_is_chm(raw_m) {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(expr) = dvax_operand_expr(ops[0].clone(), 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_eff_pre(mut st, eff, indent)
+        dvax_line(mut st, indent, "${raw_m}(${expr});")
+        dvax_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if dvax_is_cond_branch(raw_m) {
+        if dvax_target(insn) is .Some(t) {
+            dvax_line(mut st, indent, "if (${raw_m}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "cmpb" || raw_m == "cmpw" || raw_m == "cmpl" || raw_m == "tstb"
+        || raw_m == "tstw" || raw_m == "tstl" || raw_m == "bitb" || raw_m == "bitw"
+        || raw_m == "bitl" {
+        if dvax_parse_compare(insn) is .Some(_) {
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "bbssi" || raw_m == "bbcci" || raw_m == "ffs" || raw_m == "ffc"
+        || raw_m == "cmpv" || raw_m == "cmpzv" || raw_m == "extv" || raw_m == "extzv"
+        || raw_m == "insv" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(args) = dvax_join_operands(ops, 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_eff_pre(mut st, eff, indent)
+        dvax_line(mut st, indent, "${raw_m}(${args});")
+        dvax_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "mtpr" || raw_m == "mfpr" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(a) = dvax_operand_expr(ops[0].clone(), 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dvax_operand_expr(ops[1].clone(), 1, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_eff_pre(mut st, eff, indent)
+        dvax_line(mut st, indent, "${raw_m}(${a}, ${b});")
+        dvax_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "movpsl" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dvax_parse_op(ops[0].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(de) = dvax_op_expr(dst, 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_assign_eff(mut st, de, "psl", eff, indent)
+        return
+    }
+    if raw_m == "bispsw" || raw_m == "bicpsw" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(se) = dvax_operand_expr(ops[0].clone(), 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "bispsw" {
+            dvax_emit_op_assign_eff(mut st, "psl", "|", se, eff, indent)
+        } else {
+            dvax_emit_op_assign_eff(mut st, "psl", "&", "~${se}", eff, indent)
+        }
+        return
+    }
+    if raw_m == "emul" || raw_m == "ediv" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_muldiv64(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    if raw_m == "ashl" || raw_m == "ashq" || raw_m == "rotl" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_shift(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    if raw_m == "cvtbl" || raw_m == "cvtbw" || raw_m == "cvtwl" || raw_m == "cvtwb"
+        || raw_m == "cvtlb" || raw_m == "cvltw" || raw_m == "movzbl" || raw_m == "movzbw"
+        || raw_m == "movzwl" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_convert(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    if raw_m == "pushr" || raw_m.starts_with("push") {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_push(mut st, insn, raw_m, ops, indent)
+        return
+    }
+    if raw_m == "popr" {
+        let .Some(ops) = dvax_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dvax_emit_pop(mut st, insn, raw_m, ops, indent)
+        return
+    }
+
+    let split = dvax_strip_size(raw_m)
+    let root = split.0
+    let width = split.1
+    let .Some(ops) = dvax_split_ops(insn.operands) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if root == "mov" {
+        dvax_emit_move(mut st, insn, raw_m, width, ops, indent)
+        return
+    }
+    if root == "mova" {
+        dvax_emit_mova(mut st, insn, raw_m, width, ops, indent)
+        return
+    }
+    if root == "clr" || root == "inc" || root == "dec" || root == "mneg" || root == "mcom" {
+        dvax_emit_unary(mut st, insn, raw_m, root, width, ops, indent)
+        return
+    }
+    if root == "add" || root == "sub" || root == "mul" || root == "div" || root == "bis"
+        || root == "bic" || root == "xor" {
+        dvax_emit_alu(mut st, insn, raw_m, width, ops, indent)
+        return
+    }
+    if raw_m == "adwc" || raw_m == "sbwc" {
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dvax_parse_op(ops[0].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dvax_parse_op(ops[1].clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if dst.kind is .Imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DvaxEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(se) = dvax_op_expr(src, 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(de) = dvax_op_expr(dst, 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "adwc" {
+            dvax_emit_op_assign_eff(mut st, de, "+", "${se} + (psl & 1)", eff, indent)
+        } else {
+            dvax_emit_op_assign_eff(mut st, de, "-", "${se} + (psl & 1)", eff, indent)
+        }
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dvax_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 64) else { return .None }
+    decode_vax(buf.view_of(), addr)
+}
+
+priv fn dvax_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "brb" || m == "brw" || m == "jmp" || m == "ret" || m == "rsb" || m == "rei"
+        || m == "halt"
+}
+
+priv fn dvax_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dvax_decode_insn(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "ret" || m == "rsb" || m == "rei" || m == "halt" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "brb" || m == "brw" || m == "jmp" {
+            if dvax_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if dvax_is_cond_branch(m) {
+            if dvax_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if dvax_branch_cond(m, last, insns.view_of(), last_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = m.clone()
+                    inv_cond = dc_not(cond)
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dvax_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i == skip_idx {
+            if code.term == DC_TERM_JCC {
+                dvax_emit_branch_effect(mut st, code.insns[i], indent)
+            }
+        } else {
+            dvax_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dvax_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dvax_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// Structured rendering (same strategy/caps as decompile.blood/decompile_sparc.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dvax_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dvax_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dvax_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dvax_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dvax_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dvax_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dvax_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dvax_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dvax_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dvax_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dvax_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dvax_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dvax_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dvax_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dvax_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dvax_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dvax_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dvax_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dvax_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dvax_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dvax_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dvax_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dvax_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dvax_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dvax_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dvax_decode_block(img, b.addr, b.size)
+        dvax_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dvax_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dvax_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dvax_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dvax_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dvax_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dvax_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dvax_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dvax_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dvax_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dvax_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// VAX-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges and MOVEM instructions are decoded.
+priv fn dvax_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dvax_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dvax_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dvax_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dvax_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dvax_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dvax_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dvax_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed DEC VAX function into bounded, structured pseudo-C.
+priv fn dvax_decompile_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Vax) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dvax_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dvax_render_once(img, ctx, f, seed0)
+    let res = dvax_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the VAX function containing `addr` (convenience wrapper).
+pub fn decompile_vax_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    dvax_decompile_function(img, analysis, i)
+}
