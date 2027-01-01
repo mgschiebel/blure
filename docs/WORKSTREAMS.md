@@ -483,6 +483,24 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-44.11 | `WS-44.11-tui-integration-vii.md` | TUI raw xcore/m680x + `:asm` 6809/65816/6800 | DONE |
 | WS-44.12 | `WS-44.12-emulate-xcore-m680x.md` | XCore/M680X in `emulate_any` | DONE |
 
+### Wave 45 — Phase 2 depth: embedded decompilers/assemblers, formats, dialogs (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-45.1 | `WS-45.1-decompile-m6502.md` | Structured decompiler for 6502/6800/65816 (`decompile_m6502.blood`) | DONE |
+| WS-45.2 | `WS-45.2-decompile-6809.md` | Structured 6809 decompiler (`decompile_m6809.blood`) | DONE |
+| WS-45.3 | `WS-45.3-decompile-z80.md` | Structured Z80 decompiler (`decompile_z80.blood`) | DONE |
+| WS-45.4 | `WS-45.4-decompile-gb.md` | Structured Game Boy decompiler (`decompile_gb.blood`) | DONE |
+| WS-45.5 | `WS-45.5-dex-annotations.md` | DEX annotation set/item parser (`dex_annotations.blood`) | DONE |
+| WS-45.6 | `WS-45.6-dotnet-method-body.md` | .NET method body/exception parser (`dotnet_body.blood`) | DONE |
+| WS-45.7 | `WS-45.7-gb-assembler.md` | Game Boy LR35902 mini assembler (`gb_asm.blood`) | DONE |
+| WS-45.8 | `WS-45.8-spc700-assembler.md` | SPC700 mini assembler (`spc700_asm.blood`) | DONE |
+| WS-45.9 | `WS-45.9-tui-dialogs.md` | TUI Help/Welcome/About overlays | DONE |
+| WS-45.10 | `WS-45.10-mcp-plugin-host.md` | MCP plugin_host tools (202 tools) | DONE |
+| WS-45.11 | `WS-45.11-multi-binary-project.md` | Multi-binary project model/persistence (`project_multi.blood`) | DONE |
+| WS-45.12 | `WS-45.12-mcp-integration-ix.md` | MCP decompile new archs, assemble_gb/spc700, dex_annotations, dotnet_method_bodies (206 tools) | DONE |
+| WS-45.13 | `WS-45.13-tui-integration-viii.md` | TUI Pseudo panes for new decompilers + `:asm` GB/SPC700 | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

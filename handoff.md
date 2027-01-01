@@ -9,15 +9,15 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-44 integrated on `main` (post-v0.5.0); Wave 44 is the latest integrated wave.
+- Waves 25-45 integrated on `main` (post-v0.5.0); Wave 45 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-44 are post-v0.5.0 on main.
-- Gates passing after Wave 44: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3240 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-45 are post-v0.5.0 on main.
+- Gates passing after Wave 45: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3358 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (199 tools, 1231 calls, server alive/state unchanged) + secret scan (1085 files) pass.
-- MCP catalog: **199 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  (206 tools, 1274 calls, server alive/state unchanged) + secret scan (1122 files) pass.
+- MCP catalog: **206 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr
@@ -104,9 +104,13 @@ documentation.
 - **Wave 44**: dispatch + lifters + `emulate_any` + MCP lift/open_raw for XCore/M680X; mini
   assemblers for 6809/65816/6800 (MCP tools too); TUI Preferences pane, `--raw` xcore/m680x,
   `:asm` 6809/65816/6800; native capability-scoped plugin host (`plugin_host.blood`); WASM
-  decompiler expression/call quality pass; MCP `core_debug_info`/`core_debug_read` tools (199
-  tools total). Note: OpenRouter worker monthly budget rolled over mid-wave; 3 workers were
-  resumed and finished normally.
+  decompiler expression/call quality pass; MCP `core_debug_info`/`core_debug_read` tools.
+- **Wave 45**: structured decompilers for 6502/6800/65816, 6809, Z80, Game Boy (MCP + TUI
+  Pseudo dispatch); Game Boy & SPC700 mini assemblers (MCP `assemble_gb`/`assemble_spc700` +
+  TUI `:asm`); DEX annotation set/item parser (`dex_annotations.blood`, MCP `dex_annotations`);
+  .NET method body/exception parser (`dotnet_body.blood`, MCP `dotnet_method_bodies`);
+  multi-binary project model (`project_multi.blood`); TUI Help/Welcome/About overlays; MCP
+  `plugin_host_load`/`plugin_host_list`/`plugin_host_command` tools (206 tools total).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,

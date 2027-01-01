@@ -20,7 +20,7 @@ for the full scope, phases, and workstreams.
 > EBC/Hexagon/TMS320/TriCore/VAX/XCore/M680X + JVM + .NET CIL decoders with ESIL lifters for
 > dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
-> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 199 structured tools,
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 206 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
 > metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
 
@@ -50,9 +50,12 @@ for the full scope, phases, and workstreams.
   SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/
   Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE/ARC/C166/CR16/EBC/Hexagon/TMS320/TriCore/
   VAX/XCore/M680X) and bounded multi-arch emulation (`emulate_any`); 6502/Z80/8051/AVR/m68k/
-  6809/65816/6800 mini assemblers; capability-scoped native plugin host; multi-arch switch-table recovery
-  (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC, exposed via `switch_tables`);
-  pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
+  6809/65816/6800/Game Boy/SPC700 mini assemblers; capability-scoped native plugin host and
+  multi-binary project model; DEX annotation set/item parser and .NET method body/exception
+  parser; multi-arch switch-table recovery (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC,
+  exposed via `switch_tables`);
+  pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM/6502/6800/
+  65816/6809/Z80/Game Boy)
   with CFG structuring, type recovery and expression simplification; static analysis
   (function discovery, blocks,
   xrefs, callgraph, CFG, dataflow, SSA IR, stack vars, switch tables, noreturn,
@@ -95,8 +98,9 @@ for the full scope, phases, and workstreams.
   `assemble_aarch64`, `plugin_load`/`list`/`show`/`enable`/`disable`/`remove`, `open_raw`,
   `open_rom`, `cil_disassemble`, `ssa`, `assemble_riscv`, `assemble_mips`,
   `calling_convention`, `struct_recover`, `hash_data`, `extract_archive`, `search_rop_multi`,
-  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`/`8051`/`avr`/`m68k`/`6809`/`65816`/`6800`,
-  `pdb_lines`, `core_debug_info`, `core_debug_read`.
+  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`/`8051`/`avr`/`m68k`/`6809`/`65816`/`6800`/
+  `gb`/`spc700`, `pdb_lines`, `core_debug_info`, `core_debug_read`, `dex_annotations`,
+  `dotnet_method_bodies`, `plugin_host_load`/`plugin_host_list`/`plugin_host_command`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
