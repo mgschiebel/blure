@@ -604,6 +604,17 @@ train. Next active work is Phase 3 debugger parity.
 | WS-52.4 | `WS-52.4-tui-core-debug.md` | TUI `--core` post-mortem integration in Debug/Maps/Threads/Stack panes | DONE |
 | WS-52.5 | `WS-52.5-core-backtrace.md` | Core-dump DWARF CFI backtrace walker (`engine/core_backtrace.blood`) | DONE |
 
+### Wave 53 — Phase 3 debugger: live watchpoints, GDB net bridge, core backtrace TUI/MCP (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-53.1 | `WS-53.1-ptrace-watchpoints.md` | Live x86-64 ptrace hardware watchpoints (`blure.debug/ptrace_watch.blood`) | DONE |
+| WS-53.2 | `WS-53.2-mcp-debug-tools.md` | MCP `core_backtrace` tool (217 tools) | DONE |
+| WS-53.3 | `WS-53.3-tui-core-backtrace.md` | TUI core CFI backtrace + selected-thread registers in Debug/Stack panes | DONE |
+| WS-53.4 | `WS-53.4-gdb-net-bridge.md` | GDB RSP bounded network bridge (`blure.mcp/gdb_net.blood`, `--gdb-listen`) + script | DONE |
+| WS-53.5 | `WS-53.5-debug-session-watchpoints.md` | Pure `DebugSession` watchpoint model/hit checks | DONE |
+| WS-53.6 | `WS-53.6-gdb-server-backend.md` | GDB RSP backend adapter over core dumps/debug sessions (`engine/gdb_backend.blood`) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
