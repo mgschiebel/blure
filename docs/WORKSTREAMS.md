@@ -501,6 +501,20 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-45.12 | `WS-45.12-mcp-integration-ix.md` | MCP decompile new archs, assemble_gb/spc700, dex_annotations, dotnet_method_bodies (206 tools) | DONE |
 | WS-45.13 | `WS-45.13-tui-integration-viii.md` | TUI Pseudo panes for new decompilers + `:asm` GB/SPC700 | DONE |
 
+### Wave 46 — Phase 2 depth: more embedded decompilers, PDB/WASM detail, project UI (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-46.1 | `WS-46.1-decompile-sh.md` | Structured SuperH decompiler (`decompile_sh.blood`) | DONE |
+| WS-46.2 | `WS-46.2-decompile-mcs51.md` | Structured 8051 decompiler (`decompile_mcs51.blood`) | DONE |
+| WS-46.3 | `WS-46.3-decompile-avr.md` | Structured AVR decompiler (`decompile_avr.blood`) | DONE |
+| WS-46.4 | `WS-46.4-decompile-spc700.md` | Structured SPC700 decompiler (`decompile_spc700.blood`) | DONE |
+| WS-46.5 | `WS-46.5-decompile-i8080.md` | Structured i8080 decompiler (`decompile_i8080.blood`) | DONE |
+| WS-46.6 | `WS-46.6-pdb-detail.md` | PDB DBI/module/section-contribution parser (`pdb_detail.blood`) | DONE |
+| WS-46.7 | `WS-46.7-wasm-detail.md` | Unified WASM module detail/validation/name resolution (`wasm_detail.blood`) | DONE |
+| WS-46.8 | `WS-46.8-tui-integration-ix.md` | TUI Pseudo panes for new archs + `:project` multi-binary commands | DONE |
+| WS-46.9 | `WS-46.9-mcp-integration-x.md` | MCP decompile dispatch, save/load multi-project, plugin host lifecycle (211 tools) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
