@@ -543,6 +543,23 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-48.8 | `WS-48.8-tui-integration-xi.md` | TUI Pseudo panes for Wave 48 archs | DONE |
 | WS-48.9 | `WS-48.9-mcp-integration-xii.md` | MCP decompile dispatch + macho_objc_meta (216 tools) | DONE |
 
+### Wave 49 — Phase 2 depth: 10 more embedded decompilers (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-49.1 | `WS-49.1-decompile-v810.md` | Structured V810 decompiler | DONE |
+| WS-49.2 | `WS-49.2-decompile-rl78.md` | Structured RL78 decompiler | DONE |
+| WS-49.3 | `WS-49.3-decompile-h8500.md` | Structured H8/500 decompiler | DONE |
+| WS-49.4 | `WS-49.4-decompile-mcs96.md` | Structured MCS-96 decompiler | DONE |
+| WS-49.5 | `WS-49.5-decompile-or1k.md` | Structured OpenRISC 1000 decompiler | DONE |
+| WS-49.6 | `WS-49.6-decompile-loongarch.md` | Structured LoongArch decompiler | DONE |
+| WS-49.7 | `WS-49.7-decompile-chip8.md` | Structured CHIP-8/SCHIP decompiler | DONE |
+| WS-49.8 | `WS-49.8-decompile-ebpf.md` | Structured eBPF decompiler | DONE |
+| WS-49.9 | `WS-49.9-decompile-alpha.md` | Structured DEC Alpha decompiler | DONE |
+| WS-49.10 | `WS-49.10-decompile-rx.md` | Structured Renesas RX decompiler | DONE |
+| WS-49.11 | `WS-49.11-tui-integration-xii.md` | TUI Pseudo panes for Wave 49 archs | DONE |
+| WS-49.12 | `WS-49.12-mcp-integration-xiii.md` | MCP decompile dispatch for Wave 49 archs (216 tools) | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,
