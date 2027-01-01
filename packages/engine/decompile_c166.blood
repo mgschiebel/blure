@@ -1,0 +1,2362 @@
+/// Structured pseudo-C control-flow renderer for analyzed Infineon C166/XC16x functions.
+///
+/// C166 counterpart to `decompile.blood`/`decompile_rl78.blood`: decodes 2/4-byte
+/// little-endian instructions with `decode_c166`, translates moves, ALU/logic/compare,
+/// unary/shift/rotate/multiply/divide, stack/context, bit and branch/call/return forms into
+/// C-like statements, structures simple if/if-else diamonds and natural loops from the CFG,
+/// and falls back to `goto loc_<hex>;` labels for irreducible flow and missing targets. It
+/// reuses `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `c166.blood`:
+/// - Word registers `r0`-`r15`, byte aliases `rl0`-`rl7`/`rh0`-`rh7` and special registers
+///   `dpp0`-`dpp3`, `csp`, `ip`, `psw` (and `sp`) render by name. Immediates `#0x<hex>`
+///   render as `0x<hex>`.
+/// - Memory renders as `mem[...]`: `[rN]` -> `mem[rN]`, `[rN+#0x<d>]` -> `mem[rN + 0x<d>]`,
+///   `[-rN]` (predecrement) and `[rN+]` (postincrement) render as `mem[rN]` with separate
+///   `rN -= 0x<width>;`/`rN += 0x<width>;` statements (width 1 for byte forms, else 2).
+///   Direct 16/24-bit addresses render as `mem[0x<addr>]`.
+/// - Bit operands `base.bit` render through the base expression (`r4.0` -> `r4`,
+///   `0xfd10.3` -> `mem[0xfd10]`) with mask `0x<1<<bit>`; bit reads render as
+///   `((base & mask) != 0)`.
+/// - `mov`/`movb`/`movbs`/`movbz` render assignments (sign/zero casts when widening to a word
+///   register); ALU forms update their first operand (`+=`, `-=`, `&=`, `|=`, `^=`), carry
+///   forms add/subtract `((psw >> 1) & 0x1)`, unary `neg`/`cpl` render `-`/`~`, shifts use
+///   `<<=`/`>>=` (arithmetic `ashr` casts to `int16_t`), and rotates render explicit bit
+///   formulas for immediate counts or `rol(dst, cnt)`/`ror(dst, cnt)` for register counts.
+/// - `cmp`/`cmpb` emit no statement and fold into an immediately following conditional
+///   `jmpr`/`jmpa` (or `bcmp` into bit-pair conditions); condition codes map `cc_z` to `==`,
+///   `cc_nz`/`cc_net` to `!=`, `cc_c`/`cc_slt`/`cc_n` to `<`, `cc_nc`/`cc_sge`/`cc_nn` to
+///   `>=`, `cc_ugt`/`cc_sgt` to `>`, and `cc_ule`/`cc_sle` to `<=`. `cmpi1`/`cmpi2`/
+///   `cmpd1`/`cmpd2` also emit the register post-increment/decrement side effect.
+/// - Bit branches `jb`/`jbc` test the bit set and `jnb`/`jnbs` test it clear; `jbc` emits a
+///   conditional clear and `jnbs` a conditional set before the branch. `jmpr`/`jmpa` with
+///   `cc_uc`, `jmps` render `goto loc_<hex>;`; static `callr`/`calls`/`calla`/`pcall` render
+///   `call 0x<hex>;` (conditional `calla`/`calli` wrap in `if`), `pcall` pushes its operand
+///   first, `jmpi`/`calli` use the indirect `mem[...]` operand, and `ret`/`rets`/`reti`/
+///   `retp` render `return;`.
+/// - Bit operations `bset`/`bclr`/`bnot` update the base with `|=`/`&=`/`^=`, `bfldl`/`bfldh`
+///   render masked field merges, and `bmov`/`bmovn`/`band`/`bor`/`bxor` update the destination
+///   bit with mask/ternary expressions. `scxt` pushes then loads, `exts`/`extp`/`extsr`/
+///   `extpr`/`atomic`/`extr`/`trap`/`idle`/`pwrdn`/watchdog/system ops render pseudo-calls.
+/// - Unsupported instructions and illegal `???` opcodes become comment lines;
+///   malformed/truncated bytes become `<undecodable>` comments. Non-`.C166` images, missing
+///   addresses, out-of-range indexes and empty functions return `.None`. Caps and truncation
+///   markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DC166_MAX_TEXT: u64 = 192
+priv const DC166_MAX_OPERAND: u64 = 96
+priv const DC166_MAX_DIGITS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum DC166Kind {
+    Reg
+    Imm
+    Mem
+    Bit
+}
+
+@derive(Copy, Eq)
+priv enum DC166Mem {
+    Direct
+    Ind
+    PostInc
+    PreDec
+    Offset
+}
+
+/// One parsed C166 operand.
+priv struct DC166Op {
+    kind: DC166Kind
+    name: str
+    imm: u64
+    mem: DC166Mem
+    base: str
+    disp: u64
+    addr: u64
+}
+
+/// One parsed bit operand such as `r4.0` or `0xfd10.3`.
+priv struct DC166Bit {
+    base: str
+    bit: u64
+    mask: str
+}
+
+@derive(Copy, Eq)
+priv enum DC166CmpKind {
+    Normal
+    BitPair
+}
+
+/// One recovered flag producer usable for branch folding.
+priv struct DC166Cmp {
+    kind: DC166CmpKind
+    lhs: str
+    rhs: str
+}
+
+/// Deferred predecrement/postincrement side-effect statements for one instruction.
+priv struct DC166Eff {
+    pre: Vec<str>
+    post: Vec<str>
+}
+
+priv fn dc166_hex_digits(digits: str) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 || n > DC166_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn dc166_parse_digits(digits: str, base: u64) -> Option<u64> {
+    if digits.is_empty() || digits.len() > DC166_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < digits.len() {
+        let b = digits.byte(i)
+        let d: Option<u64> = if base == 16 {
+            std.enc.hex_nibble(b).map { move x => x.to_u64() }
+        } else if b >= '0' && b <= '9' {
+            .Some((b - '0').to_u64())
+        } else {
+            .None
+        }
+        let .Some(dig) = d else { return .None }
+        if val > (std.u64.MAX - dig) / base {
+            return .None
+        }
+        val = val * base + dig
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses unsigned `0xhex` or decimal text (bounded).
+priv fn dc166_parse_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DC166_MAX_DIGITS + 2 {
+        return .None
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return dc166_parse_digits(t[2..t.len()], 16)
+    }
+    dc166_parse_digits(t, 10)
+}
+
+priv fn dc166_is_word_reg(t: str) -> bool {
+    if t.len() < 2 || t.len() > 3 || t.byte(0) != 'r' {
+        return false
+    }
+    if t.len() == 3 && t.byte(1) == '0' {
+        return false
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    val <= 15
+}
+
+priv fn dc166_is_byte_reg(t: str) -> bool {
+    if t.len() != 3 || t.byte(0) != 'r' {
+        return false
+    }
+    let kind = t.byte(1)
+    if kind != 'l' && kind != 'h' {
+        return false
+    }
+    let d = t.byte(2)
+    d >= '0' && d <= '7'
+}
+
+priv fn dc166_is_special_reg(t: str) -> bool {
+    if t == "csp" || t == "ip" || t == "psw" || t == "sp" {
+        return true
+    }
+    if t.len() == 4 && t.byte(0) == 'd' && t.byte(1) == 'p' && t.byte(2) == 'p' {
+        let d = t.byte(3)
+        return d >= '0' && d <= '3'
+    }
+    false
+}
+
+priv fn dc166_is_reg_name(t: str) -> bool {
+    dc166_is_word_reg(t) || dc166_is_byte_reg(t) || dc166_is_special_reg(t)
+}
+
+/// Splits top-level comma-separated operand text, respecting `[...]` brackets.
+priv fn dc166_split_top(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > DC166_MAX_TEXT {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '[' {
+            depth += 1
+            if depth > 1 {
+                return .None
+            }
+        } else if b == ']' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 || out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn dc166_ops(insn: Instruction, n: u64) -> Option<Vec<str>> {
+    let .Some(ops) = dc166_split_top(insn.operands.trim().clone(), n) else { return .None }
+    if ops.len() != n {
+        return .None
+    }
+    .Some(ops)
+}
+
+/// Parses one operand in the textual forms `decode_c166` emits.
+priv fn dc166_parse_op(text: str) -> Option<DC166Op> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n == 0 || n > DC166_MAX_OPERAND {
+        return .None
+    }
+    let op = DC166Op {
+        kind: .Imm,
+        name: "",
+        imm: 0,
+        mem: .Direct,
+        base: "",
+        disp: 0,
+        addr: 0,
+    }
+    if t.byte(0) == '#' {
+        if n < 2 {
+            return .None
+        }
+        let .Some(v) = dc166_parse_num(t[1..n].trim().clone()) else { return .None }
+        if v > 0xffff {
+            return .None
+        }
+        op.kind = .Imm
+        op.imm = v
+        return .Some(op)
+    }
+    if t.byte(0) == '[' {
+        if t.byte(n - 1) != ']' || n < 3 {
+            return .None
+        }
+        let inner = t[1..n - 1].trim().clone()
+        if inner.is_empty() || inner.len() > DC166_MAX_OPERAND {
+            return .None
+        }
+        if inner.byte(0) == '-' {
+            let rest = inner[1..inner.len()].trim().clone()
+            if !dc166_is_word_reg(rest) {
+                return .None
+            }
+            op.kind = .Mem
+            op.mem = .PreDec
+            op.base = rest
+            return .Some(op)
+        }
+        if inner.byte(inner.len() - 1) == '+' {
+            let rest = inner[0..inner.len() - 1].trim().clone()
+            if !dc166_is_word_reg(rest) {
+                return .None
+            }
+            op.kind = .Mem
+            op.mem = .PostInc
+            op.base = rest
+            return .Some(op)
+        }
+        let plus: u64 = 9999
+        let i: u64 = 0
+        while i < inner.len() {
+            if inner.byte(i) == '+' {
+                plus = i
+                break
+            }
+            i += 1
+        }
+        if plus < inner.len() {
+            if plus == 0 || plus + 1 >= inner.len() {
+                return .None
+            }
+            let left = inner[0..plus].trim().clone()
+            let right = inner[plus + 1..inner.len()].trim().clone()
+            if !dc166_is_word_reg(left) || right.is_empty() {
+                return .None
+            }
+            let off_text: str = if right.byte(0) == '#' {
+                right[1..right.len()].trim().clone()
+            } else {
+                right
+            }
+            let .Some(disp) = dc166_parse_num(off_text) else { return .None }
+            if disp > 0xffff {
+                return .None
+            }
+            op.kind = .Mem
+            op.mem = .Offset
+            op.base = left
+            op.disp = disp
+            return .Some(op)
+        }
+        if !dc166_is_word_reg(inner) {
+            return .None
+        }
+        op.kind = .Mem
+        op.mem = .Ind
+        op.base = inner
+        return .Some(op)
+    }
+    if dc166_is_reg_name(t) {
+        op.kind = .Reg
+        op.name = t
+        return .Some(op)
+    }
+    let .Some(addr) = dc166_parse_num(t) else { return .None }
+    if addr > 0xffffff {
+        return .None
+    }
+    op.kind = .Mem
+    op.mem = .Direct
+    op.addr = addr
+    .Some(op)
+}
+
+priv fn dc166_parse_bit(text: str) -> Option<DC166Bit> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 3 || n > DC166_MAX_OPERAND {
+        return .None
+    }
+    let dot: u64 = 9999
+    let dots: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if t.byte(i) == '.' {
+            dots += 1
+            if dots > 1 {
+                return .None
+            }
+            dot = i
+        }
+        i += 1
+    }
+    if dots != 1 || dot == 0 || dot + 1 >= n {
+        return .None
+    }
+    let right = t[dot + 1..n].trim().clone()
+    let .Some(bit) = dc166_parse_digits(right, 10) else { return .None }
+    if bit > 15 {
+        return .None
+    }
+    let left = t[0..dot].trim().clone()
+    let base: str = if dc166_is_word_reg(left) {
+        left
+    } else if left.len() > 2 && left.byte(0) == '0'
+        && (left.byte(1) == 'x' || left.byte(1) == 'X') {
+        let .Some(addr) = dc166_parse_num(left) else { return .None }
+        if addr > 0xffffff {
+            return .None
+        }
+        "mem[0x${hex_u64(addr)}]"
+    } else {
+        return .None
+    }
+    .Some(DC166Bit {
+        base: base.clone(),
+        bit,
+        mask: "0x${hex_u64(1 << bit)}",
+    })
+}
+
+priv fn dc166_bit_bool(b: DC166Bit) -> str {
+    "((${b.base} & ${b.mask}) != 0)"
+}
+
+priv fn dc166_writable(op: DC166Op) -> bool {
+    (op.kind is .Reg) || (op.kind is .Mem)
+}
+
+priv fn dc166_op_expr(op: DC166Op, width: u64, mut eff: DC166Eff) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some(op.name.clone())
+    }
+    if op.kind is .Imm {
+        return .Some("0x${hex_u64(op.imm)}")
+    }
+    if op.kind is .Mem {
+        if op.mem is .Direct {
+            return .Some("mem[0x${hex_u64(op.addr)}]")
+        }
+        if op.mem is .Ind {
+            return .Some("mem[${op.base}]")
+        }
+        if op.mem is .PostInc {
+            eff.post.push("${op.base} += 0x${hex_u64(width)};")
+            return .Some("mem[${op.base}]")
+        }
+        if op.mem is .PreDec {
+            eff.pre.push("${op.base} -= 0x${hex_u64(width)};")
+            return .Some("mem[${op.base}]")
+        }
+        if op.mem is .Offset {
+            if op.disp == 0 {
+                return .Some("mem[${op.base}]")
+            }
+            return .Some("mem[${op.base} + 0x${hex_u64(op.disp)}]")
+        }
+    }
+    .None
+}
+
+/// Side-effect-free operand expression for compare conditions.
+priv fn dc166_pure_expr(text: str, width: u64) -> Option<str> {
+    let .Some(op) = dc166_parse_op(text) else { return .None }
+    if (op.kind is .Mem) && ((op.mem is .PostInc) || (op.mem is .PreDec)) {
+        return .None
+    }
+    let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+    dc166_op_expr(op, width, mut eff)
+}
+
+/// Direct control-flow target from `Instruction.target`, else a trailing hex operand.
+priv fn dc166_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let .Some(ops) = dc166_split_top(insn.operands.trim().clone(), 3) else { return .None }
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.is_empty() || last.byte(0) == '#' || last.byte(0) == '[' {
+        return .None
+    }
+    let .Some(v) = dc166_parse_num(last) else { return .None }
+    if v > 0xffffff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn dc166_is_cc(text: str) -> bool {
+    text == "cc_uc" || text == "cc_net" || text == "cc_z" || text == "cc_nz"
+        || text == "cc_v" || text == "cc_nv" || text == "cc_n" || text == "cc_nn"
+        || text == "cc_c" || text == "cc_nc" || text == "cc_sgt" || text == "cc_sle"
+        || text == "cc_slt" || text == "cc_sge" || text == "cc_ugt" || text == "cc_ule"
+}
+
+priv fn dc166_cc_of_ops(m: str, insn: Instruction) -> Option<str> {
+    if m == "jmpr" || m == "jmpa" || m == "jmpi" || m == "calla" || m == "calli" {
+        let .Some(ops) = dc166_ops(insn, 2) else { return .None }
+        let cc = ops[0].trim().clone()
+        if dc166_is_cc(cc) {
+            return .Some(cc)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn dc166_is_unconditional_jump(m: str, insn: Instruction) -> bool {
+    if m == "jmps" {
+        return true
+    }
+    if m == "jmpr" || m == "jmpa" {
+        if dc166_cc_of_ops(m, insn) is .Some(cc) {
+            return cc == "cc_uc"
+        }
+    }
+    false
+}
+
+priv fn dc166_is_conditional_branch(m: str, insn: Instruction) -> bool {
+    if m == "jb" || m == "jnb" || m == "jbc" || m == "jnbs" {
+        return true
+    }
+    if m == "jmpr" || m == "jmpa" {
+        if dc166_cc_of_ops(m, insn) is .Some(cc) {
+            return cc != "cc_uc"
+        }
+    }
+    false
+}
+
+/// Recognizes compare flag producers and extracts the logical `(lhs, rhs)` operands.
+priv fn dc166_parse_compare(insn: Instruction) -> Option<DC166Cmp> {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m == "cmp" || raw_m == "cmpb" || raw_m == "cmpi1" || raw_m == "cmpi2"
+        || raw_m == "cmpd1" || raw_m == "cmpd2" {
+        let .Some(ops) = dc166_ops(insn, 2) else { return .None }
+        let width: u64 = if raw_m == "cmpb" { 1 } else { 2 }
+        let .Some(lhs) = dc166_pure_expr(ops[0], width) else { return .None }
+        let .Some(rhs) = dc166_pure_expr(ops[1], width) else { return .None }
+        return .Some(DC166Cmp { kind: .Normal, lhs: lhs.clone(), rhs: rhs.clone() })
+    }
+    if raw_m == "bcmp" {
+        let .Some(ops) = dc166_ops(insn, 2) else { return .None }
+        let .Some(a) = dc166_parse_bit(ops[0]) else { return .None }
+        let .Some(b) = dc166_parse_bit(ops[1]) else { return .None }
+        let lhs = dc166_bit_bool(a)
+        let rhs = dc166_bit_bool(b)
+        return .Some(DC166Cmp { kind: .BitPair, lhs: lhs.clone(), rhs: rhs.clone() })
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare (skipping only nops).
+priv fn dc166_find_compare(before: [Instruction], term_i: u64) -> Option<DC166Cmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dc166_parse_compare(insn) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Builds `(true_cond, false_cond)` for a compare producer and C166 condition code.
+priv fn dc166_cc_pair(cc: str, cmp: DC166Cmp) -> Option<(str, str)> {
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if cmp.kind is .BitPair {
+        if cc == "cc_z" {
+            return .Some(("!${lhs} && !${rhs}", "${lhs} || ${rhs}"))
+        }
+        if cc == "cc_nz" || cc == "cc_net" {
+            return .Some(("${lhs} || ${rhs}", "!${lhs} && !${rhs}"))
+        }
+        if cc == "cc_c" {
+            return .Some(("${lhs} && ${rhs}", "!${lhs} || !${rhs}"))
+        }
+        if cc == "cc_nc" {
+            return .Some(("!${lhs} || !${rhs}", "${lhs} && ${rhs}"))
+        }
+        if cc == "cc_n" {
+            return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+        }
+        if cc == "cc_nn" {
+            return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+        }
+        return .None
+    }
+    if cc == "cc_z" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if cc == "cc_nz" || cc == "cc_net" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if cc == "cc_ugt" || cc == "cc_sgt" {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if cc == "cc_ule" || cc == "cc_sle" {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    if cc == "cc_c" || cc == "cc_slt" || cc == "cc_n" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if cc == "cc_nc" || cc == "cc_sge" || cc == "cc_nn" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a conditional branch using the preceding compare/bit.
+priv fn dc166_branch_cond(
+    m: str,
+    last: Instruction,
+    before: [Instruction],
+    term_i: u64,
+) -> Option<(str, str)> {
+    if m == "jb" || m == "jnb" || m == "jbc" || m == "jnbs" {
+        let .Some(ops) = dc166_ops(last, 2) else { return .None }
+        let .Some(b) = dc166_parse_bit(ops[0]) else { return .None }
+        let set_cond = "(${b.base} & ${b.mask}) != 0"
+        let clr_cond = "(${b.base} & ${b.mask}) == 0"
+        if m == "jb" || m == "jbc" {
+            return .Some((set_cond, clr_cond))
+        }
+        return .Some((clr_cond, set_cond))
+    }
+    let .Some(cc) = dc166_cc_of_ops(m, last) else { return .None }
+    if cc == "cc_uc" {
+        return .Some(("1", "0"))
+    }
+    let .Some(cmp) = dc166_find_compare(before, term_i) else { return .None }
+    dc166_cc_pair(cc, cmp)
+}
+
+priv fn dc166_fallback_cond(m: str, insn: Instruction) -> str {
+    if dc166_cc_of_ops(m, insn) is .Some(cc) {
+        return cc
+    }
+    m.clone()
+}
+
+priv fn dc166_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dc166_emit_eff_pre(mut st: DCState, eff: DC166Eff, indent: u64) {
+    for i in 0..eff.pre.len() {
+        dc166_line(mut st, indent, eff.pre[i])
+    }
+}
+
+priv fn dc166_emit_eff_post(mut st: DCState, eff: DC166Eff, indent: u64) {
+    for i in 0..eff.post.len() {
+        dc166_line(mut st, indent, eff.post[i])
+    }
+}
+
+priv fn dc166_emit_assign_eff(
+    mut st: DCState,
+    dst: str,
+    rhs: str,
+    eff: DC166Eff,
+    indent: u64,
+) {
+    dc166_emit_eff_pre(mut st, eff, indent)
+    dc_emit_assign(mut st, dst, rhs, indent)
+    dc166_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dc166_emit_op_assign_eff(
+    mut st: DCState,
+    dst: str,
+    op: str,
+    rhs: str,
+    eff: DC166Eff,
+    indent: u64,
+) {
+    dc166_emit_eff_pre(mut st, eff, indent)
+    dc166_line(mut st, indent, "${dst} ${op}= ${rhs};")
+    dc166_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dc166_alu_root(m: str) -> str {
+    if m == "addb" {
+        return "add"
+    }
+    if m == "addcb" {
+        return "addc"
+    }
+    if m == "subb" {
+        return "sub"
+    }
+    if m == "subcb" {
+        return "subc"
+    }
+    if m == "andb" {
+        return "and"
+    }
+    if m == "orb" {
+        return "or"
+    }
+    if m == "xorb" {
+        return "xor"
+    }
+    m.clone()
+}
+
+priv fn dc166_is_byte_mnemonic(m: str) -> bool {
+    m == "movb" || m == "addb" || m == "addcb" || m == "subb" || m == "subcb"
+        || m == "andb" || m == "orb" || m == "xorb" || m == "negb" || m == "cplb"
+}
+
+/// Emits the conditional bit clear/set side effect of `jbc`/`jnbs`.
+priv fn dc166_emit_bit_branch_side(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m != "jbc" && raw_m != "jnbs" {
+        return
+    }
+    let .Some(ops) = dc166_ops(insn, 2) else { return }
+    let .Some(b) = dc166_parse_bit(ops[0]) else { return }
+    if raw_m == "jbc" {
+        dc166_line(
+            mut st,
+            indent,
+            "if ((${b.base} & ${b.mask}) != 0) ${b.base} &= ~${b.mask};",
+        )
+    } else {
+        dc166_line(
+            mut st,
+            indent,
+            "if ((${b.base} & ${b.mask}) == 0) ${b.base} |= ${b.mask};",
+        )
+    }
+}
+
+priv fn dc166_emit_cond_goto(
+    mut st: DCState,
+    insn: Instruction,
+    before: [Instruction],
+    idx: u64,
+    raw_m: str,
+    indent: u64,
+) {
+    let .Some(t) = dc166_target(insn) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let cond = ""
+    if dc166_branch_cond(raw_m, insn, before, idx) is .Some(pair) {
+        cond = pair.0
+    } else {
+        cond = dc166_fallback_cond(raw_m, insn)
+        let ops_text = pc_sanitize(insn.operands.trim().clone(), DC_MAX_OPERAND)
+        if !ops_text.is_empty() {
+            dc166_line(mut st, indent, "// ${raw_m} ${ops_text}")
+        }
+    }
+    dc166_line(mut st, indent, "if (${cond}) goto loc_${hex_u64(t)};")
+    st.labels.insert(t)
+    st.structured = false
+}
+
+/// Translates one decoded C166 instruction into pseudo-C statements.
+priv fn dc166_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    before: [Instruction],
+    idx: u64,
+    indent: u64,
+) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    if raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ret" || raw_m == "rets" || raw_m == "reti" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "retp" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !dc166_writable(op) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "idle" || raw_m == "pwrdn" || raw_m == "srvwdt" || raw_m == "srst"
+        || raw_m == "diswdt" || raw_m == "einit" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    if raw_m == "atomic" || raw_m == "extr" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Imm) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "${raw_m}(0x${hex_u64(op.imm)});")
+        return
+    }
+    if raw_m == "trap" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Imm) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "trap(0x${hex_u64(op.imm)});")
+        return
+    }
+    if raw_m == "exts" || raw_m == "extp" || raw_m == "extsr" || raw_m == "extpr" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let a = ""
+        if dc166_parse_num(ops[0].trim().clone()) is .Some(av) {
+            a = "0x${hex_u64(av)}"
+        } else {
+            let .Some(a_op) = dc166_parse_op(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(ax) = dc166_op_expr(a_op, 2, mut eff) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            a = ax
+        }
+        let .Some(b_op) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dc166_op_expr(b_op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "${raw_m}(${a}, ${b});")
+        return
+    }
+    if raw_m == "scxt" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !dc166_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs) = dc166_op_expr(src, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dc166_op_expr(dst, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_emit_eff_pre(mut st, eff, indent)
+        dc166_line(mut st, indent, "push(${dst_text});")
+        dc_emit_assign(mut st, dst_text, rhs, indent)
+        dc166_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "push" || raw_m == "pop" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "pop" && !dc166_writable(op) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(expr) = dc166_op_expr(op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_emit_eff_pre(mut st, eff, indent)
+        dc166_line(mut st, indent, "${raw_m}(${expr});")
+        dc166_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "jmps" {
+        if dc166_target(insn) is .Some(t) {
+            dc166_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "jmpr" || raw_m == "jmpa" {
+        let .Some(cc) = dc166_cc_of_ops(raw_m, insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if cc != "cc_uc" {
+            dc166_emit_cond_goto(mut st, insn, before, idx, raw_m, indent)
+            return
+        }
+        if dc166_target(insn) is .Some(t) {
+            dc166_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "jmpi" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let cc = ops[0].trim().clone()
+        if !dc166_is_cc(cc) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst) = dc166_op_expr(op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_emit_eff_pre(mut st, eff, indent)
+        if cc == "cc_uc" {
+            dc166_line(mut st, indent, "goto ${dst};")
+            st.structured = false
+        } else {
+            let cond = ""
+            if dc166_branch_cond(raw_m, insn, before, idx) is .Some(pair) {
+                cond = pair.0
+            } else {
+                cond = cc
+                let ops_text = pc_sanitize(insn.operands.trim().clone(), DC_MAX_OPERAND)
+                dc166_line(mut st, indent, "// ${raw_m} ${ops_text}")
+            }
+            dc166_line(mut st, indent, "if (${cond}) goto ${dst};")
+            st.structured = false
+        }
+        dc166_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "jb" || raw_m == "jnb" || raw_m == "jbc" || raw_m == "jnbs" {
+        if raw_m == "jbc" || raw_m == "jnbs" {
+            dc166_emit_bit_branch_side(mut st, insn, indent)
+        }
+        dc166_emit_cond_goto(mut st, insn, before, idx, raw_m, indent)
+        return
+    }
+    if raw_m == "callr" || raw_m == "calls" {
+        if dc166_target(insn) is .Some(t) {
+            dc166_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "calla" {
+        let .Some(cc) = dc166_cc_of_ops(raw_m, insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(t) = dc166_target(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if cc == "cc_uc" {
+            dc166_line(mut st, indent, "call 0x${hex_u64(t)};")
+            return
+        }
+        let cond = ""
+        if dc166_branch_cond(raw_m, insn, before, idx) is .Some(pair) {
+            cond = pair.0
+        } else {
+            cond = cc
+            let ops_text = pc_sanitize(insn.operands.trim().clone(), DC_MAX_OPERAND)
+            dc166_line(mut st, indent, "// ${raw_m} ${ops_text}")
+        }
+        dc166_line(mut st, indent, "if (${cond}) call 0x${hex_u64(t)};")
+        return
+    }
+    if raw_m == "pcall" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(t) = dc166_target(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(expr) = dc166_op_expr(op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_emit_eff_pre(mut st, eff, indent)
+        dc166_line(mut st, indent, "push(${expr});")
+        dc166_line(mut st, indent, "call 0x${hex_u64(t)};")
+        dc166_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "calli" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let cc = ops[0].trim().clone()
+        if !dc166_is_cc(cc) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst) = dc166_op_expr(op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_emit_eff_pre(mut st, eff, indent)
+        if cc == "cc_uc" {
+            dc166_line(mut st, indent, "call ${dst};")
+        } else {
+            let cond = ""
+            if dc166_branch_cond(raw_m, insn, before, idx) is .Some(pair) {
+                cond = pair.0
+            } else {
+                cond = cc
+                let ops_text = pc_sanitize(insn.operands.trim().clone(), DC_MAX_OPERAND)
+                dc166_line(mut st, indent, "// ${raw_m} ${ops_text}")
+            }
+            dc166_line(mut st, indent, "if (${cond}) call ${dst};")
+        }
+        dc166_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "mov" || raw_m == "movb" || raw_m == "movbs" || raw_m == "movbz" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !dc166_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let width: u64 = if raw_m == "mov" { 2 } else { 1 }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs0) = dc166_op_expr(src, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dc166_op_expr(dst, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if (src.kind is .Reg) && (dst.kind is .Reg) && rhs0 == dst_text {
+            return
+        }
+        let rhs = rhs0.clone()
+        if raw_m == "movbs" && (dst.kind is .Reg) && dc166_is_word_reg(dst.name) {
+            rhs = "(int16_t)(int8_t)${rhs0}"
+        } else if raw_m == "movbz" && (dst.kind is .Reg) && dc166_is_word_reg(dst.name) {
+            rhs = "(uint16_t)(uint8_t)${rhs0}"
+        }
+        dc166_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+        return
+    }
+    if raw_m == "add" || raw_m == "addb" || raw_m == "addc" || raw_m == "addcb"
+        || raw_m == "sub" || raw_m == "subb" || raw_m == "subc" || raw_m == "subcb"
+        || raw_m == "and" || raw_m == "andb" || raw_m == "or" || raw_m == "orb"
+        || raw_m == "xor" || raw_m == "xorb" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !dc166_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let width: u64 = if dc166_is_byte_mnemonic(raw_m) { 1 } else { 2 }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs) = dc166_op_expr(src, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dc166_op_expr(dst, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let root = dc166_alu_root(raw_m)
+        let no_eff = eff.pre.len() == 0 && eff.post.len() == 0
+        let src_zero = (src.kind is .Imm) && (src.imm == 0)
+        if src_zero && no_eff && root != "addc" && root != "subc" {
+            if root == "and" {
+                dc166_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+            }
+            return
+        }
+        if rhs == dst_text && no_eff && ((src.kind is .Reg) || (src.kind is .Mem))
+            && ((dst.kind is .Reg) || (dst.kind is .Mem)) {
+            if root == "sub" || root == "xor" {
+                dc166_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+                return
+            }
+            if root == "and" || root == "or" {
+                return
+            }
+        }
+        if root == "addc" {
+            dc166_emit_eff_pre(mut st, eff, indent)
+            dc166_line(mut st, indent, "${dst_text} += ${rhs} + ((psw >> 1) & 0x1);")
+            dc166_emit_eff_post(mut st, eff, indent)
+            return
+        }
+        if root == "subc" {
+            dc166_emit_eff_pre(mut st, eff, indent)
+            dc166_line(mut st, indent, "${dst_text} -= ${rhs} + ((psw >> 1) & 0x1);")
+            dc166_emit_eff_post(mut st, eff, indent)
+            return
+        }
+        let sym = if root == "sub" {
+            "-"
+        } else if root == "and" {
+            "&"
+        } else if root == "or" {
+            "|"
+        } else if root == "xor" {
+            "^"
+        } else {
+            "+"
+        }
+        dc166_emit_op_assign_eff(mut st, dst_text, sym, rhs, eff, indent)
+        return
+    }
+    if raw_m == "cmp" || raw_m == "cmpb" || raw_m == "cmpi1" || raw_m == "cmpi2"
+        || raw_m == "cmpd1" || raw_m == "cmpd2" || raw_m == "bcmp" {
+        if dc166_parse_compare(insn) is .Some(_) {
+            if raw_m == "cmpi1" || raw_m == "cmpi2" || raw_m == "cmpd1" || raw_m == "cmpd2" {
+                let .Some(ops) = dc166_ops(insn, 2) else { return }
+                let .Some(dst) = dc166_parse_op(ops[0]) else { return }
+                let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+                let .Some(dst_text) = dc166_op_expr(dst, 2, mut eff) else { return }
+                let delta: u64 = if raw_m == "cmpi1" || raw_m == "cmpd1" { 1 } else { 2 }
+                if raw_m == "cmpi1" || raw_m == "cmpi2" {
+                    dc166_line(mut st, indent, "${dst_text} += 0x${hex_u64(delta)};")
+                } else {
+                    dc166_line(mut st, indent, "${dst_text} -= 0x${hex_u64(delta)};")
+                }
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "neg" || raw_m == "negb" || raw_m == "cpl" || raw_m == "cplb" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !dc166_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let width: u64 = if raw_m == "negb" || raw_m == "cplb" { 1 } else { 2 }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst_text) = dc166_op_expr(dst, width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rhs: str = if raw_m == "neg" || raw_m == "negb" {
+            "-${dst_text}"
+        } else {
+            "~${dst_text}"
+        }
+        dc166_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+        return
+    }
+    if raw_m == "mul" || raw_m == "mulu" || raw_m == "prior" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(a) = dc166_op_expr(dst, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dc166_op_expr(src, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "prior" {
+            dc166_line(mut st, indent, "${a} = prior(${b});")
+        } else if raw_m == "mul" {
+            dc166_line(mut st, indent, "md = (int32_t)(int16_t)${a} * (int16_t)${b};")
+        } else {
+            dc166_line(mut st, indent, "md = (uint32_t)(uint16_t)${a} * (uint16_t)${b};")
+        }
+        return
+    }
+    if raw_m == "div" || raw_m == "divu" || raw_m == "divl" || raw_m == "divlu" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(expr) = dc166_op_expr(op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc166_line(mut st, indent, "md = md / ${expr};")
+        return
+    }
+    if raw_m == "shl" || raw_m == "shr" || raw_m == "ashr" || raw_m == "rol"
+        || raw_m == "ror" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(dst.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(dst_text) = dc166_op_expr(dst, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(cnt) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if cnt.kind is .Imm {
+            let c = cnt.imm & 0xf
+            if c == 0 {
+                return
+            }
+            let cs = "0x${hex_u64(c)}"
+            if raw_m == "shl" {
+                dc166_line(mut st, indent, "${dst_text} <<= ${cs};")
+            } else if raw_m == "shr" {
+                dc166_line(mut st, indent, "${dst_text} >>= ${cs};")
+            } else if raw_m == "ashr" {
+                dc166_line(mut st, indent, "${dst_text} = (int16_t)${dst_text} >> ${cs};")
+            } else if raw_m == "rol" {
+                let rest = "0x${hex_u64(16 - c)}"
+                dc166_line(
+                    mut st,
+                    indent,
+                    "${dst_text} = (${dst_text} << ${cs}) | (${dst_text} >> ${rest});",
+                )
+            } else {
+                let rest = "0x${hex_u64(16 - c)}"
+                dc166_line(
+                    mut st,
+                    indent,
+                    "${dst_text} = (${dst_text} >> ${cs}) | (${dst_text} << ${rest});",
+                )
+            }
+            return
+        }
+        if cnt.kind is .Reg {
+            let ceff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+            let .Some(cs) = dc166_op_expr(cnt, 2, mut ceff) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if raw_m == "shl" {
+                dc166_line(mut st, indent, "${dst_text} <<= ${cs};")
+            } else if raw_m == "shr" {
+                dc166_line(mut st, indent, "${dst_text} >>= ${cs};")
+            } else if raw_m == "ashr" {
+                dc166_line(mut st, indent, "${dst_text} = (int16_t)${dst_text} >> ${cs};")
+            } else if raw_m == "rol" {
+                dc166_line(mut st, indent, "${dst_text} = rol(${dst_text}, ${cs});")
+            } else {
+                dc166_line(mut st, indent, "${dst_text} = ror(${dst_text}, ${cs});")
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "bset" || raw_m == "bclr" || raw_m == "bnot" || raw_m == "btst" {
+        let .Some(ops) = dc166_ops(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dc166_parse_bit(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "bset" {
+            dc166_line(mut st, indent, "${b.base} |= ${b.mask};")
+        } else if raw_m == "bclr" {
+            dc166_line(mut st, indent, "${b.base} &= ~${b.mask};")
+        } else if raw_m == "bnot" {
+            dc166_line(mut st, indent, "${b.base} ^= ${b.mask};")
+        } else {
+            dc166_line(mut st, indent, "// btst ${b.base}.${b.bit}")
+        }
+        return
+    }
+    if raw_m == "bfldl" || raw_m == "bfldh" {
+        let .Some(ops) = dc166_ops(insn, 3) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(base_op) = dc166_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(mask_op) = dc166_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(data_op) = dc166_parse_op(ops[2]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !((base_op.kind is .Reg) || (base_op.kind is .Mem)) || !(mask_op.kind is .Imm)
+            || !(data_op.kind is .Imm) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DC166Eff { pre: Vec.new(), post: Vec.new() }
+        let .Some(base) = dc166_op_expr(base_op, 2, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let shift: u64 = if raw_m == "bfldh" { 8 } else { 0 }
+        let mask = ((mask_op.imm & 0xff) << shift) & 0xffff
+        let data = ((data_op.imm & mask_op.imm & 0xff) << shift) & 0xffff
+        dc166_emit_eff_pre(mut st, eff, indent)
+        dc166_line(
+            mut st,
+            indent,
+            "${base} = (${base} & ~0x${hex_u64(mask)}) | 0x${hex_u64(data)};",
+        )
+        dc166_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if raw_m == "bmov" || raw_m == "bmovn" || raw_m == "band" || raw_m == "bor"
+        || raw_m == "bxor" {
+        let .Some(ops) = dc166_ops(insn, 2) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dc166_parse_bit(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dc166_parse_bit(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let src_cond = dc166_bit_bool(src)
+        if raw_m == "bmov" {
+            dc166_line(
+                mut st,
+                indent,
+                "${dst.base} = ${src_cond} ? (${dst.base} | ${dst.mask}) : (${dst.base} & ~${dst.mask});",
+            )
+        } else if raw_m == "bmovn" {
+            dc166_line(
+                mut st,
+                indent,
+                "${dst.base} = ${src_cond} ? (${dst.base} & ~${dst.mask}) : (${dst.base} | ${dst.mask});",
+            )
+        } else {
+            let dst_cond = dc166_bit_bool(dst)
+            let combined: str = if raw_m == "band" {
+                "(${dst_cond} && ${src_cond})"
+            } else if raw_m == "bor" {
+                "(${dst_cond} || ${src_cond})"
+            } else {
+                "(${dst_cond} != ${src_cond})"
+            }
+            dc166_line(
+                mut st,
+                indent,
+                "${dst.base} = (${dst.base} & ~${dst.mask}) | (${combined} ? ${dst.mask} : 0);",
+            )
+        }
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dc166_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    decode_c166(buf.view_of(), addr)
+}
+
+priv fn dc166_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "ret" || m == "rets" || m == "reti" || m == "retp"
+        || dc166_is_unconditional_jump(m, insn)
+}
+
+priv fn dc166_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dc166_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "ret" || m == "rets" || m == "reti" || m == "retp" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if dc166_is_unconditional_jump(m, last) {
+            if dc166_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if dc166_is_conditional_branch(m, last) {
+            if dc166_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if dc166_branch_cond(m, last, insns.view_of(), last_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = dc166_fallback_cond(m, last)
+                    inv_cond = dc_not(cond)
+                    let cc_text = cond.clone()
+                    if cc_text == m {
+                        cond_comment = "// ${m} 0x${hex_u64(t)}"
+                    } else {
+                        cond_comment = "// ${m} ${cc_text} 0x${hex_u64(t)}"
+                    }
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dc166_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    let term_side = code.term == DC_TERM_JCC && skip_idx < code.insns.len()
+        && (pc_sanitize(
+            code.insns[skip_idx].mnemonic.trim().clone(),
+            DC_MAX_MNEMONIC,
+        ) == "jbc" || pc_sanitize(
+            code.insns[skip_idx].mnemonic.trim().clone(),
+            DC_MAX_MNEMONIC,
+        ) == "jnbs")
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dc166_emit_stmt(mut st, code.insns[i], code.insns.view_of(), i, indent)
+        } else if term_side {
+            dc166_emit_bit_branch_side(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dc166_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dc166_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Decompiles one analyzed C166 function into bounded, structured pseudo-C.
+pub fn decompile_c166_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .C166) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dc166_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dc166_render_once(img, ctx, f, seed0)
+    let res = dc166_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the C166 function containing `addr` (convenience wrapper).
+pub fn decompile_c166_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .C166) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_c166_function(img, analysis, i)
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_m68k.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dc166_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dc166_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dc166_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dc166_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dc166_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dc166_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dc166_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dc166_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dc166_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dc166_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dc166_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dc166_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dc166_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dc166_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dc166_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dc166_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dc166_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dc166_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dc166_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dc166_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dc166_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dc166_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dc166_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dc166_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dc166_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dc166_decode_block(img, b.addr, b.size)
+        dc166_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dc166_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dc166_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dc166_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dc166_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dc166_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dc166_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dc166_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dc166_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dc166_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dc166_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// C166-aware counterpart to `build_flow_graphs` so unconditional branches and returns stop
+/// fallthrough edges.
+priv fn dc166_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dc166_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dc166_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dc166_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dc166_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dc166_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dc166_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dc166_dedup_edges(edges) })
+    }
+    out
+}
