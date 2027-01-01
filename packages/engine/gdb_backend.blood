@@ -1,0 +1,1087 @@
+/// Concrete GDB RSP server backend adapter over `core_debug`, a plain `Image`, or a pure
+/// `DebugSession`.
+///
+/// `GdbBackend` wraps the sans-I/O `GdbServer` state machine from `gdb_server.blood` and keeps its
+/// flat register/memory window synchronized with a source model around each packet:
+///
+/// - Core dump (`GdbBackend.from_core` / `from_core_image`): memory reads use
+///   `core_debug_read` (sections then `PT_LOAD` segments, bounded by `CORE_DEBUG_MAX_READ`);
+///   writes (`M`) are rejected with `E01` (read-only post-mortem memory). Threads come from
+///   `CoreDebug.threads` (zero tids are omitted; no threads means `S05`/`l` replies). Registers are
+///   mapped from core kernel-order names into GDB core order in target byte order:
+///   - x86-64 (`GdbRegisterLayout.X86_64`, 24 x 8 bytes = 192 bytes): `rax, rbx, rcx, rdx, rsi,
+///     rdi, rbp, rsp, r8..r15, rip, eflags, cs, ss, ds, es, fs, gs`.
+///   - AArch64 (`GdbRegisterLayout.AArch64`, 268 bytes): `x0..x30, sp, pc` (8 bytes each) and
+///     `pstate` (4 bytes, low 32 bits).
+///   Missing/unparsed register names read as zero. Unsupported architectures use an opaque
+///   zero-length register shadow (reads empty, `G` writes/readbacks the raw shadow). `G` writes
+///   update the selected core thread's register list. Breakpoints, continue/step, detach and kill
+///   are the static server-model state/counters and stop replies (default SIGTRAP, synchronous
+///   stop, no memory patching or PC advance).
+/// - Plain image (`GdbBackend.from_image`): memory reads use `Image.read_at` over sections only
+///   (bounded by `MAX_GDB_SERVER_MEMORY`); writes are rejected with `E01`. One synthetic thread 1
+///   is advertised. Registers are a zero-filled shadow in the image architecture's layout; `G`
+///   updates the shadow.
+/// - Pure session (`GdbBackend.from_session` / `from_session_arch`): memory reads use
+///   `DebugSession.read_memory` (unstored addresses read as zero; reads over `MAX_DEBUG_MEMORY`
+///   or overflowing `u64` return `E01`); `M` writes sync into the session when the write fits
+///   `MAX_DEBUG_MEMORY`. Threads/selection/attached state come from the session. Registers map to
+///   the chosen layout (`from_session` infers x86-64/AArch64 from register names; otherwise use
+///   `from_session_arch`), with the selected thread's `pc` as fallback for `rip`/`pc`. `G` writes
+///   update session registers (and thread `pc` for `rip`/`pc`). Enabled session software
+///   breakpoints are seeded into the server; `Z0`/`z0` (and `Z1`/`z1` when hardware breakpoints
+///   are enabled) mirror into the session breakpoint table; `Hg` mirrors thread selection;
+///   `c`/`s`/`vCont` update the resumed thread's `pc` and call `on_stop`
+///   (`single-step`/`breakpoint`/`trap`); `D`/`k` clear `session.attached`.
+///
+/// `gdb_backend_feed` preserves `gdb_server_feed` framing, chunking, checksum, junk and buffer-cap
+/// behavior while splitting complete frames so each memory/register request is synchronized before
+/// `gdb_server` handles it. Malformed, truncated or oversized input never traps; server caps from
+/// `gdb_server.blood` (`MAX_GDB_SERVER_*`, `MAX_GDB_PAYLOAD`) still apply.
+namespace engine
+
+/// Source model behind a `GdbBackend`.
+@derive(Copy, Eq, Show)
+pub enum GdbBackendMode {
+    Core
+    Image
+    Session
+}
+
+/// Register byte layout exposed through `g`/`G`.
+@derive(Copy, Eq, Show)
+pub enum GdbRegisterLayout {
+    Empty
+    X86_64
+    AArch64
+}
+
+/// Adapter state: a `GdbServer` plus its source model and register layout.
+pub struct GdbBackend {
+    pub server: GdbServer
+    pub mode: GdbBackendMode
+    pub image: Image
+    pub core: CoreDebug
+    pub session: DebugSession
+    pub layout: GdbRegisterLayout
+    /// Opaque register bytes used for plain images and unsupported architectures.
+    pub shadow_registers: Vec<u8>
+}
+
+priv const GDB_X86_64_REGS: [str; 24] = [
+    "rax",
+    "rbx",
+    "rcx",
+    "rdx",
+    "rsi",
+    "rdi",
+    "rbp",
+    "rsp",
+    "r8",
+    "r9",
+    "r10",
+    "r11",
+    "r12",
+    "r13",
+    "r14",
+    "r15",
+    "rip",
+    "eflags",
+    "cs",
+    "ss",
+    "ds",
+    "es",
+    "fs",
+    "gs",
+]
+
+priv const GDB_AARCH64_REGS: [str; 34] = [
+    "x0",
+    "x1",
+    "x2",
+    "x3",
+    "x4",
+    "x5",
+    "x6",
+    "x7",
+    "x8",
+    "x9",
+    "x10",
+    "x11",
+    "x12",
+    "x13",
+    "x14",
+    "x15",
+    "x16",
+    "x17",
+    "x18",
+    "x19",
+    "x20",
+    "x21",
+    "x22",
+    "x23",
+    "x24",
+    "x25",
+    "x26",
+    "x27",
+    "x28",
+    "x29",
+    "x30",
+    "sp",
+    "pc",
+    "pstate",
+]
+
+/// Fresh backend over an already parsed core dump.
+pub fn GdbBackend.from_core(move img: Image, move core: CoreDebug) -> GdbBackend {
+    let arch = if core.arch is .Unknown { img.info.arch } else { core.arch }
+    let layout = gdb_layout_for_arch(arch)
+    let le = core.little_endian
+    let order: GdbEndian = if le { .Little } else { .Big }
+    let threads: Vec<u32> = Vec.new()
+    for i in 0..core.threads.len() {
+        let tid = core.threads[i].tid
+        if tid != 0 {
+            threads.push(tid)
+        }
+    }
+    let selected: u32 = if threads.len() > 0 { threads[0] } else { 0 }
+    let backend = GdbServerBackend.new()
+    backend.threads = threads
+    backend.selected_thread = selected
+    backend.byte_order = order
+    backend.attached = true
+    backend.mem_base = std.u64.MAX
+    backend.memory = Vec.new()
+    let server = GdbServer.new(backend)
+    let shadow = gdb_zero_registers(layout, le)
+    let base = GdbBackend {
+        server: server,
+        mode: .Core,
+        image: img,
+        core: core,
+        session: DebugSession.new(0),
+        layout: layout,
+        shadow_registers: shadow,
+    }
+    gdb_backend_sync_registers(mut base)
+    base
+}
+
+/// Parses `img` as an ELF core dump and wraps it in a `GdbBackend`.
+pub fn GdbBackend.from_core_image(move img: Image) -> GdbBackend {
+    let core = load_core_debug(img)
+    GdbBackend.from_core(move img, move core)
+}
+
+/// Static backend over a plain image (section memory, synthetic thread 1, shadow registers).
+pub fn GdbBackend.from_image(move img: Image) -> GdbBackend {
+    let layout = gdb_layout_for_arch(img.info.arch)
+    let le = img.info.little_endian
+    let order: GdbEndian = if le { .Little } else { .Big }
+    let backend = GdbServerBackend.new()
+    backend.threads = gdb_threads_one()
+    backend.selected_thread = 1
+    backend.byte_order = order
+    backend.attached = true
+    backend.mem_base = std.u64.MAX
+    backend.memory = Vec.new()
+    let server = GdbServer.new(backend)
+    let shadow = gdb_zero_registers(layout, le)
+    let base = GdbBackend {
+        server: server,
+        mode: .Image,
+        image: img,
+        core: gdb_empty_core(),
+        session: DebugSession.new(0),
+        layout: layout,
+        shadow_registers: shadow,
+    }
+    gdb_backend_sync_registers(mut base)
+    base
+}
+
+/// Static backend over a pure debug session, inferring the register layout from register names.
+pub fn GdbBackend.from_session(move session: DebugSession) -> GdbBackend {
+    let layout = gdb_infer_session_layout(session)
+    gdb_backend_from_session_layout(move session, layout)
+}
+
+/// Static backend over a pure debug session with an explicit architecture/register layout.
+pub fn GdbBackend.from_session_arch(move session: DebugSession, arch: Arch) -> GdbBackend {
+    let layout = if arch is .Unknown {
+        gdb_infer_session_layout(session)
+    } else {
+        gdb_layout_for_arch(arch)
+    }
+    gdb_backend_from_session_layout(move session, layout)
+}
+
+priv fn gdb_backend_from_session_layout(
+    move session: DebugSession,
+    layout: GdbRegisterLayout,
+) -> GdbBackend {
+    let threads: Vec<u32> = Vec.new()
+    for i in 0..session.threads.len() {
+        let tid = session.threads[i].tid
+        if tid != 0 {
+            threads.push(tid)
+        }
+    }
+    let selected: u32 = if session.selected_thread != 0 {
+        session.selected_thread
+    } else if threads.len() > 0 {
+        threads[0]
+    } else {
+        0
+    }
+    let backend = GdbServerBackend.new()
+    backend.threads = threads
+    backend.selected_thread = selected
+    backend.byte_order = .Little
+    backend.attached = session.attached
+    backend.mem_base = std.u64.MAX
+    backend.memory = Vec.new()
+    let has_hw = false
+    for i in 0..session.breakpoints.len() {
+        if session.breakpoints[i].enabled && session.breakpoints[i].kind is .Hardware {
+            has_hw = true
+        }
+    }
+    backend.supports_hw_breakpoints = has_hw
+    for i in 0..session.breakpoints.len() {
+        if !session.breakpoints[i].enabled {
+            continue
+        }
+        let addr = session.breakpoints[i].addr
+        let size = session.breakpoints[i].size
+        let kind = session.breakpoints[i].kind
+        if kind is .Software {
+            let _ = GdbServerBackend.insert_breakpoint(mut backend, 0, addr, size)
+        } else if kind is .Hardware {
+            let _ = GdbServerBackend.insert_breakpoint(mut backend, 1, addr, size)
+        }
+    }
+    let server = GdbServer.new(backend)
+    let shadow = gdb_zero_registers(layout, true)
+    let base = GdbBackend {
+        server: server,
+        mode: .Session,
+        image: gdb_empty_image(),
+        core: gdb_empty_core(),
+        session: session,
+        layout: layout,
+        shadow_registers: shadow,
+    }
+    gdb_backend_sync_registers(mut base)
+    base
+}
+
+/// Pops the oldest queued wire string from the wrapped server.
+pub fn gdb_backend_take_packet(mut b: GdbBackend) -> Option<str> {
+    gdb_server_take_packet(mut b.server)
+}
+
+/// Queues an explicit stop reply through the wrapped server.
+pub fn gdb_backend_queue_stop(mut b: GdbBackend, signal: u8, thread: Option<u32>) -> str {
+    gdb_server_queue_stop(mut b.server, signal, thread)
+}
+
+/// Feeds inbound transport bytes and returns the wire strings queued during this call.
+///
+/// Frames are split so each `m`/`M`/`g`/`G` request synchronizes the wrapped server's memory or
+/// register window before `gdb_server_feed` handles it. The return value and outbox match
+/// `gdb_server_feed` semantics.
+pub fn gdb_backend_feed(mut b: GdbBackend, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if b.server.closed || bytes.len() == 0 {
+        return out
+    }
+    if bytes.len() > MAX_GDB_SERVER_BUFFER
+        || b.server.pending.len() > MAX_GDB_SERVER_BUFFER - bytes.len()
+    {
+        b.server.stats.malformed += 1
+        b.server.closed = true
+        b.server.pending = Vec.new()
+        return out
+    }
+    let pending_len = b.server.pending.len()
+    let combined: Vec<u8> = b.server.pending.clone()
+    for i in 0..bytes.len() {
+        combined.push(bytes[i])
+    }
+    let total = combined.len()
+    let prev_new: u64 = 0
+    let pos: u64 = 0
+    while pos < total {
+        if combined[pos] != '$' {
+            pos += 1
+            continue
+        }
+        let frame_start = pos
+        let j = pos + 1
+        let escaped = false
+        let hash: Option<u64> = .None
+        let restart = false
+        while j < total {
+            let c = combined[j]
+            if escaped {
+                escaped = false
+                j += 1
+            } else if c == '}' {
+                escaped = true
+                j += 1
+            } else if c == '#' {
+                hash = .Some(j)
+                break
+            } else if c == '$' {
+                restart = true
+                break
+            } else {
+                j += 1
+            }
+        }
+        if restart {
+            pos = j
+            continue
+        }
+        let .Some(h) = hash else { break }
+        if h + 2 >= total {
+            break
+        }
+        let end = h + 3
+        if end > pending_len {
+            let end_new = end - pending_len
+            if end_new > prev_new {
+                let payload = gdb_backend_decode_frame(combined.view_of(), frame_start, end)
+                let cont_before = b.server.backend.continue_count
+                let step_before = b.server.backend.step_count
+                match payload {
+                    .Some(pkt) => {
+                        gdb_backend_prepare(mut b, pkt)
+                        let piece_out = gdb_server_feed(mut b.server, bytes[prev_new..end_new])
+                        gdb_backend_apply(mut b, pkt, piece_out, cont_before, step_before)
+                        for k in 0..piece_out.len() {
+                            out.push(piece_out[k].clone())
+                        }
+                    }
+                    .None => {
+                        let piece_out = gdb_server_feed(mut b.server, bytes[prev_new..end_new])
+                        for k in 0..piece_out.len() {
+                            out.push(piece_out[k].clone())
+                        }
+                    }
+                }
+                prev_new = end_new
+            }
+        }
+        pos = end
+    }
+    if prev_new < bytes.len() {
+        let piece_out = gdb_server_feed(mut b.server, bytes[prev_new..bytes.len()])
+        for k in 0..piece_out.len() {
+            out.push(piece_out[k].clone())
+        }
+    }
+    out
+}
+
+priv fn gdb_backend_decode_frame(data: [u8], start: u64, end: u64) -> Option<str> {
+    let wire = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        wire.push_byte(data[i])
+        i += 1
+    }
+    let line = wire.into_str_lossy()
+    let .Some(pkt) = rsp_decode(line) else { return .None }
+    if !pkt.checksum_ok || pkt.payload.len() > MAX_GDB_PAYLOAD {
+        return .None
+    }
+    .Some(pkt.payload.clone())
+}
+
+priv fn gdb_backend_prepare(mut b: GdbBackend, payload: str) {
+    let len = payload.len()
+    if len == 0 {
+        return
+    }
+    let first = payload.byte(0)
+    if (first == 'g' && len == 1) || first == 'G' {
+        gdb_backend_sync_registers(mut b)
+        return
+    }
+    if first == 'm' {
+        match gdb_backend_parse_m(payload) {
+            .Some(pair) => {
+                let addr = pair.0
+                let count = pair.1
+                if count > MAX_GDB_SERVER_MEMORY {
+                    gdb_backend_clear_memory(mut b)
+                    return
+                }
+                match gdb_backend_read(b, addr, count) {
+                    .Some(bytes) => {
+                        if bytes.len() == count {
+                            b.server.backend.mem_base = addr
+                            b.server.backend.memory = bytes
+                        } else {
+                            gdb_backend_clear_memory(mut b)
+                        }
+                    }
+                    .None => gdb_backend_clear_memory(mut b),
+                }
+            }
+            .None => gdb_backend_clear_memory(mut b),
+        }
+        return
+    }
+    if first == 'M' {
+        if b.mode is .Session {
+            match gdb_backend_parse_M(payload) {
+                .Some(pair) => {
+                    let addr = pair.0
+                    let count = pair.1
+                    if count > MAX_GDB_SERVER_MEMORY
+                        || !gdb_session_write_fits(b.session, addr, count)
+                    {
+                        gdb_backend_clear_memory(mut b)
+                        return
+                    }
+                    match gdb_session_read(b.session, addr, count) {
+                        .Some(bytes) => {
+                            if bytes.len() == count {
+                                b.server.backend.mem_base = addr
+                                b.server.backend.memory = bytes
+                            } else {
+                                gdb_backend_clear_memory(mut b)
+                            }
+                        }
+                        .None => gdb_backend_clear_memory(mut b),
+                    }
+                }
+                .None => gdb_backend_clear_memory(mut b),
+            }
+        } else {
+            gdb_backend_clear_memory(mut b)
+        }
+        return
+    }
+}
+
+priv fn gdb_backend_apply(
+    mut b: GdbBackend,
+    payload: str,
+    replies: Vec<str>,
+    cont_before: u64,
+    step_before: u64,
+) {
+    let len = payload.len()
+    if len == 0 {
+        return
+    }
+    let first = payload.byte(0)
+    let ok = gdb_backend_has_ok(replies)
+    if first == 'G' {
+        if ok {
+            let regs = b.server.backend.registers.clone()
+            gdb_backend_store_registers(mut b, regs.view_of())
+        }
+        return
+    }
+    if first == 'M' {
+        if ok && (b.mode is .Session) {
+            match gdb_backend_parse_M(payload) {
+                .Some(pair) => {
+                    let addr = pair.0
+                    let count = pair.1
+                    let bytes = b.server.backend.memory.clone()
+                    if bytes.len() == count {
+                        let _ = write_memory(mut b.session, addr, bytes.view_of())
+                    }
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    if first == 'Z' || first == 'z' {
+        if ok && (b.mode is .Session) {
+            match gdb_backend_parse_z(payload) {
+                .Some(req) => gdb_session_sync_bp(
+                    mut b,
+                    first == 'Z',
+                    req.0,
+                    req.1,
+                ),
+                .None => {}
+            }
+        }
+        return
+    }
+    if payload == "D" || payload.starts_with("D;") || payload == "k" {
+        if ok && (b.mode is .Session) {
+            b.session.attached = false
+        }
+        return
+    }
+    if payload.starts_with("Hg") || payload.starts_with("Hc") {
+        if ok && (b.mode is .Session) && len >= 3 && payload.byte(1) == 'g' {
+            match gdb_backend_parse_tid(payload[2..len]) {
+                .Some(tid) => {
+                    if tid != 0 {
+                        let _ = select_thread(mut b.session, tid)
+                    }
+                }
+                .None => {}
+            }
+        }
+        return
+    }
+    if b.mode is .Session {
+        let cont_after = b.server.backend.continue_count
+        let step_after = b.server.backend.step_count
+        if cont_after > cont_before || step_after > step_before {
+            let pc_opt: Option<u64> = if first == 'c' || first == 's' {
+                if len > 1 {
+                    gdb_backend_parse_hex(payload[1..len])
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            gdb_session_on_resume(mut b, step_after > step_before, pc_opt)
+        }
+    }
+}
+
+priv fn gdb_backend_has_ok(replies: Vec<str>) -> bool {
+    for i in 0..replies.len() {
+        let wire = replies[i].clone()
+        if wire == "+" || wire == "-" {
+            continue
+        }
+        let .Some(pkt) = rsp_decode(wire) else { continue }
+        if pkt.checksum_ok && pkt.payload == "OK" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gdb_backend_clear_memory(mut b: GdbBackend) {
+    b.server.backend.mem_base = std.u64.MAX
+    b.server.backend.memory = Vec.new()
+}
+
+priv fn gdb_backend_read(b: GdbBackend, addr: u64, len: u64) -> Option<Vec<u8>> {
+    if len > MAX_GDB_SERVER_MEMORY {
+        return .None
+    }
+    if b.mode is .Core {
+        if len > CORE_DEBUG_MAX_READ {
+            return .None
+        }
+        return core_debug_read(b.image, b.core, addr, len)
+    }
+    if b.mode is .Image {
+        return b.image.read_at(addr, len)
+    }
+    gdb_session_read(b.session, addr, len)
+}
+
+priv fn gdb_session_read(s: DebugSession, addr: u64, len: u64) -> Option<Vec<u8>> {
+    if len == 0 {
+        return .Some(Vec.new())
+    }
+    if len > MAX_DEBUG_MEMORY || len > std.u64.MAX - addr {
+        return .None
+    }
+    let bytes = read_memory(s, addr, len)
+    if bytes.len() == len {
+        .Some(bytes)
+    } else {
+        .None
+    }
+}
+
+priv fn gdb_session_write_fits(s: DebugSession, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if len > std.u64.MAX - addr {
+        return false
+    }
+    let end = addr + len
+    let covered: u64 = 0
+    for i in 0..s.memory.len() {
+        let a = s.memory[i].0
+        if a >= addr && a < end {
+            covered += 1
+        }
+    }
+    let covered_eff = if covered > len { len } else { covered }
+    let keep_len = s.memory.len() - covered
+    keep_len + len - covered_eff <= MAX_DEBUG_MEMORY
+}
+
+priv fn gdb_backend_sync_registers(mut b: GdbBackend) {
+    let tid = gdb_backend_effective_tid(b)
+    let bytes = gdb_backend_registers_for(b, tid)
+    b.server.backend.registers = bytes
+}
+
+priv fn gdb_backend_effective_tid(b: GdbBackend) -> u32 {
+    if b.server.backend.selected_thread != 0 {
+        return b.server.backend.selected_thread
+    }
+    if b.server.backend.threads.len() > 0 {
+        return b.server.backend.threads[0]
+    }
+    0
+}
+
+priv fn gdb_backend_registers_for(b: GdbBackend, tid: u32) -> Vec<u8> {
+    let le = b.server.backend.byte_order is .Little
+    if b.mode is .Image || b.layout is .Empty {
+        return b.shadow_registers.clone()
+    }
+    if b.mode is .Core {
+        match core_debug_thread(b.core, tid) {
+            .Some(idx) => {
+                let regs: Vec<(str, u64)> = Vec.new()
+                for j in 0..b.core.threads[idx].registers.len() {
+                    regs.push((
+                        b.core.threads[idx].registers[j].0.clone(),
+                        b.core.threads[idx].registers[j].1,
+                    ))
+                }
+                return gdb_encode_registers(b.layout, regs, le)
+            }
+            .None => return b.shadow_registers.clone(),
+        }
+    }
+    let regs: Vec<(str, u64)> = Vec.new()
+    for j in 0..b.session.registers.len() {
+        regs.push((
+            b.session.registers[j].0.clone(),
+            b.session.registers[j].1,
+        ))
+    }
+    let pc_name = gdb_pc_register_name(b.layout)
+    if !pc_name.is_empty() && gdb_reg_lookup(regs.view_of(), pc_name) is .None {
+        match gdb_session_thread_index(b.session, tid) {
+            .Some(idx) => regs.push((pc_name.clone(), b.session.threads[idx].pc)),
+            .None => {}
+        }
+    }
+    gdb_encode_registers(b.layout, regs, le)
+}
+
+priv fn gdb_backend_store_registers(mut b: GdbBackend, bytes: [u8]) {
+    if b.mode is .Image || b.layout is .Empty {
+        b.shadow_registers = std.slice.to_vec(bytes)
+        return
+    }
+    let expected = gdb_layout_bytes(b.layout)
+    if bytes.len() != expected {
+        b.shadow_registers = std.slice.to_vec(bytes)
+        return
+    }
+    let le = b.server.backend.byte_order is .Little
+    let decoded = gdb_decode_registers(b.layout, bytes, le)
+    if b.mode is .Core {
+        let tid = gdb_backend_effective_tid(b)
+        match core_debug_thread(b.core, tid) {
+            .Some(idx) => {
+                for k in 0..decoded.len() {
+                    let name = decoded[k].0.clone()
+                    let value = decoded[k].1
+                    let found = for j in 0..b.core.threads[idx].registers.len() {
+                        if b.core.threads[idx].registers[j].0 == name {
+                            b.core.threads[idx].registers[j].1 = value
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !found {
+                        b.core.threads[idx].registers.push((name, value))
+                    }
+                }
+            }
+            .None => {
+                b.shadow_registers = std.slice.to_vec(bytes)
+            }
+        }
+        return
+    }
+    let tid = gdb_backend_effective_tid(b)
+    let pc_name = gdb_pc_register_name(b.layout)
+    for k in 0..decoded.len() {
+        let name = decoded[k].0.clone()
+        let value = decoded[k].1
+        let _ = set_register(mut b.session, name, value)
+        if !pc_name.is_empty() && name == pc_name {
+            gdb_session_set_thread_pc(mut b.session, tid, value)
+        }
+    }
+}
+
+priv fn gdb_session_on_resume(mut b: GdbBackend, is_step: bool, pc_opt: Option<u64>) {
+    let tid = if b.server.backend.continue_thread != 0 {
+        b.server.backend.continue_thread
+    } else {
+        gdb_backend_effective_tid(b)
+    }
+    let .Some(idx) = gdb_session_thread_index(b.session, tid) else { return }
+    let pc = match pc_opt {
+        .Some(a) => a,
+        .None => b.session.threads[idx].pc,
+    }
+    b.session.threads[idx].pc = pc
+    let reason = if is_step {
+        "single-step"
+    } else if breakpoint_by_addr(b.session, pc) is .Some(_) {
+        "breakpoint"
+    } else {
+        "trap"
+    }
+    let _ = on_stop(mut b.session, tid, pc, reason)
+}
+
+priv fn gdb_session_sync_bp(mut b: GdbBackend, insert: bool, kind: u8, addr: u64) {
+    let .Some(bp_kind) = gdb_bp_kind(kind) else { return }
+    if insert {
+        let exists = for i in 0..b.session.breakpoints.len() {
+            if b.session.breakpoints[i].enabled
+                && b.session.breakpoints[i].addr == addr
+                && b.session.breakpoints[i].kind == bp_kind
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            let _ = add_breakpoint(mut b.session, addr, 1, bp_kind, false, "")
+        }
+        return
+    }
+    let id: Option<u32> = .None
+    for i in 0..b.session.breakpoints.len() {
+        if b.session.breakpoints[i].enabled
+            && b.session.breakpoints[i].addr == addr
+            && b.session.breakpoints[i].kind == bp_kind
+        {
+            id = .Some(b.session.breakpoints[i].id)
+            break
+        }
+    }
+    if id is .None {
+        for i in 0..b.session.breakpoints.len() {
+            if b.session.breakpoints[i].addr == addr
+                && b.session.breakpoints[i].kind == bp_kind
+            {
+                id = .Some(b.session.breakpoints[i].id)
+                break
+            }
+        }
+    }
+    if id is .Some(found) {
+        let _ = remove_breakpoint(mut b.session, found)
+    }
+}
+
+priv fn gdb_bp_kind(kind: u8) -> Option<BreakpointKind> {
+    if kind == 0 {
+        return .Some(.Software)
+    }
+    if kind == 1 {
+        return .Some(.Hardware)
+    }
+    .None
+}
+
+priv fn gdb_session_thread_index(s: DebugSession, tid: u32) -> Option<u64> {
+    for i in 0..s.threads.len() {
+        if s.threads[i].tid == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn gdb_session_set_thread_pc(mut s: DebugSession, tid: u32, pc: u64) {
+    for i in 0..s.threads.len() {
+        if s.threads[i].tid == tid {
+            s.threads[i].pc = pc
+            return
+        }
+    }
+}
+
+priv fn gdb_layout_for_arch(arch: Arch) -> GdbRegisterLayout {
+    if arch is .X86_64 {
+        .X86_64
+    } else if arch is .AArch64 {
+        .AArch64
+    } else {
+        .Empty
+    }
+}
+
+priv fn gdb_infer_session_layout(s: DebugSession) -> GdbRegisterLayout {
+    let x86 = false
+    let a64 = false
+    for i in 0..s.registers.len() {
+        let name = s.registers[i].0.clone()
+        if name == "rip"
+            || name == "rax"
+            || name == "rbx"
+            || name == "rsp"
+            || name == "r15"
+        {
+            x86 = true
+        }
+        if name == "pc"
+            || name == "pstate"
+            || name == "x0"
+            || name == "x30"
+        {
+            a64 = true
+        }
+    }
+    if x86 {
+        return .X86_64
+    }
+    if a64 {
+        return .AArch64
+    }
+    .Empty
+}
+
+priv fn gdb_layout_bytes(layout: GdbRegisterLayout) -> u64 {
+    if layout is .X86_64 {
+        return 24 * 8
+    }
+    if layout is .AArch64 {
+        return 31 * 8 + 8 + 8 + 4
+    }
+    0
+}
+
+priv fn gdb_pc_register_name(layout: GdbRegisterLayout) -> str {
+    if layout is .X86_64 {
+        return "rip"
+    }
+    if layout is .AArch64 {
+        return "pc"
+    }
+    ""
+}
+
+priv fn gdb_zero_registers(layout: GdbRegisterLayout, le: bool) -> Vec<u8> {
+    gdb_encode_registers(layout, Vec.new(), le)
+}
+
+priv fn gdb_encode_registers(
+    layout: GdbRegisterLayout,
+    regs: Vec<(str, u64)>,
+    le: bool,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if layout is .X86_64 {
+        for i in 0..24 {
+            let name = GDB_X86_64_REGS[i]
+            let value = gdb_reg_lookup(regs.view_of(), name) ?? 0
+            gdb_push_uint(mut out, value, 8, le)
+        }
+    } else if layout is .AArch64 {
+        for i in 0..34 {
+            let name = GDB_AARCH64_REGS[i]
+            let value = gdb_reg_lookup(regs.view_of(), name) ?? 0
+            let size = if i == 33 { 4 } else { 8 }
+            gdb_push_uint(mut out, value, size, le)
+        }
+    }
+    out
+}
+
+priv fn gdb_decode_registers(
+    layout: GdbRegisterLayout,
+    bytes: [u8],
+    le: bool,
+) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    if bytes.len() != gdb_layout_bytes(layout) {
+        return out
+    }
+    let off: u64 = 0
+    if layout is .X86_64 {
+        for i in 0..24 {
+            let value = gdb_read_uint(bytes, off, 8, le)
+            out.push((GDB_X86_64_REGS[i].clone(), value))
+            off += 8
+        }
+    } else if layout is .AArch64 {
+        for i in 0..34 {
+            let size = if i == 33 { 4 } else { 8 }
+            let value = gdb_read_uint(bytes, off, size, le)
+            out.push((GDB_AARCH64_REGS[i].clone(), value))
+            off += size
+        }
+    }
+    out
+}
+
+priv fn gdb_reg_lookup(regs: [(str, u64)], name: str) -> Option<u64> {
+    for i in 0..regs.len() {
+        if regs[i].0 == name {
+            return .Some(regs[i].1)
+        }
+    }
+    .None
+}
+
+priv fn gdb_push_uint(mut out: Vec<u8>, value: u64, size: u64, le: bool) {
+    let i: u64 = 0
+    while i < size {
+        let shift = if le { i * 8 } else { (size - 1 - i) * 8 }
+        out.push(((value >> shift) & 0xff).to_u8())
+        i += 1
+    }
+}
+
+priv fn gdb_read_uint(bytes: [u8], off: u64, size: u64, le: bool) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        let shift = if le { i * 8 } else { (size - 1 - i) * 8 }
+        v = v | (bytes[off + i].to_u64() << shift)
+        i += 1
+    }
+    v
+}
+
+priv fn gdb_backend_parse_hex(s: str) -> Option<u64> {
+    let len = s.len()
+    if len == 0 || len > 16 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..len {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        v = v * 16 + n.to_u64()
+    }
+    .Some(v)
+}
+
+priv fn gdb_backend_parse_tid(s: str) -> Option<u32> {
+    let .Some(v) = gdb_backend_parse_hex(s) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn gdb_backend_parse_m(payload: str) -> Option<(u64, u64)> {
+    let len = payload.len()
+    if len < 2 || payload.byte(0) != 'm' {
+        return .None
+    }
+    let rest = payload[1..len].clone()
+    let parts = rest.split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(addr) = gdb_backend_parse_hex(parts[0]) else { return .None }
+    let .Some(count) = gdb_backend_parse_hex(parts[1]) else { return .None }
+    .Some((addr, count))
+}
+
+priv fn gdb_backend_parse_M(payload: str) -> Option<(u64, u64)> {
+    let len = payload.len()
+    if len < 2 || payload.byte(0) != 'M' {
+        return .None
+    }
+    let rest = payload[1..len].clone()
+    let colon_parts = rest.split(":")
+    if colon_parts.len() != 2 {
+        return .None
+    }
+    let head = colon_parts[0].clone()
+    let parts = head.split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(addr) = gdb_backend_parse_hex(parts[0]) else { return .None }
+    let .Some(count) = gdb_backend_parse_hex(parts[1]) else { return .None }
+    .Some((addr, count))
+}
+
+priv fn gdb_backend_parse_z(payload: str) -> Option<(u8, u64, u64)> {
+    let len = payload.len()
+    if len < 2 || (payload.byte(0) != 'Z' && payload.byte(0) != 'z') {
+        return .None
+    }
+    let rest = payload[1..len].clone()
+    let parts = rest.split(",")
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(kind64) = gdb_backend_parse_hex(parts[0]) else { return .None }
+    if kind64 > 255 {
+        return .None
+    }
+    let .Some(addr) = gdb_backend_parse_hex(parts[1]) else { return .None }
+    let .Some(size_kind) = gdb_backend_parse_hex(parts[2]) else { return .None }
+    .Some((kind64.to_u8(), addr, size_kind))
+}
+
+priv fn gdb_threads_one() -> Vec<u32> {
+    let threads: Vec<u32> = Vec.new()
+    threads.push(1)
+    threads
+}
+
+priv fn gdb_empty_image() -> Image {
+    Image {
+        info: BinaryInfo {
+            path: "",
+            format: .Unknown,
+            arch: .Unknown,
+            bits: 0,
+            little_endian: true,
+            entry: 0,
+            image_base: 0,
+        },
+        data: Vec.new(),
+        sections: Vec.new(),
+        segments: Vec.new(),
+        symbols: Vec.new(),
+        strings: Vec.new(),
+        relocs: Vec.new(),
+        needed_libs: Vec.new(),
+        interp: "",
+        soname: "",
+    }
+}
+
+priv fn gdb_empty_core() -> CoreDebug {
+    CoreDebug {
+        valid: false,
+        arch: .Unknown,
+        bits: 0,
+        little_endian: true,
+        threads: Vec.new(),
+        maps: Vec.new(),
+        auxv: Vec.new(),
+        nt_file: Vec.new(),
+        entry: 0,
+        pc: .None,
+        path: "",
+        format: .Unknown,
+    }
+}
