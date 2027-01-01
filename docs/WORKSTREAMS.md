@@ -586,6 +586,14 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-51.3 | `WS-51.3-tui-diagnostics-commands.md` | TUI `:dex`/`:dotnet`/`:wasm`/`:pdblookup` diagnostics commands | DONE |
 | WS-51.4 | `WS-51.4-parser-hardening-tests.md` | Malformed-input hardening sweeps across Wave 40-50 parsers | DONE |
 
+### Phase 6 — Optional post-release expansion (parked Phase 2 long tail)
+
+Phase 2 wave work is complete through Wave 51. The remaining long-tail depth (full ISA/decoder/
+assembler coverage, complete PDB/.NET/DEX/WASM and BIOS/raw/archive format loaders, analysis/
+decompiler fidelity, TUI/plugin/tooling polish, extra corpus/benchmarks) is parked in
+`docs/PORT_PLAN.md` Phase 6 for post-release expansion rather than blocking the next release
+train. Next active work is Phase 3 debugger parity.
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

@@ -268,15 +268,13 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   `lift_instruction`/`emulate_any` dispatch apart from `.X86` (32-bit), `.Dalvik`, `.Wasm`,
   `.V850`, `.S390` (unsupported in `emulate_any`/lift); lifters remain documented subsets of
   each decoder's ISA (see each module header for approximations/known gaps).
-- **Phase 2 static parity (large)**: many rizin arches still absent (alpha, arc, bpf, c166,
-  chip8, cr16, ebc, hexagon, i4004, m680x, mcore, or1k done, prop, rx, snes/65816 done,
-  tms320, tricore, vax, xcore, etc.) and existing decoders/assemblers are documented subsets
-  (x86 AVX-512/SSE depth, AArch64 SVE/SME depth, ARM/Thumb, MIPS/PPC/RISC-V/SPARC depth,
-  embedded assemblers partial); formats still missing full raw/BIOS/ROM/archive Image loaders
-  in format detection, complete PDB/.NET/DEX/WASM details; analysis lacks broad switch/struct
-  depth and multi-arch switch tables; decompilers remain heuristics needing quality/type/
-  expression depth (WASM, embedded); FLIRT/magic/diff/search/config/projects/preferences
-  partial.
+- **Phase 2 static parity**: wave plan complete (Waves 25-51; all dispatched archs have
+  decoders/lifters/emulation/structured decompilers; 216 MCP tools; ROM/core/PDB/.NET/DEX/WASM
+  detail; corpus 170 fixtures/180 checks, fuzz 744 mutations). Remaining long-tail depth is
+  **parked as Phase 6 post-release expansion** in `docs/PORT_PLAN.md` / `docs/WORKSTREAMS.md`:
+  full decoder/assembler ISA subsets, complete PDB/.NET/DEX/WASM and BIOS/raw/archive loaders,
+  analysis/decompiler fidelity, FLIRT/magic/diff/search/config/project/preferences and TUI/
+  plugin polish, and extra corpus/benchmarks.
 - **Phase 3 debugger**: Linux x86-64 ptrace works via MCP/TUI local+remote; no live AArch64
   backend, no GDB remote network transport/server, no core-dump debugger loader, no
   macOS/Windows backends; TUI lacks full stack/backtrace/threads/maps panes and watchpoint
@@ -290,12 +288,12 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Phase 3 debugger waves: AArch64 live-debug backend, GDB remote network transport/server
    wiring `gdb_debug`/`gdb_transport`, core-dump TUI/CLI integration + MCP gdb debug tools,
-   watchpoints/threads/stack polish, non-Linux backends. Phase 2 long-tail depth (arch decoder
-   subsets, assembler coverage, analysis/search/UX polish) can continue in parallel waves as
-   needed. Then Phase 4/5.
-2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
-   files, watchpoints.
-3. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.
+   watchpoints/threads/stack polish, non-Linux backends.
+2. Phase 4 UX/plugin parity: remaining Cutter dialogs/widgets/preferences/layouts/help,
+   multi-binary/project UX polish, native plugin runtime/scripting API expansion.
+3. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
+   review; 0.6.0 release target.
+4. Phase 6 (optional post-release): parked Phase 2 long-tail expansion per `docs/PORT_PLAN.md`.
 
 ## Blood 0.0.25 notes / gotchas
 

@@ -162,6 +162,29 @@ remote MCP + daemon + TUI remote client work end-to-end with tests.
 - Fuzzing/property tests for parsers and MCP input; benchmarks; packaging (static binaries?
   install docs); release automation; documentation site; migration notes for Cutter users.
 
+### Phase 6 — Optional post-release expansion (parked Phase 2 long tail)
+
+Phase 2 wave plan is complete (Waves 25-51: every dispatched architecture has a decoder, ESIL
+lifter/emulation wiring and structured decompiler; ROM/ELF core/PDB/.NET/DEX/WASM detail;
+216 MCP tools; full TUI pane/dialog/command set; expanded corpus/fuzz/hardening). Deprioritized
+long-tail depth is intentionally parked here for post-release work, not required for 0.6.0:
+
+- **Architecture depth**: expand documented decoder/assembler subsets toward full ISA coverage
+  (x86 AVX-512/SSE depth, AArch64 SVE/SME depth, ARM/Thumb-2, MIPS/PPC/RISC-V/SPARC depth,
+  embedded/new-arch assemblers and undocumented/exotic forms); additional architectures beyond
+  the current rizin set as needed.
+- **Format depth**: complete PDB/.NET/DEX/WASM details; full BIOS/raw/archive Image loaders in
+  format detection/TUI CLI; deeper PE/Mach-O/ELF metadata edge cases.
+- **Analysis depth**: broader switch-table/struct/calling-convention recovery, multi-arch
+  dataflow/SSA depth, type inference fidelity.
+- **Decompiler fidelity**: convert remaining heuristic decompilers toward higher type/expression/
+  semantic fidelity (especially embedded/new archs and WASM), plus output polish.
+- **Tooling/UX long tail**: FLIRT/magic/diff/search/config/project/preferences depth, additional
+  TUI panes/dialogs/widgets, multi-binary/project UX polish, native plugin runtime/scripting
+  API expansion, lifter/emulation coverage for x86-32/Dalvik/WASM/V850/S390.
+- **Corpus/performance**: even broader real-binary parity corpus, benchmarks, and parser fuzz
+  campaigns beyond the current smoke suite.
+
 ## Fanned-out workflow summary
 
 Detailed process in [`WORKSTREAMS.md`](WORKSTREAMS.md).
