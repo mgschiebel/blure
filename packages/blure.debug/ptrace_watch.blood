@@ -1,0 +1,223 @@
+/// Live x86-64 hardware watchpoint operations over Linux `ptrace` debug registers.
+///
+/// Assumptions and layout (Linux x86-64, verified against `offsetof(struct user, u_debugreg[N])`):
+/// - `DR0`..`DR7` live at `struct user` byte offsets 848, 856, 864, 872, 880, 888, 896 and 904.
+///   `PTRACE_PEEKUSER` (3) and `PTRACE_POKEUSER` (6) take the offset in `addr`; `POKEUSER` passes
+///   the new 8-byte word in `data`. The constants live in `watchpoint.blood`.
+/// - Hardware watchpoints use `DR0`..`DR3` as addresses and `DR7` as control (enable pairs and
+///   4-bit R/W+LEN nibbles). `DR4`/`DR5` are not architectural and stay untouched; `DR6` is read
+///   only by the kernel and is never written here.
+/// - The target must be a traced process stopped by `wait_tracee`/`wait_stop_or_exit` (attached
+///   or spawned). A non-stopped or vanished debuggee makes `PEEKUSER`/`POKEUSER` fail with the
+///   kernel errno (`ESRCH`, `EPERM`, ...); that becomes a `Peek`/`Poke` `WatchFailure` and no
+///   state is edited locally. `DR7` is written as encoded by the pure model (which clears
+///   reserved bits and keeps other slots' addresses, enable bits and control nibbles).
+/// - A successful `set_watchpoint` writes the slot address first and then `DR7`, rolling the
+///   address back if the `DR7` poke fails. `clear_watchpoint` writes `DR7` first and then zeroes
+///   the address, restoring `DR7` if the address poke fails. Two kernel pokes are not atomic; a
+///   rollback can itself fail if the tracee dies mid-operation.
+/// - `PEEKUSER` words with bit 63 set read back as negative through the `fails` binding; like
+///   `ptrace.blood`'s data peek, we re-read the raw word and only treat `-1` with a nonzero errno
+///   as a failure.
+namespace blure.debug
+
+/// Why a live watchpoint/debug-register operation failed.
+@derive(Copy, Eq, Show)
+pub enum WatchFault {
+    /// Watchpoint slot outside 0..=3.
+    Slot
+    /// Address not aligned to the watchpoint length.
+    Alignment
+    /// Unsupported length (an execute watchpoint must use length 1).
+    Length
+    /// `address + length` overflows `u64`.
+    Range
+    /// The same `(addr, kind, length)` already occupies another slot.
+    Duplicate
+    /// DR7 has reserved bits set outside the modeled enable/control mask.
+    Reserved
+    /// DR7 has an unsupported R/W encoding (for example I/O read-write `10`).
+    Encoding
+    /// `PTRACE_PEEKUSER` failed; `errno` is the kernel value.
+    Peek
+    /// `PTRACE_POKEUSER` failed; `errno` is the kernel value.
+    Poke
+    /// Caller passed a non-positive pid; rejected before any ptrace call (`errno == 0`).
+    InvalidPid
+}
+
+/// A failed live watchpoint operation with a clear kind, kernel errno (0 when rejected locally)
+/// and readable message.
+@derive(Eq, Show)
+pub struct WatchFailure {
+    pub kind: WatchFault
+    pub errno: i32
+    pub message: str
+}
+
+/// Byte offset in Linux x86-64 `struct user` for hardware slot `slot`'s `DRn` address register
+/// (`0..=3` -> 848/856/864/872). `.None` for any other slot.
+pub fn watch_slot_offset(slot: u64) -> Option<u64> {
+    if slot >= DR_SLOT_COUNT {
+        return .None
+    }
+    x86_64_debugreg_offset(slot)
+}
+
+priv fn watch_model_failure(e: WatchError) -> WatchFailure {
+    match e {
+        .Slot => WatchFailure { kind: .Slot, errno: 0, message: "watchpoint slot must be 0..=3" },
+        .Alignment => WatchFailure { kind: .Alignment, errno: 0, message: "watchpoint address is not aligned to its length" },
+        .Length => WatchFailure { kind: .Length, errno: 0, message: "execute watchpoint must have length 1" },
+        .Range => WatchFailure { kind: .Range, errno: 0, message: "watchpoint address range overflows u64" },
+        .Duplicate => WatchFailure { kind: .Duplicate, errno: 0, message: "watchpoint already occupies another slot" },
+        .Reserved => WatchFailure { kind: .Reserved, errno: 0, message: "DR7 has reserved bits set" },
+        .Encoding => WatchFailure { kind: .Encoding, errno: 0, message: "DR7 has an unsupported watchpoint encoding" },
+    }
+}
+
+priv fn watch_rejected(kind: WatchFault, message: str) -> WatchFailure {
+    WatchFailure { kind, errno: 0, message: message.clone() }
+}
+
+priv fn watch_kernel_failure(kind: WatchFault, e: std.os.Errno) -> WatchFailure {
+    WatchFailure { kind, errno: e.code, message: std.os.Errno.message(e) }
+}
+
+priv fn watch_model<T>(move r: Result<T, WatchError>) -> Result<T, WatchFailure> {
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(watch_model_failure(e)),
+    }
+}
+
+/// One `PTRACE_PEEKUSER` word, preserving values with bit 63 set.
+priv fn peek_user(d: Debuggee, offset: u64) -> Result<u64, WatchFailure> needs { LinuxSys } {
+    let v = try { LinuxSys.ptrace(PTRACE_PEEKUSER, d.pid, offset, 0)? } catch { e => { return peek_user_negative(d, offset, e) } }
+    .Ok(v.to_u64())
+}
+
+/// A negative `PEEKUSER` result is data unless it is exactly `-1` with a nonzero errno.
+priv fn peek_user_negative(d: Debuggee, offset: u64, e: std.os.Errno) -> Result<u64, WatchFailure> needs { LinuxSys } {
+    let raw = LinuxSys.ptrace_raw(PTRACE_PEEKUSER, d.pid, offset, 0)
+    if raw == std.u64.MAX && e.code != 0 {
+        return .Err(watch_kernel_failure(.Peek, e))
+    }
+    .Ok(raw)
+}
+
+/// One `PTRACE_POKEUSER` word; on success the kernel returns 0.
+priv fn poke_user(d: Debuggee, offset: u64, value: u64) -> Result<bool, WatchFailure> needs { LinuxSys } {
+    let _ = try { LinuxSys.ptrace(PTRACE_POKEUSER, d.pid, offset, value)? } catch { e => { return .Err(watch_kernel_failure(.Poke, e)) } }
+    .Ok(true)
+}
+
+priv fn read_debugreg(d: Debuggee, index: u64) -> Result<u64, WatchFailure> needs { LinuxSys } {
+    let .Some(offset) = x86_64_debugreg_offset(index) else {
+        return .Err(watch_rejected(.Slot, "debug register index must be 0..=7"))
+    }
+    peek_user(d, offset)
+}
+
+/// Read raw x86-64 `DR0`..`DR3` and `DR7` from the stopped debuggee with `PTRACE_PEEKUSER`.
+/// `DR4`..`DR6` are not read or written.
+pub fn get_debug_regs(d: Debuggee) -> Result<DrRegs, WatchFailure> needs { LinuxSys } {
+    if d.pid <= 0 {
+        return .Err(watch_rejected(.InvalidPid, "pid must be positive"))
+    }
+    let dr0 = read_debugreg(d, 0)?
+    let dr1 = read_debugreg(d, 1)?
+    let dr2 = read_debugreg(d, 2)?
+    let dr3 = read_debugreg(d, 3)?
+    let dr7 = read_debugreg(d, 7)?
+    .Ok(DrRegs { dr0, dr1, dr2, dr3, dr7 })
+}
+
+/// Decode the watchpoints currently armed in the stopped debuggee. Reserved DR7 bits or an
+/// unsupported encoding are reported as errors without changing the process.
+pub fn list_watchpoints(d: Debuggee) -> Result<Vec<Watchpoint>, WatchFailure> needs { LinuxSys } {
+    let regs = get_debug_regs(d)?
+    watch_model(debugreg_read(regs))
+}
+
+/// Install or replace `wp` in its debug-register slot on the stopped debuggee. Validates the
+/// watchpoint before any ptrace access, preserves every other slot and enable bit, writes the
+/// slot address then `DR7`, and returns `.Ok(true)` when an empty slot was filled or `.Ok(false)`
+/// when an occupied slot was overwritten. Validation errors never touch the process; kernel
+/// failures carry the syscall errno and roll back the address poke when `DR7` fails.
+pub fn set_watchpoint(d: Debuggee, wp: Watchpoint) -> Result<bool, WatchFailure> needs { LinuxSys } {
+    match watchpoint_encode(wp) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(watch_model_failure(e)),
+    }
+    if d.pid <= 0 {
+        return .Err(watch_rejected(.InvalidPid, "pid must be positive"))
+    }
+    let current = get_debug_regs(d)?
+    let before = match debugreg_read(clean_regs(current)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(watch_model_failure(e)),
+    }
+    let occupied = slot_used(before, wp.slot)
+    let next = match debugreg_set(current, wp) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(watch_model_failure(e)),
+    }
+    let .Some(offset) = watch_slot_offset(wp.slot) else {
+        return .Err(watch_rejected(.Slot, "watchpoint slot must be 0..=3"))
+    }
+    let old_addr = slot_addr(current, wp.slot)
+    let _ = poke_user(d, offset, wp.addr)?
+    match poke_user(d, X86_64_DR7_OFFSET, next.dr7) {
+        .Ok(_) => {}
+        .Err(e) => {
+            // Best-effort rollback so DRn matches the still-old DR7.
+            let _ = match poke_user(d, offset, old_addr) {
+                .Ok(b) => b,
+                .Err(_) => false,
+            }
+            return .Err(e)
+        }
+    }
+    .Ok(!occupied)
+}
+
+/// Clear the watchpoint in `slot` on the stopped debuggee, keeping other slots and their local
+/// or global enable bits. Returns `.Ok(true)` when a slot was removed and `.Ok(false)` when the
+/// slot was already empty. Invalid slots are rejected before any ptrace call; kernel failures
+/// keep their errno and restore `DR7` when zeroing the address fails.
+pub fn clear_watchpoint(d: Debuggee, slot: u64) -> Result<bool, WatchFailure> needs { LinuxSys } {
+    if slot >= DR_SLOT_COUNT {
+        return .Err(watch_rejected(.Slot, "watchpoint slot must be 0..=3"))
+    }
+    if d.pid <= 0 {
+        return .Err(watch_rejected(.InvalidPid, "pid must be positive"))
+    }
+    let current = get_debug_regs(d)?
+    let before = match debugreg_read(clean_regs(current)) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(watch_model_failure(e)),
+    }
+    let occupied = slot_used(before, slot)
+    let next = match debugreg_clear(current, slot) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(watch_model_failure(e)),
+    }
+    let .Some(offset) = watch_slot_offset(slot) else {
+        return .Err(watch_rejected(.Slot, "watchpoint slot must be 0..=3"))
+    }
+    // Clear the enable/control bits before zeroing the address so the slot cannot stay armed
+    // with an empty address if the second poke fails.
+    let _ = poke_user(d, X86_64_DR7_OFFSET, next.dr7)?
+    match poke_user(d, offset, 0) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = match poke_user(d, X86_64_DR7_OFFSET, current.dr7) {
+                .Ok(b) => b,
+                .Err(_) => false,
+            }
+            return .Err(e)
+        }
+    }
+    .Ok(occupied)
+}
