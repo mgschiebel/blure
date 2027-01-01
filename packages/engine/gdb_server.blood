@@ -1,0 +1,861 @@
+/// Pure, sans-I/O GDB Remote Serial Protocol server state machine.
+///
+/// The server consumes raw transport bytes with `gdb_server_feed`, acknowledges well-formed
+/// `$payload#cc` frames with `+` (and rejects bad checksums with `-`), and queues framed response
+/// packets for `gdb_server_take_packet`. It drives a pure `GdbServerBackend` value: no closures,
+/// sockets or host I/O.
+///
+/// Supported packet subset:
+/// - `qSupported[:...]` -> `PacketSize=4000;swbreak+;hwbreak(+|-);vContSupported+`
+/// - `?` -> current stop reply (`T<sig>thread:<tid>;` or `S<sig>`; `W00` after kill)
+/// - `g` / `G<hex>` -> read/write the backend register buffer verbatim as hex. Registers are
+///   stored in target byte order (little-endian for x86-64/AArch64 GDB layouts) concatenated in
+///   register order, so no byte swapping is performed by the server.
+/// - `m<addr>,<len>` / `M<addr>,<len>:<hex>` -> read/write the backend memory window
+///   (`mem_base` + `memory`), bounded by `MAX_GDB_SERVER_MEMORY`.
+/// - `Z0`/`z0` software breakpoints, `Z1`/`z1` hardware breakpoints when
+///   `supports_hw_breakpoints` is set, any other `Z`/`z` kind returns the empty reply.
+/// - `c[addr]`, `s[addr]`, `vCont...` (`c`, `C`, `s`, `S` with optional `:<tid>`), `vCont?`,
+///   and raw `0x03` interrupt. A pure backend stops synchronously: it updates the matching
+///   counter/last-resume address and queues a stop reply with `backend.stop_signal`.
+/// - `qC`, `Hg<tid>`, `Hc<tid>`, `T<tid>`, `qfThreadInfo`, `qsThreadInfo`
+/// - `qAttached`, `D`/`D;...`, `k`
+/// - Unknown/unsupported packets return the empty reply; malformed or out-of-range requests
+///   return `E01`; oversized transport input closes the server without trapping.
+///
+/// State transitions: starts `Stopped`; `c`/`s`/`vCont` pass through `Running` and immediately
+/// queue a stop reply returning to `Stopped`; `D` enters `Detached`; `k` enters `Exited`.
+/// `gdb_server_queue_stop` queues an explicit `S`/`T` stop reply and enters `Stopped`.
+namespace engine
+
+/// Maximum pending inbound transport bytes before the server closes.
+pub const MAX_GDB_SERVER_BUFFER: u64 = 1048576
+/// Maximum memory read/write length accepted in one packet.
+pub const MAX_GDB_SERVER_MEMORY: u64 = 1048576
+/// Maximum tracked breakpoints.
+pub const MAX_GDB_SERVER_BREAKPOINTS: u64 = 1024
+/// Maximum threads listed in one `qfThreadInfo` reply.
+pub const MAX_GDB_SERVER_THREADS: u64 = 1024
+/// Maximum queued outbound wire strings.
+pub const MAX_GDB_SERVER_OUTBOX: u64 = 1024
+/// Maximum register buffer bytes accepted by `G`.
+pub const MAX_GDB_SERVER_REGISTERS: u64 = 4096
+/// PacketSize advertised to the client.
+pub const GDB_SERVER_PACKET_SIZE: u64 = 0x4000
+
+/// Target register byte order (documented on `g`/`G`; no byte swapping is done).
+@derive(Copy, Eq, Show)
+pub enum GdbEndian {
+    Little
+    Big
+}
+
+/// High-level server connection state.
+@derive(Copy, Eq, Show)
+pub enum GdbServerState {
+    Stopped
+    Running
+    Exited
+    Detached
+}
+
+/// One backend breakpoint (`kind` 0 software, 1 hardware).
+@derive(Copy, Eq, Show)
+pub struct GdbServerBreakpoint {
+    pub kind: u8
+    pub addr: u64
+    pub size_kind: u64
+}
+
+/// Pure target model driven by the RSP server. Replace/extend via the `GdbServerBackend.*`
+/// helpers below to adapt a real debugger backend later.
+@derive(Eq, Show)
+pub struct GdbServerBackend {
+    pub registers: Vec<u8>
+    pub byte_order: GdbEndian
+    pub mem_base: u64
+    pub memory: Vec<u8>
+    pub breakpoints: Vec<GdbServerBreakpoint>
+    pub threads: Vec<u32>
+    pub selected_thread: u32
+    pub continue_thread: u32
+    pub supports_hw_breakpoints: bool
+    pub attached: bool
+    pub stop_signal: u8
+    pub continue_count: u64
+    pub step_count: u64
+    pub last_resume_addr: Option<u64>
+    pub detach_count: u64
+    pub kill_count: u64
+}
+
+/// Fresh empty backend with thread 1 selected, `attached == true`, stop signal 5 (SIGTRAP).
+pub fn GdbServerBackend.new() -> GdbServerBackend {
+    let threads: Vec<u32> = Vec.new()
+    threads.push(1)
+    GdbServerBackend {
+        registers: Vec.new(),
+        byte_order: .Little,
+        mem_base: 0,
+        memory: Vec.new(),
+        breakpoints: Vec.new(),
+        threads: threads,
+        selected_thread: 1,
+        continue_thread: 0,
+        supports_hw_breakpoints: false,
+        attached: true,
+        stop_signal: 5,
+        continue_count: 0,
+        step_count: 0,
+        last_resume_addr: .None,
+        detach_count: 0,
+        kill_count: 0,
+    }
+}
+
+/// Returns a copy of the register buffer.
+pub fn GdbServerBackend.read_registers(b: GdbServerBackend) -> Vec<u8> {
+    b.registers.clone()
+}
+
+/// Writes the register buffer. Length must match an existing non-empty buffer and stay within
+/// `MAX_GDB_SERVER_REGISTERS`.
+pub fn GdbServerBackend.write_registers(mut b: GdbServerBackend, bytes: [u8]) -> bool {
+    if bytes.len() > MAX_GDB_SERVER_REGISTERS {
+        return false
+    }
+    if !b.registers.is_empty() && bytes.len() != b.registers.len() {
+        return false
+    }
+    b.registers = std.slice.to_vec(bytes)
+    true
+}
+
+/// Reads `len` bytes at `addr` from the backend memory window, or `.None` when out of range.
+pub fn GdbServerBackend.read_memory(b: GdbServerBackend, addr: u64, len: u64) -> Option<Vec<u8>> {
+    if len > MAX_GDB_SERVER_MEMORY || addr < b.mem_base {
+        return .None
+    }
+    let off = addr - b.mem_base
+    if off > b.memory.len() || len > b.memory.len() - off {
+        return .None
+    }
+    .Some(std.slice.to_vec(b.memory[off..off + len]))
+}
+
+/// Writes `bytes` at `addr` in the backend memory window, or returns false when out of range.
+pub fn GdbServerBackend.write_memory(mut b: GdbServerBackend, addr: u64, bytes: [u8]) -> bool {
+    if bytes.len() > MAX_GDB_SERVER_MEMORY || addr < b.mem_base {
+        return false
+    }
+    let off = addr - b.mem_base
+    if off > b.memory.len() || bytes.len() > b.memory.len() - off {
+        return false
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        b.memory[off + i] = bytes[i]
+        i += 1
+    }
+    true
+}
+
+/// Inserts a breakpoint (kind 0, or kind 1 when supported); duplicate inserts are idempotent.
+pub fn GdbServerBackend.insert_breakpoint(
+    mut b: GdbServerBackend,
+    kind: u8,
+    addr: u64,
+    size_kind: u64,
+) -> bool {
+    if kind > 1 {
+        return false
+    }
+    if kind == 1 && !b.supports_hw_breakpoints {
+        return false
+    }
+    for i in 0..b.breakpoints.len() {
+        let bp = b.breakpoints[i]
+        if bp.kind == kind && bp.addr == addr && bp.size_kind == size_kind {
+            return true
+        }
+    }
+    if b.breakpoints.len() >= MAX_GDB_SERVER_BREAKPOINTS {
+        return false
+    }
+    b.breakpoints.push(GdbServerBreakpoint {
+        kind: kind,
+        addr: addr,
+        size_kind: size_kind,
+    })
+    true
+}
+
+/// Removes a matching breakpoint; returns false when it was not present.
+pub fn GdbServerBackend.remove_breakpoint(
+    mut b: GdbServerBackend,
+    kind: u8,
+    addr: u64,
+    size_kind: u64,
+) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0..b.breakpoints.len() {
+        let bp = b.breakpoints[i]
+        if bp.kind == kind && bp.addr == addr && bp.size_kind == size_kind {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(found) = idx else { return false }
+    let keep: Vec<GdbServerBreakpoint> = Vec.with_capacity(b.breakpoints.len() - 1)
+    for i in 0..b.breakpoints.len() {
+        if i != found {
+            keep.push(b.breakpoints[i])
+        }
+    }
+    b.breakpoints = keep
+    true
+}
+
+/// Whether `tid` is present in the backend thread list.
+pub fn GdbServerBackend.has_thread(b: GdbServerBackend, tid: u32) -> bool {
+    for i in 0..b.threads.len() {
+        if b.threads[i] == tid {
+            return true
+        }
+    }
+    false
+}
+
+/// Records a continue operation (and optional resume address) in the backend.
+pub fn GdbServerBackend.continue_execution(mut b: GdbServerBackend, addr: Option<u64>) -> bool {
+    b.continue_count += 1
+    if addr is .Some(a) {
+        b.last_resume_addr = .Some(a)
+    }
+    true
+}
+
+/// Records a single-step operation (and optional resume address) in the backend.
+pub fn GdbServerBackend.step_execution(mut b: GdbServerBackend, addr: Option<u64>) -> bool {
+    b.step_count += 1
+    if addr is .Some(a) {
+        b.last_resume_addr = .Some(a)
+    }
+    true
+}
+
+/// Records a detach operation.
+pub fn GdbServerBackend.detach(mut b: GdbServerBackend) {
+    b.detach_count += 1
+    b.attached = false
+}
+
+/// Records a kill operation.
+pub fn GdbServerBackend.kill(mut b: GdbServerBackend) {
+    b.kill_count += 1
+    b.attached = false
+}
+
+/// Deterministic counters for packet/malformed handling.
+@derive(Copy, Eq, Show)
+pub struct GdbServerStats {
+    pub bytes_in: u64
+    pub packets_in: u64
+    pub malformed: u64
+    pub naks_sent: u64
+    pub dropped: u64
+}
+
+/// Sans-I/O GDB RSP server state.
+@derive(Eq, Show)
+pub struct GdbServer {
+    pub backend: GdbServerBackend
+    pub state: GdbServerState
+    pub pending: Vec<u8>
+    pub outbox: Vec<str>
+    pub stop_signal: u8
+    pub stop_thread: Option<u32>
+    pub closed: bool
+    pub stats: GdbServerStats
+}
+
+/// Fresh server around `backend`, initially `Stopped` at the backend's stop signal/thread.
+pub fn GdbServer.new(backend: GdbServerBackend) -> GdbServer {
+    let sig = backend.stop_signal
+    let thread = gdbs_stop_thread(backend)
+    GdbServer {
+        backend: backend.clone(),
+        state: .Stopped,
+        pending: Vec.new(),
+        outbox: Vec.new(),
+        stop_signal: sig,
+        stop_thread: thread,
+        closed: false,
+        stats: GdbServerStats {
+            bytes_in: 0,
+            packets_in: 0,
+            malformed: 0,
+            naks_sent: 0,
+            dropped: 0,
+        },
+    }
+}
+
+/// Pops the oldest queued wire string (`+`, `-`, or `$...#cc`), or `.None` when empty.
+pub fn gdb_server_take_packet(mut s: GdbServer) -> Option<str> {
+    if s.outbox.is_empty() {
+        return .None
+    }
+    let first = s.outbox[0].clone()
+    let keep: Vec<str> = Vec.with_capacity(s.outbox.len() - 1)
+    for i in 1..s.outbox.len() {
+        keep.push(s.outbox[i].clone())
+    }
+    s.outbox = keep
+    .Some(first)
+}
+
+/// Queues an explicit stop reply (`T<sig>thread:<tid>;` when `thread` is `.Some`, else `S<sig>`)
+/// and enters `Stopped`. Returns the framed wire packet and enqueues it for `take_packet`.
+pub fn gdb_server_queue_stop(mut s: GdbServer, signal: u8, thread: Option<u32>) -> str {
+    s.state = .Stopped
+    s.stop_signal = signal
+    s.stop_thread = thread
+    let wire = rsp_encode(gdbs_stop_payload(signal, thread))
+    let _ = gdbs_enqueue(mut s, wire)
+    wire
+}
+
+/// Feeds inbound transport bytes and returns the wire strings appended to the outbox during
+/// this call (in order). The same strings remain in the outbox for `gdb_server_take_packet`.
+/// Handles chunked/partial frames, acks, bad checksums, junk bytes and `0x03` interrupts.
+pub fn gdb_server_feed(mut s: GdbServer, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start = s.outbox.len()
+    if s.closed || bytes.len() == 0 {
+        return out
+    }
+    if bytes.len() > MAX_GDB_SERVER_BUFFER
+        || s.pending.len() > MAX_GDB_SERVER_BUFFER - bytes.len() {
+        s.stats.malformed += 1
+        s.closed = true
+        s.pending = Vec.new()
+        return out
+    }
+    for i in 0..bytes.len() {
+        s.pending.push(bytes[i])
+    }
+    s.stats.bytes_in += bytes.len()
+
+    let n = s.pending.len()
+    let pos: u64 = 0
+    let done = false
+    while pos < n && !done {
+        let b = s.pending[pos]
+        if b == '+' || b == '-' {
+            pos += 1
+        } else if b == 0x03 {
+            gdbs_interrupt(mut s)
+            pos += 1
+        } else if b != '$' {
+            s.stats.malformed += 1
+            pos += 1
+        } else {
+            let frame_start = pos
+            let j = pos + 1
+            let escaped = false
+            let hash: Option<u64> = .None
+            let restart = false
+            while j < n {
+                let c = s.pending[j]
+                if escaped {
+                    escaped = false
+                    j += 1
+                } else if c == '}' {
+                    escaped = true
+                    j += 1
+                } else if c == '#' {
+                    hash = .Some(j)
+                    break
+                } else if c == '$' {
+                    s.stats.malformed += 1
+                    restart = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if restart {
+                pos = j
+            } else if hash is .None {
+                pos = frame_start
+                done = true
+            } else {
+                let h = hash ?? 0
+                if h + 2 >= n {
+                    pos = frame_start
+                    done = true
+                } else {
+                    let wire_bytes = std.bytes.Bytes.new()
+                    let k = frame_start
+                    while k < h + 3 {
+                        wire_bytes.push_byte(s.pending[k])
+                        k += 1
+                    }
+                    let line = wire_bytes.into_str_lossy()
+                    let next = h + 3
+                    let parsed = rsp_decode(line)
+                    match parsed {
+                        .Some(pkt) => {
+                            if pkt.checksum_ok && pkt.payload.len() <= MAX_GDB_PAYLOAD {
+                                s.stats.packets_in += 1
+                                let _ = gdbs_enqueue(mut s, "+")
+                                gdbs_handle(mut s, pkt.payload)
+                            } else {
+                                s.stats.malformed += 1
+                                s.stats.naks_sent += 1
+                                let _ = gdbs_enqueue(mut s, "-")
+                            }
+                        }
+                        .None => {
+                            s.stats.malformed += 1
+                            s.stats.naks_sent += 1
+                            let _ = gdbs_enqueue(mut s, "-")
+                        }
+                    }
+                    pos = next
+                }
+            }
+        }
+    }
+    if pos > 0 {
+        s.pending = s.pending.slice(pos, n)
+    }
+    let end = s.outbox.len()
+    let i: u64 = start
+    while i < end {
+        out.push(s.outbox[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn gdbs_enqueue(mut s: GdbServer, wire: str) -> bool {
+    if s.outbox.len() >= MAX_GDB_SERVER_OUTBOX {
+        s.stats.dropped += 1
+        return false
+    }
+    s.outbox.push(wire.clone())
+    true
+}
+
+priv fn gdbs_reply(mut s: GdbServer, payload: str) {
+    let _ = gdbs_enqueue(mut s, rsp_encode(payload))
+}
+
+priv fn gdbs_parse_hex(s: str) -> Option<u64> {
+    let len = s.len()
+    if len == 0 || len > 16 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..len {
+        let .Some(n) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        v = v * 16 + n.to_u64()
+    }
+    .Some(v)
+}
+
+priv fn gdbs_parse_tid(s: str) -> Option<u32> {
+    let .Some(v) = gdbs_parse_hex(s) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn gdbs_hex_u8(v: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(v.to_u64(), 2, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+priv fn gdbs_stop_payload(signal: u8, thread: Option<u32>) -> str {
+    if thread is .Some(tid) {
+        let out = "T"
+        out.push(gdbs_hex_u8(signal))
+        out.push("thread:")
+        out.push(hex_u64(tid.to_u64()))
+        out.push(";")
+        return out
+    }
+    let out = "S"
+    out.push(gdbs_hex_u8(signal))
+    out
+}
+
+priv fn gdbs_stop_thread(b: GdbServerBackend) -> Option<u32> {
+    if b.continue_thread != 0 {
+        return .Some(b.continue_thread)
+    }
+    if b.selected_thread != 0 {
+        return .Some(b.selected_thread)
+    }
+    if b.threads.len() > 0 {
+        return .Some(b.threads[0])
+    }
+    .None
+}
+
+priv fn gdbs_current_stop(s: GdbServer) -> str {
+    if s.state is .Exited {
+        return "W00"
+    }
+    gdbs_stop_payload(s.stop_signal, s.stop_thread)
+}
+
+priv fn gdbs_qsupported(b: GdbServerBackend) -> str {
+    let out = "PacketSize="
+    out.push(hex_u64(GDB_SERVER_PACKET_SIZE))
+    out.push(";swbreak+;")
+    if b.supports_hw_breakpoints {
+        out.push("hwbreak+")
+    } else {
+        out.push("hwbreak-")
+    }
+    out.push(";vContSupported+")
+    out
+}
+
+priv fn gdbs_interrupt(mut s: GdbServer) {
+    let thread = gdbs_stop_thread(s.backend)
+    s.state = .Stopped
+    s.stop_signal = 2
+    s.stop_thread = thread
+    gdbs_reply(mut s, gdbs_stop_payload(2, thread))
+}
+
+priv fn gdbs_resume_stop(mut s: GdbServer) {
+    s.state = .Running
+    let thread = gdbs_stop_thread(s.backend)
+    let signal = s.backend.stop_signal
+    let _ = gdb_server_queue_stop(mut s, signal, thread)
+}
+
+priv fn gdbs_handle(mut s: GdbServer, payload: str) {
+    let len = payload.len()
+    if len == 0 {
+        gdbs_reply(mut s, "")
+        return
+    }
+    let first = payload.byte(0)
+
+    if len == 1 && first == '?' {
+        gdbs_reply(mut s, gdbs_current_stop(s))
+        return
+    }
+    if payload.starts_with("qSupported") {
+        gdbs_reply(mut s, gdbs_qsupported(s.backend))
+        return
+    }
+    if payload == "qC" {
+        let out = "QC"
+        out.push(hex_u64(s.backend.selected_thread.to_u64()))
+        gdbs_reply(mut s, out)
+        return
+    }
+    if payload == "qAttached" {
+        if s.backend.attached {
+            gdbs_reply(mut s, "1")
+        } else {
+            gdbs_reply(mut s, "0")
+        }
+        return
+    }
+    if payload == "qfThreadInfo" {
+        if s.backend.threads.len() == 0 {
+            gdbs_reply(mut s, "l")
+            return
+        }
+        let out = "m"
+        let count = s.backend.threads.len()
+        let limit = if count > MAX_GDB_SERVER_THREADS {
+            MAX_GDB_SERVER_THREADS
+        } else {
+            count
+        }
+        let i: u64 = 0
+        while i < limit {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push(hex_u64(s.backend.threads[i].to_u64()))
+            i += 1
+        }
+        gdbs_reply(mut s, out)
+        return
+    }
+    if payload == "qsThreadInfo" {
+        gdbs_reply(mut s, "l")
+        return
+    }
+    if payload.starts_with("Hg") || payload.starts_with("Hc") {
+        if len < 3 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let is_g = payload.byte(1) == 'g'
+        let .Some(tid) = gdbs_parse_tid(payload[2..len]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if tid == 0 {
+            if !is_g {
+                s.backend.continue_thread = 0
+            }
+            gdbs_reply(mut s, "OK")
+            return
+        }
+        if !GdbServerBackend.has_thread(s.backend, tid) {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if is_g {
+            s.backend.selected_thread = tid
+        } else {
+            s.backend.continue_thread = tid
+        }
+        gdbs_reply(mut s, "OK")
+        return
+    }
+    if payload == "vCont?" {
+        gdbs_reply(mut s, "vCont;c;C;s;S")
+        return
+    }
+    if payload.starts_with("vCont;") {
+        let rest = payload[6..len].clone()
+        let parts = rest.split(";")
+        let do_cont = false
+        let do_step = false
+        let bad = for i in 0..parts.len() {
+            let item = parts[i].trim().clone()
+            if !item.is_empty() {
+                let halves = item.split(":")
+                if halves.len() > 2 {
+                    break true
+                }
+                let action = halves[0].clone()
+                if halves.len() == 2 {
+                    let .Some(tid) = gdbs_parse_tid(halves[1]) else { break true }
+                    if tid != 0 && !GdbServerBackend.has_thread(s.backend, tid) {
+                        break true
+                    }
+                }
+                if action.is_empty() {
+                    break true
+                }
+                let kind = action.byte(0)
+                let tail = action[1..action.len()]
+                let tail_ok = tail.is_empty() || gdbs_parse_hex(tail).is_some()
+                if (kind == 'c' || kind == 'C') && tail_ok {
+                    do_cont = true
+                } else if (kind == 's' || kind == 'S') && tail_ok {
+                    do_step = true
+                }
+            }
+        } else {
+            false
+        }
+        if bad {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if !do_cont && !do_step {
+            gdbs_reply(mut s, "")
+            return
+        }
+        if do_cont {
+            let _ = GdbServerBackend.continue_execution(mut s.backend, .None)
+        }
+        if do_step {
+            let _ = GdbServerBackend.step_execution(mut s.backend, .None)
+        }
+        gdbs_resume_stop(mut s)
+        return
+    }
+
+    if first == 'm' {
+        let rest = payload[1..len].clone()
+        let parts = rest.split(",")
+        if parts.len() != 2 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(addr) = gdbs_parse_hex(parts[0]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(count) = gdbs_parse_hex(parts[1]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if count > MAX_GDB_SERVER_MEMORY {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        match GdbServerBackend.read_memory(s.backend, addr, count) {
+            .Some(bytes) => gdbs_reply(mut s, hex_encode(bytes.view_of())),
+            .None => gdbs_reply(mut s, "E01"),
+        }
+        return
+    }
+    if first == 'M' {
+        let rest = payload[1..len].clone()
+        let colon_parts = rest.split(":")
+        if colon_parts.len() != 2 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let parts = colon_parts[0].split(",")
+        if parts.len() != 2 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(addr) = gdbs_parse_hex(parts[0]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(count) = gdbs_parse_hex(parts[1]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if count > MAX_GDB_SERVER_MEMORY {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(bytes) = hex_decode(colon_parts[1]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if bytes.len() != count {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if GdbServerBackend.write_memory(mut s.backend, addr, bytes.view_of()) {
+            gdbs_reply(mut s, "OK")
+        } else {
+            gdbs_reply(mut s, "E01")
+        }
+        return
+    }
+    if first == 'g' && len == 1 {
+        let regs = GdbServerBackend.read_registers(s.backend)
+        gdbs_reply(mut s, hex_encode(regs.view_of()))
+        return
+    }
+    if first == 'G' {
+        let .Some(bytes) = hex_decode(payload[1..len]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if bytes.len() > MAX_GDB_SERVER_REGISTERS
+            || !GdbServerBackend.write_registers(mut s.backend, bytes.view_of()) {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        gdbs_reply(mut s, "OK")
+        return
+    }
+    if first == 'Z' || first == 'z' {
+        let insert = first == 'Z'
+        let rest = payload[1..len].clone()
+        let parts = rest.split(",")
+        if parts.len() != 3 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(kind64) = gdbs_parse_hex(parts[0]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if kind64 > 255 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(addr) = gdbs_parse_hex(parts[1]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(size_kind) = gdbs_parse_hex(parts[2]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let kind = kind64.to_u8()
+        let supported = kind == 0 || (kind == 1 && s.backend.supports_hw_breakpoints)
+        if !supported {
+            gdbs_reply(mut s, "")
+            return
+        }
+        let ok = if insert {
+            GdbServerBackend.insert_breakpoint(mut s.backend, kind, addr, size_kind)
+        } else {
+            GdbServerBackend.remove_breakpoint(mut s.backend, kind, addr, size_kind)
+        }
+        if ok {
+            gdbs_reply(mut s, "OK")
+        } else {
+            gdbs_reply(mut s, "E01")
+        }
+        return
+    }
+    if first == 'c' || first == 's' {
+        let is_continue = first == 'c'
+        let rest = payload[1..len]
+        let addr: Option<u64> = if rest.is_empty() {
+            .None
+        } else {
+            let .Some(a) = gdbs_parse_hex(rest) else {
+                gdbs_reply(mut s, "E01")
+                return
+            }
+            .Some(a)
+        }
+        if is_continue {
+            let _ = GdbServerBackend.continue_execution(mut s.backend, addr)
+        } else {
+            let _ = GdbServerBackend.step_execution(mut s.backend, addr)
+        }
+        gdbs_resume_stop(mut s)
+        return
+    }
+    if first == 'T' {
+        if len < 2 {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        let .Some(tid) = gdbs_parse_tid(payload[1..len]) else {
+            gdbs_reply(mut s, "E01")
+            return
+        }
+        if GdbServerBackend.has_thread(s.backend, tid) {
+            gdbs_reply(mut s, "OK")
+        } else {
+            gdbs_reply(mut s, "E01")
+        }
+        return
+    }
+    if payload == "D" || payload.starts_with("D;") {
+        GdbServerBackend.detach(mut s.backend)
+        s.state = .Detached
+        gdbs_reply(mut s, "OK")
+        return
+    }
+    if payload == "k" {
+        GdbServerBackend.kill(mut s.backend)
+        s.state = .Exited
+        gdbs_reply(mut s, "OK")
+        return
+    }
+    // Unsupported/unrecognized packet -> empty reply.
+    gdbs_reply(mut s, "")
+}
