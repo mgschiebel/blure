@@ -95,7 +95,8 @@ for the full scope, phases, and workstreams.
   `assemble_aarch64`, `plugin_load`/`list`/`show`/`enable`/`disable`/`remove`, `open_raw`,
   `open_rom`, `cil_disassemble`, `ssa`, `assemble_riscv`, `assemble_mips`,
   `calling_convention`, `struct_recover`, `hash_data`, `extract_archive`, `search_rop_multi`,
-  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`/`8051`/`avr`/`m68k`, `pdb_lines`.
+  `assemble_arm`/`thumb`/`ppc`/`sparc`/`6502`/`z80`/`8051`/`avr`/`m68k`/`6809`/`65816`/`6800`,
+  `pdb_lines`, `core_debug_info`, `core_debug_read`.
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
@@ -106,14 +107,15 @@ for the full scope, phases, and workstreams.
 - `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
   functions, imports, exports, strings), segments/relocs/resources/xrefs/types/graph/
   annotations/structured-decompiler/DWARF-types/dataflow/structs/callconv/vtables/plugins/
-  debug/maps/threads/stack panes, hexdump and disassembly panes (including JVM class methods via `:method`) with
+  debug/maps/threads/stack/preferences panes, hexdump and disassembly panes (including JVM class methods via `:method`) with
   cursor scrolling, selection, Enter-to-seek, status bar; M68K/SPARC/multi-arch Pseudo; runtime
   themes/keymaps (`:theme`, `:keymap`), live local debug commands
   (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
   certificate summary (`:pecert`), byte-pattern search (`:search bytes <hex>`), image hash
   summary (`:hash`), PDB C13 lines pane (`:pdb <path>`, `:pane pdb`/`:pdblines`), console mini
-  assembler (`:asm <arch> <instruction>`), debug maps/threads/stack views (`:maps`, `:threads`,
-  `:stack`/`:pane stack`), local `:open <path>`, config
+  assembler (`:asm <arch> <instruction>` including 6809/65816/6800), debug maps/threads/stack
+  views (`:maps`, `:threads`, `:stack`/`:pane stack`), preferences (`:prefs`/`:pane prefs`),
+  local `:open <path>`, config
   updates (`:config set <key> <value>`), raw firmware CLI (`--raw <arch> [--base ADDR] [--bits
   N] [--big-endian] FILE`). Mouse: click tabs to switch panes, click a row to select it, click
   the selected row again to jump to it, click an instruction/hexdump line to seek there, wheel

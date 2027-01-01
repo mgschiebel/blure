@@ -100,7 +100,13 @@ documentation.
   Hexagon/TMS320/TriCore/VAX; decoders for XMOS XCore and Motorola M680X (68HC11/CPU12);
   Phase 3 start: ELF core-dump debugger loader (`core_debug.blood`), sans-I/O GDB remote debug
   session driver (`gdb_debug.blood`), TUI Maps/Threads/Stack debug panes and Wave 43 `--raw`
-  arch names. XCore/M680X decoders are not yet dispatched (Wave 44 integration).
+  arch names.
+- **Wave 44**: dispatch + lifters + `emulate_any` + MCP lift/open_raw for XCore/M680X; mini
+  assemblers for 6809/65816/6800 (MCP tools too); TUI Preferences pane, `--raw` xcore/m680x,
+  `:asm` 6809/65816/6800; native capability-scoped plugin host (`plugin_host.blood`); WASM
+  decompiler expression/call quality pass; MCP `core_debug_info`/`core_debug_read` tools (199
+  tools total). Note: OpenRouter worker monthly budget rolled over mid-wave; 3 workers were
+  resumed and finished normally.
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -216,7 +222,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   plugins manifest/JSON/registry; config/project v3 annotations/types/persistence.
 - `packages/protocol`: Snapshot/Instruction/Function/Xref/Project DTOs, SSE framing, debug RPC
   DTOs (`debug.blood`), analysis DTOs (`analysis.blood`).
-- `packages/blure.mcp`: 194 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
+- `packages/blure.mcp`: 199 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
   resources/prompts, stdio + TLS HTTP `/mcp` (JSON + one-shot SSE, sessions isolated/capped 64)
   + `/rpc/*` (snapshot/disasm/read/functions/xrefs/data_xrefs + live `/rpc/debug/*` incl.
   backtrace), bearer auth.
@@ -258,11 +264,11 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Wave 44: dispatch/lifters/MCP/TUI for XCore/M680X; Phase 3 AArch64 live-debug backend (or
-   GDB remote network transport/server wiring `gdb_debug`/`gdb_transport`), core-dump TUI/CLI
-   integration, MCP core/gdb debug tools. Then Phase 2 depth: embedded/new-arch assemblers,
-   decompiler coverage for new/embedded/WASM archs, complete PDB/.NET/DEX/WASM details, TUI
-   dialogs/preferences, projects/multi-binary, plugin native runtime. Then Phase 4/5.
+1. Wave 45: remaining Phase 2 depth — decompilers for embedded/new archs (6502/Z80/6800/6809/
+   65816/6510/arc etc), PDB/.NET/DEX/WASM detail completion, TUI dialogs/projects/multi-binary,
+   plugin host wiring into MCP/TUI, plus Phase 3 AArch64 live-debug backend / GDB remote
+   network transport/server wiring `gdb_debug`/`gdb_transport`, core-dump TUI/CLI integration,
+   MCP gdb debug tools. Then Phase 4/5.
 2. Phase 3 debugger: stack/backtrace/threads/maps panes, AArch64/remote GDB transport, core
    files, watchpoints.
 3. Phase 4/5: Cutter dialog/widget parity, parity corpus/benchmarks/packaging, 0.6.0 release.
@@ -296,7 +302,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3149 tests / 194 tools expected).
+2. Run the full gate above to confirm baseline (3240 tests / 199 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.
