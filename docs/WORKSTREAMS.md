@@ -560,6 +560,23 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-49.11 | `WS-49.11-tui-integration-xii.md` | TUI Pseudo panes for Wave 49 archs | DONE |
 | WS-49.12 | `WS-49.12-mcp-integration-xiii.md` | MCP decompile dispatch for Wave 49 archs (216 tools) | DONE |
 
+### Wave 50 — Phase 2 depth: final decompiler batch (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-50.1 | `WS-50.1-decompile-propeller.md` | Structured Propeller decompiler | DONE |
+| WS-50.2 | `WS-50.2-decompile-c166.md` | Structured C166/XC16x decompiler | DONE |
+| WS-50.3 | `WS-50.3-decompile-cr16.md` | Structured CR16 decompiler | DONE |
+| WS-50.4 | `WS-50.4-decompile-ebc.md` | Structured EBC decompiler | DONE |
+| WS-50.5 | `WS-50.5-decompile-hexagon.md` | Structured Hexagon decompiler | DONE |
+| WS-50.6 | `WS-50.6-decompile-tms320.md` | Structured TMS320C54x decompiler | DONE |
+| WS-50.7 | `WS-50.7-decompile-tricore.md` | Structured TriCore decompiler | DONE |
+| WS-50.8 | `WS-50.8-decompile-vax.md` | Structured VAX decompiler | DONE |
+| WS-50.9 | `WS-50.9-decompile-x86.md` | Structured x86 32-bit decompiler | DONE |
+| WS-50.10 | `WS-50.10-decompile-dalvik.md` | Structured Dalvik decompiler | DONE |
+| WS-50.11 | `WS-50.11-tui-integration-xiii.md` | TUI Pseudo panes for Wave 50 archs | DONE |
+| WS-50.12 | `WS-50.12-mcp-integration-xiv.md` | MCP decompile dispatch for Wave 50 archs | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

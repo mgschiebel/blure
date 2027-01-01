@@ -9,14 +9,14 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-49 integrated on `main` (post-v0.5.0); Wave 49 is the latest integrated wave.
+- Waves 25-50 integrated on `main` (post-v0.5.0); Wave 50 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-49 are post-v0.5.0 on main.
-- Gates passing after Wave 49: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3706 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-50 are post-v0.5.0 on main.
+- Gates passing after Wave 50: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3819 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (216 tools, 1339 calls, server alive/state unchanged) + secret scan (1234 files) pass.
+  (216 tools, 1339 calls, server alive/state unchanged) + secret scan (1268 files) pass.
 - MCP catalog: **216 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
@@ -124,6 +124,9 @@ documentation.
   MCP `macho_objc_meta` tool (216 tools).
 - **Wave 49**: structured decompilers for V810/RL78/H8/500/MCS-96/OR1K/LoongArch/CHIP-8/eBPF/
   Alpha/RX (MCP + TUI Pseudo); MCP tool count stays 216.
+- **Wave 50**: structured decompilers for Propeller/C166/CR16/EBC/Hexagon/TMS320/TriCore/VAX/
+  x86-32/Dalvik (MCP + TUI Pseudo). Every dispatched engine architecture now has a structured
+  decompiler (216 tools).
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -319,7 +322,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3706 tests / 216 tools expected).
+2. Run the full gate above to confirm baseline (3819 tests / 216 tools expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
    commit/push `main`.

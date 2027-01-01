@@ -56,8 +56,9 @@ for the full scope, phases, and workstreams.
   exposed via `switch_tables`);
   pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM/6502/6800/
   65816/6809/Z80/Game Boy/SuperH/8051/AVR/SPC700/i8080/XCore/ARC/MSP430/V850/H8/300H/XAP/
-  i4004/M680X/Xtensa/S390/M*CORE/V810/RL78/H8/500/MCS-96/OR1K/LoongArch/CHIP-8/eBPF/Alpha/RX);
-  Mach-O ObjC categories/protocols/properties/methods metadata;
+  i4004/M680X/Xtensa/S390/M*CORE/V810/RL78/H8/500/MCS-96/OR1K/LoongArch/CHIP-8/eBPF/Alpha/RX/
+  Propeller/C166/CR16/EBC/Hexagon/TMS320/TriCore/VAX/x86-32/Dalvik — every decoded arch now
+  has a structured decompiler); Mach-O ObjC categories/protocols/properties/methods metadata;
   PDB DBI/section detail + address lookup, unified WASM module detail/validation, and full
   .NET metadata table parsing;
   with CFG structuring, type recovery and expression simplification; static analysis
