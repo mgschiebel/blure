@@ -1,0 +1,1782 @@
+/// Structured pseudo-C control-flow renderer for analyzed Motorola M*CORE functions.
+///
+/// M*CORE counterpart to `decompile.blood`/`decompile_m68k.blood`: decodes big-endian 16-bit
+/// instructions with the image-aware `mcore.blood` decoder, translates the decoder's core
+/// move/ALU/logic/shift/rotate/multiply/divide/bit/memory/compare instructions into C-like
+/// statements, structures simple if/if-else diamonds and natural loops from the CFG, and falls
+/// back to `goto loc_<hex>;` labels for irreducible flow and missing targets. It reuses
+/// `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `mcore.blood`:
+/// - Registers `r0`-`r15` render by name; immediates render as `0x<hex>`.
+/// - Loads/stores `rD, (rB, 0xdisp)` render as `mem[rB]`/`mem[rB + 0x<disp>]`. Byte/halfword
+///   loads/stores carry `(uint8_t)`/`(uint16_t)` casts; `ldm`/`stm`/`ldq`/`stq` expand into
+///   explicit word transfers at 4-byte register offsets.
+/// - Compare/bit-test instructions (`cmphs`/`cmplt`/`cmplti`/`cmpne`/`cmpnei`/`tst`/`btsti`/
+///   `tstnbz`) emit no statement and fold into an immediately following `bt`/`bf`. `bt` tests
+///   the recovered condition, `bf` its inverse; without a recovered compare, `bt` renders
+///   `psr & 0x1` and `bf` its inverse with a `// <mnemonic> 0x<target>` comment.
+/// - `br`/`jmpi` render direct `goto loc_<hex>;`, `bsr`/`jsri` render `call 0x<hex>;`,
+///   `jmp`/`jsr` render indirect `goto rN;`/`call rN;`, `loopt` renders `--rN != 0` loop
+///   conditions (do-while for a conditional latch), and `rts`/`rte`/`rfi`/`rti` render
+///   `return;`. `trap` renders `trap(0x<vec>);`; other system instructions render `<name>();`.
+/// - Unsupported instructions and `???` opcodes become comment lines; malformed/truncated
+///   bytes become `<undecodable>` comments and never trap.
+///
+/// Non-`.Mcore` images, out-of-range indexes and empty functions return `.None`. Caps and
+/// truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DMC_MAX_TEXT: u64 = 192
+priv const DMC_MAX_OPERAND: u64 = 96
+priv const DMC_MAX_NUM: u64 = 24
+
+priv fn dmc_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+/// Splits text on top-level commas (parentheses group memory operands).
+priv fn dmc_split_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = text.trim().clone()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == ',' && depth == 0 {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(t[start..t.len()].trim().clone())
+    out
+}
+
+priv fn dmc_ops(insn: Instruction) -> Vec<str> {
+    let t = pc_sanitize(insn.operands.trim().clone(), DMC_MAX_TEXT)
+    dmc_split_commas(t)
+}
+
+priv fn dmc_parse_reg(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn dmc_parse_reg_text(text: str) -> Option<str> {
+    let .Some(n) = dmc_parse_reg(text) else { return .None }
+    .Some("r${n}")
+}
+
+priv fn dmc_parse_imm(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DMC_MAX_NUM {
+        return .None
+    }
+    let .Some(v) = dc_parse_imm(t) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn dmc_imm_hex(v: u64) -> str {
+    "0x${hex_u64(v & 0xffffffff)}"
+}
+
+/// Parses `(rB)` or `(rB, 0xdisp)` into `(base, displacement)`.
+priv fn dmc_parse_mem(text: str) -> Option<(str, u64)> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 3 || n > DMC_MAX_OPERAND || t.byte(0) != '(' || t.byte(n - 1) != ')' {
+        return .None
+    }
+    let inner = t[1..n - 1].trim().clone()
+    let parts = dmc_split_commas(inner)
+    if parts.len() != 1 && parts.len() != 2 {
+        return .None
+    }
+    let .Some(base) = dmc_parse_reg_text(parts[0]) else { return .None }
+    let disp: u64 = 0
+    if parts.len() == 2 {
+        let .Some(d) = dmc_parse_imm(parts[1]) else { return .None }
+        disp = d
+    }
+    .Some((base, disp))
+}
+
+priv fn dmc_mem_expr(base: str, disp: u64) -> str {
+    if disp == 0 {
+        return "mem[${base}]"
+    }
+    "mem[${base} + 0x${hex_u64(disp)}]"
+}
+
+priv fn dmc_mem_expr_off(base: str, disp: u64, off: u64) -> str {
+    let total = disp + off
+    if total == 0 {
+        return "mem[${base}]"
+    }
+    "mem[${base} + 0x${hex_u64(total)}]"
+}
+
+/// Parses `rA-rB` (or a single register) into ascending register numbers.
+priv fn dmc_parse_range(text: str) -> Option<(u64, u64)> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DMC_MAX_OPERAND {
+        return .None
+    }
+    let dash = t.find("-") ?? 9999
+    if dash >= t.len() {
+        let .Some(r) = dmc_parse_reg(t) else { return .None }
+        return .Some((r, r))
+    }
+    let lo_text = t[0..dash].trim().clone()
+    let hi_text = t[dash + 1..t.len()].trim().clone()
+    let .Some(lo) = dmc_parse_reg(lo_text) else { return .None }
+    let .Some(hi) = dmc_parse_reg(hi_text) else { return .None }
+    if lo > hi {
+        return .None
+    }
+    .Some((lo, hi))
+}
+
+priv fn dmc_psr_mask(text: str) -> Option<u64> {
+    let t = pc_sanitize(text.trim().clone(), DMC_MAX_OPERAND)
+    if t.is_empty() {
+        return .None
+    }
+    let parts = dmc_split_commas(t)
+    if parts.len() == 0 {
+        return .None
+    }
+    let mask: u64 = 0
+    for i in 0..parts.len() {
+        let f = parts[i].trim().clone()
+        if f == "af" {
+            mask |= 0x10
+        } else if f == "ie" {
+            mask |= 0x20
+        } else if f == "fe" {
+            mask |= 0x40
+        } else if f == "ee" {
+            mask |= 0x80
+        } else {
+            return .None
+        }
+    }
+    if mask == 0 {
+        return .None
+    }
+    .Some(mask)
+}
+
+/// Extracts a `(condition_if_C_set, condition_if_C_clear)` pair from a flag producer.
+priv fn dmc_parse_compare(insn: Instruction) -> Option<(str, str)> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = dmc_ops(insn)
+    if m == "cmphs" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(b) = dmc_parse_reg_text(ops[1]) else { return .None }
+        return .Some(("${a} >= ${b}", "${a} < ${b}"))
+    }
+    if m == "cmplt" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(b) = dmc_parse_reg_text(ops[1]) else { return .None }
+        return .Some(("${a} < ${b}", "${a} >= ${b}"))
+    }
+    if m == "cmplti" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(b) = dmc_parse_imm(ops[1]) else { return .None }
+        let rhs = dmc_imm_hex(b)
+        return .Some(("${a} < ${rhs}", "${a} >= ${rhs}"))
+    }
+    if m == "cmpne" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(b) = dmc_parse_reg_text(ops[1]) else { return .None }
+        return .Some(("${a} != ${b}", "${a} == ${b}"))
+    }
+    if m == "cmpnei" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(b) = dmc_parse_imm(ops[1]) else { return .None }
+        let rhs = dmc_imm_hex(b)
+        return .Some(("${a} != ${rhs}", "${a} == ${rhs}"))
+    }
+    if m == "tst" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(b) = dmc_parse_reg_text(ops[1]) else { return .None }
+        return .Some((("(${a} & ${b}) != 0").clone(), "(${a} & ${b}) == 0"))
+    }
+    if m == "btsti" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        let .Some(bit) = dmc_parse_imm(ops[1]) else { return .None }
+        if bit > 31 {
+            return .None
+        }
+        let mask = dmc_imm_hex(1 << bit)
+        return .Some((("(${a} & ${mask}) != 0").clone(), "(${a} & ${mask}) == 0"))
+    }
+    if m == "tstnbz" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(a) = dmc_parse_reg_text(ops[0]) else { return .None }
+        return .Some(("tstnbz(${a})", "!tstnbz(${a})"))
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare/bit-test (skipping only nops).
+priv fn dmc_find_compare(before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dmc_parse_compare(insn) is .Some(pair) {
+            return .Some(pair)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Direct control-flow target from `Instruction.target`, else an absolute `0x` operand.
+priv fn dmc_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = dmc_ops(insn)
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.len() > 2 && last.byte(0) == '0' && (last.byte(1) == 'x' || last.byte(1) == 'X') {
+        return pc_parse_hex(last[2..])
+    }
+    .None
+}
+
+priv fn dmc_loopt_reg(insn: Instruction) -> Option<str> {
+    let ops = dmc_ops(insn)
+    if ops.len() != 2 {
+        return .None
+    }
+    dmc_parse_reg_text(ops[0])
+}
+
+priv fn dmc_branch_default(base: str) -> (str, str) {
+    if base == "bt" {
+        return ("psr & 0x1", "!(psr & 0x1)")
+    }
+    ("!(psr & 0x1)", "psr & 0x1")
+}
+
+/// Builds `(condition, inverse)` for a `bt`/`bf` branch from recovered flags.
+priv fn dmc_branch_cond(base: str, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    let .Some(pair) = dmc_find_compare(before, term_i) else { return .None }
+    if base == "bt" {
+        return .Some(pair)
+    }
+    .Some((pair.1, pair.0))
+}
+
+/// Emits explicit word transfers for `ldm`/`stm`/`ldq`/`stq` register ranges.
+priv fn dmc_emit_multi(
+    mut st: DCState,
+    is_load: bool,
+    range: (u64, u64),
+    mem: (str, u64),
+    indent: u64,
+) {
+    let base = mem.0
+    let disp = mem.1
+    let first = range.0
+    let last = range.1
+    let r = first
+    while r <= last {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let off = (r - first) * 4
+        let addr = dmc_mem_expr_off(base, disp, off)
+        let rn = "r${r}"
+        if is_load {
+            dmc_line(mut st, indent, "${rn} = ${addr};")
+        } else {
+            dmc_line(mut st, indent, "${addr} = ${rn};")
+        }
+        if r == last {
+            break
+        }
+        r += 1
+    }
+}
+
+/// Translates one decoded M*CORE instruction into pseudo-C statements.
+priv fn dmc_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    before: [Instruction],
+    idx: u64,
+) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" {
+        return
+    }
+    let ops = dmc_ops(insn)
+
+    if raw_m == "rts" || raw_m == "rte" || raw_m == "rfi" || raw_m == "rti" {
+        if insn.operands.trim().is_empty() {
+            dmc_line(mut st, indent, "return;")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "bkpt" || raw_m == "sync" || raw_m == "stop" || raw_m == "wait" || raw_m == "doze"
+        || raw_m == "idly4" {
+        if insn.operands.trim().is_empty() {
+            dmc_line(mut st, indent, "${raw_m}();")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "trap" {
+        if ops.len() == 1 {
+            if dmc_parse_imm(ops[0]) is .Some(v) {
+                dmc_line(mut st, indent, "trap(${dmc_imm_hex(v)});")
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "mvc" || raw_m == "mvcv" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                if raw_m == "mvc" {
+                    dmc_line(mut st, indent, "${r} = (psr & 0x1);")
+                } else {
+                    dmc_line(mut st, indent, "${r} = !(psr & 0x1);")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "mfcr" || raw_m == "mtcr" {
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                let cr = pc_sanitize(ops[1].trim().clone(), DC_MAX_OPERAND)
+                if !cr.is_empty() {
+                    if raw_m == "mfcr" {
+                        dmc_line(mut st, indent, "${r} = ${cr};")
+                    } else {
+                        dmc_line(mut st, indent, "${cr} = ${r};")
+                    }
+                    return
+                }
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "psrclr" || raw_m == "psrset" {
+        if dmc_psr_mask(insn.operands) is .Some(mask) {
+            if raw_m == "psrclr" {
+                dmc_line(mut st, indent, "psr &= ~${dmc_imm_hex(mask)};")
+            } else {
+                dmc_line(mut st, indent, "psr |= ${dmc_imm_hex(mask)};")
+            }
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "jmp" || raw_m == "jsr" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                if raw_m == "jmp" {
+                    dmc_line(mut st, indent, "goto ${r};")
+                    st.structured = false
+                } else {
+                    dmc_line(mut st, indent, "call ${r};")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "jmpi" || raw_m == "jsri" || raw_m == "br" || raw_m == "bsr" {
+        if dmc_target(insn) is .Some(t) {
+            if raw_m == "jmpi" || raw_m == "br" {
+                dmc_line(mut st, indent, "goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+            } else {
+                dmc_line(mut st, indent, "call 0x${hex_u64(t)};")
+            }
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "bt" || raw_m == "bf" {
+        if dmc_target(insn) is .Some(t) {
+            let pair = if dmc_branch_cond(raw_m, before, idx) is .Some(p) {
+                p
+            } else {
+                dmc_branch_default(raw_m)
+            }
+            dmc_line(mut st, indent, "if (${pair.0}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "loopt" || raw_m == "loopi" {
+        if dmc_target(insn) is .Some(t) && dmc_loopt_reg(insn) is .Some(r) {
+            dmc_line(mut st, indent, "if (--${r} != 0) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "movi" || raw_m == "lrw" {
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(dst) {
+                if dmc_parse_imm(ops[1]) is .Some(v) {
+                    dmc_line(mut st, indent, "${dst} = ${dmc_imm_hex(v)};")
+                    return
+                }
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "mov" || raw_m == "movt" || raw_m == "movf" {
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(dst) && dmc_parse_reg_text(ops[1]) is .Some(src) {
+                if raw_m == "mov" {
+                    if dst != src {
+                        dmc_line(mut st, indent, "${dst} = ${src};")
+                    }
+                } else if raw_m == "movt" {
+                    dmc_line(mut st, indent, "if (psr & 0x1) ${dst} = ${src};")
+                } else {
+                    dmc_line(mut st, indent, "if (!(psr & 0x1)) ${dst} = ${src};")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ld" || raw_m == "st" || raw_m == "ldb" || raw_m == "stb" || raw_m == "ldh"
+        || raw_m == "sth" {
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                if dmc_parse_mem(ops[1]) is .Some(mem) {
+                    let mem_text = dmc_mem_expr(mem.0, mem.1)
+                    let is_store = raw_m == "st" || raw_m == "stb" || raw_m == "sth"
+                    let rhs = if raw_m == "ld" {
+                        mem_text
+                    } else if raw_m == "ldb" {
+                        "(uint8_t)${mem_text}"
+                    } else if raw_m == "ldh" {
+                        "(uint16_t)${mem_text}"
+                    } else if raw_m == "stb" {
+                        ""
+                    } else if raw_m == "sth" {
+                        ""
+                    } else {
+                        ""
+                    }
+                    if is_store {
+                        if raw_m == "stb" {
+                            dmc_line(mut st, indent, "${mem_text} = (uint8_t)${r};")
+                        } else if raw_m == "sth" {
+                            dmc_line(mut st, indent, "${mem_text} = (uint16_t)${r};")
+                        } else {
+                            dmc_line(mut st, indent, "${mem_text} = ${r};")
+                        }
+                    } else {
+                        dmc_line(mut st, indent, "${r} = ${rhs};")
+                    }
+                    return
+                }
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ldm" || raw_m == "stm" || raw_m == "ldq" || raw_m == "stq" {
+        if ops.len() == 2 {
+            if dmc_parse_range(ops[0]) is .Some(range) && dmc_parse_mem(ops[1]) is .Some(mem) {
+                let is_load = raw_m == "ldm" || raw_m == "ldq"
+                dmc_emit_multi(mut st, is_load, range, mem, indent)
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "xtrb0" || raw_m == "xtrb1" || raw_m == "xtrb2" || raw_m == "xtrb3" {
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(dst) && dmc_parse_reg_text(ops[1]) is .Some(src) {
+                let shift: u64 = if raw_m == "xtrb0" {
+                    0
+                } else if raw_m == "xtrb1" {
+                    8
+                } else if raw_m == "xtrb2" {
+                    16
+                } else {
+                    24
+                }
+                if shift == 0 {
+                    dmc_line(mut st, indent, "${dst} = ${src} & 0xff;")
+                } else {
+                    dmc_line(mut st, indent, "${dst} = (${src} >> 0x${hex_u64(shift)}) & 0xff;")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "zextb" || raw_m == "sextb" || raw_m == "zexth" || raw_m == "sexth" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                let cast = if raw_m == "zextb" {
+                    "uint8_t"
+                } else if raw_m == "sextb" {
+                    "int8_t"
+                } else if raw_m == "zexth" {
+                    "uint16_t"
+                } else {
+                    "int16_t"
+                }
+                dmc_line(mut st, indent, "${r} = (${cast})${r};")
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "neg" || raw_m == "abs" || raw_m == "not" || raw_m == "ff1" || raw_m == "brev" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                if raw_m == "neg" {
+                    dmc_line(mut st, indent, "${r} = -${r};")
+                } else if raw_m == "abs" {
+                    dmc_line(mut st, indent, "${r} = abs(${r});")
+                } else if raw_m == "not" {
+                    dmc_line(mut st, indent, "${r} = ~${r};")
+                } else {
+                    dmc_line(mut st, indent, "${r} = ${raw_m}(${r});")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "dect" || raw_m == "decf" || raw_m == "inct" || raw_m == "incf" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                let cond = if raw_m == "dect" || raw_m == "inct" {
+                    "psr & 0x1"
+                } else {
+                    "!(psr & 0x1)"
+                }
+                let sym = if raw_m == "inct" || raw_m == "incf" { "+" } else { "-" }
+                dmc_line(mut st, indent, "if (${cond}) ${r} ${sym}= 0x1;")
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "clrt" || raw_m == "clrf" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                let cond = if raw_m == "clrt" { "psr & 0x1" } else { "!(psr & 0x1)" }
+                dmc_line(mut st, indent, "if (${cond}) ${r} = 0x0;")
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "declt" || raw_m == "decgt" || raw_m == "decne" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                dmc_line(mut st, indent, "${r} -= 0x1;")
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "lslc" || raw_m == "lsrc" || raw_m == "asrc" || raw_m == "xsr" {
+        if ops.len() == 1 {
+            if dmc_parse_reg_text(ops[0]) is .Some(r) {
+                if raw_m == "lslc" {
+                    dmc_line(mut st, indent, "${r} = ${r} << 0x1;")
+                } else if raw_m == "lsrc" {
+                    dmc_line(mut st, indent, "${r} = ${r} >> 0x1;")
+                } else if raw_m == "asrc" {
+                    dmc_line(mut st, indent, "${r} = (${r} >> 0x1) | (${r} & 0x80000000);")
+                } else {
+                    dmc_line(mut st, indent, "${r} = (${r} >> 0x1) | ((psr & 0x1) << 31);")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "cmphs" || raw_m == "cmplt" || raw_m == "cmplti" || raw_m == "cmpne"
+        || raw_m == "cmpnei" || raw_m == "tst" || raw_m == "btsti" || raw_m == "tstnbz" {
+        if dmc_parse_compare(insn) is .Some(_) {
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "add" || raw_m == "addu" || raw_m == "addc" || raw_m == "sub" || raw_m == "subu"
+        || raw_m == "subc" || raw_m == "rsub" || raw_m == "and" || raw_m == "andn"
+        || raw_m == "or" || raw_m == "xor" || raw_m == "mult" || raw_m == "mulsh"
+        || raw_m == "divu" || raw_m == "divs" || raw_m == "rem" || raw_m == "remu"
+        || raw_m == "rems" || raw_m == "lsl" || raw_m == "lsr" || raw_m == "asr"
+        || raw_m == "ixw" || raw_m == "ixh" || raw_m == "bgenr" {
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(dst) && dmc_parse_reg_text(ops[1]) is .Some(src) {
+                if raw_m == "add" || raw_m == "addu" {
+                    dmc_line(mut st, indent, "${dst} += ${src};")
+                } else if raw_m == "addc" {
+                    dmc_line(mut st, indent, "${dst} += ${src} + (psr & 0x1);")
+                } else if raw_m == "sub" || raw_m == "subu" {
+                    if dst == src {
+                        dmc_line(mut st, indent, "${dst} = 0x0;")
+                    } else {
+                        dmc_line(mut st, indent, "${dst} -= ${src};")
+                    }
+                } else if raw_m == "subc" {
+                    dmc_line(mut st, indent, "${dst} -= ${src} + (psr & 0x1);")
+                } else if raw_m == "rsub" {
+                    dmc_line(mut st, indent, "${dst} = ${src} - ${dst};")
+                } else if raw_m == "and" {
+                    dmc_line(mut st, indent, "${dst} &= ${src};")
+                } else if raw_m == "andn" {
+                    dmc_line(mut st, indent, "${dst} &= ~${src};")
+                } else if raw_m == "or" {
+                    dmc_line(mut st, indent, "${dst} |= ${src};")
+                } else if raw_m == "xor" {
+                    if dst == src {
+                        dmc_line(mut st, indent, "${dst} = 0x0;")
+                    } else {
+                        dmc_line(mut st, indent, "${dst} ^= ${src};")
+                    }
+                } else if raw_m == "mult" {
+                    dmc_line(mut st, indent, "${dst} *= ${src};")
+                } else if raw_m == "mulsh" {
+                    dmc_line(
+                        mut st,
+                        indent,
+                        "${dst} = (int32_t)(((int64_t)(int32_t)${dst} * (int32_t)${src}) >> 32);",
+                    )
+                } else if raw_m == "divu" || raw_m == "divs" {
+                    dmc_line(mut st, indent, "${dst} /= ${src};")
+                } else if raw_m == "rem" || raw_m == "remu" || raw_m == "rems" {
+                    dmc_line(mut st, indent, "${dst} %= ${src};")
+                } else if raw_m == "lsl" {
+                    dmc_line(mut st, indent, "${dst} <<= ${src};")
+                } else if raw_m == "lsr" {
+                    dmc_line(mut st, indent, "${dst} >>= ${src};")
+                } else if raw_m == "asr" {
+                    dmc_line(mut st, indent, "${dst} = (int32_t)${dst} >> ${src};")
+                } else if raw_m == "ixw" {
+                    dmc_line(mut st, indent, "${dst} += ${src} << 0x2;")
+                } else if raw_m == "ixh" {
+                    dmc_line(mut st, indent, "${dst} += ${src} << 0x1;")
+                } else {
+                    dmc_line(mut st, indent, "${dst} = 0x1 << (${src} & 0x1f);")
+                }
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "addi" || raw_m == "subi" || raw_m == "rsubi"
+        || raw_m == "andi" || raw_m == "bgeni" || raw_m == "bmaski" || raw_m == "bseti"
+        || raw_m == "bclri" || raw_m == "rotli" || raw_m == "lsli" || raw_m == "lsri"
+        || raw_m == "asri" {
+        // `movi`/`lrw` are handled above; this branch covers immediate ALU/bit/shift forms.
+        if ops.len() == 2 {
+            if dmc_parse_reg_text(ops[0]) is .Some(dst) && dmc_parse_imm(ops[1]) is .Some(imm) {
+                if raw_m == "addi" {
+                    dmc_line(mut st, indent, "${dst} += ${dmc_imm_hex(imm)};")
+                    return
+                }
+                if raw_m == "subi" {
+                    dmc_line(mut st, indent, "${dst} -= ${dmc_imm_hex(imm)};")
+                    return
+                }
+                if raw_m == "rsubi" {
+                    dmc_line(mut st, indent, "${dst} = ${dmc_imm_hex(imm)} - ${dst};")
+                    return
+                }
+                if raw_m == "andi" {
+                    dmc_line(mut st, indent, "${dst} &= ${dmc_imm_hex(imm)};")
+                    return
+                }
+                if raw_m == "bgeni" || raw_m == "bseti" || raw_m == "bclri" {
+                    if imm > 31 {
+                        dc_comment_insn(mut st, insn, raw_m, indent)
+                        return
+                    }
+                    let mask = dmc_imm_hex(1 << imm)
+                    if raw_m == "bgeni" {
+                        dmc_line(mut st, indent, "${dst} = ${mask};")
+                    } else if raw_m == "bseti" {
+                        dmc_line(mut st, indent, "${dst} |= ${mask};")
+                    } else {
+                        dmc_line(mut st, indent, "${dst} &= ~${mask};")
+                    }
+                    return
+                }
+                if raw_m == "bmaski" {
+                    if imm > 32 {
+                        dc_comment_insn(mut st, insn, raw_m, indent)
+                        return
+                    }
+                    let mask: u64 = if imm == 0 {
+                        0
+                    } else if imm >= 32 {
+                        0xffffffff
+                    } else {
+                        (1 << imm) - 1
+                    }
+                    dmc_line(mut st, indent, "${dst} = ${dmc_imm_hex(mask)};")
+                    return
+                }
+                if raw_m == "rotli" {
+                    if imm > 31 {
+                        dc_comment_insn(mut st, insn, raw_m, indent)
+                        return
+                    }
+                    if imm == 0 {
+                        return
+                    }
+                    let right = 32 - imm
+                    dmc_line(
+                        mut st,
+                        indent,
+                        "${dst} = (${dst} << ${dmc_imm_hex(imm)}) | (${dst} >> ${dmc_imm_hex(right)});",
+                    )
+                    return
+                }
+                if raw_m == "lsli" {
+                    dmc_line(mut st, indent, "${dst} <<= ${dmc_imm_hex(imm)};")
+                    return
+                }
+                if raw_m == "lsri" {
+                    dmc_line(mut st, indent, "${dst} >>= ${dmc_imm_hex(imm)};")
+                    return
+                }
+                if raw_m == "asri" {
+                    dmc_line(mut st, indent, "${dst} = (int32_t)${dst} >> ${dmc_imm_hex(imm)};")
+                    return
+                }
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dmc_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    if buf.len() < 2 {
+        return .None
+    }
+    let w = (buf[0].to_u64() << 8) | buf[1].to_u64()
+    let pool = mcore_img_pool(img, addr, w)
+    mcore_decode_bytes(buf.view_of(), addr, pool)
+}
+
+priv fn dmc_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "br" || m == "jmp" || m == "jmpi" || m == "rts" || m == "rte" || m == "rfi"
+        || m == "rti" || m == "bkpt" || m == "trap"
+}
+
+priv fn dmc_is_ret_mnemonic(m: str) -> bool {
+    m == "rts" || m == "rte" || m == "rfi" || m == "rti" || m == "bkpt" || m == "trap"
+}
+
+priv fn dmc_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dmc_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if dmc_is_ret_mnemonic(m) {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "br" || m == "jmp" || m == "jmpi" {
+            if dmc_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if m == "bt" || m == "bf" {
+            if dmc_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if dmc_branch_cond(m, insns.view_of(), last_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    let d = dmc_branch_default(m)
+                    cond = d.0
+                    inv_cond = d.1
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        } else if m == "loopt" || m == "loopi" {
+            if dmc_target(last) is .Some(t) && dmc_loopt_reg(last) is .Some(r) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                cond = "--${r} != 0"
+                inv_cond = "--${r} == 0"
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dmc_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dmc_emit_stmt(mut st, code.insns[i], indent, code.insns.view_of(), i)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dmc_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dmc_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_m68k.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dmc_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dmc_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dmc_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dmc_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dmc_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dmc_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dmc_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dmc_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dmc_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dmc_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dmc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dmc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dmc_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dmc_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dmc_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dmc_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dmc_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dmc_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dmc_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dmc_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dmc_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: one conditional latch and one exit (do-while for loopt latches).
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dmc_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    let is_loop = lcode.term_idx < lcode.insns.len()
+                        && (pc_sanitize(
+                            lcode.insns[lcode.term_idx].mnemonic.trim().clone(),
+                            DC_MAX_MNEMONIC,
+                        ) == "loopt"
+                            || pc_sanitize(
+                                lcode.insns[lcode.term_idx].mnemonic.trim().clone(),
+                                DC_MAX_MNEMONIC,
+                            ) == "loopi")
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    if is_loop {
+                        st.out.push("do {\n")
+                    } else {
+                        st.out.push("while (")
+                        st.out.push(cond)
+                        st.out.push(") {\n")
+                    }
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dmc_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        if is_loop {
+                            st.out.push("} while (")
+                            st.out.push(cond)
+                            st.out.push(");\n")
+                        } else {
+                            st.out.push("}\n")
+                        }
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dmc_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dmc_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dmc_decode_block(img, b.addr, b.size)
+        dmc_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dmc_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dmc_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dmc_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dmc_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dmc_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dmc_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dmc_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dmc_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dmc_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dmc_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Last decoded instruction in a block (bounded), used to add branch edges without xrefs.
+priv fn dmc_block_last_insn(img: Image, b: FlowBlock) -> Option<Instruction> {
+    let cur = b.addr
+    let end = dmc_sat_add(b.addr, b.size)
+    let last: Option<Instruction> = .None
+    let steps: u64 = 0
+    while cur < end && steps < 4096 {
+        let .Some(insn) = dmc_decode_at(img, cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        cur += insn.size
+        last = .Some(insn)
+        steps += 1
+    }
+    last
+}
+
+/// M*CORE-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges and direct branch targets still get edges without xrefs.
+priv fn dmc_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dmc_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dmc_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dmc_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dmc_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if dmc_block_last_insn(img, blocks[bi]) is .Some(li) {
+                    let m = pc_sanitize(li.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if m == "bt" || m == "bf" || m == "loopt" || m == "loopi" || m == "br"
+                        || m == "jmp" || m == "jmpi" {
+                        if dmc_target(li) is .Some(t) {
+                            if dmc_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                edges.push((blocks[bi].addr, blocks[toi].addr))
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dmc_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dmc_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dmc_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed M*CORE function into bounded, structured pseudo-C.
+pub fn decompile_mcore_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Mcore) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dmc_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dmc_render_once(img, ctx, f, seed0)
+    let res = dmc_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the M*CORE function containing `addr` (convenience wrapper).
+pub fn decompile_mcore_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Mcore) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_mcore_function(img, analysis, i)
+}
