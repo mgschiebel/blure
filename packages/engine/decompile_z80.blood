@@ -1,0 +1,1724 @@
+/// Structured pseudo-C control-flow renderer for analyzed Zilog Z80 functions.
+///
+/// Z80 counterpart to `decompile.blood`/`decompile_m68k.blood`: decodes bytes with
+/// `decode_z80`, translates common loads, ALU/logic, shifts/rotates, exchange, stack, block,
+/// I/O and control-flow instructions into C-like statements, structures simple if/if-else
+/// diamonds and natural loops from the CFG, and falls back to `goto loc_<hex>;` labels for
+/// irreducible flow and missing targets. Reuses `DecompiledFunction` and the shared CFG/state
+/// helpers from `decompile.blood`.
+///
+/// Operand forms follow `z80.blood`: `$`-prefixed hex immediates render as `0x<hex>`,
+/// `(hl)`/`(bc)`/`(de)`/`(sp)`/`(ix±d)`/`(iy±d)`/`(nn)` render as `mem[...]`, and port operands
+/// `(c)`/`($nn)` in `in`/`out` render as `io[...]`. Registers and pairs (`a`-`l`, `af`, `bc`,
+/// `de`, `hl`, `ix`, `iy`, `sp`) render by name. Approximations:
+/// - Flag side effects are not modelled; `f` is a standalone byte and carry is read as
+///   `(f & 0x1)` by `adc`/`sbc`/`rl`/`rr`/`rla`/`rra`. `scf`/`ccf` update bit 0 only.
+/// - `srl`/`sra` both render logical `>>=`; signedness is not distinguished.
+/// - `ex af,af'` / `exx` render `swap(..., ...)` using alternate-register names with `'`.
+/// - Block move ops `ldi`/`ldd`/`ldir`/`lddr`, compare blocks `cpi`/`cpd`/`cpir`/`cpdr`, and
+///   I/O blocks `ini`/`ind`/`inir`/`indr`/`outi`/`outd`/`otir`/`otdr` render bounded
+///   register/memory approximations ignoring their flag effects.
+/// - Complex BCD/nibble ops (`daa`, `rrd`, `rld`), indirect `jp (hl|ix|iy)` and undefined
+///   `db $xx` bytes render as comments.
+/// - `dp`/`jp`/`jr`/`djnz` targets are 16-bit wrapped as decoded by `z80.blood`; direct `call`
+///   renders `call 0x<hex>;`, `rst` renders `rst(0x<hex>);`, and `halt` renders `halt();`.
+///
+/// Output format, caps and truncation markers match the shared decompiler (`DC_MAX_*`): header
+/// `// <name> @ 0x<addr> size=0x<size>`, `<name>(...) {`, four-space indentation, `}` closing.
+/// Non-Z80 images, out-of-range indexes and empty functions return `.None`; malformed or
+/// truncated bytes become `<undecodable>` comments and never trap.
+namespace engine
+
+priv const DZ80_MAX_TEXT: u64 = 192
+priv const DZ80_MAX_OPERAND: u64 = 64
+
+@derive(Copy, Eq)
+priv enum DZ80CmpKind {
+    Cp
+    Bit
+}
+
+/// Last compare-like instruction (`cp` or `bit`) usable for branch folding.
+priv struct DZ80Cmp {
+    kind: DZ80CmpKind
+    rhs: str
+    opnd: str
+    bit: u64
+}
+
+priv fn dz80_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dz80_op_text(op: str) -> str {
+    pc_sanitize(op.trim().clone(), DZ80_MAX_OPERAND)
+}
+
+/// Splits decoder operand text on top-level commas (parentheses group memory operands).
+priv fn dz80_ops(text: str) -> Vec<str> {
+    dc_split_ops(pc_sanitize(text.trim().clone(), DZ80_MAX_TEXT))
+}
+
+priv fn dz80_parse_dollar_hex(t: str) -> Option<u64> {
+    if t.len() < 2 || t.len() > 17 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 1..t.len() {
+        let .Some(n) = std.enc.hex_nibble(t.byte(i)) else { return .None }
+        let d = n.to_u64()
+        if val > (std.u64.MAX - d) / 16 {
+            return .None
+        }
+        val = val * 16 + d
+    }
+    .Some(val)
+}
+
+/// Parses `$hex`, `0xhex` or decimal text (bounded, no traps).
+priv fn dz80_parse_num(text: str) -> Option<u64> {
+    let t = dz80_op_text(text)
+    if t.is_empty() {
+        return .None
+    }
+    if t.byte(0) == '$' {
+        return dz80_parse_dollar_hex(t)
+    }
+    dc_parse_imm(t)
+}
+
+/// Renders a memory operand `(hl)` / `(ix±d)` / `(nn)` as `mem[...]`; ports return `.None`.
+priv fn dz80_mem_expr(op: str) -> Option<str> {
+    let t = dz80_op_text(op)
+    if t.len() < 3 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' {
+        return .None
+    }
+    let inner = t[1..t.len() - 1].trim().clone()
+    if inner.is_empty() || inner.len() > DZ80_MAX_OPERAND {
+        return .None
+    }
+    if inner == "hl" || inner == "bc" || inner == "de" || inner == "sp" {
+        return .Some("mem[${inner}]")
+    }
+    if inner.starts_with("ix") || inner.starts_with("iy") {
+        let base = inner[0..2].clone()
+        if inner.len() == 2 {
+            return .Some("mem[${base}]")
+        }
+        let sign = inner.byte(2)
+        if sign != '+' && sign != '-' {
+            return .None
+        }
+        let rest = inner[3..].trim().clone()
+        let .Some(mag) = dz80_parse_num(rest) else { return .None }
+        if mag == 0 {
+            return .Some("mem[${base}]")
+        }
+        if sign == '-' {
+            return .Some("mem[${base} - 0x${hex_u64(mag)}]")
+        }
+        return .Some("mem[${base} + 0x${hex_u64(mag)}]")
+    }
+    let .Some(addr) = dz80_parse_num(inner) else { return .None }
+    if addr > 0xffff {
+        return .None
+    }
+    .Some("mem[0x${hex_u64(addr)}]")
+}
+
+/// Renders one non-port operand (register/pair, immediate, or memory).
+priv fn dz80_op_expr(op: str) -> Option<str> {
+    let t = dz80_op_text(op)
+    if t.is_empty() {
+        return .None
+    }
+    if t.byte(0) == '(' {
+        return dz80_mem_expr(t)
+    }
+    if t.byte(0) == '$' || (t.byte(0) >= '0' && t.byte(0) <= '9') {
+        let .Some(v) = dz80_parse_num(t) else { return .None }
+        return .Some("0x${hex_u64(v)}")
+    }
+    .Some(t)
+}
+
+/// Renders a Z80 port operand `(c)` or `($nn)` as `io[...]`.
+priv fn dz80_port_expr(op: str) -> Option<str> {
+    let t = dz80_op_text(op)
+    if t == "(c)" {
+        return .Some("io[c]")
+    }
+    if t.len() < 3 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' {
+        return .None
+    }
+    let inner = t[1..t.len() - 1].trim().clone()
+    let .Some(v) = dz80_parse_num(inner) else { return .None }
+    if v > 0xff {
+        return .None
+    }
+    .Some("io[0x${hex_u64(v)}]")
+}
+
+/// Direct control-flow target from `Instruction.target`, else a `$hex` last operand.
+priv fn dz80_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = dz80_ops(insn.operands)
+    if ops.len() == 0 {
+        return .None
+    }
+    let last = ops[ops.len() - 1].trim().clone()
+    if last.is_empty() || last.byte(0) == '(' {
+        return .None
+    }
+    let .Some(v) = dz80_parse_num(last) else { return .None }
+    if v > 0xffff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Maps a Z80 condition code to `(cond, inverse)` using flag bits as a fallback.
+priv fn dz80_cc_pair(cc: str) -> Option<(str, str)> {
+    if cc == "z" {
+        return .Some(("(f & 0x40) != 0", "(f & 0x40) == 0"))
+    }
+    if cc == "nz" {
+        return .Some(("(f & 0x40) == 0", "(f & 0x40) != 0"))
+    }
+    if cc == "c" {
+        return .Some(("(f & 0x1) != 0", "(f & 0x1) == 0"))
+    }
+    if cc == "nc" {
+        return .Some(("(f & 0x1) == 0", "(f & 0x1) != 0"))
+    }
+    if cc == "pe" {
+        return .Some(("(f & 0x4) != 0", "(f & 0x4) == 0"))
+    }
+    if cc == "po" {
+        return .Some(("(f & 0x4) == 0", "(f & 0x4) != 0"))
+    }
+    if cc == "m" {
+        return .Some(("(f & 0x80) != 0", "(f & 0x80) == 0"))
+    }
+    if cc == "p" {
+        return .Some(("(f & 0x80) == 0", "(f & 0x80) != 0"))
+    }
+    .None
+}
+
+priv fn dz80_parse_compare(insn: Instruction) -> Option<DZ80Cmp> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = dz80_ops(insn.operands)
+    if m == "cp" {
+        let rhs_raw = if ops.len() == 1 {
+            ops[0].trim().clone()
+        } else if ops.len() == 2 && ops[0].trim() == "a" {
+            ops[1].trim().clone()
+        } else {
+            return .None
+        }
+        let .Some(rhs) = dz80_op_expr(rhs_raw) else { return .None }
+        return .Some(DZ80Cmp { kind: .Cp, rhs, opnd: "", bit: 0 })
+    }
+    if m == "bit" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(bit) = dz80_parse_num(ops[0]) else { return .None }
+        if bit > 7 {
+            return .None
+        }
+        let .Some(opnd) = dz80_op_expr(ops[1]) else { return .None }
+        return .Some(DZ80Cmp { kind: .Bit, rhs: "", opnd, bit })
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare/bit (skipping only nops).
+priv fn dz80_find_compare(before: [Instruction], term_i: u64) -> Option<DZ80Cmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        return dz80_parse_compare(insn)
+    }
+    .None
+}
+
+/// Builds `(cond, inverse)` for a condition code against the parsed compare/bit.
+priv fn dz80_pair_for_cmp(cmp: DZ80Cmp, cc: str) -> Option<(str, str)> {
+    if cmp.kind is .Cp {
+        let lhs = "a"
+        let rhs = cmp.rhs
+        if cc == "z" {
+            return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+        }
+        if cc == "nz" {
+            return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+        }
+        if cc == "c" || cc == "m" {
+            return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+        }
+        if cc == "nc" || cc == "p" {
+            return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+        }
+        return .None
+    }
+    if cc == "z" || cc == "nz" {
+        let one: u64 = 1
+        let mask = one << cmp.bit
+        let expr = "(${cmp.opnd} & 0x${hex_u64(mask)})"
+        if cc == "z" {
+            return .Some(("${expr} == 0", "${expr} != 0"))
+        }
+        return .Some(("${expr} != 0", "${expr} == 0"))
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a conditional branch using the preceding compare.
+priv fn dz80_branch_cond(cc: str, before: [Instruction], term_i: u64) -> Option<(str, str)> {
+    if dz80_find_compare(before, term_i) is .Some(cmp) {
+        if dz80_pair_for_cmp(cmp, cc) is .Some(pair) {
+            return .Some(pair)
+        }
+    }
+    dz80_cc_pair(cc)
+}
+
+priv fn dz80_is_cond_branch(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m == "djnz" {
+        return true
+    }
+    if m == "jp" || m == "jr" {
+        return dz80_ops(insn.operands).len() == 2
+    }
+    false
+}
+
+priv fn dz80_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let ops = insn.operands.trim()
+    if m == "ret" {
+        return ops.is_empty()
+    }
+    if m == "reti" || m == "retn" || m == "halt" {
+        return true
+    }
+    if m == "jp" || m == "jr" {
+        return dz80_ops(insn.operands).len() <= 1
+    }
+    false
+}
+
+priv fn dz80_emit_alu(mut st: DCState, insn: Instruction, m: str, indent: u64) {
+    let ops = dz80_ops(insn.operands)
+    let dst = "a"
+    let rhs_raw = ""
+    let have = false
+    if m == "add" || m == "adc" || m == "sbc" {
+        if ops.len() == 2 {
+            if ops[0].trim() == "a" {
+                rhs_raw = ops[1].trim().clone()
+                have = true
+            } else {
+                let .Some(d) = dz80_op_expr(ops[0]) else {
+                    dc_comment_insn(mut st, insn, m, indent)
+                    return
+                }
+                dst = d
+                rhs_raw = ops[1].trim().clone()
+                have = true
+            }
+        }
+    } else if ops.len() == 1 {
+        rhs_raw = ops[0].trim().clone()
+        have = true
+    } else if ops.len() == 2 && ops[0].trim() == "a" {
+        rhs_raw = ops[1].trim().clone()
+        have = true
+    }
+    if !have {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(rhs) = dz80_op_expr(rhs_raw) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "add" {
+        dz80_line(mut st, indent, "${dst} += ${rhs};")
+    } else if m == "adc" {
+        dz80_line(mut st, indent, "${dst} += ${rhs} + (f & 0x1);")
+    } else if m == "sub" {
+        dz80_line(mut st, indent, "${dst} -= ${rhs};")
+    } else if m == "sbc" {
+        dz80_line(mut st, indent, "${dst} -= ${rhs} + (f & 0x1);")
+    } else if m == "and" {
+        dz80_line(mut st, indent, "${dst} &= ${rhs};")
+    } else if m == "xor" {
+        dz80_line(mut st, indent, "${dst} ^= ${rhs};")
+    } else {
+        dz80_line(mut st, indent, "${dst} |= ${rhs};")
+    }
+}
+
+priv fn dz80_emit_shift(mut st: DCState, insn: Instruction, m: str, indent: u64) {
+    let ops = dz80_ops(insn.operands)
+    if ops.len() != 1 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(dst) = dz80_op_expr(ops[0]) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "sla" {
+        dz80_line(mut st, indent, "${dst} <<= 0x1;")
+    } else if m == "srl" || m == "sra" {
+        dz80_line(mut st, indent, "${dst} >>= 0x1;")
+    } else if m == "sll" {
+        dz80_line(mut st, indent, "${dst} = (${dst} << 0x1) | 0x1;")
+    } else if m == "rlc" {
+        dz80_line(mut st, indent, "${dst} = (${dst} << 0x1) | (${dst} >> 0x7);")
+    } else if m == "rrc" {
+        dz80_line(mut st, indent, "${dst} = (${dst} >> 0x1) | (${dst} << 0x7);")
+    } else if m == "rl" {
+        dz80_line(mut st, indent, "${dst} = (${dst} << 0x1) | (f & 0x1);")
+    } else {
+        dz80_line(mut st, indent, "${dst} = (${dst} >> 0x1) | ((f & 0x1) << 0x7);")
+    }
+}
+
+priv fn dz80_emit_rot_acc(mut st: DCState, m: str, indent: u64) {
+    if m == "rlca" {
+        dz80_line(mut st, indent, "a = (a << 0x1) | (a >> 0x7);")
+    } else if m == "rrca" {
+        dz80_line(mut st, indent, "a = (a >> 0x1) | (a << 0x7);")
+    } else if m == "rla" {
+        dz80_line(mut st, indent, "a = (a << 0x1) | (f & 0x1);")
+    } else {
+        dz80_line(mut st, indent, "a = (a >> 0x1) | ((f & 0x1) << 0x7);")
+    }
+}
+
+priv fn dz80_emit_bitop(mut st: DCState, insn: Instruction, m: str, indent: u64) {
+    let ops = dz80_ops(insn.operands)
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(bit) = dz80_parse_num(ops[0]) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if bit > 7 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(dst) = dz80_op_expr(ops[1]) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let one: u64 = 1
+    let mask = one << bit
+    if m == "res" {
+        let inv = 0xff ^ mask
+        dz80_line(mut st, indent, "${dst} &= 0x${hex_u64(inv)};")
+    } else {
+        dz80_line(mut st, indent, "${dst} |= 0x${hex_u64(mask)};")
+    }
+}
+
+priv fn dz80_emit_io(mut st: DCState, insn: Instruction, m: str, indent: u64) {
+    let ops = dz80_ops(insn.operands)
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "in" {
+        let .Some(dst) = dz80_op_expr(ops[0]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(port) = dz80_port_expr(ops[1]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        dz80_line(mut st, indent, "${dst} = ${port};")
+        return
+    }
+    let .Some(port) = dz80_port_expr(ops[0]) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    let .Some(src) = dz80_op_expr(ops[1]) else {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    dz80_line(mut st, indent, "${port} = ${src};")
+}
+
+/// Emits approximate statements for the Z80 block load/compare/I/O instructions.
+priv fn dz80_emit_blockop(mut st: DCState, insn: Instruction, m: str, indent: u64) {
+    if m == "ldi" || m == "ldd" {
+        let inc = m == "ldi"
+        dz80_line(mut st, indent, "mem[de] = mem[hl];")
+        if inc {
+            dz80_line(mut st, indent, "hl++;")
+            dz80_line(mut st, indent, "de++;")
+        } else {
+            dz80_line(mut st, indent, "hl--;")
+            dz80_line(mut st, indent, "de--;")
+        }
+        dz80_line(mut st, indent, "bc--;")
+        return
+    }
+    if m == "ldir" || m == "lddr" {
+        let inc = m == "ldir"
+        dz80_line(mut st, indent, "do {")
+        dz80_line(mut st, indent + 1, "mem[de] = mem[hl];")
+        if inc {
+            dz80_line(mut st, indent + 1, "hl++;")
+            dz80_line(mut st, indent + 1, "de++;")
+        } else {
+            dz80_line(mut st, indent + 1, "hl--;")
+            dz80_line(mut st, indent + 1, "de--;")
+        }
+        dz80_line(mut st, indent + 1, "bc--;")
+        dz80_line(mut st, indent, "} while (bc != 0);")
+        return
+    }
+    if m == "cpi" || m == "cpd" {
+        let inc = m == "cpi"
+        dz80_line(mut st, indent, "compare(a, mem[hl]);")
+        if inc {
+            dz80_line(mut st, indent, "hl++;")
+        } else {
+            dz80_line(mut st, indent, "hl--;")
+        }
+        dz80_line(mut st, indent, "bc--;")
+        return
+    }
+    if m == "cpir" || m == "cpdr" {
+        let inc = m == "cpir"
+        dz80_line(mut st, indent, "do {")
+        dz80_line(mut st, indent + 1, "compare(a, mem[hl]);")
+        if inc {
+            dz80_line(mut st, indent + 1, "hl++;")
+        } else {
+            dz80_line(mut st, indent + 1, "hl--;")
+        }
+        dz80_line(mut st, indent + 1, "bc--;")
+        dz80_line(mut st, indent, "} while (bc != 0);")
+        return
+    }
+    if m == "ini" || m == "ind" {
+        let inc = m == "ini"
+        dz80_line(mut st, indent, "mem[hl] = io[c];")
+        if inc {
+            dz80_line(mut st, indent, "hl++;")
+        } else {
+            dz80_line(mut st, indent, "hl--;")
+        }
+        dz80_line(mut st, indent, "b--;")
+        return
+    }
+    if m == "inir" || m == "indr" {
+        let inc = m == "inir"
+        dz80_line(mut st, indent, "do {")
+        dz80_line(mut st, indent + 1, "mem[hl] = io[c];")
+        if inc {
+            dz80_line(mut st, indent + 1, "hl++;")
+        } else {
+            dz80_line(mut st, indent + 1, "hl--;")
+        }
+        dz80_line(mut st, indent + 1, "b--;")
+        dz80_line(mut st, indent, "} while (b != 0);")
+        return
+    }
+    if m == "outi" || m == "outd" {
+        let inc = m == "outi"
+        dz80_line(mut st, indent, "io[c] = mem[hl];")
+        if inc {
+            dz80_line(mut st, indent, "hl++;")
+        } else {
+            dz80_line(mut st, indent, "hl--;")
+        }
+        dz80_line(mut st, indent, "b--;")
+        return
+    }
+    if m == "otir" || m == "otdr" {
+        let inc = m == "otir"
+        dz80_line(mut st, indent, "do {")
+        dz80_line(mut st, indent + 1, "io[c] = mem[hl];")
+        if inc {
+            dz80_line(mut st, indent + 1, "hl++;")
+        } else {
+            dz80_line(mut st, indent + 1, "hl--;")
+        }
+        dz80_line(mut st, indent + 1, "b--;")
+        dz80_line(mut st, indent, "} while (b != 0);")
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+priv fn dz80_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if m.is_empty() {
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "nop" {
+        return
+    }
+    if m == "cp" || m == "bit" {
+        return
+    }
+    if m == "reti" || m == "retn" {
+        dz80_line(mut st, indent, "return;")
+        return
+    }
+    if m == "halt" {
+        dz80_line(mut st, indent, "halt();")
+        return
+    }
+    if m == "ret" {
+        let ops = dz80_ops(insn.operands)
+        if ops.len() == 0 {
+            dz80_line(mut st, indent, "return;")
+            return
+        }
+        if ops.len() == 1 {
+            let cc = pc_sanitize(ops[0].trim().clone(), DZ80_MAX_OPERAND)
+            if dz80_cc_pair(cc) is .Some(pair) {
+                dz80_line(mut st, indent, "if (${pair.0}) return;")
+            } else {
+                dc_comment_insn(mut st, insn, m, indent)
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "jp" || m == "jr" {
+        let ops = dz80_ops(insn.operands)
+        if dz80_target(insn) is .Some(t) {
+            if ops.len() == 2 {
+                let cc = pc_sanitize(ops[0].trim().clone(), DZ80_MAX_OPERAND)
+                if dz80_cc_pair(cc) is .Some(pair) {
+                    dz80_line(mut st, indent, "if (${pair.0}) goto loc_${hex_u64(t)};")
+                } else {
+                    dz80_line(mut st, indent, "if (${cc}) goto loc_${hex_u64(t)};")
+                }
+                st.labels.insert(t)
+                st.structured = false
+            } else if ops.len() <= 1 {
+                dz80_line(mut st, indent, "goto loc_${hex_u64(t)};")
+                st.labels.insert(t)
+                st.structured = false
+            } else {
+                dc_comment_insn(mut st, insn, m, indent)
+            }
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "djnz" {
+        if dz80_target(insn) is .Some(t) {
+            dz80_line(mut st, indent, "if (--b != 0) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "call" {
+        let ops = dz80_ops(insn.operands)
+        let .Some(t) = dz80_target(insn) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if ops.len() == 1 {
+            dz80_line(mut st, indent, "call 0x${hex_u64(t)};")
+            return
+        }
+        if ops.len() == 2 {
+            let cc = pc_sanitize(ops[0].trim().clone(), DZ80_MAX_OPERAND)
+            if dz80_cc_pair(cc) is .Some(pair) {
+                dz80_line(mut st, indent, "if (${pair.0}) call 0x${hex_u64(t)};")
+            } else {
+                dc_comment_insn(mut st, insn, m, indent)
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "rst" {
+        if dz80_target(insn) is .Some(t) {
+            dz80_line(mut st, indent, "rst(0x${hex_u64(t)});")
+        } else {
+            dc_comment_insn(mut st, insn, m, indent)
+        }
+        return
+    }
+    if m == "di" {
+        dz80_line(mut st, indent, "di();")
+        return
+    }
+    if m == "ei" {
+        dz80_line(mut st, indent, "ei();")
+        return
+    }
+    if m == "im" {
+        let ops = dz80_ops(insn.operands)
+        if ops.len() == 1 {
+            let v = dz80_op_text(ops[0])
+            if !v.is_empty() {
+                dz80_line(mut st, indent, "im(${v});")
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, m, indent)
+        return
+    }
+    if m == "push" || m == "pop" {
+        let ops = dz80_ops(insn.operands)
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(e) = dz80_op_expr(ops[0]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if m == "push" {
+            dz80_line(mut st, indent, "push(${e});")
+        } else {
+            dz80_line(mut st, indent, "pop(${e});")
+        }
+        return
+    }
+    if m == "ex" || m == "exx" {
+        if m == "exx" || insn.operands.trim().is_empty() {
+            dz80_line(mut st, indent, "swap(bc, bc'); swap(de, de'); swap(hl, hl');")
+            return
+        }
+        let ops = dz80_ops(insn.operands)
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(a) = dz80_op_expr(ops[0]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(b) = dz80_op_expr(ops[1]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        dz80_line(mut st, indent, "swap(${a}, ${b});")
+        return
+    }
+    if m == "ld" {
+        let ops = dz80_ops(insn.operands)
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(dst) = dz80_op_expr(ops[0]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(src) = dz80_op_expr(ops[1]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if dst == src {
+            return
+        }
+        dc_emit_assign(mut st, dst, src, indent)
+        return
+    }
+    if m == "inc" || m == "dec" {
+        let ops = dz80_ops(insn.operands)
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        let .Some(dst) = dz80_op_expr(ops[0]) else {
+            dc_comment_insn(mut st, insn, m, indent)
+            return
+        }
+        if m == "inc" {
+            dz80_line(mut st, indent, "${dst}++;")
+        } else {
+            dz80_line(mut st, indent, "${dst}--;")
+        }
+        return
+    }
+    if m == "add" || m == "adc" || m == "sub" || m == "sbc" || m == "and" || m == "xor"
+        || m == "or" {
+        dz80_emit_alu(mut st, insn, m, indent)
+        return
+    }
+    if m == "neg" {
+        dz80_line(mut st, indent, "a = -a;")
+        return
+    }
+    if m == "cpl" {
+        dz80_line(mut st, indent, "a = ~a;")
+        return
+    }
+    if m == "scf" {
+        dz80_line(mut st, indent, "f |= 0x1;")
+        return
+    }
+    if m == "ccf" {
+        dz80_line(mut st, indent, "f ^= 0x1;")
+        return
+    }
+    if m == "rlca" || m == "rrca" || m == "rla" || m == "rra" {
+        dz80_emit_rot_acc(mut st, m, indent)
+        return
+    }
+    if m == "rlc" || m == "rrc" || m == "rl" || m == "rr" || m == "sla" || m == "sra"
+        || m == "sll" || m == "srl" {
+        dz80_emit_shift(mut st, insn, m, indent)
+        return
+    }
+    if m == "res" || m == "set" {
+        dz80_emit_bitop(mut st, insn, m, indent)
+        return
+    }
+    if m == "in" || m == "out" {
+        dz80_emit_io(mut st, insn, m, indent)
+        return
+    }
+    if m == "ldi" || m == "ldd" || m == "ldir" || m == "lddr" || m == "cpi" || m == "cpd"
+        || m == "cpir" || m == "cpdr" || m == "ini" || m == "ind" || m == "inir"
+        || m == "indr" || m == "outi" || m == "outd" || m == "otir" || m == "otdr" {
+        dz80_emit_blockop(mut st, insn, m, indent)
+        return
+    }
+    dc_comment_insn(mut st, insn, m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dz80_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 6) else { return .None }
+    decode_z80(buf.view_of(), addr)
+}
+
+priv fn dz80_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dz80_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        let ops = dz80_ops(last.operands)
+        if m == "ret" {
+            if ops.len() == 0 {
+                term = DC_TERM_RET
+                term_idx = last_i
+            }
+        } else if m == "reti" || m == "retn" || m == "halt" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "jp" || m == "jr" {
+            if dz80_target(last) is .Some(t) {
+                term_idx = last_i
+                target = .Some(t)
+                if ops.len() == 2 {
+                    term = DC_TERM_JCC
+                    let cc = pc_sanitize(ops[0].trim().clone(), DZ80_MAX_OPERAND)
+                    if dz80_branch_cond(cc, insns.view_of(), last_i) is .Some(pair) {
+                        cond = pair.0
+                        inv_cond = pair.1
+                    } else {
+                        cond = cc.clone()
+                        inv_cond = dc_not(cond)
+                        let c = "// "
+                        c.push(m)
+                        c.push(" 0x")
+                        c.push(hex_u64(t))
+                        cond_comment = c
+                    }
+                } else {
+                    term = DC_TERM_JMP
+                }
+            }
+        } else if m == "djnz" {
+            if dz80_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                cond = "--b != 0"
+                inv_cond = "--b == 0"
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dz80_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dz80_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dz80_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let insn = code.insns[i]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dz80_parse_compare(insn) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as the shared decompiler).
+// ---------------------------------------------------------------------------
+
+priv fn dz80_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dz80_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dz80_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dz80_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dz80_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dz80_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dz80_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dz80_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dz80_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dz80_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dz80_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dz80_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dz80_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dz80_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dz80_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dz80_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dz80_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dz80_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dz80_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dz80_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dz80_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/djnz or self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dz80_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    let is_djnz = lcode.term_idx < lcode.insns.len()
+                        && pc_sanitize(
+                            lcode.insns[lcode.term_idx].mnemonic.trim().clone(),
+                            DC_MAX_MNEMONIC,
+                        ) == "djnz"
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    if is_djnz {
+                        st.out.push("do {\n")
+                    } else {
+                        st.out.push("while (")
+                        st.out.push(cond)
+                        st.out.push(") {\n")
+                    }
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dz80_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        if is_djnz {
+                            st.out.push("} while (")
+                            st.out.push(cond)
+                            st.out.push(");\n")
+                        } else {
+                            st.out.push("}\n")
+                        }
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dz80_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dz80_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dz80_decode_block(img, b.addr, b.size)
+        dz80_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dz80_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dz80_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dz80_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dz80_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dz80_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dz80_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dz80_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dz80_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dz80_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dz80_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Last decoded instruction in a block (bounded), used to add branch edges without xrefs.
+priv fn dz80_block_last_insn(img: Image, b: FlowBlock) -> Option<Instruction> {
+    let cur = b.addr
+    let end = dz80_sat_add(b.addr, b.size)
+    let last: Option<Instruction> = .None
+    let steps: u64 = 0
+    while cur < end && steps < 4096 {
+        let .Some(insn) = dz80_decode_at(img, cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        cur += insn.size
+        last = .Some(insn)
+        steps += 1
+    }
+    last
+}
+
+/// Z80-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges and missing xrefs still get direct branch edges from decoded targets.
+priv fn dz80_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dz80_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dz80_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dz80_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dz80_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                let b = blocks[bi]
+                if dz80_block_last_insn(img, b) is .Some(li) {
+                    let m = pc_sanitize(li.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if m == "jp" || m == "jr" || m == "djnz" {
+                        if dz80_target(li) is .Some(t) {
+                            if dz80_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                edges.push((b.addr, blocks[toi].addr))
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dz80_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dz80_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dz80_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed Z80 function into bounded, structured pseudo-C.
+///
+/// Non-Z80 images, out-of-range indexes and empty functions return `.None`; malformed or
+/// truncated bytes become `<undecodable>` comments and never trap.
+pub fn decompile_z80_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Z80) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dz80_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dz80_render_once(img, ctx, f, seed0)
+    let res = dz80_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the Z80 function containing `addr` (convenience wrapper).
+pub fn decompile_z80_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_z80_function(img, analysis, i)
+}
