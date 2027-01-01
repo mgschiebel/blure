@@ -1,0 +1,2264 @@
+/// Structured pseudo-C control-flow renderer for analyzed SuperH (SH-2) functions.
+///
+/// SuperH counterpart to `decompile.blood`/`decompile_m68k.blood`: decodes 16-bit opcode words
+/// with `decode_sh`/`decode_sh_be` (honoring `img.info.little_endian`), translates common data
+/// transfers, ALU/logic/compare, shifts/rotates, multiply/divide/MAC, control/status moves and
+/// branches/calls/returns into C-like statements, structures simple if/if-else diamonds and
+/// natural loops from the CFG, and falls back to `goto loc_<hex>;` labels for irreducible flow
+/// and missing targets. Reuses `DecompiledFunction` and the shared CFG/state helpers from
+/// `decompile.blood`. Delay slots of `bt/s`/`bf/s` are not modeled specially.
+///
+/// Operand conventions follow `sh.blood`:
+/// - Registers `r0`-`r15` render by name (`r15` is the stack pointer); special registers `sr`,
+///   `gbr`, `vbr`, `ssr`, `spc`, `sgr`, `dbr`, `mach`, `macl`, `pr`, `r0_bank`-`r7_bank` render
+///   by name in `ldc`/`lds`/`stc`/`sts`.
+/// - Immediates `#$<hex>` and `#-$<hex>` render as `0x<hex>` and `-0x<hex>`.
+/// - Memory renders as `mem[...]`: `@rN` -> `mem[rN]`, `@(disp,rN)` ->
+///   `mem[rN + 0x<disp>]`, `@(r0,rN)` -> `mem[r0 + rN]`, `@(r0,gbr)` -> `mem[gbr + r0]`,
+///   `@(disp,gbr)` -> `mem[gbr + 0x<disp>]`, and PC-relative `@(disp,pc)` loads/mova use the
+///   resolved absolute address (`mem[0x<addr>]`/`0x<addr>`). Predecrement `@-rN` emits
+///   `rN -= <width>;` before the access and postincrement `@rN+` emits `rN += <width>;` after
+///   it; width comes from `.b`/`.w`/`.l` (1/2/4) or is 4 for `ldc.l`/`lds.l`/`stc.l`/`sts.l`/
+///   `mac.l` and 2 for `mac.w`.
+/// - `cmp/eq|hs|hi|ge|gt`, `cmp/pz|pl`, `cmp/str`, `tst`, `tst.b` and `dt` emit no statement of
+///   their own (except `dt rN` -> `rN -= 0x1;`) and fold into an immediately following
+///   `bt`/`bf`/`bt/s`/`bf/s`: equality renders `==`/`!=`, unsigned/signed ordering both render
+///   `<`/`<=`/`>`/`>=` (signedness is not distinguished), `cmp/pz`/`cmp/pl` render `>= 0`/`> 0`,
+///   `tst` renders `(lhs & rhs) == 0`, `cmp/str` renders `cmp_str(lhs, rhs)`, and `dt` renders
+///   `lhs == 0` after the decrement. `bt` uses the true condition and `bf` its inverse; a branch
+///   with no recognized flag producer renders its mnemonic with a `// m 0x<target>` comment.
+/// - `add`/`sub` render `+=`/`-=` (carry forms add `(sr & 1)`; overflow/flags are not modeled),
+///   `and`/`or`/`xor` render `&=`/`|=`/`^=` (including `.b` GBR read-modify-write forms),
+///   `not`/`neg`/`negc` render `~`/`-`/`-(x + (sr & 1))`, `extu`/`exts` render
+///   `(uintN_t)`/`(intN_t)` casts, `swap.b`/`swap.w`/`xtrct` render explicit bit formulas, and
+///   shifts/rotates update with `<<=`/`>>=` or rotate formulas (`shad`/`shld` render
+///   `shad(dst, src)`/`shld(dst, src)`). `mul.l`/`mulu`/`muls` write `macl`; `dmulu.l`/`dmuls.l`
+///   split the product into `mach` and `macl`; `mac.l`/`mac.w` accumulate signed products into
+///   `mach_macl` and postincrement both address registers; `div0s`/`div0u`/`div1`, `tas.b`,
+///   cache ops (`pref`/`ocbi`/`ocbp`/`ocbwb`), `sleep`, `trapa`, `ldtlb` render pseudo-calls.
+/// - `ldc`/`lds` and `stc`/`sts` copy between a register or stack memory operand and a special
+///   register; `.l` forms use `@-rN`/`@rN+` memory with the stack adjustment applied.
+/// - Direct `bra` renders `goto loc_<hex>;`, `bsr` renders `call 0x<hex>;`,
+///   `braf rN`/`jmp @rN` render `goto (pc + 0x4 + rN);`/`goto rN;`, `jsr @rN` renders
+///   `call rN;`, `bsrf rN` renders `call (pc + 0x4 + rN);`, `rts`/`rte` render `return;`, and
+///   `trapa #imm` renders `trapa(0x<imm>);`. `clrt`/`sett`/`clrs`/`sets` update `sr` bits and
+///   `clrmac` clears `mach`/`macl`.
+///
+/// Unsupported instructions and illegal `???` opcodes become comment lines; malformed/truncated
+/// bytes become `<undecodable>` comments. Non-`.Sh` images, missing addresses and empty
+/// functions return `.None`. Caps and truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DSH_MAX_TEXT: u64 = 192
+priv const DSH_MAX_OPERAND: u64 = 96
+
+@derive(Copy, Eq)
+priv enum DshMemKind {
+    Direct
+    PreDec
+    PostInc
+    Indexed
+    Disp
+    IndexedGbr
+    DispGbr
+    DispPc
+}
+
+@derive(Copy, Eq)
+priv enum DshOpKind {
+    Reg
+    Imm
+    Mem
+}
+
+@derive(Copy)
+priv struct DshMem {
+    kind: DshMemKind
+    base: u64
+    disp: u64
+}
+
+@derive(Copy)
+priv struct DshOp {
+    kind: DshOpKind
+    reg: u64
+    imm: u64
+    imm_neg: bool
+    mem: DshMem
+}
+
+/// Deferred predecrement/postincrement side-effect statements for one instruction.
+priv struct DshEff {
+    pre: Vec<str>
+    post: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum DshCmpKind {
+    Eq
+    Hs
+    Hi
+    Ge
+    Gt
+    Str
+    Pz
+    Pl
+    Tst
+    Dt
+}
+
+/// One recovered flag producer usable for branch folding.
+priv struct DshCmp {
+    kind: DshCmpKind
+    lhs: str
+    rhs: str
+}
+
+priv fn dsh_hex_digits(digits: str) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 || n > 16 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `$hex` (decoder form) or `0xhex`.
+priv fn dsh_parse_num(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() < 2 {
+        return .None
+    }
+    if t.byte(0) == '$' {
+        return dsh_hex_digits(t[1..])
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return dsh_hex_digits(t[2..])
+    }
+    .None
+}
+
+priv fn dsh_parse_dollar_hex(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() < 2 || t.len() > 17 || t.byte(0) != '$' {
+        return .None
+    }
+    dsh_hex_digits(t[1..])
+}
+
+/// Parses `#$hex`/`#-$hex` (or `#0xhex`) into `(magnitude, negative)`.
+priv fn dsh_parse_imm(text: str) -> Option<(u64, bool)> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 3 || n > 24 || t.byte(0) != '#' {
+        return .None
+    }
+    let idx: u64 = 1
+    let neg = false
+    if idx < n && t.byte(idx) == '-' {
+        neg = true
+        idx += 1
+    }
+    if idx >= n {
+        return .None
+    }
+    let body = t[idx..n].trim().clone()
+    let .Some(v) = dsh_parse_num(body) else { return .None }
+    .Some((v, neg))
+}
+
+priv fn dsh_imm_text(v: u64, neg: bool) -> str {
+    if neg {
+        if v == 0 {
+            return "0"
+        }
+        "-0x${hex_u64(v)}"
+    } else {
+        "0x${hex_u64(v)}"
+    }
+}
+
+/// Parses `r0`-`r15`.
+priv fn dsh_parse_reg(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    if n == 3 && t.byte(1) == '0' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if val > 15 {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parses one memory operand: `@rN`, `@-rN`, `@rN+`, `@(r0,rN)`, `@($disp,rN)`,
+/// `@(r0,gbr)`, `@($disp,gbr)`, `@($disp,pc)`.
+priv fn dsh_parse_mem(text: str) -> Option<DshMem> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > DSH_MAX_OPERAND || t.byte(0) != '@' {
+        return .None
+    }
+    if t.byte(1) == 'r' {
+        if t.byte(n - 1) == '+' {
+            if n < 4 {
+                return .None
+            }
+            let .Some(r) = dsh_parse_reg(t[1..n - 1]) else { return .None }
+            return .Some(DshMem { kind: .PostInc, base: r, disp: 0 })
+        }
+        let .Some(r) = dsh_parse_reg(t[1..n]) else { return .None }
+        return .Some(DshMem { kind: .Direct, base: r, disp: 0 })
+    }
+    if t.byte(1) == '-' {
+        if n < 4 || t.byte(2) != 'r' {
+            return .None
+        }
+        let .Some(r) = dsh_parse_reg(t[2..n]) else { return .None }
+        return .Some(DshMem { kind: .PreDec, base: r, disp: 0 })
+    }
+    if t.byte(1) != '(' || t.byte(n - 1) != ')' {
+        return .None
+    }
+    if n < 5 {
+        return .None
+    }
+    let inner = t[2..n - 1].trim().clone()
+    let ilen = inner.len()
+    if ilen < 3 {
+        return .None
+    }
+    let comma: i64 = -1
+    let commas: u64 = 0
+    let i: u64 = 0
+    while i < ilen {
+        let b = inner.byte(i)
+        if b == '(' || b == ')' {
+            return .None
+        }
+        if b == ',' {
+            commas += 1
+            if commas > 1 {
+                return .None
+            }
+            comma = i.to_i64()
+        }
+        i += 1
+    }
+    if comma < 0 {
+        return .None
+    }
+    let cpos = comma.to_u64()
+    if cpos == 0 || cpos + 1 >= ilen {
+        return .None
+    }
+    let left = inner[0..cpos].trim().clone()
+    let right = inner[cpos + 1..ilen].trim().clone()
+    if left.is_empty() || right.is_empty() {
+        return .None
+    }
+    if right == "gbr" {
+        if left == "r0" {
+            return .Some(DshMem { kind: .IndexedGbr, base: 0, disp: 0 })
+        }
+        let .Some(disp) = dsh_parse_dollar_hex(left) else { return .None }
+        return .Some(DshMem { kind: .DispGbr, base: 0, disp })
+    }
+    if right == "pc" {
+        let .Some(disp) = dsh_parse_dollar_hex(left) else { return .None }
+        return .Some(DshMem { kind: .DispPc, base: 0, disp })
+    }
+    let .Some(base) = dsh_parse_reg(right) else { return .None }
+    if left == "r0" {
+        return .Some(DshMem { kind: .Indexed, base, disp: 0 })
+    }
+    let .Some(disp) = dsh_parse_dollar_hex(left) else { return .None }
+    .Some(DshMem { kind: .Disp, base, disp })
+}
+
+/// Parses one operand in the textual forms `sh.blood` emits.
+priv fn dsh_parse_op(text: str) -> Option<DshOp> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DSH_MAX_OPERAND {
+        return .None
+    }
+    let dflt = DshMem { kind: .Direct, base: 0, disp: 0 }
+    if t.byte(0) == '#' {
+        let .Some(pair) = dsh_parse_imm(t) else { return .None }
+        return .Some(DshOp { kind: .Imm, reg: 0, imm: pair.0, imm_neg: pair.1, mem: dflt })
+    }
+    if t.byte(0) == '@' {
+        let .Some(m) = dsh_parse_mem(t) else { return .None }
+        return .Some(DshOp { kind: .Mem, reg: 0, imm: 0, imm_neg: false, mem: m })
+    }
+    let .Some(r) = dsh_parse_reg(t) else { return .None }
+    .Some(DshOp { kind: .Reg, reg: r, imm: 0, imm_neg: false, mem: dflt })
+}
+
+/// Splits operand text on top-level commas (parentheses group memory operands), max two parts.
+priv fn dsh_split_ops(text: str) -> Option<Vec<str>> {
+    let raw = text.trim().clone()
+    let out: Vec<str> = Vec.new()
+    if raw.is_empty() {
+        return .Some(out)
+    }
+    if raw.len() > DSH_MAX_TEXT {
+        return .None
+    }
+    let t = pc_sanitize(raw, DSH_MAX_TEXT)
+    let start: u64 = 0
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                return .None
+            }
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            if out.len() >= 1 {
+                return .None
+            }
+            let part = t[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if depth != 0 {
+        return .None
+    }
+    let last = t[start..t.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+/// Splits `<base>[.b|.w|.l]` into `(base, size_code)`; 0=b, 1=w, 2=l, 3=none.
+priv fn dsh_split_suffix(m: str) -> (str, u64) {
+    let n = m.len()
+    if n >= 2 && m.ends_with(".b") {
+        return (m[0..n - 2].clone(), 0)
+    }
+    if n >= 2 && m.ends_with(".w") {
+        return (m[0..n - 2].clone(), 1)
+    }
+    if n >= 2 && m.ends_with(".l") {
+        return (m[0..n - 2].clone(), 2)
+    }
+    (m.clone(), 3)
+}
+
+priv fn dsh_size_bytes(size: u64) -> u64 {
+    if size == 0 {
+        1
+    } else if size == 1 {
+        2
+    } else {
+        4
+    }
+}
+
+priv fn dsh_is_special(text: str) -> bool {
+    if text == "sr" || text == "gbr" || text == "vbr" || text == "ssr" || text == "spc"
+        || text == "sgr" || text == "dbr" || text == "mach" || text == "macl" || text == "pr" {
+        return true
+    }
+    if text.len() != 7 || text.byte(0) != 'r' || !text.ends_with("_bank") {
+        return false
+    }
+    let b = text.byte(1)
+    b >= '0' && b <= '7'
+}
+
+/// Renders a memory operand as `mem[...]`, recording pre/post side effects.
+priv fn dsh_mem_expr(op: DshOp, insn: Instruction, width: u64, mut eff: DshEff) -> Option<str> {
+    if !(op.kind is .Mem) {
+        return .None
+    }
+    let mem = op.mem
+    let base = "r${mem.base}"
+    if mem.kind is .Direct {
+        return .Some("mem[${base}]")
+    }
+    if mem.kind is .PreDec {
+        eff.pre.push("${base} -= 0x${hex_u64(width)};")
+        return .Some("mem[${base}]")
+    }
+    if mem.kind is .PostInc {
+        eff.post.push("${base} += 0x${hex_u64(width)};")
+        return .Some("mem[${base}]")
+    }
+    if mem.kind is .Disp {
+        if mem.disp == 0 {
+            return .Some("mem[${base}]")
+        }
+        return .Some("mem[${base} + 0x${hex_u64(mem.disp)}]")
+    }
+    if mem.kind is .Indexed {
+        return .Some("mem[r0 + ${base}]")
+    }
+    if mem.kind is .IndexedGbr {
+        return .Some("mem[gbr + r0]")
+    }
+    if mem.kind is .DispGbr {
+        if mem.disp == 0 {
+            return .Some("mem[gbr]")
+        }
+        return .Some("mem[gbr + 0x${hex_u64(mem.disp)}]")
+    }
+    if mem.kind is .DispPc {
+        if insn.target is .Some(t) {
+            return .Some("mem[0x${hex_u64(t)}]")
+        }
+        return .Some("mem[pc + 0x${hex_u64(mem.disp)}]")
+    }
+    .None
+}
+
+priv fn dsh_op_expr(op: DshOp, insn: Instruction, width: u64, mut eff: DshEff) -> Option<str> {
+    if op.kind is .Reg {
+        return .Some("r${op.reg}")
+    }
+    if op.kind is .Imm {
+        return .Some(dsh_imm_text(op.imm, op.imm_neg))
+    }
+    if op.kind is .Mem {
+        return dsh_mem_expr(op, insn, width, mut eff)
+    }
+    .None
+}
+
+/// Side-effect-free operand expression for compare conditions.
+priv fn dsh_pure_expr(text: str, insn: Instruction, width: u64) -> Option<str> {
+    let .Some(op) = dsh_parse_op(text) else { return .None }
+    if op.kind is .Mem {
+        if (op.mem.kind is .PreDec) || (op.mem.kind is .PostInc) {
+            return .None
+        }
+    }
+    let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+    dsh_op_expr(op, insn, width, mut eff)
+}
+
+/// Direct branch/call target from `Instruction.target`, else a `$hex` operand.
+priv fn dsh_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let op = pc_sanitize(insn.operands.trim().clone(), DSH_MAX_OPERAND)
+    if op.len() < 2 || op.len() > 17 || op.byte(0) != '$' {
+        return .None
+    }
+    dsh_hex_digits(op[1..])
+}
+
+priv fn dsh_is_cond_branch(m: str) -> bool {
+    m == "bt" || m == "bf" || m == "bt/s" || m == "bf/s"
+}
+
+/// Recognizes compare/tst/dt flag producers and extracts the logical `(lhs, rhs)` operands.
+priv fn dsh_parse_compare(insn: Instruction) -> Option<DshCmp> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let .Some(ops) = dsh_split_ops(insn.operands) else { return .None }
+    if m == "cmp/eq" || m == "cmp/hs" || m == "cmp/hi" || m == "cmp/ge"
+        || m == "cmp/gt" || m == "cmp/str" || m == "tst" || m == "tst.b" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let width: u64 = if m == "tst.b" { 1 } else { 4 }
+        let .Some(lhs) = dsh_pure_expr(ops[1], insn, width) else { return .None }
+        let .Some(rhs) = dsh_pure_expr(ops[0], insn, width) else { return .None }
+        let kind: DshCmpKind = .Eq
+        if m == "cmp/hs" {
+            kind = .Hs
+        } else if m == "cmp/hi" {
+            kind = .Hi
+        } else if m == "cmp/ge" {
+            kind = .Ge
+        } else if m == "cmp/gt" {
+            kind = .Gt
+        } else if m == "cmp/str" {
+            kind = .Str
+        } else if m == "tst" || m == "tst.b" {
+            kind = .Tst
+        }
+        return .Some(DshCmp { kind, lhs, rhs })
+    }
+    if m == "cmp/pz" || m == "cmp/pl" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(lhs) = dsh_pure_expr(ops[0], insn, 4) else { return .None }
+        let kind: DshCmpKind = if m == "cmp/pz" { .Pz } else { .Pl }
+        return .Some(DshCmp { kind, lhs, rhs: "0" })
+    }
+    if m == "dt" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(op) = dsh_parse_op(ops[0]) else { return .None }
+        if !(op.kind is .Reg) {
+            return .None
+        }
+        return .Some(DshCmp { kind: .Dt, lhs: "r${op.reg}", rhs: "0" })
+    }
+    .None
+}
+
+/// Builds `(true_cond, false_cond)` for a recovered flag producer.
+priv fn dsh_cmp_pair(cmp: DshCmp) -> (str, str) {
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if cmp.kind is .Eq {
+        return ("${lhs} == ${rhs}", "${lhs} != ${rhs}")
+    }
+    if cmp.kind is .Hs {
+        return ("${lhs} >= ${rhs}", "${lhs} < ${rhs}")
+    }
+    if cmp.kind is .Hi {
+        return ("${lhs} > ${rhs}", "${lhs} <= ${rhs}")
+    }
+    if cmp.kind is .Ge {
+        return ("${lhs} >= ${rhs}", "${lhs} < ${rhs}")
+    }
+    if cmp.kind is .Gt {
+        return ("${lhs} > ${rhs}", "${lhs} <= ${rhs}")
+    }
+    if cmp.kind is .Str {
+        return ("cmp_str(${lhs}, ${rhs})", "!cmp_str(${lhs}, ${rhs})")
+    }
+    if cmp.kind is .Pz {
+        return ("${lhs} >= 0", "${lhs} < 0")
+    }
+    if cmp.kind is .Pl {
+        return ("${lhs} > 0", "${lhs} <= 0")
+    }
+    if cmp.kind is .Tst {
+        if lhs == rhs {
+            return ("${lhs} == 0", "${lhs} != 0")
+        }
+        return ("(${lhs} & ${rhs}) == 0", "(${lhs} & ${rhs}) != 0")
+    }
+    if cmp.kind is .Dt {
+        return ("${lhs} == 0", "${lhs} != 0")
+    }
+    ("1", "0")
+}
+
+/// Finds the immediately preceding compare/tst/dt (skipping only nops).
+priv fn dsh_find_compare(before: [Instruction], term_i: u64) -> Option<DshCmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dsh_parse_compare(insn) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn dsh_reg_pair(insn: Instruction) -> Option<(u64, u64)> {
+    let .Some(ops) = dsh_split_ops(insn.operands) else { return .None }
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(a) = dsh_parse_op(ops[0]) else { return .None }
+    let .Some(b) = dsh_parse_op(ops[1]) else { return .None }
+    if !(a.kind is .Reg) || !(b.kind is .Reg) {
+        return .None
+    }
+    .Some((a.reg, b.reg))
+}
+
+priv fn dsh_one_reg(insn: Instruction) -> Option<u64> {
+    let .Some(ops) = dsh_split_ops(insn.operands) else { return .None }
+    if ops.len() != 1 {
+        return .None
+    }
+    let .Some(op) = dsh_parse_op(ops[0]) else { return .None }
+    if !(op.kind is .Reg) {
+        return .None
+    }
+    .Some(op.reg)
+}
+
+priv fn dsh_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn dsh_emit_eff_pre(mut st: DCState, eff: DshEff, indent: u64) {
+    for i in 0..eff.pre.len() {
+        dsh_line(mut st, indent, eff.pre[i])
+    }
+}
+
+priv fn dsh_emit_eff_post(mut st: DCState, eff: DshEff, indent: u64) {
+    for i in 0..eff.post.len() {
+        dsh_line(mut st, indent, eff.post[i])
+    }
+}
+
+priv fn dsh_emit_assign_eff(
+    mut st: DCState,
+    dst: str,
+    rhs: str,
+    eff: DshEff,
+    indent: u64,
+) {
+    dsh_emit_eff_pre(mut st, eff, indent)
+    dc_emit_assign(mut st, dst, rhs, indent)
+    dsh_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dsh_emit_op_assign_eff(
+    mut st: DCState,
+    dst: str,
+    op: str,
+    rhs: str,
+    eff: DshEff,
+    indent: u64,
+) {
+    dsh_emit_eff_pre(mut st, eff, indent)
+    dsh_line(mut st, indent, "${dst} ${op}= ${rhs};")
+    dsh_emit_eff_post(mut st, eff, indent)
+}
+
+priv fn dsh_emit_mov(mut st: DCState, insn: Instruction, raw_m: str, width: u64, indent: u64) {
+    let .Some(ops) = dsh_split_ops(insn.operands) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(src) = dsh_parse_op(ops[0]) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = dsh_parse_op(ops[1]) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if dst.kind is .Imm {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+    let .Some(rhs) = dsh_op_expr(src, insn, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst_text) = dsh_op_expr(dst, insn, width, mut eff) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if (src.kind is .Reg) && (dst.kind is .Reg) && rhs == dst_text {
+        return
+    }
+    dsh_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+}
+
+/// Translates one decoded SuperH instruction into pseudo-C statements.
+priv fn dsh_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let split = dsh_split_suffix(raw_m)
+    let base = split.0
+    let size = split.1
+    let width = dsh_size_bytes(size)
+    if base == "nop" {
+        return
+    }
+    if base == "rts" || base == "rte" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dsh_line(mut st, indent, "return;")
+        return
+    }
+    if base == "bra" {
+        if dsh_target(insn) is .Some(t) {
+            dsh_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "bsr" {
+        if dsh_target(insn) is .Some(t) {
+            dsh_line(mut st, indent, "call 0x${hex_u64(t)};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "braf" {
+        if dsh_one_reg(insn) is .Some(r) {
+            dsh_line(mut st, indent, "goto (pc + 0x4 + r${r});")
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "bsrf" {
+        if dsh_one_reg(insn) is .Some(r) {
+            dsh_line(mut st, indent, "call (pc + 0x4 + r${r});")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "jmp" || base == "jsr" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Mem) || !(op.mem.kind is .Direct) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let target_reg = "r${op.mem.base}"
+        if base == "jmp" {
+            dsh_line(mut st, indent, "goto ${target_reg};")
+            st.structured = false
+        } else {
+            dsh_line(mut st, indent, "call ${target_reg};")
+        }
+        return
+    }
+    if dsh_is_cond_branch(base) {
+        if dsh_target(insn) is .Some(t) {
+            dsh_line(mut st, indent, "if (${base}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "trapa" || base == "trap" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(pair) = dsh_parse_imm(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if pair.1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dsh_line(mut st, indent, "${base}(0x${hex_u64(pair.0)});")
+        return
+    }
+    if base == "sleep" {
+        dsh_line(mut st, indent, "sleep();")
+        return
+    }
+    if base == "ldtlb" {
+        dsh_line(mut st, indent, "ldtlb();")
+        return
+    }
+    if base == "clrt" {
+        dsh_line(mut st, indent, "sr &= ~0x1;")
+        return
+    }
+    if base == "sett" {
+        dsh_line(mut st, indent, "sr |= 0x1;")
+        return
+    }
+    if base == "clrs" {
+        dsh_line(mut st, indent, "sr &= ~0x2;")
+        return
+    }
+    if base == "sets" {
+        dsh_line(mut st, indent, "sr |= 0x2;")
+        return
+    }
+    if base == "clrmac" {
+        dsh_line(mut st, indent, "mach = 0;")
+        dsh_line(mut st, indent, "macl = 0;")
+        return
+    }
+    if base == "div0u" {
+        dsh_line(mut st, indent, "div0u();")
+        return
+    }
+    if base == "pref" || base == "ocbi" || base == "ocbp" || base == "ocbwb" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Mem) || !(op.mem.kind is .Direct) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dsh_line(mut st, indent, "${base}(r${op.mem.base});")
+        return
+    }
+    if base == "tas" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Mem) || !(op.mem.kind is .Direct) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dsh_line(mut st, indent, "tas_b(r${op.mem.base});")
+        return
+    }
+    if base == "movt" {
+        if dsh_one_reg(insn) is .Some(r) {
+            dsh_line(mut st, indent, "r${r} = (sr & 0x1);")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "mova" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dsh_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(src.kind is .Mem) || !(src.mem.kind is .DispPc) || !(dst.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if insn.target is .Some(t) {
+            dsh_line(mut st, indent, "r${dst.reg} = 0x${hex_u64(t)};")
+        } else {
+            dsh_line(mut st, indent, "r${dst.reg} = pc + 0x${hex_u64(src.mem.disp)};")
+        }
+        return
+    }
+    if base == "movca" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = dsh_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(src.kind is .Reg) || !(dst.kind is .Mem) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(rhs) = dsh_op_expr(src, insn, 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = dsh_op_expr(dst, insn, 4, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dsh_emit_assign_eff(mut st, dst_text, rhs, eff, indent)
+        return
+    }
+    if base == "mov" {
+        dsh_emit_mov(mut st, insn, raw_m, width, indent)
+        return
+    }
+    if base == "ldc" || base == "lds" || base == "stc" || base == "sts" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let is_store = base == "stc" || base == "sts"
+        let is_long = size == 2
+        if is_store {
+            let special = pc_sanitize(ops[0].trim().clone(), DC_MAX_OPERAND)
+            if !dsh_is_special(special) {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(dst) = dsh_parse_op(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if is_long {
+                if !(dst.kind is .Mem) {
+                    dc_comment_insn(mut st, insn, raw_m, indent)
+                    return
+                }
+                let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+                let .Some(dst_text) = dsh_op_expr(dst, insn, 4, mut eff) else {
+                    dc_comment_insn(mut st, insn, raw_m, indent)
+                    return
+                }
+                dsh_emit_assign_eff(mut st, dst_text, special, eff, indent)
+            } else {
+                if !(dst.kind is .Reg) {
+                    dc_comment_insn(mut st, insn, raw_m, indent)
+                    return
+                }
+                dc_emit_assign(mut st, "r${dst.reg}", special, indent)
+            }
+            return
+        }
+        let special = pc_sanitize(ops[1].trim().clone(), DC_MAX_OPERAND)
+        if !dsh_is_special(special) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if is_long {
+            if !(src.kind is .Mem) {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+            let .Some(rhs) = dsh_op_expr(src, insn, 4, mut eff) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dsh_emit_assign_eff(mut st, special, rhs, eff, indent)
+        } else {
+            if !(src.kind is .Reg) {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dc_emit_assign(mut st, special, "r${src.reg}", indent)
+        }
+        return
+    }
+    if raw_m == "cmp/eq" || raw_m == "cmp/hs" || raw_m == "cmp/hi" || raw_m == "cmp/ge"
+        || raw_m == "cmp/gt" || raw_m == "cmp/str" || raw_m == "cmp/pz" || raw_m == "cmp/pl"
+        || raw_m == "tst" || raw_m == "tst.b" || raw_m == "dt" {
+        if dsh_parse_compare(insn) is .Some(cmp) {
+            if cmp.kind is .Dt {
+                dsh_line(mut st, indent, "${cmp.lhs} -= 0x1;")
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if base == "add" || base == "addc" || base == "addv" {
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(a) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dsh_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(b.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = "r${b.reg}"
+        if base == "add" && a.kind is .Imm {
+            if a.imm == 0 {
+                return
+            }
+            if a.imm_neg {
+                dsh_line(mut st, indent, "${dst} -= 0x${hex_u64(a.imm)};")
+            } else {
+                dsh_line(mut st, indent, "${dst} += 0x${hex_u64(a.imm)};")
+            }
+            return
+        }
+        if !(a.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let src = "r${a.reg}"
+        if base == "addc" {
+            dsh_line(mut st, indent, "${dst} += ${src} + (sr & 1);")
+        } else {
+            dsh_line(mut st, indent, "${dst} += ${src};")
+        }
+        return
+    }
+    if base == "sub" || base == "subc" || base == "subv" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = "r${dst_r}"
+        let src = "r${src_r}"
+        if base == "sub" && src_r == dst_r {
+            dc_emit_assign(mut st, dst, "0", indent)
+            return
+        }
+        if base == "subc" {
+            dsh_line(mut st, indent, "${dst} -= ${src} + (sr & 1);")
+        } else {
+            dsh_line(mut st, indent, "${dst} -= ${src};")
+        }
+        return
+    }
+    if base == "and" || base == "or" || base == "xor" {
+        let sym = if base == "and" {
+            "&"
+        } else if base == "or" {
+            "|"
+        } else {
+            "^"
+        }
+        if size == 0 {
+            let .Some(ops) = dsh_split_ops(insn.operands) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if ops.len() != 2 {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(a) = dsh_parse_op(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(b) = dsh_parse_op(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if !(a.kind is .Imm) || !(b.kind is .Mem) {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+            let .Some(dst_text) = dsh_op_expr(b, insn, 1, mut eff) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if a.imm == 0 {
+                if base == "and" {
+                    dsh_emit_assign_eff(mut st, dst_text, "0", eff, indent)
+                }
+                return
+            }
+            dsh_emit_op_assign_eff(mut st, dst_text, sym, dsh_imm_text(a.imm, a.imm_neg), eff, indent)
+            return
+        }
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(a) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dsh_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(b.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = "r${b.reg}"
+        if a.kind is .Imm {
+            if a.imm == 0 {
+                if base == "and" {
+                    dc_emit_assign(mut st, dst, "0", indent)
+                }
+                return
+            }
+            dsh_line(mut st, indent, "${dst} ${sym}= ${dsh_imm_text(a.imm, a.imm_neg)};")
+            return
+        }
+        if !(a.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if a.reg == b.reg {
+            if base == "xor" {
+                dc_emit_assign(mut st, dst, "0", indent)
+            }
+            return
+        }
+        dsh_line(mut st, indent, "${dst} ${sym}= r${a.reg};")
+        return
+    }
+    if base == "not" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, "r${dst_r}", "~r${src_r}", indent)
+        return
+    }
+    if base == "neg" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, "r${dst_r}", "-r${src_r}", indent)
+        return
+    }
+    if base == "negc" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, "r${dst_r}", "-(r${src_r} + (sr & 1))", indent)
+        return
+    }
+    if base == "extu" || base == "exts" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if width != 1 && width != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let cast = if base == "extu" {
+            if width == 1 { "uint8_t" } else { "uint16_t" }
+        } else {
+            if width == 1 { "int8_t" } else { "int16_t" }
+        }
+        dc_emit_assign(mut st, "r${dst_r}", "(${cast})r${src_r}", indent)
+        return
+    }
+    if base == "swap" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = "r${dst_r}"
+        let src = "r${src_r}"
+        if size == 0 {
+            let expr = "(((${src}) & 0xff) << 8) | (((${src}) >> 8) & 0xff) | ((${src}) & 0xffff0000)"
+            dc_emit_assign(mut st, dst, expr, indent)
+        } else if size == 1 {
+            dc_emit_assign(mut st, dst, "((${src}) << 16) | ((${src}) >> 16)", indent)
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "xtrct" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = "r${dst_r}"
+        let src = "r${src_r}"
+        dc_emit_assign(mut st, dst, "((${src}) << 16) | ((${dst}) >> 16)", indent)
+        return
+    }
+    if base == "mul" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if size != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, "macl", "r${src_r} * r${dst_r}", indent)
+        return
+    }
+    if base == "mulu" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let expr = "(r${src_r} & 0xffff) * (r${dst_r} & 0xffff)"
+        dc_emit_assign(mut st, "macl", expr, indent)
+        return
+    }
+    if base == "muls" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dc_emit_assign(mut st, "macl", "(int16_t)r${src_r} * (int16_t)r${dst_r}", indent)
+        return
+    }
+    if base == "dmulu" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let expr = "(uint64_t)r${src_r} * r${dst_r}"
+        dsh_line(mut st, indent, "mach = (${expr}) >> 32;")
+        dsh_line(mut st, indent, "macl = ${expr};")
+        return
+    }
+    if base == "dmuls" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let expr = "(int64_t)(int32_t)r${src_r} * (int32_t)r${dst_r}"
+        dsh_line(mut st, indent, "mach = (${expr}) >> 32;")
+        dsh_line(mut st, indent, "macl = ${expr};")
+        return
+    }
+    if base == "div0s" || base == "div1" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dsh_line(mut st, indent, "${base}(r${src_r}, r${dst_r});")
+        return
+    }
+    if base == "mac" {
+        if size != 1 && size != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(ops) = dsh_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 2 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(a) = dsh_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = dsh_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(a.kind is .Mem) || !(b.kind is .Mem) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let mac_width = dsh_size_bytes(size)
+        let eff = DshEff { pre: Vec.new(), post: Vec.new() }
+        let .Some(lhs) = dsh_op_expr(a, insn, mac_width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = dsh_op_expr(b, insn, mac_width, mut eff) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let cast = if mac_width == 2 { "int16_t" } else { "int64_t" }
+        dsh_emit_eff_pre(mut st, eff, indent)
+        dsh_line(mut st, indent, "mach_macl += (${cast})${lhs} * (${cast})${rhs};")
+        dsh_emit_eff_post(mut st, eff, indent)
+        return
+    }
+    if base == "shad" || base == "shld" {
+        let .Some((src_r, dst_r)) = dsh_reg_pair(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let dst = "r${dst_r}"
+        let src = "r${src_r}"
+        dc_emit_assign(mut st, dst, "${base}(${dst}, ${src})", indent)
+        return
+    }
+    if base == "shll" || base == "shlr" || base == "shal" || base == "shar"
+        || base == "shll2" || base == "shll8" || base == "shll16"
+        || base == "shlr2" || base == "shlr8" || base == "shlr16"
+        || base == "rotl" || base == "rotr" || base == "rotcl" || base == "rotcr" {
+        let .Some(r) = dsh_one_reg(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rn = "r${r}"
+        if base == "shll" || base == "shal" {
+            dsh_line(mut st, indent, "${rn} <<= 0x1;")
+        } else if base == "shlr" || base == "shar" {
+            dsh_line(mut st, indent, "${rn} >>= 0x1;")
+        } else if base == "shll2" {
+            dsh_line(mut st, indent, "${rn} <<= 0x2;")
+        } else if base == "shll8" {
+            dsh_line(mut st, indent, "${rn} <<= 0x8;")
+        } else if base == "shll16" {
+            dsh_line(mut st, indent, "${rn} <<= 0x10;")
+        } else if base == "shlr2" {
+            dsh_line(mut st, indent, "${rn} >>= 0x2;")
+        } else if base == "shlr8" {
+            dsh_line(mut st, indent, "${rn} >>= 0x8;")
+        } else if base == "shlr16" {
+            dsh_line(mut st, indent, "${rn} >>= 0x10;")
+        } else if base == "rotl" {
+            dsh_line(mut st, indent, "${rn} = (${rn} << 1) | (${rn} >> 31);")
+        } else if base == "rotr" {
+            dsh_line(mut st, indent, "${rn} = (${rn} >> 1) | (${rn} << 31);")
+        } else if base == "rotcl" {
+            dsh_line(mut st, indent, "${rn} = (${rn} << 1) | (sr & 1);")
+        } else {
+            dsh_line(mut st, indent, "${rn} = (${rn} >> 1) | ((sr & 1) << 31);")
+        }
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dsh_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 2) else { return .None }
+    if img.info.little_endian {
+        decode_sh(buf.view_of(), addr)
+    } else {
+        decode_sh_be(buf.view_of(), addr)
+    }
+}
+
+priv fn dsh_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "bra" || m == "braf" || m == "jmp" || m == "rts" || m == "rte"
+}
+
+priv fn dsh_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dsh_decode_insn(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "rts" || m == "rte" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "bra" {
+            if dsh_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if dsh_is_cond_branch(m) {
+            if dsh_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                let matched = false
+                if dsh_find_compare(insns.view_of(), last_i) is .Some(cmp) {
+                    let pair = dsh_cmp_pair(cmp)
+                    if m == "bt" || m == "bt/s" {
+                        cond = pair.0
+                        inv_cond = pair.1
+                    } else {
+                        cond = pair.1
+                        inv_cond = pair.0
+                    }
+                    matched = true
+                }
+                if !matched {
+                    cond = m.clone()
+                    inv_cond = dc_not(cond)
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dsh_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dsh_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dsh_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && dsh_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_m68k.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dsh_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dsh_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dsh_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dsh_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dsh_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dsh_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dsh_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dsh_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dsh_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dsh_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dsh_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dsh_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dsh_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dsh_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dsh_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dsh_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dsh_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dsh_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dsh_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dsh_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dsh_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: conditional latch/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dsh_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dsh_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dsh_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dsh_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dsh_decode_block(img, b.addr, b.size)
+        dsh_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dsh_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dsh_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dsh_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dsh_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dsh_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dsh_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dsh_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dsh_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dsh_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dsh_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// SH-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges.
+priv fn dsh_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dsh_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dsh_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dsh_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dsh_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dsh_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dsh_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dsh_dedup_edges(edges) })
+    }
+    out
+}
+
+priv fn dsh_decompile_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Sh) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dsh_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dsh_render_once(img, ctx, f, seed0)
+    let res = dsh_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the SuperH function containing `addr` (convenience wrapper).
+pub fn decompile_sh_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Sh) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    dsh_decompile_function(img, analysis, i)
+}
