@@ -1,0 +1,3216 @@
+/// Motorola M680X (68HC11 / 68HC12 subset) -> ESIL lifter for `m680x.blood`.
+///
+/// Pure and deterministic: one decoded `Instruction` always lifts to the same comma-separated
+/// ESIL expression accepted by `engine.eval_esil` (il.blood). Unsupported (`???`), truncated,
+/// malformed or oversized instructions return `.None`; no input can trap.
+///
+/// Register model (seeded and read through `IlState.regs`):
+/// - `a`, `b` are 8-bit (writes mask `0xff`). `d` is the canonical 16-bit accumulator
+///   `(a << 8) | b`: writes to `a`/`b` update `d` and writes to `d` update `a`/`b`, so a seeded
+///   state should keep all three consistent.
+/// - `x`, `y`, `sp`, `pc` are 16-bit (masked `0xffff`).
+/// - `ccr` is the HC11/HC12 condition-code byte: S `0x80`, X `0x40`, H `0x20`, I `0x10`,
+///   N `0x08`, Z `0x04`, V `0x02`, C `0x01`. Upper S/X bits are preserved unless `tap` loads
+///   the whole register. ALU/logic/compare/shift ops set the flags HC11 defines; H is only
+///   updated by 8-bit add/sub/neg. Branch/bit-branch/load/store instructions do not alter
+///   flags they do not define.
+///
+/// Memory is a flat 16-bit big-endian byte-addressed space (high byte at the lower address;
+/// 16-bit accesses wrap at `0xffff`). Direct operands are zero-extended 8-bit addresses
+/// (`0x00xx`). HC11 indexed operands add an unsigned 8-bit offset to `x`/`y`; CPU12 indexed
+/// operands support signed 5/9/16-bit offsets, auto pre/post increment/decrement, accumulator
+/// and PCR offsets, and bracket indirect forms (dereferenced as big-endian 16-bit pointers).
+/// Post increment/decrement updates the base register after computing the effective address.
+///
+/// Stack convention follows `m6800_lift`: `sp` points at the next free slot; an 8-bit push
+/// stores at `sp` then decrements, a pull pre-increments then loads; a 16-bit push stores the
+/// high byte at `sp - 1` and low byte at `sp` then `sp -= 2`, and a 16-bit pull loads high at
+/// `sp + 1`, low at `sp + 2` then `sp += 2`. `rti` pulls the documented HC11 frame order
+/// `ccr`, `b`, `a`, `x`, `y`, `pc`.
+///
+/// Supported decoder mnemonics include loads/stores (`ldaa`/`ldab`/`ldx`/`ldy`/`lds`/`ldd`,
+/// `staa`/`stab`/`stx`/`sty`/`sts`/`std`), transfers/exchanges/stack (`tab`/`tba`/`tap`/`tpa`/
+/// `xgdx`/`xgdy`/`tsx`/`tsy`/`txs`/`tys`/`psha`/`pshb`/`pula`/`pulb`/`pshx`/`pulx`/`pshy`/
+/// `puly`/`abx`/`aby`/`ins`/`des`/`inx`/`dex`/`iny`/`dey`), 8/16-bit ALU/compare/logic
+/// (`adda`/`addb`/`adca`/`adcb`/`suba`/`subb`/`sbca`/`sbcb`/`cmpa`/`cmpb`/`anda`/`andb`/
+/// `oraa`/`orab`/`eora`/`eorb`/`bita`/`bitb`/`aba`/`sba`/`cba`/`addd`/`subd`/`cpx`/`cpy`),
+/// unary/shift/rotate (`neg`/`com`/`cls` variants), `mul`, `idiv`/`fdiv`/`idivs`/`edivs`,
+/// `emuls`, `emacs`, `daa`, `bset`/`bclr`/`brset`/`brclr`, `movw`/`movb`, CPU12 `maxa`/`mina`/
+/// `emaxd`/`emind`/`tbl`/`etbl`/`revw`, branches/long branches/`bsr`/`jmp`/`jsr`/`call`/
+/// `rts`/`rti`, and `nop`/`test`/`stop`/`wai`/`swi`/`trap` (halt/interrupt/test modes are
+/// modeled as no-ops; `call` pushes only the 16-bit return address and ignores its page byte
+/// because no PPAGE register is modeled; `emacs` uses D times the decoded 16-bit memory word
+/// accumulated into `Y:D` because the decoder emits a plain 16-bit address rather than the
+/// CPU12 X/Y pointer form; `wai`/`wait`/`trap` aliases are accepted).
+///
+/// Scratch registers `__ea` (effective address), `__a`, `__b` (operands), `__c` (carry/borrow),
+/// `__r` (result), `__t`, `__u`, `__v`, `__f` (flag boolean), `__w` (wide temp) are written by
+/// lifts and stay in the resulting `IlState.regs`. Every expression stays well inside
+/// `MAX_IL_STEPS` and `MAX_IL_TOKEN`.
+namespace engine
+
+/// Longest mnemonic accepted.
+priv const M68XL_MAX_MNEMONIC: u64 = 8
+/// Longest operand text accepted; longer text is rejected before scanning.
+priv const M68XL_MAX_TEXT: u64 = 64
+/// Longest single operand text accepted.
+priv const M68XL_MAX_OPERAND: u64 = 32
+
+priv const M68XL_CCR_C: u64 = 0x01
+priv const M68XL_CCR_V: u64 = 0x02
+priv const M68XL_CCR_Z: u64 = 0x04
+priv const M68XL_CCR_N: u64 = 0x08
+priv const M68XL_CCR_I: u64 = 0x10
+priv const M68XL_CCR_H: u64 = 0x20
+priv const M68XL_CCR_X: u64 = 0x40
+priv const M68XL_CCR_S: u64 = 0x80
+
+@derive(Copy, Eq)
+priv enum M68xlKind {
+    Imm
+    Direct
+    Ext
+    Idx
+}
+
+@derive(Copy, Eq)
+priv enum M68xlIdxMode {
+    None
+    Offset
+    Acc
+    Pcr
+    PreInc
+    PreDec
+    PostInc
+    PostDec
+}
+
+/// One parsed M680X operand. `value` holds the immediate value, direct/extended address,
+/// signed wrapped offset, PCR target or auto-increment delta depending on `kind`/`idx`.
+priv struct M68xlOp {
+    kind: M68xlKind
+    bits: u64
+    value: u64
+    indirect: bool
+    idx: M68xlIdxMode
+    base: str
+    acc: str
+}
+
+priv fn m68xl_plain(kind: M68xlKind, bits: u64, value: u64) -> M68xlOp {
+    M68xlOp {
+        kind: kind,
+        bits: bits,
+        value: value,
+        indirect: false,
+        idx: .None,
+        base: "",
+        acc: "",
+    }
+}
+
+priv fn m68xl_idx_op(mode: M68xlIdxMode, indirect: bool, value: u64, base: str, acc: str) -> M68xlOp {
+    M68xlOp {
+        kind: .Idx,
+        bits: 0,
+        value: value,
+        indirect: indirect,
+        idx: mode,
+        base: base.clone(),
+        acc: acc.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token/expression helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// Appends one token to a comma-separated ESIL expression.
+priv fn m68xl_add(out: str, tok: str) -> str {
+    if out.is_empty() {
+        return tok.clone()
+    }
+    let next = out.clone()
+    next.push(",")
+    next.push(tok)
+    next
+}
+
+priv fn m68xl_imm(v: u64) -> str {
+    "0x${hex_u64(v)}"
+}
+
+/// Emits `dst,value,=`.
+priv fn m68xl_set(out: str, dst: str, value: str) -> str {
+    let b = m68xl_add(out, dst)
+    b = m68xl_add(b, value)
+    m68xl_add(b, "=")
+}
+
+priv fn m68xl_set_imm(out: str, dst: str, v: u64) -> str {
+    m68xl_set(out, dst, m68xl_imm(v))
+}
+
+/// Emits `dst,src,mask,&,=`.
+priv fn m68xl_mask_into(out: str, dst: str, src: str, mask: u64) -> str {
+    let b = m68xl_add(out, dst)
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(mask))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+/// Emits `dst = (dst + delta) & 0xffff`.
+priv fn m68xl_reg_add(out: str, reg: str, delta: u64) -> str {
+    let b = m68xl_add(out, reg)
+    b = m68xl_add(b, reg)
+    b = m68xl_add(b, m68xl_imm(delta))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+/// Emits `dst = (__a - __t) & mask`.
+priv fn m68xl_sub_a_t(out: str, dst: str, mask: u64) -> str {
+    let b = m68xl_add(out, dst)
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(mask))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Operand parsing (exact decoder textual forms).
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68xl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn m68xl_hex_n(text: str, n: u64) -> Option<u64> {
+    if text.len() != n || n == 0 || n > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn m68xl_parse_imm(text: str) -> Option<M68xlOp> {
+    if text.len() < 4 || text.byte(0) != '#' || text.byte(1) != '$' {
+        return .None
+    }
+    let digits = text.len() - 2
+    if digits != 2 && digits != 4 {
+        return .None
+    }
+    let .Some(v) = m68xl_hex_n(text[2..text.len()], digits) else { return .None }
+    let bits: u64 = if digits == 2 { 8 } else { 16 }
+    .Some(m68xl_plain(.Imm, bits, v))
+}
+
+priv fn m68xl_parse_dollar(text: str) -> Option<(u64, u64)> {
+    if text.len() < 3 || text.byte(0) != '$' {
+        return .None
+    }
+    let digits = text.len() - 1
+    if digits != 2 && digits != 4 {
+        return .None
+    }
+    let .Some(v) = m68xl_hex_n(text[1..text.len()], digits) else { return .None }
+    let bits: u64 = if digits == 2 { 8 } else { 16 }
+    .Some((v, bits))
+}
+
+priv fn m68xl_parse_offset(left: str) -> Option<u64> {
+    if left == "0" {
+        return .Some(0)
+    }
+    if left.is_empty() {
+        return .Some(0)
+    }
+    if left.len() >= 2 && left.byte(0) == '-' && left.byte(1) == '$' {
+        let digits = left.len() - 2
+        if digits != 2 && digits != 4 {
+            return .None
+        }
+        let .Some(mag) = m68xl_hex_n(left[2..left.len()], digits) else { return .None }
+        return .Some((0x10000 - (mag & 0xffff)) & 0xffff)
+    }
+    if left.byte(0) == '$' {
+        let digits = left.len() - 1
+        if digits != 2 && digits != 4 {
+            return .None
+        }
+        let .Some(v) = m68xl_hex_n(left[1..left.len()], digits) else { return .None }
+        return .Some(v & 0xffff)
+    }
+    .None
+}
+
+priv fn m68xl_auto_base(right: str) -> Option<(str, M68xlIdxMode)> {
+    if right == "+x" {
+        return .Some(("x", .PreInc))
+    }
+    if right == "-x" {
+        return .Some(("x", .PreDec))
+    }
+    if right == "x+" {
+        return .Some(("x", .PostInc))
+    }
+    if right == "x-" {
+        return .Some(("x", .PostDec))
+    }
+    if right == "+y" {
+        return .Some(("y", .PreInc))
+    }
+    if right == "-y" {
+        return .Some(("y", .PreDec))
+    }
+    if right == "y+" {
+        return .Some(("y", .PostInc))
+    }
+    if right == "y-" {
+        return .Some(("y", .PostDec))
+    }
+    if right == "+sp" {
+        return .Some(("sp", .PreInc))
+    }
+    if right == "-sp" {
+        return .Some(("sp", .PreDec))
+    }
+    if right == "sp+" {
+        return .Some(("sp", .PostInc))
+    }
+    if right == "sp-" {
+        return .Some(("sp", .PostDec))
+    }
+    .None
+}
+
+priv fn m68xl_is_base(right: str) -> bool {
+    right == "x" || right == "y" || right == "sp" || right == "pc"
+}
+
+priv fn m68xl_parse_idx_inner(text: str, indirect: bool) -> Option<M68xlOp> {
+    if text.len() == 0 || text.len() > M68XL_MAX_OPERAND {
+        return .None
+    }
+    let comma: i64 = -1
+    let commas: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            comma = i.to_i64()
+            commas += 1
+        }
+        i += 1
+    }
+    if commas != 1 || comma < 0 {
+        return .None
+    }
+    let cpos = comma.to_u64()
+    let left = text[0..cpos].clone()
+    let right = text[cpos + 1..].clone()
+    if right.is_empty() {
+        return .None
+    }
+    if right == "pcr" {
+        if left.len() != 5 || left.byte(0) != '$' {
+            return .None
+        }
+        let .Some(target) = m68xl_hex_n(left[1..5], 4) else { return .None }
+        return .Some(m68xl_idx_op(.Pcr, indirect, target, "", ""))
+    }
+    if m68xl_is_base(right) {
+        if left == "a" || left == "b" || left == "d" {
+            return .Some(m68xl_idx_op(.Acc, indirect, 0, right, left))
+        }
+        let .Some(off) = m68xl_parse_offset(left) else { return .None }
+        return .Some(m68xl_idx_op(.Offset, indirect, off, right, ""))
+    }
+    let .Some(auto_pair) = m68xl_auto_base(right) else { return .None }
+    if left.len() != 1 || !m68xl_is_digit(left.byte(0)) {
+        return .None
+    }
+    let delta = (left.byte(0) - '0').to_u64()
+    if delta < 1 || delta > 8 {
+        return .None
+    }
+    .Some(m68xl_idx_op(auto_pair.1, indirect, delta, auto_pair.0, ""))
+}
+
+/// Parses one decoded operand: `#$xx`/`#$xxxx`, `$xx`, `$xxxx`, HC11/CPU12 indexed forms and
+/// bracketed CPU12 indirect forms.
+priv fn m68xl_parse_op(text: str) -> Option<M68xlOp> {
+    let n = text.len()
+    if n == 0 || n > M68XL_MAX_OPERAND {
+        return .None
+    }
+    let first = text.byte(0)
+    if first == '#' {
+        return m68xl_parse_imm(text)
+    }
+    if first == '[' {
+        if n < 4 || text.byte(n - 1) != ']' {
+            return .None
+        }
+        let inner = text[1..n - 1].clone()
+        if inner.is_empty() || inner.byte(0) == '[' {
+            return .None
+        }
+        return m68xl_parse_idx_inner(inner, true)
+    }
+    if first == '$' {
+        // A '$' operand with a comma is indexed; otherwise direct/extended.
+        let has_comma = false
+        let i: u64 = 0
+        while i < n {
+            if text.byte(i) == ',' {
+                has_comma = true
+                break
+            }
+            i += 1
+        }
+        if has_comma {
+            return m68xl_parse_idx_inner(text, false)
+        }
+        let .Some(pair) = m68xl_parse_dollar(text) else { return .None }
+        if pair.1 == 8 {
+            return .Some(m68xl_plain(.Direct, 8, pair.0))
+        }
+        return .Some(m68xl_plain(.Ext, 16, pair.0))
+    }
+    if first == ',' || first == '-' || first == '[' {
+        return m68xl_parse_idx_inner(text, false)
+    }
+    if first >= '0' && first <= '9' {
+        return m68xl_parse_idx_inner(text, false)
+    }
+    if first == 'a' || first == 'b' || first == 'd' {
+        return m68xl_parse_idx_inner(text, false)
+    }
+    .None
+}
+
+/// Splits a two-operand string at a comma such that both sides parse as valid operands.
+/// Indexed operands contain an internal comma, so every comma position is tried in order.
+priv fn m68xl_split_two_ops(text: str) -> Option<(M68xlOp, M68xlOp)> {
+    if text.len() == 0 || text.len() > M68XL_MAX_TEXT {
+        return .None
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            let left_text = text[0..i].clone()
+            let right_text = text[i + 1..text.len()].clone()
+            let left = m68xl_parse_op(left_text)
+            let right = m68xl_parse_op(right_text)
+            if left is .Some(_) && right is .Some(_) {
+                let .Some(l) = left else { return .None }
+                let .Some(r) = right else { return .None }
+                return .Some((l, r))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Splits `<indexed>,$xx` (used by CPU12 indexed `call`).
+priv fn m68xl_split_idx_d8(text: str) -> Option<(M68xlOp, u64)> {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            let left_text = text[0..i].clone()
+            let right_text = text[i + 1..text.len()].clone()
+            let left = m68xl_parse_op(left_text)
+            let right = m68xl_parse_op(right_text)
+            if left is .Some(_) && right is .Some(_) {
+                let .Some(l) = left else { return .None }
+                let .Some(r) = right else { return .None }
+                if l.kind is .Idx && r.kind is .Direct && r.bits == 8 {
+                    return .Some((l, r.value & 0xff))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Effective addresses and memory/register access.
+// ---------------------------------------------------------------------------------------------
+
+/// Dereferences the 16-bit big-endian pointer at `__ea` back into `__ea`.
+priv fn m68xl_deref16(out: str) -> str {
+    let b = m68xl_add(out, "__u")
+    b = m68xl_add(b, "__ea")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_mask_into(b, "__t", "[__ea]", 0xff)
+    let b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "[__u]")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    m68xl_set(b, "__ea", "__t")
+}
+
+/// Emits tokens computing the 16-bit effective address of `op` into `__ea` (with indexed base
+/// pre/post updates and optional indirect pointer dereference). Returns `.None` for immediates.
+priv fn m68xl_emit_ea(out: str, op: M68xlOp) -> Option<str> {
+    if op.kind is .Imm {
+        return .None
+    }
+    if op.kind is .Direct {
+        return .Some(m68xl_set_imm(out, "__ea", op.value & 0xff))
+    }
+    if op.kind is .Ext {
+        return .Some(m68xl_set_imm(out, "__ea", op.value & 0xffff))
+    }
+    if op.kind is .Idx {
+        let b = out.clone()
+        if op.idx is .Pcr {
+            b = m68xl_set_imm(b, "__ea", op.value & 0xffff)
+        } else if op.idx is .Offset {
+            b = m68xl_add(b, "__ea")
+            b = m68xl_add(b, op.base)
+            b = m68xl_add(b, m68xl_imm(op.value & 0xffff))
+            b = m68xl_add(b, "+")
+            b = m68xl_add(b, m68xl_imm(0xffff))
+            b = m68xl_add(b, "&")
+            b = m68xl_add(b, "=")
+        } else if op.idx is .Acc {
+            let mask: u64 = if op.acc == "d" { 0xffff } else { 0xff }
+            b = m68xl_add(b, "__ea")
+            b = m68xl_add(b, op.base)
+            b = m68xl_add(b, op.acc)
+            b = m68xl_add(b, m68xl_imm(mask))
+            b = m68xl_add(b, "&")
+            b = m68xl_add(b, "+")
+            b = m68xl_add(b, m68xl_imm(0xffff))
+            b = m68xl_add(b, "&")
+            b = m68xl_add(b, "=")
+        } else if op.idx is .PreInc {
+            b = m68xl_reg_add(b, op.base, op.value)
+            b = m68xl_mask_into(b, "__ea", op.base, 0xffff)
+        } else if op.idx is .PreDec {
+            let d = op.value & 0xffff
+            b = m68xl_add(b, op.base)
+            b = m68xl_add(b, op.base)
+            b = m68xl_add(b, m68xl_imm(d))
+            b = m68xl_add(b, "-")
+            b = m68xl_add(b, m68xl_imm(0xffff))
+            b = m68xl_add(b, "&")
+            b = m68xl_add(b, "=")
+            b = m68xl_mask_into(b, "__ea", op.base, 0xffff)
+        } else if op.idx is .PostInc || op.idx is .PostDec {
+            b = m68xl_mask_into(b, "__ea", op.base, 0xffff)
+            if op.idx is .PostInc {
+                b = m68xl_reg_add(b, op.base, op.value)
+            } else {
+                let d = op.value & 0xffff
+                b = m68xl_add(b, op.base)
+                b = m68xl_add(b, op.base)
+                b = m68xl_add(b, m68xl_imm(d))
+                b = m68xl_add(b, "-")
+                b = m68xl_add(b, m68xl_imm(0xffff))
+                b = m68xl_add(b, "&")
+                b = m68xl_add(b, "=")
+            }
+        } else {
+            return .None
+        }
+        if op.indirect {
+            b = m68xl_deref16(b)
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+/// Loads the big-endian 16-bit word at `__ea` into `dst` (masks to 16 bits; clobbers `__t`,`__u`).
+priv fn m68xl_load16_ea(out: str, dst: str) -> str {
+    let b = m68xl_mask_into(out, "__t", "[__ea]", 0xff)
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__ea")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, dst)
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "[__u]")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+/// Stores `src` big-endian at `__ea` (clobbers `__t`,`__u`).
+priv fn m68xl_store16_ea(out: str, src: str) -> str {
+    let b = m68xl_add(out, "__t")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, ">>")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "=[__ea]")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__ea")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, "__t")
+    m68xl_add(b, "=[__u]")
+}
+
+/// Reads an operand (imm/memory) into `dst`, requiring immediate width `bits` (`8` or `16`).
+priv fn m68xl_read_op(out: str, op: M68xlOp, dst: str, bits: u64) -> Option<str> {
+    let mask: u64 = if bits == 16 { 0xffff } else { 0xff }
+    if op.kind is .Imm {
+        if op.bits != bits {
+            return .None
+        }
+        return .Some(m68xl_set_imm(out, dst, op.value & mask))
+    }
+    let b = m68xl_emit_ea(out, op)?
+    if bits == 16 {
+        return .Some(m68xl_load16_ea(b, dst))
+    }
+    .Some(m68xl_mask_into(b, dst, "[__ea]", 0xff))
+}
+
+/// Writes `src` to a memory operand (immediates rejected) at width `bits`.
+priv fn m68xl_write_op(out: str, op: M68xlOp, src: str, bits: u64) -> Option<str> {
+    if op.kind is .Imm {
+        return .None
+    }
+    let b = m68xl_emit_ea(out, op)?
+    if bits == 16 {
+        return .Some(m68xl_store16_ea(b, src))
+    }
+    let b = m68xl_add(b, src)
+    .Some(m68xl_add(b, "=[__ea]"))
+}
+
+/// Reads a register (or `d`) into `dst` masked to its width.
+priv fn m68xl_read_reg(out: str, dst: str, name: str) -> Option<str> {
+    if name == "a" || name == "b" || name == "ccr" {
+        return .Some(m68xl_mask_into(out, dst, name, 0xff))
+    }
+    if name == "d" || name == "x" || name == "y" || name == "sp" || name == "pc" {
+        return .Some(m68xl_mask_into(out, dst, name, 0xffff))
+    }
+    .None
+}
+
+/// Writes `src` to a register, keeping `d` and its `a`/`b` halves in sync.
+priv fn m68xl_write_reg(out: str, name: str, src: str) -> Option<str> {
+    if name == "a" {
+        let b = m68xl_mask_into(out, "a", src, 0xff)
+        let b = m68xl_add(b, "d")
+        b = m68xl_add(b, src)
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, m68xl_imm(8))
+        b = m68xl_add(b, "<<")
+        b = m68xl_add(b, "b")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "|")
+        b = m68xl_add(b, m68xl_imm(0xffff))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "="))
+    }
+    if name == "b" {
+        let b = m68xl_mask_into(out, "b", src, 0xff)
+        let b = m68xl_add(b, "d")
+        b = m68xl_add(b, "a")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, m68xl_imm(8))
+        b = m68xl_add(b, "<<")
+        b = m68xl_add(b, src)
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "|")
+        b = m68xl_add(b, m68xl_imm(0xffff))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "="))
+    }
+    if name == "d" {
+        let b = m68xl_mask_into(out, "d", src, 0xffff)
+        let b = m68xl_add(b, "a")
+        b = m68xl_add(b, src)
+        b = m68xl_add(b, m68xl_imm(8))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        return .Some(m68xl_mask_into(b, "b", src, 0xff))
+    }
+    if name == "ccr" {
+        return .Some(m68xl_mask_into(out, "ccr", src, 0xff))
+    }
+    if name == "x" || name == "y" || name == "sp" || name == "pc" {
+        return .Some(m68xl_mask_into(out, name, src, 0xffff))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flag helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// `ccr = (ccr & ~mask) | (__f * mask)`; `__f` must be 0/1.
+priv fn m68xl_flag_f(out: str, mask: u64) -> str {
+    let b = m68xl_add(out, "ccr")
+    b = m68xl_add(b, "ccr")
+    b = m68xl_add(b, m68xl_imm(0xff ^ mask))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "__f")
+    b = m68xl_add(b, m68xl_imm(mask))
+    b = m68xl_add(b, "*")
+    b = m68xl_add(b, "|")
+    m68xl_add(b, "=")
+}
+
+/// Sets or clears one condition-code bit.
+priv fn m68xl_flag_const(out: str, mask: u64, set: bool) -> str {
+    let b = m68xl_add(out, "ccr")
+    b = m68xl_add(b, "ccr")
+    if set {
+        b = m68xl_add(b, m68xl_imm(mask))
+        b = m68xl_add(b, "|")
+    } else {
+        b = m68xl_add(b, m68xl_imm(0xff ^ mask))
+        b = m68xl_add(b, "&")
+    }
+    m68xl_add(b, "=")
+}
+
+/// Updates N/Z from an 8-bit value token `src`.
+priv fn m68xl_nz8(out: str, src: str) -> str {
+    let b = m68xl_add(out, "__f")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0x80))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_N)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    m68xl_flag_f(b, M68XL_CCR_Z)
+}
+
+/// Updates N/Z from a 16-bit value token `src`.
+priv fn m68xl_nz16(out: str, src: str) -> str {
+    let b = m68xl_add(out, "__f")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_N)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    m68xl_flag_f(b, M68XL_CCR_Z)
+}
+
+/// Updates N/Z from a 32-bit value token `src`.
+priv fn m68xl_nz32(out: str, src: str) -> str {
+    let b = m68xl_add(out, "__f")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0x80000000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_N)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    m68xl_flag_f(b, M68XL_CCR_Z)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arithmetic helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// 8-bit add with carry input in `__c`: operands `__a`,`__b`; result `__r`; flags H,N,Z,V,C.
+priv fn m68xl_add8(out: str) -> str {
+    let b = m68xl_add(out, "__t")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "__c")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "=")
+    let b = m68xl_mask_into(b, "__r", "__t", 0xff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0x0f))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, m68xl_imm(0x0f))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "__c")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0x0f))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_H)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0x80))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_V)
+    m68xl_nz8(b, "__r")
+}
+
+/// 8-bit subtract with borrow input in `__c`: operands `__a`,`__b`; result `__r`; flags H,N,Z,V,C.
+priv fn m68xl_sub8(out: str) -> str {
+    let b = m68xl_add(out, "__t")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "__c")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "=")
+    let b = m68xl_sub_a_t(b, "__r", 0xff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "<")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0x0f))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, m68xl_imm(0x0f))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "__c")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "<")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_H)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0x80))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_V)
+    m68xl_nz8(b, "__r")
+}
+
+/// 16-bit add: operands `__a`,`__b`, carry `__c`; result `__r`; flags N,Z,V,C (H preserved).
+priv fn m68xl_add16(out: str) -> str {
+    let b = m68xl_add(out, "__t")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "__c")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "=")
+    let b = m68xl_mask_into(b, "__r", "__t", 0xffff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_V)
+    m68xl_nz16(b, "__r")
+}
+
+/// 16-bit subtract with borrow input `__c`: operands `__a`,`__b`; result `__r`; N,Z,V,C.
+priv fn m68xl_sub16(out: str) -> str {
+    let b = m68xl_add(out, "__t")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "__c")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "=")
+    let b = m68xl_sub_a_t(b, "__r", 0xffff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "<")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_V)
+    m68xl_nz16(b, "__r")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stack helpers.
+// ---------------------------------------------------------------------------------------------
+
+/// 8-bit push: store low byte of `val` at `sp`, then post-decrement `sp`.
+priv fn m68xl_push8(out: str, val: str) -> str {
+    let b = m68xl_mask_into(out, "__t", val, 0xff)
+    b = m68xl_set(b, "__w", "sp")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "=[__w]")
+    let b = m68xl_add(b, "sp")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+/// 16-bit push: high byte at `sp - 1`, low byte at `sp`, then `sp -= 2`.
+priv fn m68xl_push16(out: str, val: str) -> str {
+    let b = m68xl_add(out, "__u")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, val)
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, ">>")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "=[__u]")
+    b = m68xl_set(b, "__w", "sp")
+    b = m68xl_mask_into(b, "__t", val, 0xff)
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "=[__w]")
+    let b = m68xl_add(b, "sp")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(2))
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+/// 8-bit pull: pre-increment `sp`, load into scratch `dst`.
+priv fn m68xl_pull8(out: str, dst: str) -> str {
+    let b = m68xl_add(out, "sp")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_set(b, "__w", "sp")
+    m68xl_mask_into(b, dst, "[__w]", 0xff)
+}
+
+/// 16-bit pull: load high at `sp + 1`, low at `sp + 2`, then `sp += 2`.
+priv fn m68xl_pull16(out: str, dst: str) -> str {
+    let b = m68xl_add(out, "__u")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_mask_into(b, "__t", "[__u]", 0xff)
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(2))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, dst)
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "[__u]")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "sp")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(2))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small shared emit helpers.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68xl_fallthrough(insn: Instruction) -> u64 {
+    ((insn.addr & 0xffff) + (insn.size & 0xffff)) & 0xffff
+}
+
+priv fn m68xl_parse_target(text: str) -> Option<u64> {
+    if text.len() != 5 || text.byte(0) != '$' {
+        return .None
+    }
+    m68xl_hex_n(text[1..5], 4)
+}
+
+priv fn m68xl_resolve_target(insn: Instruction, text: str) -> Option<u64> {
+    let .Some(parsed) = m68xl_parse_target(text) else { return .None }
+    if insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffff {
+            return .None
+        }
+        return .Some(t)
+    }
+    .Some(parsed)
+}
+
+priv fn m68xl_require_no_ops(insn: Instruction) -> bool {
+    insn.operands.is_empty()
+}
+
+priv fn m68xl_noop_insn(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    .Some("")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loads / stores / transfers.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68xl_lift_load8(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    let b = m68xl_read_op("", op, "__r", 8)?
+    let b = m68xl_write_reg(b, reg_name, "__r")?
+    let b = m68xl_nz8(b, "__r")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_lift_load16(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    let b = m68xl_read_op("", op, "__r", 16)?
+    let b = m68xl_write_reg(b, reg_name, "__r")?
+    let b = m68xl_nz16(b, "__r")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_lift_store8(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    m68xl_write_op("", op, reg_name, 8)
+}
+
+priv fn m68xl_lift_store16(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    m68xl_write_op("", op, reg_name, 16)
+}
+
+priv fn m68xl_lift_transfer8(insn: Instruction, dst: str, src: str) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__r", src, 0xff)
+    let b = m68xl_write_reg(b, dst, "__r")?
+    let b = m68xl_nz8(b, dst)
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_lift_tap(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    .Some(m68xl_mask_into("", "ccr", "a", 0xff))
+}
+
+priv fn m68xl_lift_tpa(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    .Some(m68xl_mask_into("", "a", "ccr", 0xff))
+}
+
+priv fn m68xl_lift_exchange(insn: Instruction, reg_name: str) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__r", "d", 0xffff)
+    let b = m68xl_write_reg(b, "d", reg_name)?
+    m68xl_write_reg(b, reg_name, "__r")
+}
+
+priv fn m68xl_lift_tsx(insn: Instruction, dst: str) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_add("", dst)
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    .Some(m68xl_add(b, "="))
+}
+
+priv fn m68xl_lift_txs(insn: Instruction, src: str) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_add("", "sp")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    .Some(m68xl_add(b, "="))
+}
+
+priv fn m68xl_lift_index_step(insn: Instruction, reg_name: str, dec: bool) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_add("", reg_name)
+    b = m68xl_add(b, reg_name)
+    b = m68xl_add(b, m68xl_imm(1))
+    if dec {
+        b = m68xl_add(b, "-")
+    } else {
+        b = m68xl_add(b, "+")
+    }
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    // INX/DEX/INY/DEY affect Z only, from the 16-bit result.
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, reg_name)
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    .Some(m68xl_flag_f(b, M68XL_CCR_Z))
+}
+
+priv fn m68xl_lift_sp_step(insn: Instruction, dec: bool) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_add("", "sp")
+    b = m68xl_add(b, "sp")
+    b = m68xl_add(b, m68xl_imm(1))
+    if dec {
+        b = m68xl_add(b, "-")
+    } else {
+        b = m68xl_add(b, "+")
+    }
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    .Some(m68xl_add(b, "="))
+}
+
+priv fn m68xl_lift_abx(insn: Instruction, reg_name: str) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_add("", reg_name)
+    b = m68xl_add(b, reg_name)
+    b = m68xl_add(b, "b")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    .Some(m68xl_add(b, "="))
+}
+
+priv fn m68xl_lift_stack(insn: Instruction, kind: u64) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    if kind == 1 {
+        return .Some(m68xl_push8("", "a"))
+    }
+    if kind == 2 {
+        return .Some(m68xl_push8("", "b"))
+    }
+    if kind == 3 {
+        let b = m68xl_pull8("", "__r")
+        return m68xl_write_reg(b, "a", "__r")
+    }
+    if kind == 4 {
+        let b = m68xl_pull8("", "__r")
+        return m68xl_write_reg(b, "b", "__r")
+    }
+    if kind == 5 {
+        return .Some(m68xl_push16("", "x"))
+    }
+    if kind == 6 {
+        let b = m68xl_pull16("", "__r")
+        return m68xl_write_reg(b, "x", "__r")
+    }
+    if kind == 7 {
+        return .Some(m68xl_push16("", "y"))
+    }
+    let b = m68xl_pull16("", "__r")
+    m68xl_write_reg(b, "y", "__r")
+}
+
+// ---------------------------------------------------------------------------------------------
+// ALU / logic / compare.
+// ---------------------------------------------------------------------------------------------
+
+/// 8-bit accumulator ALU. `kind`: 1 add, 2 adc, 3 sub, 4 sbc, 5 cmp, 6 and, 7 or, 8 xor, 9 bit.
+priv fn m68xl_lift_alu8(insn: Instruction, reg_name: str, kind: u64) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if kind >= 6 {
+        let b = m68xl_read_op("", op, "__b", 8)?
+        let b = m68xl_mask_into(b, "__a", reg_name, 0xff)
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        if kind == 6 {
+            b = m68xl_add(b, "__b")
+            b = m68xl_add(b, "&")
+        } else if kind == 7 {
+            b = m68xl_add(b, "__b")
+            b = m68xl_add(b, "|")
+        } else if kind == 8 {
+            b = m68xl_add(b, "__b")
+            b = m68xl_add(b, "^")
+        } else {
+            b = m68xl_add(b, "__b")
+            b = m68xl_add(b, "&")
+        }
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_nz8(b, "__r")
+        let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+        if kind == 9 {
+            return .Some(b)
+        }
+        return m68xl_write_reg(b, reg_name, "__r")
+    }
+    let b = m68xl_read_op("", op, "__b", 8)?
+    let b = m68xl_mask_into(b, "__a", reg_name, 0xff)
+    let b = if kind == 2 {
+        let c = m68xl_add(b, "__c")
+        let c = m68xl_add(c, "ccr")
+        let c = m68xl_add(c, m68xl_imm(1))
+        let c = m68xl_add(c, "&")
+        m68xl_add(c, "=")
+    } else if kind == 4 {
+        let c = m68xl_add(b, "__c")
+        let c = m68xl_add(c, "ccr")
+        let c = m68xl_add(c, m68xl_imm(1))
+        let c = m68xl_add(c, "&")
+        let c = m68xl_add(c, "=")
+        let c = m68xl_add(c, "__c")
+        let c = m68xl_add(c, m68xl_imm(1))
+        let c = m68xl_add(c, "__c")
+        let c = m68xl_add(c, "-")
+        m68xl_add(c, "=")
+    } else {
+        m68xl_set_imm(b, "__c", 0)
+    };
+    let b = if kind == 1 || kind == 2 {
+        m68xl_add8(b)
+    } else {
+        m68xl_sub8(b)
+    };
+    if kind == 5 {
+        return .Some(b)
+    }
+    m68xl_write_reg(b, reg_name, "__r")
+}
+
+/// 16-bit D add/sub. op_sub selects SUBD.
+priv fn m68xl_lift_d_alu(insn: Instruction, op_sub: bool) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    let b = m68xl_read_op("", op, "__b", 16)?
+    let b = m68xl_mask_into(b, "__a", "d", 0xffff)
+    let b = m68xl_set_imm(b, "__c", 0)
+    let b = if op_sub { m68xl_sub16(b) } else { m68xl_add16(b) }
+    m68xl_write_reg(b, "d", "__r")
+}
+
+priv fn m68xl_lift_cmp16(insn: Instruction, reg_name: str) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    let b = m68xl_read_op("", op, "__b", 16)?
+    let b = m68xl_mask_into(b, "__a", reg_name, 0xffff)
+    let b = m68xl_set_imm(b, "__c", 0)
+    .Some(m68xl_sub16(b))
+}
+
+priv fn m68xl_lift_aba(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__b", "b", 0xff)
+    let b = m68xl_mask_into(b, "__a", "a", 0xff)
+    let b = m68xl_set_imm(b, "__c", 0)
+    let b = m68xl_add8(b)
+    m68xl_write_reg(b, "a", "__r")
+}
+
+priv fn m68xl_lift_sba(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__b", "b", 0xff)
+    let b = m68xl_mask_into(b, "__a", "a", 0xff)
+    let b = m68xl_set_imm(b, "__c", 0)
+    let b = m68xl_sub8(b)
+    m68xl_write_reg(b, "a", "__r")
+}
+
+priv fn m68xl_lift_cba(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__b", "b", 0xff)
+    let b = m68xl_mask_into(b, "__a", "a", 0xff)
+    let b = m68xl_set_imm(b, "__c", 0)
+    .Some(m68xl_sub8(b))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Unary / shift / rotate.
+// ---------------------------------------------------------------------------------------------
+
+/// Emits the 8-bit shift/rotate computation on `__a` into `__r` and updates N,Z,V,C.
+/// `kind`: 1 asl, 2 lsr, 3 rol, 4 ror, 5 asr.
+priv fn m68xl_compute_shift(out: str, kind: u64) -> Option<str> {
+    let b = m68xl_mask_into(out, "__c", "ccr", 1)
+    if kind == 1 || kind == 3 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, "<<")
+        if kind == 3 {
+            b = m68xl_add(b, "__c")
+            b = m68xl_add(b, "|")
+        }
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(7))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, "1")
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_C)
+        let b = m68xl_nz8(b, "__r")
+        return m68xl_shift_v(b)
+    }
+    if kind == 2 || kind == 5 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, ">>")
+        if kind == 5 {
+            b = m68xl_add(b, "__a")
+            b = m68xl_add(b, m68xl_imm(0x80))
+            b = m68xl_add(b, "&")
+            b = m68xl_add(b, "|")
+        }
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, "1")
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_C)
+        let b = m68xl_nz8(b, "__r")
+        return m68xl_shift_v(b)
+    }
+    if kind == 4 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, "__c")
+        b = m68xl_add(b, m68xl_imm(7))
+        b = m68xl_add(b, "<<")
+        b = m68xl_add(b, "|")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, "1")
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_C)
+        let b = m68xl_nz8(b, "__r")
+        return m68xl_shift_v(b)
+    }
+    .None
+}
+
+/// Sets V = N xor C after a shift/rotate updated N,C.
+priv fn m68xl_shift_v(out: str) -> Option<str> {
+    let b = m68xl_add(out, "__f")
+    b = m68xl_add(b, "ccr")
+    b = m68xl_add(b, m68xl_imm(M68XL_CCR_N))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "ccr")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "=")
+    .Some(m68xl_flag_f(b, M68XL_CCR_V))
+}
+
+/// Lifts neg/com/inc/dec/tst/clr on an accumulator (`reg_name` nonempty) or memory operand.
+/// `kind`: 1 neg, 2 com, 3 inc, 4 dec, 5 tst, 6 clr, 7 asl, 8 lsr, 9 rol, 10 ror, 11 asr.
+priv fn m68xl_lift_unary(insn: Instruction, reg_name: str, kind: u64) -> Option<str> {
+    let has_reg = !reg_name.is_empty()
+    let b: str = ""
+    if has_reg {
+        if !m68xl_require_no_ops(insn) {
+            return .None
+        }
+        b = m68xl_mask_into("", "__a", reg_name, 0xff)
+    } else {
+        let op = m68xl_parse_op(insn.operands)?
+        if op.kind is .Imm || op.kind is .Direct {
+            return .None
+        }
+        let e = m68xl_emit_ea("", op)?
+        b = m68xl_mask_into(e, "__a", "[__ea]", 0xff)
+    }
+    let b = if kind == 1 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "0")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, "-")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(0))
+        b = m68xl_add(b, "!=")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_C)
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(0x80))
+        b = m68xl_add(b, "==")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_V)
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(0x0f))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, m68xl_imm(0))
+        b = m68xl_add(b, "!=")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_H)
+        m68xl_nz8(b, "__r")
+    } else if kind == 2 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "^")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_const(b, M68XL_CCR_C, true)
+        let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+        m68xl_nz8(b, "__r")
+    } else if kind == 3 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, "+")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(0x7f))
+        b = m68xl_add(b, "==")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_V)
+        m68xl_nz8(b, "__r")
+    } else if kind == 4 {
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, "-")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, m68xl_imm(0x80))
+        b = m68xl_add(b, "==")
+        b = m68xl_add(b, "=")
+        let b = m68xl_flag_f(b, M68XL_CCR_V)
+        m68xl_nz8(b, "__r")
+    } else if kind == 5 {
+        let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+        let b = m68xl_flag_const(b, M68XL_CCR_C, false)
+        m68xl_nz8(b, "__a")
+    } else if kind == 6 {
+        let b = m68xl_set_imm(b, "__r", 0)
+        let b = m68xl_flag_const(b, M68XL_CCR_N, false)
+        let b = m68xl_flag_const(b, M68XL_CCR_Z, true)
+        let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+        m68xl_flag_const(b, M68XL_CCR_C, false)
+    } else if kind == 7 {
+        m68xl_compute_shift(b, 1)?
+    } else if kind == 8 {
+        m68xl_compute_shift(b, 2)?
+    } else if kind == 9 {
+        m68xl_compute_shift(b, 3)?
+    } else if kind == 10 {
+        m68xl_compute_shift(b, 4)?
+    } else {
+        m68xl_compute_shift(b, 5)?
+    };
+    if kind == 5 {
+        return .Some(b)
+    }
+    if has_reg {
+        return m68xl_write_reg(b, reg_name, "__r")
+    }
+    let b = m68xl_add(b, "__r")
+    .Some(m68xl_add(b, "=[__ea]"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multiply / divide / decimal adjust.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68xl_lift_mul(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "a", 0xff)
+    let b = m68xl_mask_into(b, "__b", "b", 0xff)
+    let b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "*")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "d", "__t")?
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(0x80))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    .Some(m68xl_flag_f(b, M68XL_CCR_C))
+}
+
+priv fn m68xl_lift_idiv(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_mask_into(b, "__b", "x", 0xffff)
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "/")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "%")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "x", "__r")?
+    let b = m68xl_write_reg(b, "d", "__u")?
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__r")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_Z)
+    let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_C, false)
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "!")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_set_imm(b, "__r", 0xffff)
+    let b = m68xl_write_reg(b, "x", "__r")?
+    let b = m68xl_set_imm(b, "__u", 0)
+    let b = m68xl_write_reg(b, "d", "__u")?
+    let b = m68xl_flag_const(b, M68XL_CCR_Z, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_C, true)
+    .Some(m68xl_add(b, "}"))
+}
+
+priv fn m68xl_lift_fdiv(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_mask_into(b, "__b", "x", 0xffff)
+    // Normal condition: numerator D < denominator X (implies X != 0).
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "<")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__w")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(16))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "/")
+    b = m68xl_add(b, "=")
+    let b = m68xl_mask_into(b, "__r", "__w", 0xffff)
+    let b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(16))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "%")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "x", "__r")?
+    let b = m68xl_write_reg(b, "d", "__u")?
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__r")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_Z)
+    let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_C, false)
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "!")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_set_imm(b, "__r", 0xffff)
+    let b = m68xl_write_reg(b, "x", "__r")?
+    let b = m68xl_set_imm(b, "__u", 0)
+    let b = m68xl_write_reg(b, "d", "__u")?
+    let b = m68xl_flag_const(b, M68XL_CCR_Z, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_V, true)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "==")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    .Some(m68xl_add(b, "}"))
+}
+
+priv fn m68xl_lift_daa(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "a", 0xff)
+    let b = m68xl_set_imm(b, "__t", 0)
+    let b = m68xl_set_imm(b, "__u", 0)
+    // Low-nibble correction: H set or (A & 0x0f) > 9.
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "ccr")
+    b = m68xl_add(b, m68xl_imm(M68XL_CCR_H))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0x0f))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(9))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_set_imm(b, "__t", 6)
+    let b = m68xl_add(b, "}")
+    // High-nibble correction: C set or original A > 0x99.
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "ccr")
+    b = m68xl_add(b, m68xl_imm(M68XL_CCR_C))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0x99))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(0x60))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, "=")
+    let b = m68xl_set_imm(b, "__u", 1)
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "a", "__r")?
+    let b = m68xl_nz8(b, "__r")
+    let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "=")
+    .Some(m68xl_flag_f(b, M68XL_CCR_C))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bit operations and branches.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68xl_bit_mem_op(text: str) -> Option<M68xlOp> {
+    let op = m68xl_parse_op(text)?
+    if op.kind is .Direct {
+        if op.value > 0xff {
+            return .None
+        }
+        return .Some(op)
+    }
+    if op.kind is .Idx {
+        if op.indirect || op.idx != .Offset || op.value > 0xff {
+            return .None
+        }
+        if op.base == "x" || op.base == "y" {
+            return .Some(op)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Lifts bset/bclr/brset/brclr. `clear` selects bclr/brclr; `branch` selects brset/brclr.
+priv fn m68xl_lift_bit(insn: Instruction, clear: bool, branch: bool) -> Option<str> {
+    let ops = insn.operands
+    let mark: i64 = -1
+    let i: u64 = 0
+    while i + 1 < ops.len() {
+        if ops.byte(i) == ',' && ops.byte(i + 1) == '#' {
+            mark = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if mark < 0 {
+        return .None
+    }
+    let mpos = mark.to_u64()
+    let mem_text = ops[0..mpos].clone()
+    let rest = ops[mpos + 1..ops.len()].clone()
+    let mem_op = m68xl_bit_mem_op(mem_text)?
+    let b = m68xl_emit_ea("", mem_op)?
+    if branch {
+        let comma: i64 = -1
+        let j: u64 = 0
+        while j < rest.len() {
+            if rest.byte(j) == ',' {
+                comma = j.to_i64()
+                break
+            }
+            j += 1
+        }
+        if comma < 0 {
+            return .None
+        }
+        let cpos = comma.to_u64()
+        let mask_text = rest[0..cpos].clone()
+        let target_text = rest[cpos + 1..rest.len()].clone()
+        let mask_op = m68xl_parse_imm(mask_text)?
+        if mask_op.bits != 8 {
+            return .None
+        }
+        let target = m68xl_resolve_target(insn, target_text)?
+        let b = m68xl_mask_into(b, "__r", "[__ea]", 0xff)
+        let b = m68xl_mask_into(b, "__t", "__r", 0xff)
+        let b = m68xl_add(b, "__t")
+        b = m68xl_add(b, "__t")
+        b = m68xl_add(b, m68xl_imm(mask_op.value & 0xff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "__t")
+        if clear {
+            b = m68xl_add(b, m68xl_imm(0))
+        } else {
+            b = m68xl_add(b, m68xl_imm(mask_op.value & 0xff))
+        }
+        b = m68xl_add(b, "==")
+        b = m68xl_add(b, "=")
+        let fall = m68xl_fallthrough(insn)
+        let b = m68xl_set_imm(b, "pc", fall)
+        let b = m68xl_add(b, "__f")
+        b = m68xl_add(b, "?{")
+        let b = m68xl_set_imm(b, "pc", target)
+        return .Some(m68xl_add(b, "}"))
+    }
+    let mask_op = m68xl_parse_imm(rest)?
+    if mask_op.bits != 8 {
+        return .None
+    }
+    let b = m68xl_mask_into(b, "__r", "[__ea]", 0xff)
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__r")
+    if clear {
+        b = m68xl_add(b, m68xl_imm(0xff ^ (mask_op.value & 0xff)))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+    } else {
+        b = m68xl_add(b, m68xl_imm(mask_op.value & 0xff))
+        b = m68xl_add(b, "|")
+        b = m68xl_add(b, m68xl_imm(0xff))
+        b = m68xl_add(b, "&")
+    }
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "=[__ea]")
+    let b = m68xl_nz8(b, "__r")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+/// Maps a short/long branch mnemonic to its condition suffix (`ra`, `rn`, `hi`, ...).
+priv fn m68xl_branch_base(m: str) -> Option<str> {
+    let base: str = ""
+    if m.len() == 4 && m.starts_with("lb") {
+        base = m[2..4].clone()
+    } else if m.len() == 3 && m.starts_with("b") {
+        base = m[1..3].clone()
+    } else {
+        return .None
+    }
+    if base == "ra" || base == "rn" || base == "hi" || base == "ls" || base == "hs"
+        || base == "lo" || base == "ne" || base == "eq" || base == "vc" || base == "vs"
+        || base == "pl" || base == "mi" || base == "ge" || base == "lt" || base == "gt"
+        || base == "le" || base == "cc" || base == "cs" {
+        return .Some(base)
+    }
+    .None
+}
+
+priv fn m68xl_branch_cond(out: str, base: str) -> Option<str> {
+    let b = out.clone()
+    if base == "hi" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(0x05))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "!"))
+    }
+    if base == "ls" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(0x05))
+        return .Some(m68xl_add(b, "&"))
+    }
+    if base == "hs" || base == "cc" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_C))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "!"))
+    }
+    if base == "lo" || base == "cs" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_C))
+        return .Some(m68xl_add(b, "&"))
+    }
+    if base == "ne" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_Z))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "!"))
+    }
+    if base == "eq" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_Z))
+        return .Some(m68xl_add(b, "&"))
+    }
+    if base == "vc" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_V))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "!"))
+    }
+    if base == "vs" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_V))
+        return .Some(m68xl_add(b, "&"))
+    }
+    if base == "pl" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_N))
+        b = m68xl_add(b, "&")
+        return .Some(m68xl_add(b, "!"))
+    }
+    if base == "mi" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_N))
+        return .Some(m68xl_add(b, "&"))
+    }
+    if base == "ge" || base == "lt" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(3))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, "^")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, "&")
+        if base == "ge" {
+            return .Some(m68xl_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    if base == "gt" || base == "le" {
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(M68XL_CCR_Z))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, m68xl_imm(0))
+        b = m68xl_add(b, "!=")
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(3))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, "ccr")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, ">>")
+        b = m68xl_add(b, "^")
+        b = m68xl_add(b, m68xl_imm(1))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "|")
+        if base == "gt" {
+            return .Some(m68xl_add(b, "!"))
+        }
+        return .Some(b)
+    }
+    .None
+}
+
+priv fn m68xl_lift_branch(insn: Instruction, base: str) -> Option<str> {
+    let target = m68xl_resolve_target(insn, insn.operands)?
+    let fall = m68xl_fallthrough(insn)
+    if base == "ra" {
+        return .Some(m68xl_set_imm("", "pc", target))
+    }
+    if base == "rn" {
+        return .Some(m68xl_set_imm("", "pc", fall))
+    }
+    let b = m68xl_set_imm("", "pc", fall)
+    let b = m68xl_branch_cond(b, base)?
+    let b = m68xl_add(b, "?{")
+    let b = m68xl_set_imm(b, "pc", target)
+    .Some(m68xl_add(b, "}"))
+}
+
+priv fn m68xl_lift_bsr(insn: Instruction) -> Option<str> {
+    let target = m68xl_resolve_target(insn, insn.operands)?
+    let ret = m68xl_fallthrough(insn)
+    let b = m68xl_set_imm("", "__r", ret)
+    let b = m68xl_push16(b, "__r")
+    .Some(m68xl_set_imm(b, "pc", target))
+}
+
+priv fn m68xl_lift_jmp(insn: Instruction) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if op.kind is .Imm || op.kind is .Direct {
+        return .None
+    }
+    if op.kind is .Ext {
+        let target = op.value & 0xffff
+        if insn.target is .Some(_) {
+            let .Some(t) = insn.target else { return .None }
+            if t > 0xffff {
+                return .None
+            }
+            return .Some(m68xl_set_imm("", "pc", t))
+        }
+        return .Some(m68xl_set_imm("", "pc", target))
+    }
+    let b = m68xl_emit_ea("", op)?
+    .Some(m68xl_set(b, "pc", "__ea"))
+}
+
+priv fn m68xl_lift_jsr(insn: Instruction) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if op.kind is .Imm {
+        return .None
+    }
+    let ret = m68xl_fallthrough(insn)
+    if op.kind is .Idx {
+        let b = m68xl_emit_ea("", op)?
+        let b = m68xl_set_imm(b, "__r", ret)
+        let b = m68xl_push16(b, "__r")
+        return .Some(m68xl_set(b, "pc", "__ea"))
+    }
+    let target = op.value & 0xffff
+    if op.kind is .Ext && insn.target is .Some(_) {
+        let .Some(t) = insn.target else { return .None }
+        if t > 0xffff {
+            return .None
+        }
+        let b = m68xl_set_imm("", "__r", ret)
+        let b = m68xl_push16(b, "__r")
+        return .Some(m68xl_set_imm(b, "pc", t))
+    }
+    let b = m68xl_set_imm("", "__r", ret)
+    let b = m68xl_push16(b, "__r")
+    .Some(m68xl_set_imm(b, "pc", target))
+}
+
+priv fn m68xl_lift_call(insn: Instruction) -> Option<str> {
+    let ops = insn.operands
+    let comma: i64 = -1
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops.byte(i) == ',' {
+            comma = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if comma < 0 {
+        return .None
+    }
+    // Try every comma split; indexed operands contain an internal comma.
+    let ret = m68xl_fallthrough(insn)
+    let j: u64 = 0
+    while j < ops.len() {
+        if ops.byte(j) == ',' {
+            let left_text = ops[0..j].clone()
+            let right_text = ops[j + 1..ops.len()].clone()
+            let left = m68xl_parse_op(left_text)
+            let right = m68xl_parse_op(right_text)
+            if left is .Some(_) && right is .Some(_) {
+                let .Some(l) = left else { return .None }
+                let .Some(r) = right else { return .None }
+                if r.kind is .Direct && r.bits == 8 {
+                    if l.kind is .Ext && l.bits == 16 {
+                        let target = l.value & 0xffff
+                        let mut_t = target
+                        if insn.target is .Some(_) {
+                            let .Some(t) = insn.target else { return .None }
+                            if t > 0xffff {
+                                return .None
+                            }
+                            mut_t = t
+                        }
+                        let b = m68xl_set_imm("", "__r", ret)
+                        let b = m68xl_push16(b, "__r")
+                        return .Some(m68xl_set_imm(b, "pc", mut_t))
+                    }
+                    if l.kind is .Idx {
+                        if insn.target is .Some(_) {
+                            let .Some(t) = insn.target else { return .None }
+                            if t > 0xffff {
+                                return .None
+                            }
+                        }
+                        let b = m68xl_emit_ea("", l)?
+                        let b = m68xl_set_imm(b, "__r", ret)
+                        let b = m68xl_push16(b, "__r")
+                        return .Some(m68xl_set(b, "pc", "__ea"))
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn m68xl_lift_rts(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_pull16("", "__r")
+    .Some(m68xl_set(b, "pc", "__r"))
+}
+
+priv fn m68xl_lift_rti(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_pull8("", "__r")
+    let b = m68xl_write_reg(b, "ccr", "__r")?
+    let b = m68xl_pull8(b, "__r")
+    let b = m68xl_write_reg(b, "b", "__r")?
+    let b = m68xl_pull8(b, "__r")
+    let b = m68xl_write_reg(b, "a", "__r")?
+    let b = m68xl_pull16(b, "__r")
+    let b = m68xl_write_reg(b, "x", "__r")?
+    let b = m68xl_pull16(b, "__r")
+    let b = m68xl_write_reg(b, "y", "__r")?
+    let b = m68xl_pull16(b, "__r")
+    .Some(m68xl_set(b, "pc", "__r"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// CPU12 moves, max/min, table lookup, multiply/divide extras.
+// ---------------------------------------------------------------------------------------------
+
+priv fn m68xl_lift_mov(insn: Instruction, bits: u64) -> Option<str> {
+    let .Some(pair) = m68xl_split_two_ops(insn.operands) else { return .None }
+    let src = pair.0
+    let dst = pair.1
+    if src.kind is .Direct || dst.kind is .Direct || dst.kind is .Imm {
+        return .None
+    }
+    if src.kind is .Imm && src.bits != bits {
+        return .None
+    }
+    let is_movb = bits == 8
+    if dst.kind is .Ext {
+        if is_movb {
+            if !(src.kind is .Imm || src.kind is .Idx) {
+                return .None
+            }
+        } else if !(src.kind is .Idx) {
+            return .None
+        }
+    } else if dst.kind is .Idx {
+        if is_movb {
+            if !(src.kind is .Idx) {
+                return .None
+            }
+        } else if !(src.kind is .Imm || src.kind is .Ext || src.kind is .Idx) {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let b = m68xl_read_op("", src, "__r", bits)?
+    let b = m68xl_write_op(b, dst, "__r", bits)?
+    let b = if bits == 16 {
+        m68xl_nz16(b, "__r")
+    } else {
+        m68xl_nz8(b, "__r")
+    };
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_lift_maxa(insn: Instruction, op_min: bool) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if op.kind != .Idx {
+        return .None
+    }
+    let b = m68xl_read_op("", op, "__b", 8)?
+    let b = m68xl_mask_into(b, "__a", "a", 0xff)
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    if op_min {
+        b = m68xl_add(b, ">")
+    } else {
+        b = m68xl_add(b, "<")
+    }
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_write_reg(b, "a", "__r")?
+    let b = m68xl_nz8(b, "__r")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_lift_emaxd(insn: Instruction, op_min: bool) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if op.kind != .Idx {
+        return .None
+    }
+    let b = m68xl_read_op("", op, "__b", 16)?
+    let b = m68xl_mask_into(b, "__a", "d", 0xffff)
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__b")
+    if op_min {
+        b = m68xl_add(b, ">")
+    } else {
+        b = m68xl_add(b, "<")
+    }
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_nz16(b, "__r")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_load16_at(out: str, addr_reg: str, dst: str) -> str {
+    let b = m68xl_mask_into(out, "__t", "[${addr_reg}]", 0xff)
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, addr_reg)
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    b = m68xl_add(b, dst)
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "[__w]")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+priv fn m68xl_lift_tbl(insn: Instruction, wide: bool) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if op.kind != .Idx {
+        return .None
+    }
+    let b = m68xl_emit_ea("", op)?
+    if wide {
+        // ETBL: D = M16(ea) + B * (M16(ea+2) - M16(ea)).
+        let b = m68xl_load16_at(b, "__ea", "__a")
+        let b = m68xl_add(b, "__u")
+        b = m68xl_add(b, "__ea")
+        b = m68xl_add(b, m68xl_imm(2))
+        b = m68xl_add(b, "+")
+        b = m68xl_add(b, m68xl_imm(0xffff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_load16_at(b, "__u", "__b")
+        let b = m68xl_mask_into(b, "__v", "b", 0xff)
+        let b = m68xl_add(b, "__r")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, "__v")
+        b = m68xl_add(b, "__b")
+        b = m68xl_add(b, "__a")
+        b = m68xl_add(b, "-")
+        b = m68xl_add(b, "*")
+        b = m68xl_add(b, "+")
+        b = m68xl_add(b, m68xl_imm(0xffff))
+        b = m68xl_add(b, "&")
+        b = m68xl_add(b, "=")
+        let b = m68xl_write_reg(b, "d", "__r")?
+        let b = m68xl_nz16(b, "__r")
+        return .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+    }
+    // TBL: A = M(ea) + B * (M(ea+1) - M(ea)).
+    let b = m68xl_mask_into(b, "__a", "[__ea]", 0xff)
+    let b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__ea")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_mask_into(b, "__t", "[__u]", 0xff)
+    let b = m68xl_mask_into(b, "__v", "b", 0xff)
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, "*")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "a", "__r")?
+    let b = m68xl_nz8(b, "__r")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_lift_revw(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(8))
+    b = m68xl_add(b, ">>")
+    b = m68xl_add(b, m68xl_imm(0xff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    m68xl_write_reg(b, "d", "__r")
+}
+
+/// Sign-extends a 16-bit token `src` to a 32-bit signed value in `dst`.
+priv fn m68xl_sext16(out: str, dst: str, src: str) -> str {
+    let b = m68xl_add(out, "__v")
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, m68xl_imm(0xffff0000))
+    b = m68xl_add(b, "*")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, dst)
+    b = m68xl_add(b, src)
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+priv fn m68xl_lift_lsrd(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, "1")
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, ">>")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_nz16(b, "__r")
+    m68xl_shift_v(b)
+}
+
+priv fn m68xl_lift_asld(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_C)
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(1))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_nz16(b, "__r")
+    m68xl_shift_v(b)
+}
+
+priv fn m68xl_lift_emuls(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_mask_into(b, "__b", "y", 0xffff)
+    let b = m68xl_sext16(b, "__t", "__a")
+    let b = m68xl_sext16(b, "__u", "__b")
+    let b = m68xl_add(b, "__w")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "*")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(16))
+    b = m68xl_add(b, ">>")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "y", "__r")?
+    let b = m68xl_nz32(b, "__w")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    .Some(m68xl_flag_f(b, M68XL_CCR_C))
+}
+
+priv fn m68xl_lift_emacs(insn: Instruction) -> Option<str> {
+    let op = m68xl_parse_op(insn.operands)?
+    if op.kind != .Ext || op.bits != 16 {
+        return .None
+    }
+    let b = m68xl_read_op("", op, "__b", 16)?
+    let b = m68xl_mask_into(b, "__a", "d", 0xffff)
+    // Approximation: Y:D = (old Y:D + (signed D * signed M)) & 0xffffffff.
+    let b = m68xl_sext16(b, "__t", "__a")
+    let b = m68xl_sext16(b, "__u", "__b")
+    let b = m68xl_add(b, "__w")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "*")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "y")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(16))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "d")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, "+")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__v")
+    b = m68xl_add(b, m68xl_imm(16))
+    b = m68xl_add(b, ">>")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "y", "__r")?
+    let b = m68xl_nz32(b, "__v")
+    .Some(m68xl_flag_const(b, M68XL_CCR_V, false))
+}
+
+priv fn m68xl_neg16(out: str, dst: str) -> str {
+    let b = m68xl_add(out, dst)
+    b = m68xl_add(b, m68xl_imm(0x10000))
+    b = m68xl_add(b, dst)
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+priv fn m68xl_neg32(out: str, dst: str) -> str {
+    let b = m68xl_add(out, dst)
+    b = m68xl_add(b, m68xl_imm(0x100000000))
+    b = m68xl_add(b, dst)
+    b = m68xl_add(b, "-")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    m68xl_add(b, "=")
+}
+
+priv fn m68xl_lift_idivs(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    let b = m68xl_mask_into("", "__a", "d", 0xffff)
+    let b = m68xl_mask_into(b, "__b", "x", 0xffff)
+    // __f = dividend sign, __g = divisor sign, __x = quotient sign.
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__a")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__x")
+    b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "=")
+    let b = m68xl_set(b, "__u", "__a")
+    let b = m68xl_set(b, "__t", "__b")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg16(b, "__u")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg16(b, "__t")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__w")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "/")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "%")
+    b = m68xl_add(b, "=")
+    // Overflow into __g before quotient sign is applied.
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0x7fff))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__x")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__x")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg16(b, "__w")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg16(b, "__r")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_write_reg(b, "x", "__w")?
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_nz16(b, "__w")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_V)
+    let b = m68xl_flag_const(b, M68XL_CCR_C, false)
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "!")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_set_imm(b, "__w", 0xffff)
+    let b = m68xl_write_reg(b, "x", "__w")?
+    let b = m68xl_set_imm(b, "__r", 0)
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_flag_const(b, M68XL_CCR_Z, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_V, false)
+    let b = m68xl_flag_const(b, M68XL_CCR_C, true)
+    .Some(m68xl_add(b, "}"))
+}
+
+priv fn m68xl_lift_edivs(insn: Instruction) -> Option<str> {
+    if !m68xl_require_no_ops(insn) {
+        return .None
+    }
+    // __w = raw 32-bit (Y:D), __b = raw 16-bit X.
+    let b = m68xl_add("", "__w")
+    b = m68xl_add(b, "y")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(16))
+    b = m68xl_add(b, "<<")
+    b = m68xl_add(b, "d")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "|")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_mask_into(b, "__b", "x", 0xffff)
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0x80000000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "__b")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__x")
+    b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "^")
+    b = m68xl_add(b, "=")
+    let b = m68xl_set(b, "__u", "__w")
+    let b = m68xl_set(b, "__t", "__b")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg32(b, "__u")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg16(b, "__t")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, m68xl_imm(0))
+    b = m68xl_add(b, "!=")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__w")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "/")
+    b = m68xl_add(b, m68xl_imm(0xffffffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__r")
+    b = m68xl_add(b, "__u")
+    b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "%")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    // Overflow (signed 16-bit quotient) into __g.
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0x7fff))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "__x")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0x8000))
+    b = m68xl_add(b, ">")
+    b = m68xl_add(b, "=")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__x")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg32(b, "__w")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_neg16(b, "__r")
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__t")
+    b = m68xl_add(b, "__w")
+    b = m68xl_add(b, m68xl_imm(0xffff))
+    b = m68xl_add(b, "&")
+    b = m68xl_add(b, "=")
+    let b = m68xl_write_reg(b, "y", "__t")?
+    let b = m68xl_write_reg(b, "d", "__r")?
+    let b = m68xl_nz16(b, "__t")
+    let b = m68xl_add(b, "__f")
+    b = m68xl_add(b, "__g")
+    b = m68xl_add(b, "=")
+    let b = m68xl_flag_f(b, M68XL_CCR_V)
+    let b = m68xl_flag_const(b, M68XL_CCR_C, false)
+    let b = m68xl_add(b, "}")
+    let b = m68xl_add(b, "__v")
+    b = m68xl_add(b, "!")
+    b = m68xl_add(b, "?{")
+    let b = m68xl_flag_const(b, M68XL_CCR_C, true)
+    .Some(m68xl_add(b, "}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Entry points.
+// ---------------------------------------------------------------------------------------------
+
+/// Lifts one decoded M680X instruction to an ESIL expression for `eval_esil`.
+/// Returns `.None` for unsupported/illegal/malformed instructions (never traps).
+pub fn lift_m680x(insn: Instruction) -> Option<str> {
+    let m = insn.mnemonic
+    if m.is_empty() || m.len() > M68XL_MAX_MNEMONIC {
+        return .None
+    }
+    if insn.operands.len() > M68XL_MAX_TEXT {
+        return .None
+    }
+    if insn.size == 0 || insn.size > 5 {
+        return .None
+    }
+    if m == "???" {
+        return .None
+    }
+    if m == "nop" || m == "test" || m == "stop" || m == "wai" || m == "wait"
+        || m == "swi" || m == "trap" {
+        return m68xl_noop_insn(insn)
+    }
+    if m == "lsrd" {
+        return m68xl_lift_lsrd(insn)
+    }
+    if m == "asld" {
+        return m68xl_lift_asld(insn)
+    }
+    if m == "idiv" {
+        return m68xl_lift_idiv(insn)
+    }
+    if m == "fdiv" {
+        return m68xl_lift_fdiv(insn)
+    }
+    if m == "idivs" {
+        return m68xl_lift_idivs(insn)
+    }
+    if m == "edivs" {
+        return m68xl_lift_edivs(insn)
+    }
+    if m == "emuls" {
+        return m68xl_lift_emuls(insn)
+    }
+    if m == "emacs" {
+        return m68xl_lift_emacs(insn)
+    }
+    if m == "mul" {
+        return m68xl_lift_mul(insn)
+    }
+    if m == "daa" {
+        return m68xl_lift_daa(insn)
+    }
+    if m == "tap" {
+        return m68xl_lift_tap(insn)
+    }
+    if m == "tpa" {
+        return m68xl_lift_tpa(insn)
+    }
+    if m == "tab" {
+        return m68xl_lift_transfer8(insn, "b", "a")
+    }
+    if m == "tba" {
+        return m68xl_lift_transfer8(insn, "a", "b")
+    }
+    if m == "xgdx" {
+        return m68xl_lift_exchange(insn, "x")
+    }
+    if m == "xgdy" {
+        return m68xl_lift_exchange(insn, "y")
+    }
+    if m == "tsx" {
+        return m68xl_lift_tsx(insn, "x")
+    }
+    if m == "tsy" {
+        return m68xl_lift_tsx(insn, "y")
+    }
+    if m == "txs" {
+        return m68xl_lift_txs(insn, "x")
+    }
+    if m == "tys" {
+        return m68xl_lift_txs(insn, "y")
+    }
+    if m == "inx" {
+        return m68xl_lift_index_step(insn, "x", false)
+    }
+    if m == "dex" {
+        return m68xl_lift_index_step(insn, "x", true)
+    }
+    if m == "iny" {
+        return m68xl_lift_index_step(insn, "y", false)
+    }
+    if m == "dey" {
+        return m68xl_lift_index_step(insn, "y", true)
+    }
+    if m == "ins" {
+        return m68xl_lift_sp_step(insn, false)
+    }
+    if m == "des" {
+        return m68xl_lift_sp_step(insn, true)
+    }
+    if m == "abx" {
+        return m68xl_lift_abx(insn, "x")
+    }
+    if m == "aby" {
+        return m68xl_lift_abx(insn, "y")
+    }
+    if m == "clc" {
+        if !m68xl_require_no_ops(insn) { return .None }
+        return .Some(m68xl_flag_const("", M68XL_CCR_C, false))
+    }
+    if m == "sec" {
+        if !m68xl_require_no_ops(insn) { return .None }
+        return .Some(m68xl_flag_const("", M68XL_CCR_C, true))
+    }
+    if m == "cli" {
+        if !m68xl_require_no_ops(insn) { return .None }
+        return .Some(m68xl_flag_const("", M68XL_CCR_I, false))
+    }
+    if m == "sei" {
+        if !m68xl_require_no_ops(insn) { return .None }
+        return .Some(m68xl_flag_const("", M68XL_CCR_I, true))
+    }
+    if m == "clv" {
+        if !m68xl_require_no_ops(insn) { return .None }
+        return .Some(m68xl_flag_const("", M68XL_CCR_V, false))
+    }
+    if m == "sev" {
+        if !m68xl_require_no_ops(insn) { return .None }
+        return .Some(m68xl_flag_const("", M68XL_CCR_V, true))
+    }
+    if m == "psha" {
+        return m68xl_lift_stack(insn, 1)
+    }
+    if m == "pshb" {
+        return m68xl_lift_stack(insn, 2)
+    }
+    if m == "pula" {
+        return m68xl_lift_stack(insn, 3)
+    }
+    if m == "pulb" {
+        return m68xl_lift_stack(insn, 4)
+    }
+    if m == "pshx" {
+        return m68xl_lift_stack(insn, 5)
+    }
+    if m == "pulx" {
+        return m68xl_lift_stack(insn, 6)
+    }
+    if m == "pshy" {
+        return m68xl_lift_stack(insn, 7)
+    }
+    if m == "puly" {
+        return m68xl_lift_stack(insn, 8)
+    }
+    if m == "rts" {
+        return m68xl_lift_rts(insn)
+    }
+    if m == "rti" {
+        return m68xl_lift_rti(insn)
+    }
+    if m == "revw" {
+        return m68xl_lift_revw(insn)
+    }
+    if m == "bset" {
+        return m68xl_lift_bit(insn, false, false)
+    }
+    if m == "bclr" {
+        return m68xl_lift_bit(insn, true, false)
+    }
+    if m == "brset" {
+        return m68xl_lift_bit(insn, false, true)
+    }
+    if m == "brclr" {
+        return m68xl_lift_bit(insn, true, true)
+    }
+    if m == "bsr" {
+        return m68xl_lift_bsr(insn)
+    }
+    if m == "jmp" {
+        return m68xl_lift_jmp(insn)
+    }
+    if m == "jsr" {
+        return m68xl_lift_jsr(insn)
+    }
+    if m == "call" {
+        return m68xl_lift_call(insn)
+    }
+    if m68xl_branch_base(m) is .Some(_) {
+        let .Some(base) = m68xl_branch_base(m) else { return .None }
+        return m68xl_lift_branch(insn, base)
+    }
+    if m == "ldaa" {
+        return m68xl_lift_load8(insn, "a")
+    }
+    if m == "ldab" {
+        return m68xl_lift_load8(insn, "b")
+    }
+    if m == "ldx" {
+        return m68xl_lift_load16(insn, "x")
+    }
+    if m == "ldy" {
+        return m68xl_lift_load16(insn, "y")
+    }
+    if m == "lds" {
+        return m68xl_lift_load16(insn, "sp")
+    }
+    if m == "ldd" {
+        return m68xl_lift_load16(insn, "d")
+    }
+    if m == "staa" {
+        return m68xl_lift_store8(insn, "a")
+    }
+    if m == "stab" {
+        return m68xl_lift_store8(insn, "b")
+    }
+    if m == "stx" {
+        return m68xl_lift_store16(insn, "x")
+    }
+    if m == "sty" {
+        return m68xl_lift_store16(insn, "y")
+    }
+    if m == "sts" {
+        return m68xl_lift_store16(insn, "sp")
+    }
+    if m == "std" {
+        return m68xl_lift_store16(insn, "d")
+    }
+    if m == "adda" {
+        return m68xl_lift_alu8(insn, "a", 1)
+    }
+    if m == "addb" {
+        return m68xl_lift_alu8(insn, "b", 1)
+    }
+    if m == "adca" {
+        return m68xl_lift_alu8(insn, "a", 2)
+    }
+    if m == "adcb" {
+        return m68xl_lift_alu8(insn, "b", 2)
+    }
+    if m == "suba" {
+        return m68xl_lift_alu8(insn, "a", 3)
+    }
+    if m == "subb" {
+        return m68xl_lift_alu8(insn, "b", 3)
+    }
+    if m == "sbca" {
+        return m68xl_lift_alu8(insn, "a", 4)
+    }
+    if m == "sbcb" {
+        return m68xl_lift_alu8(insn, "b", 4)
+    }
+    if m == "cmpa" {
+        return m68xl_lift_alu8(insn, "a", 5)
+    }
+    if m == "cmpb" {
+        return m68xl_lift_alu8(insn, "b", 5)
+    }
+    if m == "anda" {
+        return m68xl_lift_alu8(insn, "a", 6)
+    }
+    if m == "andb" {
+        return m68xl_lift_alu8(insn, "b", 6)
+    }
+    if m == "oraa" {
+        return m68xl_lift_alu8(insn, "a", 7)
+    }
+    if m == "orab" {
+        return m68xl_lift_alu8(insn, "b", 7)
+    }
+    if m == "eora" {
+        return m68xl_lift_alu8(insn, "a", 8)
+    }
+    if m == "eorb" {
+        return m68xl_lift_alu8(insn, "b", 8)
+    }
+    if m == "bita" {
+        return m68xl_lift_alu8(insn, "a", 9)
+    }
+    if m == "bitb" {
+        return m68xl_lift_alu8(insn, "b", 9)
+    }
+    if m == "aba" {
+        return m68xl_lift_aba(insn)
+    }
+    if m == "sba" {
+        return m68xl_lift_sba(insn)
+    }
+    if m == "cba" {
+        return m68xl_lift_cba(insn)
+    }
+    if m == "addd" {
+        return m68xl_lift_d_alu(insn, false)
+    }
+    if m == "subd" {
+        return m68xl_lift_d_alu(insn, true)
+    }
+    if m == "cpx" {
+        return m68xl_lift_cmp16(insn, "x")
+    }
+    if m == "cpy" {
+        return m68xl_lift_cmp16(insn, "y")
+    }
+    if m == "nega" {
+        return m68xl_lift_unary(insn, "a", 1)
+    }
+    if m == "negb" {
+        return m68xl_lift_unary(insn, "b", 1)
+    }
+    if m == "neg" {
+        return m68xl_lift_unary(insn, "", 1)
+    }
+    if m == "coma" {
+        return m68xl_lift_unary(insn, "a", 2)
+    }
+    if m == "comb" {
+        return m68xl_lift_unary(insn, "b", 2)
+    }
+    if m == "com" {
+        return m68xl_lift_unary(insn, "", 2)
+    }
+    if m == "inca" {
+        return m68xl_lift_unary(insn, "a", 3)
+    }
+    if m == "incb" {
+        return m68xl_lift_unary(insn, "b", 3)
+    }
+    if m == "inc" {
+        return m68xl_lift_unary(insn, "", 3)
+    }
+    if m == "deca" {
+        return m68xl_lift_unary(insn, "a", 4)
+    }
+    if m == "decb" {
+        return m68xl_lift_unary(insn, "b", 4)
+    }
+    if m == "dec" {
+        return m68xl_lift_unary(insn, "", 4)
+    }
+    if m == "tsta" {
+        return m68xl_lift_unary(insn, "a", 5)
+    }
+    if m == "tstb" {
+        return m68xl_lift_unary(insn, "b", 5)
+    }
+    if m == "tst" {
+        return m68xl_lift_unary(insn, "", 5)
+    }
+    if m == "clra" {
+        return m68xl_lift_unary(insn, "a", 6)
+    }
+    if m == "clrb" {
+        return m68xl_lift_unary(insn, "b", 6)
+    }
+    if m == "clr" {
+        return m68xl_lift_unary(insn, "", 6)
+    }
+    if m == "asla" {
+        return m68xl_lift_unary(insn, "a", 7)
+    }
+    if m == "aslb" {
+        return m68xl_lift_unary(insn, "b", 7)
+    }
+    if m == "asl" {
+        return m68xl_lift_unary(insn, "", 7)
+    }
+    if m == "lsra" {
+        return m68xl_lift_unary(insn, "a", 8)
+    }
+    if m == "lsrb" {
+        return m68xl_lift_unary(insn, "b", 8)
+    }
+    if m == "lsr" {
+        return m68xl_lift_unary(insn, "", 8)
+    }
+    if m == "rola" {
+        return m68xl_lift_unary(insn, "a", 9)
+    }
+    if m == "rolb" {
+        return m68xl_lift_unary(insn, "b", 9)
+    }
+    if m == "rol" {
+        return m68xl_lift_unary(insn, "", 9)
+    }
+    if m == "rora" {
+        return m68xl_lift_unary(insn, "a", 10)
+    }
+    if m == "rorb" {
+        return m68xl_lift_unary(insn, "b", 10)
+    }
+    if m == "ror" {
+        return m68xl_lift_unary(insn, "", 10)
+    }
+    if m == "asra" {
+        return m68xl_lift_unary(insn, "a", 11)
+    }
+    if m == "asrb" {
+        return m68xl_lift_unary(insn, "b", 11)
+    }
+    if m == "asr" {
+        return m68xl_lift_unary(insn, "", 11)
+    }
+    if m == "movw" {
+        return m68xl_lift_mov(insn, 16)
+    }
+    if m == "movb" {
+        return m68xl_lift_mov(insn, 8)
+    }
+    if m == "maxa" {
+        return m68xl_lift_maxa(insn, false)
+    }
+    if m == "mina" {
+        return m68xl_lift_maxa(insn, true)
+    }
+    if m == "emaxd" {
+        return m68xl_lift_emaxd(insn, false)
+    }
+    if m == "emind" {
+        return m68xl_lift_emaxd(insn, true)
+    }
+    if m == "tbl" {
+        return m68xl_lift_tbl(insn, false)
+    }
+    if m == "etbl" {
+        return m68xl_lift_tbl(insn, true)
+    }
+    .None
+}
+
+/// Decodes and lifts one M680X instruction at `addr` from `img` (`.None` when undecodable or
+/// unsupported). Uses `read_upto` so a truncated final instruction is `.None`, not a trap.
+pub fn lift_m680x_at(img: Image, addr: u64) -> Option<str> {
+    let .Some(buf) = img.read_upto(addr, 5) else { return .None }
+    let .Some(insn) = decode_m680x(buf.view_of(), addr) else { return .None }
+    lift_m680x(insn)
+}
