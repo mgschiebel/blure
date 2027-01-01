@@ -466,6 +466,23 @@ Parallel after Wave 1 integration; briefs to be written:
 | WS-43.14 | `WS-43.14-mcp-integration-vii.md` | MCP lift/open_raw for Wave 43 archs (194 tools) | DONE |
 | WS-43.15 | `WS-43.15-emulate-new-archs-iii.md` | 8 Wave 43 archs wired into `emulate_any` | DONE |
 
+### Wave 44 — Integration VIII, Phase 2 depth batch (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-44.1 | `WS-44.1-engine-integration-ix.md` | Dispatch for XCore/M680X | DONE |
+| WS-44.2 | `WS-44.2-xcore-lift.md` | XMOS XCore ESIL lifter | DONE |
+| WS-44.3 | `WS-44.3-m680x-lift.md` | Motorola M680X ESIL lifter | DONE |
+| WS-44.4 | `WS-44.4-m6809-assembler.md` | Motorola 6809 mini assembler | DONE |
+| WS-44.5 | `WS-44.5-m65816-assembler.md` | WDC 65816 mini assembler | DONE |
+| WS-44.6 | `WS-44.6-m6800-assembler.md` | Motorola 6800 mini assembler | DONE |
+| WS-44.7 | `WS-44.7-tui-preferences-pane.md` | TUI Preferences pane + config prefs helpers | DONE |
+| WS-44.8 | `WS-44.8-plugin-host.md` | Native capability-scoped plugin host (`plugin_host.blood`) | DONE |
+| WS-44.9 | `WS-44.9-wasm-decompile-quality.md` | WASM decompiler expression/call quality pass | DONE |
+| WS-44.10 | `WS-44.10-mcp-integration-viii.md` | MCP assembler tools, xcore/m680x lift/open_raw, core debug tools (199 tools) | DONE |
+| WS-44.11 | `WS-44.11-tui-integration-vii.md` | TUI raw xcore/m680x + `:asm` 6809/65816/6800 | DONE |
+| WS-44.12 | `WS-44.12-emulate-xcore-m680x.md` | XCore/M680X in `emulate_any` | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

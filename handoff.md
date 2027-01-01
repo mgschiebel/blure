@@ -9,15 +9,15 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-43 integrated on `main` (post-v0.5.0); Wave 43 is the latest integrated wave.
+- Waves 25-44 integrated on `main` (post-v0.5.0); Wave 44 is the latest integrated wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-43 are post-v0.5.0 on main.
-- Gates passing after Wave 43: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3149 tests**), both binaries build, both headless PTY scripts pass, corpus
+  (waves 33-34). Waves 35-44 are post-v0.5.0 on main.
+- Gates passing after Wave 44: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3240 tests**), both binaries build, both headless PTY scripts pass, corpus
   (20 fixtures, 122 checks) + parser fuzz (480 mutations) + MCP malformed-arg fuzz
-  (194 tools, 1199 calls, server alive/state unchanged) + secret scan (1055 files) pass.
-- MCP catalog: **194 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  (199 tools, 1231 calls, server alive/state unchanged) + secret scan (1085 files) pass.
+- MCP catalog: **199 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr

@@ -123,12 +123,13 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (194 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (199 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`, `tools_extra.blood`,
 `tools_more.blood`, `tools_wave27.blood`, `tools_wave29.blood`, `tools_wave30.blood`,
 `tools_wave31.blood`, `tools_wave32.blood`, `tools_wave33.blood`, `tools_wave34.blood`,
 `tools_wave35.blood`, `tools_wave36.blood`, `tools_wave37.blood`, `tools_wave38.blood`,
-`tools_wave39.blood`, `tools_wave42.blood`, `tools_live_debug.blood` and `types_tools.blood`.
+`tools_wave39.blood`, `tools_wave42.blood`, `tools_wave44.blood`, `tools_live_debug.blood` and
+`types_tools.blood`.
 Group new tools by domain in separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...)
 to keep parallel workstreams conflict-free.
 

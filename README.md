@@ -20,7 +20,7 @@ for the full scope, phases, and workstreams.
 > EBC/Hexagon/TMS320/TriCore/VAX/XCore/M680X + JVM + .NET CIL decoders with ESIL lifters for
 > dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
-> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 194 structured tools,
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 199 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
 > metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
 
@@ -49,8 +49,8 @@ for the full scope, phases, and workstreams.
   architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/
   SuperH/MSP430/XAP/i8080/H8/300H/6809/V810/SPC700/6800/65816/RL78/H8/500/MCS-96/OR1K/LoongArch/
   Xtensa/CHIP-8/i4004/eBPF/Alpha/RX/Propeller/M*CORE/ARC/C166/CR16/EBC/Hexagon/TMS320/TriCore/
-  VAX) and bounded multi-arch emulation (`emulate_any`); 6502/Z80/8051/AVR/m68k mini
-  assemblers; multi-arch switch-table recovery
+  VAX/XCore/M680X) and bounded multi-arch emulation (`emulate_any`); 6502/Z80/8051/AVR/m68k/
+  6809/65816/6800 mini assemblers; capability-scoped native plugin host; multi-arch switch-table recovery
   (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC, exposed via `switch_tables`);
   pseudo-C decompilers (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/M68K/WASM)
   with CFG structuring, type recovery and expression simplification; static analysis
