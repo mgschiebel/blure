@@ -1,0 +1,2004 @@
+/// Structured pseudo-C control-flow renderer for analyzed Renesas RL78 functions.
+///
+/// RL78 counterpart to `decompile.blood`/`decompile_h8300.blood`: decodes 1-5 byte little-endian
+/// instructions with `decode_rl78`, translates the core moves, ALU/logic/compare, shifts and
+/// rotates, multiply/divide, stack, bit and branch/call/return forms into C-like statements,
+/// structures simple if/if-else diamonds and natural loops from the CFG, and falls back to
+/// `goto loc_<hex>;` labels for irreducible flow and missing targets. It reuses
+/// `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `rl78.blood`:
+/// - Byte registers `x`,`a`,`c`,`b`,`e`,`d`,`l`,`h`, word registers `ax`,`bc`,`de`,`hl` and `sp`
+///   render by name; `cy` renders as a carry-flag pseudo-register.
+/// - SFR aliases `spl`/`sph`/`psw`/`cs`/`es`/`pmc` render by name (`mem` as `mem[0xfffff]`);
+///   SADDR/SFR numeric operands and `!addr16` render as `mem[0x<addr>]`; `es:` prefixed memory
+///   renders as `mem[es:<addr>]`.
+/// - Memory forms render as `mem[hl]`, `mem[de]`, `mem[sp]`, `mem[hl + 0x<byte>]`,
+///   `mem[de + 0x<byte>]`, `mem[sp + 0x<byte>]`, `mem[hl + b]`, `mem[hl + c]`, and
+///   `mem[0x<addr> + b|c|bc]`. Immediates render as `0x<hex>`.
+/// - `mov`/`movw`/`movs` render assignments; ALU forms update their first operand (`+=`, `-=`,
+///   `&=`/`|=`/`^=`; carry forms add/subtract `cy`), `inc`/`dec` update by `0x1`, `xch`/`xchw`
+///   render `swap(a, b);`, shifts use `<<=`/`>>=` (arithmetic forms cast to `int8_t`/`int16_t`),
+///   and rotates render explicit bit formulas. `oneb`/`onew` assign `0x1`; `clrb`/`clrw` assign
+///   `0`; `mulu` renders `ax = a * x;`; `mulhu`/`mulh`/`divhu`/`divwu`/`machu`/`mach` render
+///   pseudo-calls. `push`/`pop` render `push(op);`/`pop(op);`.
+/// - `cmp`/`cmpw`/`cmp0`/`cmps` emit no statement and fold into an immediately following
+///   conditional branch: `bz`/`bnz` render `==`/`!=`, `bc`/`bnc` render `<`/`>=`. Bit branches
+///   `bt`/`btclr` render `(base & mask) != 0` and `bf` its inverse (`btclr` also clears the bit);
+///   `bh`/`bnh` and branches without a recognized compare keep their mnemonic with a
+///   `// <m> 0x<target>` comment. `skc`/`sknc`/`skz`/`sknz`/`skh`/`sknh` render
+///   `if (<cond>) skip_next();` with compare folding when possible.
+/// - Bit operations `set1`/`clr1`/`not1`/`mov1`/`and1`/`or1`/`xor1` update the bit base with
+///   `|=`/`&=`/`~`/`^=`/ternary masks or the `cy` pseudo-register.
+/// - `br` renders `goto loc_<hex>;`/`goto <reg>;`, conditional branches render structured `if`
+///   conditions or `goto loc_<hex>;`, `call` renders `call 0x<hex>;`/`call <reg>;`, `callt`
+///   renders `callt(0x<vec>);`, `ret`/`reti`/`retb` render `return;`, and `brk`/`halt`/`stop`/
+///   `ei`/`di`/`sel` render pseudo-calls.
+/// - Unsupported instructions and illegal `???` opcodes become comment lines;
+///   malformed/truncated bytes become `<undecodable>` comments. Non-`.Rl78` images, missing
+///   addresses, out-of-range indexes and empty functions return `.None`. Caps and truncation
+///   markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DRL_MAX_TEXT: u64 = 192
+priv const DRL_MAX_OPERAND: u64 = 96
+priv const DRL_MAX_DIGITS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum DRKind {
+    Reg
+    Sfr
+    Imm
+    Mem
+}
+
+@derive(Copy, Eq)
+priv enum DRMem {
+    Ind
+    Disp
+    Indexed
+    Based
+    Abs
+}
+
+/// One parsed RL78 operand.
+priv struct DROp {
+    kind: DRKind
+    name: str
+    imm: u64
+    mem: DRMem
+    base: str
+    disp: u64
+    idx: str
+    addr: u64
+    es: bool
+}
+
+/// One parsed bit operand such as `a.3`, `0xffe46.0`, `[hl].1` or `cy`.
+priv struct DRBit {
+    base: str
+    bit: u64
+    mask: str
+    is_cy: bool
+}
+
+/// One recovered compare producer usable for branch/skip folding.
+priv struct DRCmp {
+    lhs: str
+    rhs: str
+}
+
+priv fn drl_mk(
+    kind: DRKind,
+    name: str,
+    imm: u64,
+    mem: DRMem,
+    base: str,
+    disp: u64,
+    idx: str,
+    addr: u64,
+    es: bool,
+) -> DROp {
+    DROp {
+        kind,
+        name: name.clone(),
+        imm,
+        mem,
+        base: base.clone(),
+        disp,
+        idx: idx.clone(),
+        addr,
+        es,
+    }
+}
+
+priv fn drl_hex_digits(digits: str) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 || n > DRL_MAX_DIGITS {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses `0x<hex>` (bounded to 16 digits).
+priv fn drl_parse_hex(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() < 3 || t.len() > 18 {
+        return .None
+    }
+    if t.byte(0) != '0' || (t.byte(1) != 'x' && t.byte(1) != 'X') {
+        return .None
+    }
+    drl_hex_digits(t[2..t.len()])
+}
+
+priv fn drl_is_reg8(text: str) -> bool {
+    text == "x" || text == "a" || text == "c" || text == "b" || text == "e" || text == "d"
+        || text == "l" || text == "h"
+}
+
+priv fn drl_is_reg16(text: str) -> bool {
+    text == "ax" || text == "bc" || text == "de" || text == "hl" || text == "sp"
+}
+
+priv fn drl_is_sfr(text: str) -> bool {
+    text == "spl" || text == "sph" || text == "psw" || text == "cs" || text == "es"
+        || text == "pmc" || text == "mem"
+}
+
+/// Splits top-level comma-separated operand text, bounded by part count and text length.
+priv fn drl_split_top(text: str, max_parts: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    if text.len() > DRL_MAX_TEXT {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(out)
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ',' {
+            if out.len() >= max_parts {
+                return .None
+            }
+            let part = text[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    if out.len() >= max_parts {
+        return .None
+    }
+    let last = text[start..text.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn drl_ops_n(insn: Instruction, n: u64) -> Option<Vec<str>> {
+    let .Some(ops) = drl_split_top(insn.operands.trim().clone(), 2) else { return .None }
+    if ops.len() != n {
+        return .None
+    }
+    .Some(ops)
+}
+
+/// Parses an RL78 memory operand body (`!addr16`, `[hl]`, `[hl+0x..]`, `[hl+b|c]`, `0x..[b|c|bc]`,
+/// plain SADDR/SFR hex) with an optional `es:` prefix flag.
+priv fn drl_parse_mem_text(t: str, es: bool) -> Option<DROp> {
+    let n = t.len()
+    if n < 2 || n > DRL_MAX_OPERAND {
+        return .None
+    }
+    if t.byte(0) == '!' {
+        let .Some(v) = drl_parse_hex(t[1..n].trim().clone()) else { return .None }
+        if v > 0xfffff {
+            return .None
+        }
+        return .Some(drl_mk(.Mem, "", 0, .Abs, "0x${hex_u64(v)}", 0, "", v, es))
+    }
+    if t.byte(0) == '[' {
+        if t.byte(n - 1) != ']' {
+            return .None
+        }
+        let inner = t[1..n - 1].trim().clone()
+        if inner.is_empty() || inner.len() > 32 {
+            return .None
+        }
+        if inner == "hl" || inner == "de" || inner == "sp" {
+            return .Some(drl_mk(.Mem, "", 0, .Ind, inner, 0, "", 0, es))
+        }
+        let plus = inner.find("+") ?? 9999
+        if plus < inner.len() {
+            if plus == 0 || plus + 1 >= inner.len() {
+                return .None
+            }
+            let base = inner[0..plus].trim().clone()
+            let rest = inner[plus + 1..inner.len()].trim().clone()
+            if base == "hl" || base == "de" || base == "sp" {
+                if rest == "b" || rest == "c" {
+                    if base != "hl" {
+                        return .None
+                    }
+                    return .Some(drl_mk(.Mem, "", 0, .Indexed, base, 0, rest, 0, es))
+                }
+                let .Some(d) = drl_parse_hex(rest) else { return .None }
+                if d > 0xff {
+                    return .None
+                }
+                return .Some(drl_mk(.Mem, "", 0, .Disp, base, d, "", 0, es))
+            }
+            return .None
+        }
+        return .None
+    }
+    let open = t.find("[") ?? 9999
+    if open < n {
+        if open == 0 || t.byte(n - 1) != ']' {
+            return .None
+        }
+        let head = t[0..open].trim().clone()
+        let idx = t[open + 1..n - 1].trim().clone()
+        if idx != "b" && idx != "c" && idx != "bc" {
+            return .None
+        }
+        let .Some(a) = drl_parse_hex(head) else { return .None }
+        if a > 0xfffff {
+            return .None
+        }
+        return .Some(drl_mk(.Mem, "", 0, .Based, "0x${hex_u64(a)}", 0, idx, a, es))
+    }
+    let .Some(v) = drl_parse_hex(t) else { return .None }
+    if v > 0xfffff {
+        return .None
+    }
+    .Some(drl_mk(.Mem, "", 0, .Abs, "0x${hex_u64(v)}", 0, "", v, es))
+}
+
+/// Parses one operand in the textual forms `decode_rl78` emits.
+priv fn drl_parse_op(text: str) -> Option<DROp> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n == 0 || n > DRL_MAX_OPERAND {
+        return .None
+    }
+    if n > 3 && t.starts_with("es:") {
+        let rest = t[3..n].trim().clone()
+        if rest.is_empty() {
+            return .None
+        }
+        let first = rest.byte(0)
+        if first != '!' && first != '[' && !(first == '0' && rest.len() > 2 && (rest.byte(1) == 'x' || rest.byte(1) == 'X')) {
+            return .None
+        }
+        return drl_parse_mem_text(rest, true)
+    }
+    if t.byte(0) == '#' {
+        if n < 2 {
+            return .None
+        }
+        let .Some(v) = drl_parse_hex(t[1..n].trim().clone()) else { return .None }
+        if v > 0xffffffff {
+            return .None
+        }
+        return .Some(drl_mk(.Imm, "", v, .Abs, "", 0, "", 0, false))
+    }
+    if t == "cy" {
+        return .Some(drl_mk(.Reg, "cy", 0, .Abs, "", 0, "", 0, false))
+    }
+    if drl_is_reg8(t) || drl_is_reg16(t) {
+        return .Some(drl_mk(.Reg, t, 0, .Abs, "", 0, "", 0, false))
+    }
+    if drl_is_sfr(t) {
+        return .Some(drl_mk(.Sfr, t, 0, .Abs, "", 0, "", 0, false))
+    }
+    if t.byte(0) == '!' || t.byte(0) == '[' {
+        return drl_parse_mem_text(t, false)
+    }
+    if t.byte(0) == '0' && n > 2 && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        return drl_parse_mem_text(t, false)
+    }
+    .None
+}
+
+priv fn drl_op_expr(op: DROp) -> Option<str> {
+    if (op.kind is .Reg) || (op.kind is .Sfr) {
+        if op.name == "mem" {
+            return .Some("mem[0xfffff]")
+        }
+        return .Some(op.name.clone())
+    }
+    if op.kind is .Imm {
+        return .Some("0x${hex_u64(op.imm)}")
+    }
+    if op.kind is .Mem {
+        let inner: str = if op.mem is .Ind {
+            op.base.clone()
+        } else if op.mem is .Disp {
+            if op.disp == 0 {
+                op.base.clone()
+            } else {
+                "${op.base} + 0x${hex_u64(op.disp)}"
+            }
+        } else if op.mem is .Indexed {
+            "${op.base} + ${op.idx}"
+        } else if op.mem is .Based {
+            "${op.base} + ${op.idx}"
+        } else {
+            "0x${hex_u64(op.addr)}"
+        }
+        if op.es {
+            return .Some("mem[es:${inner}]")
+        }
+        return .Some("mem[${inner}]")
+    }
+    .None
+}
+
+priv fn drl_pure_expr(text: str) -> Option<str> {
+    let .Some(op) = drl_parse_op(text) else { return .None }
+    drl_op_expr(op)
+}
+
+priv fn drl_writable(op: DROp) -> bool {
+    (op.kind is .Reg) || (op.kind is .Sfr) || (op.kind is .Mem)
+}
+
+/// Parses a bit operand `base.bit` (bit 0-7) or `cy`.
+priv fn drl_parse_bit(text: str) -> Option<DRBit> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n == 0 || n > DRL_MAX_OPERAND {
+        return .None
+    }
+    if t == "cy" {
+        return .Some(DRBit { base: "cy", bit: 0, mask: "0x1", is_cy: true })
+    }
+    let dot: u64 = 9999
+    let i: u64 = 0
+    while i < n {
+        if t.byte(i) == '.' {
+            dot = i
+        }
+        i += 1
+    }
+    if dot >= n || dot == 0 || dot + 2 != n {
+        return .None
+    }
+    let b = t.byte(dot + 1)
+    if b < '0' || b > '7' {
+        return .None
+    }
+    let bit = (b - '0').to_u64()
+    let base_text = t[0..dot].trim().clone()
+    let .Some(op) = drl_parse_op(base_text) else { return .None }
+    if op.kind is .Imm {
+        return .None
+    }
+    if (op.kind is .Reg) && op.name == "cy" {
+        return .None
+    }
+    let .Some(base) = drl_op_expr(op) else { return .None }
+    .Some(DRBit {
+        base: base.clone(),
+        bit,
+        mask: "0x${hex_u64(1 << bit)}".clone(),
+        is_cy: false,
+    })
+}
+
+/// Direct control-flow target from `Instruction.target`, else a prefixed `$$`/`!!`/`!` operand.
+priv fn drl_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let .Some(ops) = drl_split_top(insn.operands.trim().clone(), 3) else { return .None }
+    if ops.len() == 0 {
+        return .None
+    }
+    let t = ops[ops.len() - 1].trim().clone()
+    if t.is_empty() || t.len() > 24 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < t.len() && i < 4 && (t.byte(i) == '$' || t.byte(i) == '!') {
+        i += 1
+    }
+    if i == 0 || i >= t.len() {
+        return .None
+    }
+    let .Some(v) = drl_parse_hex(t[i..t.len()].trim().clone()) else { return .None }
+    if v > 0xfffff {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn drl_is_cond_branch(m: str) -> bool {
+    m == "bc" || m == "bz" || m == "bnc" || m == "bnz" || m == "bh" || m == "bnh"
+        || m == "bt" || m == "bf" || m == "btclr"
+}
+
+/// Recognizes compare flag producers and extracts the logical `(lhs, rhs)` operands.
+priv fn drl_parse_compare(insn: Instruction) -> Option<DRCmp> {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        return .None
+    }
+    let .Some(ops) = drl_split_top(insn.operands.trim().clone(), 3) else { return .None }
+    if raw_m == "cmp" || raw_m == "cmpw" || raw_m == "cmps" {
+        if ops.len() != 2 {
+            return .None
+        }
+        let .Some(lhs) = drl_pure_expr(ops[0]) else { return .None }
+        let .Some(rhs) = drl_pure_expr(ops[1]) else { return .None }
+        return .Some(DRCmp { lhs: lhs.clone(), rhs: rhs.clone() })
+    }
+    if raw_m == "cmp0" {
+        if ops.len() != 1 {
+            return .None
+        }
+        let .Some(lhs) = drl_pure_expr(ops[0]) else { return .None }
+        return .Some(DRCmp { lhs: lhs.clone(), rhs: "0" })
+    }
+    .None
+}
+
+/// Finds the immediately preceding compare (skipping only nops).
+priv fn drl_find_compare(before: [Instruction], term_i: u64) -> Option<DRCmp> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if drl_parse_compare(insn) is .Some(c) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn drl_bit_cond(text: str) -> Option<(str, str)> {
+    let .Some(b) = drl_parse_bit(text) else { return .None }
+    if b.is_cy {
+        return .Some(("cy != 0", "cy == 0"))
+    }
+    .Some(("(${b.base} & ${b.mask}) != 0", "(${b.base} & ${b.mask}) == 0"))
+}
+
+/// Builds `(condition, inverse)` for a conditional branch using a recovered compare/bit test.
+priv fn drl_branch_cond(
+    base: str,
+    last: Instruction,
+    before: [Instruction],
+    term_i: u64,
+) -> Option<(str, str)> {
+    if base == "bt" || base == "btclr" || base == "bf" {
+        let .Some(ops) = drl_split_top(last.operands.trim().clone(), 3) else { return .None }
+        if ops.len() < 1 || ops.len() > 2 {
+            return .None
+        }
+        let .Some(pair) = drl_bit_cond(ops[0]) else { return .None }
+        if base == "bf" {
+            return .Some((pair.1, pair.0))
+        }
+        return .Some(pair)
+    }
+    if base == "bh" || base == "bnh" {
+        return .None
+    }
+    let .Some(cmp) = drl_find_compare(before, term_i) else { return .None }
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if base == "bz" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if base == "bnz" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if base == "bc" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if base == "bnc" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    .None
+}
+
+priv fn drl_skip_cond(raw_m: str, before: [Instruction], idx: u64) -> (str, str) {
+    if raw_m == "skz" || raw_m == "sknz" || raw_m == "skc" || raw_m == "sknc" {
+        if drl_find_compare(before, idx) is .Some(cmp) {
+            let lhs = cmp.lhs.clone()
+            let rhs = cmp.rhs.clone()
+            if raw_m == "skz" {
+                return ("${lhs} == ${rhs}", "${lhs} != ${rhs}")
+            }
+            if raw_m == "sknz" {
+                return ("${lhs} != ${rhs}", "${lhs} == ${rhs}")
+            }
+            if raw_m == "skc" {
+                return ("${lhs} < ${rhs}", "${lhs} >= ${rhs}")
+            }
+            return ("${lhs} >= ${rhs}", "${lhs} < ${rhs}")
+        }
+    }
+    if raw_m == "skc" {
+        return ("cy", "!cy")
+    }
+    if raw_m == "sknc" {
+        return ("!cy", "cy")
+    }
+    if raw_m == "skz" {
+        return ("(psw & 0x40) != 0", "(psw & 0x40) == 0")
+    }
+    if raw_m == "sknz" {
+        return ("(psw & 0x40) == 0", "(psw & 0x40) != 0")
+    }
+    if raw_m == "skh" {
+        return ("(psw & 0x10) != 0", "(psw & 0x10) == 0")
+    }
+    ("(psw & 0x10) == 0", "(psw & 0x10) != 0")
+}
+
+priv fn drl_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn drl_bit_read_expr(b: DRBit) -> str {
+    if b.bit == 0 {
+        return "(${b.base} & 0x1)"
+    }
+    "((${b.base} >> ${b.bit}) & 0x1)"
+}
+
+priv fn drl_emit_btclr_clear(mut st: DCState, insn: Instruction, indent: u64) {
+    let .Some(ops) = drl_split_top(insn.operands.trim().clone(), 3) else { return }
+    if ops.len() < 1 || ops.len() > 2 {
+        return
+    }
+    let .Some(b) = drl_parse_bit(ops[0]) else { return }
+    if b.is_cy {
+        drl_line(mut st, indent, "if (cy) cy = 0;")
+        return
+    }
+    drl_line(mut st, indent, "if ((${b.base} & ${b.mask}) != 0) ${b.base} &= ~${b.mask};")
+}
+
+/// Translates one decoded RL78 instruction into pseudo-C statements.
+priv fn drl_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    before: [Instruction],
+    idx: u64,
+    indent: u64,
+) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "nop" || raw_m == "???" {
+        if raw_m == "???" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "ret" || raw_m == "reti" || raw_m == "retb" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "brk" || raw_m == "halt" || raw_m == "stop" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    if raw_m == "ei" || raw_m == "di" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    if raw_m == "sel" {
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let bank = ops[0].trim().clone()
+        if bank.len() != 3 || bank.byte(0) != 'r' || bank.byte(1) != 'b' {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let d = bank.byte(2)
+        if d < '0' || d > '3' {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "sel(${bank});")
+        return
+    }
+    if raw_m == "br" {
+        if drl_target(insn) is .Some(t) {
+            drl_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+            return
+        }
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if op.kind is .Reg {
+            let .Some(name) = drl_op_expr(op) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            drl_line(mut st, indent, "goto ${name};")
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "call" {
+        if drl_target(insn) is .Some(t) {
+            drl_line(mut st, indent, "call 0x${hex_u64(t)};")
+            return
+        }
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if op.kind is .Reg {
+            let .Some(name) = drl_op_expr(op) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            drl_line(mut st, indent, "call ${name};")
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "callt" {
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let t = ops[0].trim().clone()
+        let n = t.len()
+        if n < 3 || t.byte(0) != '[' || t.byte(n - 1) != ']' {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let inner = t[1..n - 1].trim().clone()
+        let .Some(v) = drl_parse_hex(inner) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if v > 0xff {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "callt(0x${hex_u64(v)});")
+        return
+    }
+    if drl_is_cond_branch(raw_m) {
+        if drl_target(insn) is .Some(t) {
+            if raw_m == "btclr" {
+                drl_emit_btclr_clear(mut st, insn, indent)
+            }
+            let pair = if drl_branch_cond(raw_m, insn, before, idx) is .Some(p) {
+                p
+            } else {
+                (raw_m.clone(), dc_not(raw_m))
+            }
+            drl_line(mut st, indent, "if (${pair.0}) goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if raw_m == "skc" || raw_m == "sknc" || raw_m == "skz" || raw_m == "sknz" || raw_m == "skh"
+        || raw_m == "sknh" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let pair = drl_skip_cond(raw_m, before, idx)
+        drl_line(mut st, indent, "if (${pair.0}) skip_next();")
+        return
+    }
+    if raw_m == "mulu" {
+        let mops = insn.operands.trim().clone()
+        if !mops.is_empty() && mops != "x" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "ax = a * x;")
+        return
+    }
+    if raw_m == "mulhu" || raw_m == "mulh" || raw_m == "divhu" || raw_m == "divwu"
+        || raw_m == "machu" || raw_m == "mach" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "${raw_m}();")
+        return
+    }
+    if raw_m == "cmp" || raw_m == "cmpw" || raw_m == "cmp0" || raw_m == "cmps" {
+        if drl_parse_compare(insn) is .Some(_) {
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "mov" || raw_m == "movw" || raw_m == "movs" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = drl_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !drl_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let src_is_reg = (src.kind is .Reg) || (src.kind is .Sfr)
+        let dst_is_reg = (dst.kind is .Reg) || (dst.kind is .Sfr)
+        let .Some(rhs) = drl_op_expr(src) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = drl_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if src_is_reg && dst_is_reg && rhs == dst_text {
+            return
+        }
+        dc_emit_assign(mut st, dst_text, rhs, indent)
+        return
+    }
+    if raw_m == "add" || raw_m == "addc" || raw_m == "sub" || raw_m == "subc" || raw_m == "and"
+        || raw_m == "or" || raw_m == "xor" || raw_m == "addw" || raw_m == "subw" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = drl_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !drl_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let src_is_imm_zero = (src.kind is .Imm) && (src.imm == 0)
+        let src_is_reg = (src.kind is .Reg) || (src.kind is .Sfr)
+        let dst_is_reg = (dst.kind is .Reg) || (dst.kind is .Sfr)
+        let .Some(dst_text) = drl_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rhs) = drl_op_expr(src) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let is_addc = raw_m == "addc"
+        let is_subc = raw_m == "subc"
+        if src_is_imm_zero && !is_addc && !is_subc {
+            if raw_m == "and" {
+                dc_emit_assign(mut st, dst_text, "0", indent)
+            }
+            return
+        }
+        if src_is_reg && dst_is_reg && rhs == dst_text {
+            if raw_m == "sub" || raw_m == "subw" || raw_m == "xor" {
+                dc_emit_assign(mut st, dst_text, "0", indent)
+                return
+            }
+            if raw_m == "and" || raw_m == "or" {
+                return
+            }
+        }
+        if is_addc {
+            drl_line(mut st, indent, "${dst_text} += ${rhs} + cy;")
+            return
+        }
+        if is_subc {
+            drl_line(mut st, indent, "${dst_text} -= ${rhs} + cy;")
+            return
+        }
+        let sym = if raw_m == "sub" || raw_m == "subw" {
+            "-"
+        } else if raw_m == "and" {
+            "&"
+        } else if raw_m == "or" {
+            "|"
+        } else if raw_m == "xor" {
+            "^"
+        } else {
+            "+"
+        }
+        drl_line(mut st, indent, "${dst_text} ${sym}= ${rhs};")
+        return
+    }
+    if raw_m == "inc" || raw_m == "dec" || raw_m == "incw" || raw_m == "decw" {
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !drl_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = drl_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let sym = if raw_m == "dec" || raw_m == "decw" { "-" } else { "+" }
+        drl_line(mut st, indent, "${dst_text} ${sym}= 0x1;")
+        return
+    }
+    if raw_m == "xch" || raw_m == "xchw" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(first) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(second) = drl_parse_op(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !drl_writable(first) || !drl_writable(second) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(a) = drl_op_expr(first) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = drl_op_expr(second) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if a == b {
+            return
+        }
+        drl_line(mut st, indent, "swap(${a}, ${b});")
+        return
+    }
+    if raw_m == "shl" || raw_m == "shr" || raw_m == "sar" || raw_m == "shlw" || raw_m == "shrw"
+        || raw_m == "sarw" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(dst.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(count) = dc_parse_imm(ops[1].trim().clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if count > 15 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rname) = drl_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if count == 0 {
+            return
+        }
+        let cnt = "0x${hex_u64(count)}"
+        if raw_m == "shl" || raw_m == "shlw" {
+            drl_line(mut st, indent, "${rname} <<= ${cnt};")
+        } else if raw_m == "shr" || raw_m == "shrw" {
+            drl_line(mut st, indent, "${rname} >>= ${cnt};")
+        } else if raw_m == "sar" {
+            drl_line(mut st, indent, "${rname} = (int8_t)${rname} >> ${cnt};")
+        } else {
+            drl_line(mut st, indent, "${rname} = (int16_t)${rname} >> ${cnt};")
+        }
+        return
+    }
+    if raw_m == "rol" || raw_m == "ror" || raw_m == "rolc" || raw_m == "rorc" || raw_m == "rolwc" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(dst.kind is .Reg) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(count) = dc_parse_imm(ops[1].trim().clone()) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if count == 0 {
+            return
+        }
+        if count != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(rname) = drl_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "rol" {
+            drl_line(mut st, indent, "${rname} = (${rname} << 1) | (${rname} >> 7);")
+        } else if raw_m == "ror" {
+            drl_line(mut st, indent, "${rname} = (${rname} >> 1) | (${rname} << 7);")
+        } else if raw_m == "rolc" {
+            drl_line(mut st, indent, "${rname} = (${rname} << 1) | cy;")
+        } else if raw_m == "rorc" {
+            drl_line(mut st, indent, "${rname} = (${rname} >> 1) | (cy << 7);")
+        } else {
+            drl_line(mut st, indent, "${rname} = (${rname} << 1) | cy;")
+        }
+        return
+    }
+    if raw_m == "push" || raw_m == "pop" {
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(op) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !(op.kind is .Reg) && !(op.kind is .Sfr) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(name) = drl_op_expr(op) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        drl_line(mut st, indent, "${raw_m}(${name});")
+        return
+    }
+    if raw_m == "oneb" || raw_m == "onew" || raw_m == "clrb" || raw_m == "clrw" {
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = drl_parse_op(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !drl_writable(dst) {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst_text) = drl_op_expr(dst) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "oneb" || raw_m == "onew" {
+            dc_emit_assign(mut st, dst_text, "0x1", indent)
+        } else {
+            dc_emit_assign(mut st, dst_text, "0", indent)
+        }
+        return
+    }
+    if raw_m == "set1" || raw_m == "clr1" || raw_m == "not1" {
+        let .Some(ops) = drl_ops_n(insn, 1) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = drl_parse_bit(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if raw_m == "set1" {
+            drl_line(mut st, indent, "${b.base} |= ${b.mask};")
+        } else if raw_m == "clr1" {
+            drl_line(mut st, indent, "${b.base} &= ~${b.mask};")
+        } else {
+            drl_line(mut st, indent, "${b.base} ^= ${b.mask};")
+        }
+        return
+    }
+    if raw_m == "mov1" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops[0].trim().clone() == "cy" {
+            let .Some(b) = drl_parse_bit(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if b.is_cy {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let rhs = drl_bit_read_expr(b)
+            dc_emit_assign(mut st, "cy", rhs, indent)
+            return
+        }
+        if ops[1].trim().clone() == "cy" {
+            let .Some(b) = drl_parse_bit(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            if b.is_cy {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            drl_line(
+                mut st,
+                indent,
+                "${b.base} = cy ? (${b.base} | ${b.mask}) : (${b.base} & ~${b.mask});",
+            )
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "and1" || raw_m == "or1" || raw_m == "xor1" {
+        let .Some(ops) = drl_two_ops_rl(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops[0].trim().clone() != "cy" {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(b) = drl_parse_bit(ops[1]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if b.is_cy {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rhs = drl_bit_read_expr(b)
+        let sym = if raw_m == "and1" {
+            "&"
+        } else if raw_m == "or1" {
+            "|"
+        } else {
+            "^"
+        }
+        drl_line(mut st, indent, "cy ${sym}= ${rhs};")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+priv fn drl_two_ops_rl(insn: Instruction) -> Option<Vec<str>> {
+    let .Some(ops) = drl_split_top(insn.operands.trim().clone(), 2) else { return .None }
+    if ops.len() != 2 {
+        return .None
+    }
+    .Some(ops)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn drl_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 5) else { return .None }
+    decode_rl78(buf.view_of(), addr)
+}
+
+priv fn drl_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "br" || m == "ret" || m == "reti" || m == "retb" || m == "brk" || m == "halt"
+        || m == "stop"
+}
+
+priv fn drl_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = drl_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "ret" || m == "reti" || m == "retb" || m == "brk" || m == "halt" || m == "stop" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "br" {
+            if drl_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if drl_is_cond_branch(m) {
+            if drl_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if drl_branch_cond(m, last, insns.view_of(), last_i) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = m.clone()
+                    inv_cond = dc_not(cond)
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn drl_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    let term_btclr = code.term == DC_TERM_JCC && skip_idx < code.insns.len()
+        && (pc_sanitize(
+            code.insns[skip_idx].mnemonic.trim().clone(),
+            DC_MAX_MNEMONIC,
+        ) == "btclr")
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            drl_emit_stmt(mut st, code.insns[i], code.insns.view_of(), i, indent)
+        } else if term_btclr {
+            drl_emit_btclr_clear(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn drl_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" && drl_parse_compare(code.insns[i]) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Decompiles one analyzed RL78 function into bounded, structured pseudo-C.
+pub fn decompile_rl78_function(img: Image, analysis: Analysis, func_index: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Rl78) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = drl_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = drl_render_once(img, ctx, f, seed0)
+    let res = drl_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the RL78 function containing `addr` (convenience wrapper).
+pub fn decompile_rl78_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Rl78) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    decompile_rl78_function(img, analysis, i)
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_m68k.blood).
+// ---------------------------------------------------------------------------
+
+priv fn drl_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = drl_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            drl_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = drl_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = drl_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            drl_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            drl_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            drl_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            drl_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                drl_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        drl_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            drl_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        drl_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        drl_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        drl_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn drl_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = drl_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && drl_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = drl_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        drl_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        drl_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: do-while/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = drl_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    drl_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    drl_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn drl_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = drl_decode_block(img, b.addr, b.size)
+        drl_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn drl_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    drl_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        drl_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn drl_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn drl_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn drl_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn drl_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = drl_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = drl_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn drl_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// RL78-aware counterpart to `build_flow_graphs` so unconditional branches and returns stop
+/// fallthrough edges.
+priv fn drl_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = drl_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = drl_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = drl_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = drl_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > drl_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if drl_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: drl_dedup_edges(edges) })
+    }
+    out
+}
