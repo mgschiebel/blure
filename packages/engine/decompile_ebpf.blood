@@ -1,0 +1,1520 @@
+/// Structured pseudo-C control-flow renderer for analyzed eBPF functions.
+///
+/// eBPF counterpart to `decompile.blood`/`decompile_xap.blood`: decodes little-endian or
+/// big-endian 8/16-byte instructions with `decode_ebpf`/`decode_ebpf_be`, translates the
+/// decoder's load/store/ALU/jump core into C-like statements, structures simple if/if-else
+/// diamonds and natural loops from the CFG, and falls back to `goto loc_<hex>;` labels for
+/// irreducible flow and missing targets. Reuses `DecompiledFunction` and the shared CFG/state
+/// helpers from `decompile.blood`.
+///
+/// Operand conventions follow `ebpf.blood`:
+/// - Registers `r0`-`r10` (decoder prints 4-bit fields as `r0`-`r15`) render by name.
+/// - Immediates `0x...` render as decoded; `lddw` keeps the full 64-bit value.
+/// - Memory operands `[rS+off]` render as `mem[rS]`/`mem[rS +/- 0x<hex>]`, so stack accesses
+///   through `r10` read like `mem[r10 - 0x8]`. Loads `ldxb`/`ldxh`/`ldxw` carry
+///   `(uint8_t)`/`(uint16_t)`/`(uint32_t)` casts; `ldxdw` has no cast. Immediate/register
+///   stores apply the same width casts to the stored value. Atomic forms render as deterministic
+///   `atom*(mem[...], src)` pseudo-calls (fetch/xchg/cmpxchg assign `r0`). Legacy packet loads
+///   render `r0 = ldabs*(...)`/`r0 = ldind*(...)`.
+/// - ALU64 operations render compound assignments (`rD += rhs;` etc.), `mov64` as assignment
+///   (identity self-copies dropped), and `neg64`/`arsh64` as signed expressions. ALU32 operations
+///   wrap the result in a `(uint32_t)` cast (and `arsh32` uses `(int32_t)`), and `mov32` casts
+///   its source. `end` forms render `bswap16/32/64(rD)` for `be*` and `le16/32/64(rD)` for `le*`.
+/// - Jumps are self-contained comparisons: `jeq`/`jne`/`jgt`/`jge`/`jlt`/`jle` and their `32`
+///   forms fold to C comparisons (signed `js*` forms cast to `int64_t`/`int32_t`, unsigned `32`
+///   forms cast the left register to `uint32_t`), and `jset` folds to `(lhs & rhs) != 0`.
+///   `ja`/`ja32` render `goto loc_<hex>;`, conditional branches render structured `if`/`while`
+///   or `if (...) goto loc_<hex>;`, `call` renders `call 0x<imm>;`, and `exit` renders
+///   `return;`. A branch whose target/operands cannot be parsed falls back to a comment and
+///   `if (<mnemonic>)`.
+/// - Unsupported instructions and `???` opcodes become comment lines; malformed/truncated bytes
+///   become `<undecodable>` comments and never trap.
+///
+/// Non-`.Ebpf` images, out-of-range indexes, missing addresses and empty functions return
+/// `.None`. Caps and truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DEBPF_MAX_TEXT: u64 = 192
+priv const DEBPF_MAX_OPERAND: u64 = 96
+priv const DEBPF_MAX_NUM: u64 = 24
+
+priv fn debpf_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+priv fn debpf_abs_i64(d: i64) -> u64 {
+    if d < 0 {
+        (0 - (d + 1)).to_u64() + 1
+    } else {
+        d.to_u64()
+    }
+}
+
+/// Splits sanitized decoder operands on commas (eBPF operands contain no nested commas).
+priv fn debpf_ops(insn: Instruction) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = pc_sanitize(insn.operands.trim().clone(), DEBPF_MAX_TEXT)
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == ',' {
+            out.push(t[start..i].trim().clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(t[start..t.len()].trim().clone())
+    out
+}
+
+/// Parses a decoder register `r0`-`r15` into canonical text.
+priv fn debpf_parse_reg(text: str) -> Option<str> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 2 || n > 3 || t.byte(0) != 'r' {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 1
+    while i < n {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 15 {
+            return .None
+        }
+        i += 1
+    }
+    .Some("r${val}")
+}
+
+/// Parses a bounded decimal/`0x` immediate.
+priv fn debpf_parse_imm(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.is_empty() || t.len() > DEBPF_MAX_NUM {
+        return .None
+    }
+    dc_parse_imm(t)
+}
+
+priv fn debpf_reg_or_imm(text: str) -> Option<str> {
+    if debpf_parse_reg(text) is .Some(r) {
+        return .Some(r)
+    }
+    if debpf_parse_imm(text) is .Some(v) {
+        return .Some("0x${hex_u64(v)}")
+    }
+    .None
+}
+
+/// Parses a signed `+N`/`-N` decimal offset into `(magnitude, negative)`.
+priv fn debpf_parse_signed(text: str) -> Option<(u64, bool)> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n == 0 || n > DEBPF_MAX_NUM {
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    let plus = t.byte(0) == '+'
+    let start: u64 = if neg || plus { 1 } else { 0 }
+    if start >= n {
+        return .None
+    }
+    let body = t[start..n].trim().clone()
+    if body.is_empty() || body.len() > DEBPF_MAX_NUM {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (0x7fffffff - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+        i += 1
+    }
+    .Some((val, neg))
+}
+
+/// Parses a decoder memory operand `[rS+off]` / `[rS-off]` into `(base, offset)`.
+priv fn debpf_parse_mem(text: str) -> Option<(str, i64)> {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n < 4 || n > DEBPF_MAX_OPERAND || t.byte(0) != '[' || t.byte(n - 1) != ']' {
+        return .None
+    }
+    let inner = t[1..n - 1].trim().clone()
+    let m = inner.len()
+    if m < 2 || m > DEBPF_MAX_OPERAND {
+        return .None
+    }
+    let sign: u64 = 9999
+    let i: u64 = 2
+    while i < m {
+        let b = inner.byte(i)
+        if b == '+' || b == '-' {
+            sign = i
+            break
+        }
+        i += 1
+    }
+    let base_text = if sign < m {
+        inner[0..sign].trim().clone()
+    } else {
+        inner.clone()
+    }
+    let .Some(base) = debpf_parse_reg(base_text) else { return .None }
+    let off: i64 = 0
+    if sign < m {
+        let .Some(pair) = debpf_parse_signed(inner[sign..m].trim().clone()) else {
+            return .None
+        }
+        if pair.1 {
+            off = 0 - pair.0.to_i64()
+        } else {
+            off = pair.0.to_i64()
+        }
+    }
+    .Some((base, off))
+}
+
+priv fn debpf_mem_expr(base: str, off: i64) -> str {
+    if off == 0 {
+        return "mem[${base}]"
+    }
+    if off < 0 {
+        return "mem[${base} - 0x${hex_u64(debpf_abs_i64(off))}]"
+    }
+    "mem[${base} + 0x${hex_u64(off.to_u64())}]"
+}
+
+/// Splits a jump mnemonic into `(base, is32)`.
+priv fn debpf_jump_base(m: str) -> (str, bool) {
+    if m.len() > 2 && m.ends_with("32") {
+        return (m[0..m.len() - 2].clone(), true)
+    }
+    (m.clone(), false)
+}
+
+priv fn debpf_is_cond_branch(m: str) -> bool {
+    let split = debpf_jump_base(m)
+    let base = split.0
+    base == "jeq" || base == "jgt" || base == "jge" || base == "jset" || base == "jne"
+        || base == "jsgt" || base == "jsge" || base == "jlt" || base == "jle"
+        || base == "jslt" || base == "jsle"
+}
+
+priv fn debpf_signed_imm(v: u64) -> str {
+    if v >= 0x80000000 && v <= 0xffffffff {
+        let mag = 0x100000000 - v
+        return "-0x${hex_u64(mag)}"
+    }
+    "0x${hex_u64(v)}"
+}
+
+priv fn debpf_cmp_cast(text: str, is32: bool, signed: bool) -> str {
+    if signed {
+        if is32 {
+            return "(int32_t)${text}"
+        }
+        return "(int64_t)${text}"
+    }
+    if is32 {
+        return "(uint32_t)${text}"
+    }
+    text.clone()
+}
+
+/// Builds `(condition, inverse)` for a self-contained eBPF conditional jump.
+priv fn debpf_cond_pair(insn: Instruction, raw_m: str) -> Option<(str, str)> {
+    let ops = debpf_ops(insn)
+    if ops.len() != 3 {
+        return .None
+    }
+    let .Some(lhs_reg) = debpf_parse_reg(ops[0]) else { return .None }
+    let split = debpf_jump_base(raw_m)
+    let base = split.0
+    let is32 = split.1
+    if !debpf_is_cond_branch(base) {
+        return .None
+    }
+    let is_set = base == "jset"
+    let signed = !is_set && base.starts_with("js")
+    let lhs = debpf_cmp_cast(lhs_reg, is32, signed)
+    let rhs = ""
+    if debpf_parse_reg(ops[1]) is .Some(rreg) {
+        rhs = debpf_cmp_cast(rreg, is32, signed)
+    } else if debpf_parse_imm(ops[1]) is .Some(v) {
+        if signed {
+            rhs = debpf_signed_imm(v)
+        } else {
+            rhs = "0x${hex_u64(v)}"
+        }
+    } else {
+        return .None
+    }
+    if is_set {
+        let c = "(${lhs} & ${rhs}) != 0"
+        let inv = "(${lhs} & ${rhs}) == 0"
+        return .Some((c, inv))
+    }
+    if base == "jeq" {
+        return .Some(("${lhs} == ${rhs}", "${lhs} != ${rhs}"))
+    }
+    if base == "jne" {
+        return .Some(("${lhs} != ${rhs}", "${lhs} == ${rhs}"))
+    }
+    if base == "jgt" || base == "jsgt" {
+        return .Some(("${lhs} > ${rhs}", "${lhs} <= ${rhs}"))
+    }
+    if base == "jge" || base == "jsge" {
+        return .Some(("${lhs} >= ${rhs}", "${lhs} < ${rhs}"))
+    }
+    if base == "jlt" || base == "jslt" {
+        return .Some(("${lhs} < ${rhs}", "${lhs} >= ${rhs}"))
+    }
+    if base == "jle" || base == "jsle" {
+        return .Some(("${lhs} <= ${rhs}", "${lhs} > ${rhs}"))
+    }
+    .None
+}
+
+/// Direct control-flow target from `Instruction.target`, else a trailing immediate operand.
+priv fn debpf_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let ops = debpf_ops(insn)
+    if ops.len() == 0 {
+        return .None
+    }
+    debpf_parse_imm(ops[ops.len() - 1])
+}
+
+/// Translates one ALU/ALU64 instruction (`base` is `add`/`mov`/...).
+priv fn debpf_emit_alu(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    base: str,
+    is32: bool,
+    indent: u64,
+) {
+    let ops = debpf_ops(insn)
+    if base == "neg" {
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(dst) = debpf_parse_reg(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if is32 {
+            debpf_line(mut st, indent, "${dst} = (uint32_t)(-${dst});")
+        } else {
+            debpf_line(mut st, indent, "${dst} = -${dst};")
+        }
+        return
+    }
+    if ops.len() != 2 {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(dst) = debpf_parse_reg(ops[0]) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(rhs) = debpf_reg_or_imm(ops[1]) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if base == "mov" {
+        if !is32 && dst == rhs {
+            return
+        }
+        if is32 {
+            dc_emit_assign(mut st, dst, "(uint32_t)${rhs}", indent)
+        } else {
+            dc_emit_assign(mut st, dst, rhs, indent)
+        }
+        return
+    }
+    if base == "arsh" {
+        if is32 {
+            debpf_line(mut st, indent, "${dst} = (uint32_t)((int32_t)${dst} >> ${rhs});")
+        } else {
+            debpf_line(mut st, indent, "${dst} = (int64_t)${dst} >> ${rhs};")
+        }
+        return
+    }
+    let sym = if base == "add" {
+        "+"
+    } else if base == "sub" {
+        "-"
+    } else if base == "mul" {
+        "*"
+    } else if base == "div" {
+        "/"
+    } else if base == "mod" {
+        "%"
+    } else if base == "or" {
+        "|"
+    } else if base == "and" {
+        "&"
+    } else if base == "xor" {
+        "^"
+    } else if base == "lsh" {
+        "<<"
+    } else if base == "rsh" {
+        ">>"
+    } else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if is32 {
+        debpf_line(mut st, indent, "${dst} = (uint32_t)(${dst} ${sym} ${rhs});")
+    } else {
+        debpf_line(mut st, indent, "${dst} ${sym}= ${rhs};")
+    }
+}
+
+/// Translates one decoded eBPF instruction into pseudo-C statements.
+priv fn debpf_emit_stmt(mut st: DCState, insn: Instruction, indent: u64) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "exit" {
+        debpf_line(mut st, indent, "return;")
+        return
+    }
+    if raw_m == "ja" || raw_m == "ja32" {
+        if debpf_target(insn) is .Some(t) {
+            debpf_line(mut st, indent, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if debpf_is_cond_branch(raw_m) {
+        let ops = debpf_ops(insn)
+        if ops.len() == 3 {
+            if debpf_target(insn) is .Some(t) {
+                if debpf_cond_pair(insn, raw_m) is .Some(pair) {
+                    debpf_line(mut st, indent, "if (${pair.0}) goto loc_${hex_u64(t)};")
+                } else {
+                    debpf_line(mut st, indent, "if (${raw_m}) goto loc_${hex_u64(t)};")
+                }
+                st.labels.insert(t)
+                st.structured = false
+                return
+            }
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "call" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 1 {
+            let .Some(v) = debpf_parse_imm(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            debpf_line(mut st, indent, "call 0x${hex_u64(v)};")
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "lddw" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 2 {
+            let .Some(dst) = debpf_parse_reg(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(v) = debpf_parse_imm(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            dc_emit_assign(mut st, dst, "0x${hex_u64(v)}", indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ldxb" || raw_m == "ldxh" || raw_m == "ldxw" || raw_m == "ldxdw" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 2 {
+            let .Some(dst) = debpf_parse_reg(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(mem) = debpf_parse_mem(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let mtext = debpf_mem_expr(mem.0, mem.1)
+            let rhs = if raw_m == "ldxb" {
+                "(uint8_t)${mtext}"
+            } else if raw_m == "ldxh" {
+                "(uint16_t)${mtext}"
+            } else if raw_m == "ldxw" {
+                "(uint32_t)${mtext}"
+            } else {
+                mtext
+            }
+            dc_emit_assign(mut st, dst, rhs, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "stb" || raw_m == "sth" || raw_m == "stw" || raw_m == "stdw" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 2 {
+            let .Some(mem) = debpf_parse_mem(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(v) = debpf_parse_imm(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let mtext = debpf_mem_expr(mem.0, mem.1)
+            let imm = "0x${hex_u64(v)}"
+            let rhs = if raw_m == "stb" {
+                "(uint8_t)${imm}"
+            } else if raw_m == "sth" {
+                "(uint16_t)${imm}"
+            } else if raw_m == "stw" {
+                "(uint32_t)${imm}"
+            } else {
+                imm
+            }
+            dc_emit_assign(mut st, mtext, rhs, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "stxb" || raw_m == "stxh" || raw_m == "stxw" || raw_m == "stxdw" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 2 {
+            let .Some(mem) = debpf_parse_mem(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(src) = debpf_parse_reg(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let mtext = debpf_mem_expr(mem.0, mem.1)
+            let rhs = if raw_m == "stxb" {
+                "(uint8_t)${src}"
+            } else if raw_m == "stxh" {
+                "(uint16_t)${src}"
+            } else if raw_m == "stxw" {
+                "(uint32_t)${src}"
+            } else {
+                src
+            }
+            dc_emit_assign(mut st, mtext, rhs, indent)
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m.starts_with("atom") {
+        let ops = debpf_ops(insn)
+        if ops.len() == 2 || ops.len() == 3 {
+            let .Some(mem) = debpf_parse_mem(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(src) = debpf_parse_reg(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let args = "${debpf_mem_expr(mem.0, mem.1)}, ${src}"
+            if ops.len() == 3 {
+                let .Some(v) = debpf_parse_imm(ops[2]) else {
+                    dc_comment_insn(mut st, insn, raw_m, indent)
+                    return
+                }
+                args.push(", 0x${hex_u64(v)}")
+            }
+            let is_fetch = raw_m.starts_with("atomfetch") || raw_m.starts_with("atomxchg")
+                || raw_m.starts_with("atomcmpxchg")
+            if is_fetch {
+                debpf_line(mut st, indent, "r0 = ${raw_m}(${args});")
+            } else {
+                debpf_line(mut st, indent, "${raw_m}(${args});")
+            }
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ldabsw" || raw_m == "ldabsh" || raw_m == "ldabsb" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 1 {
+            let .Some(v) = debpf_parse_imm(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            debpf_line(mut st, indent, "r0 = ${raw_m}(0x${hex_u64(v)});")
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m == "ldindw" || raw_m == "ldindh" || raw_m == "ldindb" {
+        let ops = debpf_ops(insn)
+        if ops.len() == 2 {
+            let .Some(src) = debpf_parse_reg(ops[0]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            let .Some(v) = debpf_parse_imm(ops[1]) else {
+                dc_comment_insn(mut st, insn, raw_m, indent)
+                return
+            }
+            debpf_line(mut st, indent, "r0 = ${raw_m}(${src}, 0x${hex_u64(v)});")
+            return
+        }
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    if raw_m.len() == 4 && (raw_m.starts_with("le") || raw_m.starts_with("be")) {
+        let bits = raw_m[2..4].clone()
+        if bits == "16" || bits == "32" || bits == "64" {
+            let ops = debpf_ops(insn)
+            if ops.len() == 1 {
+                let .Some(dst) = debpf_parse_reg(ops[0]) else {
+                    dc_comment_insn(mut st, insn, raw_m, indent)
+                    return
+                }
+                if raw_m.starts_with("be") {
+                    debpf_line(mut st, indent, "${dst} = bswap${bits}(${dst});")
+                } else {
+                    debpf_line(mut st, indent, "${dst} = le${bits}(${dst});")
+                }
+                return
+            }
+        }
+    }
+    if raw_m.len() > 2 {
+        let suffix = raw_m[raw_m.len() - 2..raw_m.len()].clone()
+        if suffix == "64" || suffix == "32" {
+            let base = raw_m[0..raw_m.len() - 2].clone()
+            let is_alu = base == "add" || base == "sub" || base == "mul" || base == "div"
+                || base == "or" || base == "and" || base == "lsh" || base == "rsh"
+                || base == "neg" || base == "mod" || base == "xor" || base == "mov"
+                || base == "arsh"
+            if is_alu {
+                debpf_emit_alu(mut st, insn, raw_m, base, suffix == "32", indent)
+                return
+            }
+        }
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn debpf_decode_insn(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 16) else { return .None }
+    if img.info.little_endian {
+        decode_ebpf(buf.view_of(), addr)
+    } else {
+        decode_ebpf_be(buf.view_of(), addr)
+    }
+}
+
+priv fn debpf_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    m == "ja" || m == "ja32" || m == "exit"
+}
+
+priv fn debpf_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = debpf_decode_insn(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "exit" {
+            term = DC_TERM_RET
+            term_idx = last_i
+        } else if m == "ja" || m == "ja32" {
+            if debpf_target(last) is .Some(t) {
+                term = DC_TERM_JMP
+                term_idx = last_i
+                target = .Some(t)
+            }
+        } else if debpf_is_cond_branch(m) {
+            if debpf_target(last) is .Some(t) {
+                term = DC_TERM_JCC
+                term_idx = last_i
+                target = .Some(t)
+                if debpf_cond_pair(last, m) is .Some(pair) {
+                    cond = pair.0
+                    inv_cond = pair.1
+                } else {
+                    cond = m.clone()
+                    inv_cond = dc_not(cond)
+                    cond_comment = "// ${m} 0x${hex_u64(t)}"
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn debpf_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            debpf_emit_stmt(mut st, code.insns[i], indent)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn debpf_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m != "nop" {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_xap.blood).
+// ---------------------------------------------------------------------------
+
+priv fn debpf_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = debpf_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            debpf_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = debpf_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = debpf_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            debpf_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            debpf_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            debpf_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            debpf_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                debpf_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        debpf_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            debpf_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        debpf_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        debpf_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        debpf_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn debpf_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = debpf_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && debpf_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = debpf_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        debpf_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        debpf_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: conditional latch/self loop with one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = debpf_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    debpf_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    debpf_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn debpf_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = debpf_decode_block(img, b.addr, b.size)
+        debpf_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn debpf_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    debpf_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        debpf_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn debpf_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn debpf_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn debpf_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn debpf_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = debpf_decode_insn(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = debpf_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn debpf_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Last decoded instruction in a block (bounded), used to add branch edges without xrefs.
+priv fn debpf_block_last_insn(img: Image, b: FlowBlock) -> Option<Instruction> {
+    let cur = b.addr
+    let end = debpf_sat_add(b.addr, b.size)
+    let last: Option<Instruction> = .None
+    let steps: u64 = 0
+    while cur < end && steps < 4096 {
+        let .Some(insn) = debpf_decode_insn(img, cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        cur += insn.size
+        last = .Some(insn)
+        steps += 1
+    }
+    last
+}
+
+/// eBPF-aware counterpart to `build_flow_graphs` so branches/returns stop fallthrough edges
+/// and direct branch targets still get edges without xrefs.
+priv fn debpf_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = debpf_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = debpf_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = debpf_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = debpf_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if debpf_block_last_insn(img, blocks[bi]) is .Some(li) {
+                    let m = pc_sanitize(li.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if m == "ja" || m == "ja32" || debpf_is_cond_branch(m) {
+                        if debpf_target(li) is .Some(t) {
+                            if debpf_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                edges.push((blocks[bi].addr, blocks[toi].addr))
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > debpf_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if debpf_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: debpf_dedup_edges(edges) })
+    }
+    out
+}
+
+priv fn debpf_decompile_function(
+    img: Image,
+    analysis: Analysis,
+    func_index: u64,
+) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Ebpf) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = debpf_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = debpf_render_once(img, ctx, f, seed0)
+    let res = debpf_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the eBPF function containing `addr` into bounded, structured pseudo-C.
+pub fn decompile_ebpf_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Ebpf) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    debpf_decompile_function(img, analysis, i)
+}
