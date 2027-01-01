@@ -1,0 +1,1902 @@
+/// Structured pseudo-C control-flow renderer for analyzed Parallax Propeller 1 (P8X32A)
+/// functions.
+///
+/// Propeller counterpart to `decompile.blood`/`decompile_mcore.blood`: decodes 32-bit
+/// little-endian words with `decode_propeller`, translates the core COG/hub instructions into
+/// C-like statements, structures simple if/if-else diamonds and natural loops from the CFG, and
+/// falls back to `goto loc_<hex>;` labels for irreducible flow and missing targets. Reuses
+/// `DecompiledFunction` and the shared CFG/state helpers from `decompile.blood`.
+///
+/// Operand conventions follow `propeller.blood`:
+/// - COG register word addresses `0x000`..`0x1ff` render as `cog[0xNNN]` (three hex digits,
+///   including the special-purpose registers `0x1f0`..`0x1ff` which are kept numeric).
+/// - Immediates `#0xNNN` render as `0x<hex>`.
+/// - Hub memory `wrbyte`/`rdbyte`, `wrword`/`rdword`, `wrlong`/`rdlong` use `d` as the COG data
+///   register and `s` (register or immediate) as the hub byte address: reads render
+///   `cog[d] = mem8|16|32[<s>];` and writes render `mem8|16|32[<s>] = cog[d];`.
+/// - Moves, ALU/logic/compare, shifts/rotates, min/max, mux/sum flag-select and extended forms
+///   render assignments (`movs`/`movd`/`movi` as mask/insert expressions, `negc`/`negnc`/`negz`/
+///   `negnz` and `mux*`/`sum*` as flag-conditioned ternary expressions, `abs`/`rev`/`parity` as
+///   pseudo functions). `test`/`testn`/`cmp`/`cmps`/`cmpx`/`cmpsx` emit no statement and fold
+///   their C/Z result into an immediately following predicated instruction (skipping nops), but
+///   only when the preceding compare's raw Z/C write-enable bits enable the needed flags. A
+///   predicated instruction renders `if (<cond>) <stmt>`; conditions map `if_*` codes to C/Z
+///   expressions (`if_nz` -> `!z`, `if_a` -> `(!c && !z)`, etc.), and an unfolded predicate uses
+///   the raw `c`/`z` flag names. `cmpsub` renders its conditional subtract and its C/Z result
+///   can fold the same way.
+/// - Direct `jmp #S` renders `goto loc_<hex>;` or a structured branch, indirect `jmp reg`
+///   renders `goto cog[...];`, `call #S` renders `call 0x<hex>;`, `ret` renders `return;`,
+///   `jmpret d, s` renders `jmpret(cog[d], cog[s]);`, and `tjz`/`tjnz`/`djnz` render register
+///   test/decrement branches (`--cog[d] != 0` loop conditions for `djnz`).
+/// - Wait instructions render pseudo-calls `wait*(cog[d], <s>);`; hub operations (`clkset`,
+///   `cogid`, `coginit`, `cogstop`, `lock*`, `hubop`) and `???`/unsupported instructions become
+///   comment lines; malformed/truncated bytes become `<undecodable>` comments and never trap.
+///
+/// Non-`.Propeller` images, out-of-range indexes, missing addresses and empty functions return
+/// `.None`. Caps and truncation markers are the shared `DC_MAX_*` limits.
+namespace engine
+
+priv const DPR_MAX_OPERAND: u64 = 96
+priv const DPR_MAX_TEXT: u64 = 192
+priv const DPR_MAX_NUM: u64 = 24
+
+@derive(Copy, Eq)
+priv enum DprCmpKind {
+    Test
+    Testn
+    Cmp
+    CmpS
+    Cmpx
+    CmpSx
+    CmpSub
+}
+
+/// One recovered compare/test flag producer usable for predicate folding.
+priv struct DprCmp {
+    kind: DprCmpKind
+    lhs: str
+    rhs: str
+}
+
+/// A compare producer plus its raw Z/C flag write-enable bits.
+priv struct DprCmpInfo {
+    cmp: DprCmp
+    writes_c: bool
+    writes_z: bool
+}
+
+@derive(Copy)
+priv struct DprDS {
+    d: u64
+    s_imm: bool
+    s_val: u64
+}
+
+priv fn dpr_hex_digits(digits: str) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 || n > 16 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let .Some(nib) = std.enc.hex_nibble(digits.byte(i)) else { return .None }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | nib.to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+/// Parses the decoder's 3-hex-digit COG register operand `0xNNN` (0x000..0x1ff).
+priv fn dpr_parse_reg(text: str) -> Option<u64> {
+    let t = text.trim().clone()
+    if t.len() != 5 || t.byte(0) != '0' || (t.byte(1) != 'x' && t.byte(1) != 'X') {
+        return .None
+    }
+    let .Some(v) = dpr_hex_digits(t[2..5]) else { return .None }
+    if v > 0x1ff {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Parses a source operand: `#0xNNN` immediate or `0xNNN` register; returns `(is_imm, value)`.
+priv fn dpr_parse_src(text: str) -> Option<(bool, u64)> {
+    let t = text.trim().clone()
+    if t.len() == 6 && t.byte(0) == '#' && t.byte(1) == '0'
+        && (t.byte(2) == 'x' || t.byte(2) == 'X') {
+        let .Some(v) = dpr_hex_digits(t[3..6]) else { return .None }
+        if v > 0x1ff {
+            return .None
+        }
+        return .Some((true, v))
+    }
+    let .Some(r) = dpr_parse_reg(t) else { return .None }
+    .Some((false, r))
+}
+
+priv fn dpr_reg_name(n: u64) -> str {
+    let s = hex_u64(n & 0x1ff)
+    let out = "cog[0x"
+    let pad: u64 = if s.len() >= 3 { 0 } else { 3 - s.len() }
+    let i: u64 = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out.push("]")
+    out
+}
+
+priv fn dpr_src_expr(is_imm: bool, v: u64) -> str {
+    if is_imm {
+        return "0x${hex_u64(v)}"
+    }
+    dpr_reg_name(v)
+}
+
+/// Splits operand text on top-level commas into 0..2 trimmed non-empty parts.
+priv fn dpr_split_ops(text: str) -> Option<Vec<str>> {
+    let raw = text.trim().clone()
+    let out: Vec<str> = Vec.new()
+    if raw.is_empty() {
+        return .Some(out)
+    }
+    if raw.len() > DPR_MAX_TEXT {
+        return .None
+    }
+    let t = pc_sanitize(raw, DPR_MAX_TEXT)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == ',' {
+            if out.len() >= 2 {
+                return .None
+            }
+            let part = t[start..i].trim().clone()
+            if part.is_empty() {
+                return .None
+            }
+            out.push(part)
+            start = i + 1
+        }
+        i += 1
+    }
+    let last = t[start..t.len()].trim().clone()
+    if last.is_empty() {
+        return .None
+    }
+    out.push(last)
+    .Some(out)
+}
+
+priv fn dpr_parse_ds(insn: Instruction) -> Option<DprDS> {
+    let .Some(ops) = dpr_split_ops(insn.operands) else { return .None }
+    if ops.len() != 2 {
+        return .None
+    }
+    let .Some(d) = dpr_parse_reg(ops[0]) else { return .None }
+    let .Some(src) = dpr_parse_src(ops[1]) else { return .None }
+    .Some(DprDS { d, s_imm: src.0, s_val: src.1 })
+}
+
+priv fn dpr_is_cond_prefix(p: str) -> bool {
+    p == "if_never" || p == "if_a" || p == "if_nc_and_z" || p == "if_nc"
+        || p == "if_c_and_nz" || p == "if_nz" || p == "if_c_ne_z" || p == "if_nc_or_nz"
+        || p == "if_c_and_z" || p == "if_c_eq_z" || p == "if_z" || p == "if_nc_or_z"
+        || p == "if_c" || p == "if_c_or_nz" || p == "if_c_or_z" || p == "if_always"
+}
+
+/// Splits a decoded mnemonic into an optional validated `if_*` prefix and base mnemonic.
+priv fn dpr_split_mnemonic(m: str) -> Option<(str, str)> {
+    if m.is_empty() || m.len() > DC_MAX_MNEMONIC {
+        return .None
+    }
+    let space = m.find(" ") ?? 9999
+    if space >= m.len() {
+        return .Some(("", m.clone()))
+    }
+    if space == 0 || space + 1 >= m.len() {
+        return .None
+    }
+    let prefix = m[0..space].trim().clone()
+    let base = m[space + 1..m.len()].trim().clone()
+    let base_space = base.find(" ") ?? 9999
+    if base.is_empty() || base_space < base.len() {
+        return .None
+    }
+    if !dpr_is_cond_prefix(prefix) {
+        return .None
+    }
+    .Some((prefix, base))
+}
+
+priv fn dpr_inv_cc(cc: str) -> str {
+    if cc == "if_never" {
+        return "if_always"
+    }
+    if cc == "if_a" {
+        return "if_c_or_z"
+    }
+    if cc == "if_nc_and_z" {
+        return "if_c_or_nz"
+    }
+    if cc == "if_nc" {
+        return "if_c"
+    }
+    if cc == "if_c_and_nz" {
+        return "if_nc_or_z"
+    }
+    if cc == "if_nz" {
+        return "if_z"
+    }
+    if cc == "if_c_ne_z" {
+        return "if_c_eq_z"
+    }
+    if cc == "if_nc_or_nz" {
+        return "if_c_and_z"
+    }
+    if cc == "if_c_and_z" {
+        return "if_nc_or_nz"
+    }
+    if cc == "if_c_eq_z" {
+        return "if_c_ne_z"
+    }
+    if cc == "if_z" {
+        return "if_nz"
+    }
+    if cc == "if_nc_or_z" {
+        return "if_c_and_nz"
+    }
+    if cc == "if_c" {
+        return "if_nc"
+    }
+    if cc == "if_c_or_nz" {
+        return "if_nc_and_z"
+    }
+    if cc == "if_c_or_z" {
+        return "if_a"
+    }
+    if cc == "if_always" {
+        return "if_never"
+    }
+    ""
+}
+
+/// Whether a condition code reads the C and/or Z flag.
+priv fn dpr_cond_needs(cc: str) -> (bool, bool) {
+    if cc.is_empty() || cc == "if_always" || cc == "if_never" {
+        return (false, false)
+    }
+    if cc == "if_nc" || cc == "if_c" {
+        return (true, false)
+    }
+    if cc == "if_nz" || cc == "if_z" {
+        return (false, true)
+    }
+    (true, true)
+}
+
+priv fn dpr_is_compare_base(base: str) -> bool {
+    base == "test" || base == "testn" || base == "cmp" || base == "cmps" || base == "cmpx"
+        || base == "cmpsx" || base == "cmpsub"
+}
+
+/// Builds `(c_true, c_false, z_true, z_false)` for a recovered compare/test producer.
+priv fn dpr_cmp_parts(cmp: DprCmp) -> (str, str, str, str) {
+    let lhs = cmp.lhs.clone()
+    let rhs = cmp.rhs.clone()
+    if cmp.kind is .Test {
+        return (
+            "parity(${lhs} & ${rhs})",
+            "!parity(${lhs} & ${rhs})",
+            "(${lhs} & ${rhs}) == 0",
+            "(${lhs} & ${rhs}) != 0",
+        )
+    }
+    if cmp.kind is .Testn {
+        return (
+            "parity(${lhs} & ~${rhs})",
+            "!parity(${lhs} & ~${rhs})",
+            "(${lhs} & ~${rhs}) == 0",
+            "(${lhs} & ~${rhs}) != 0",
+        )
+    }
+    if cmp.kind is .CmpSub {
+        return (
+            "${lhs} >= ${rhs}",
+            "${lhs} < ${rhs}",
+            "${lhs} == ${rhs}",
+            "${lhs} != ${rhs}",
+        )
+    }
+    if cmp.kind is .Cmp {
+        return (
+            "${lhs} < ${rhs}",
+            "${lhs} >= ${rhs}",
+            "${lhs} == ${rhs}",
+            "${lhs} != ${rhs}",
+        )
+    }
+    if cmp.kind is .CmpS {
+        return (
+            "(int32_t)${lhs} < (int32_t)${rhs}",
+            "(int32_t)${lhs} >= (int32_t)${rhs}",
+            "${lhs} == ${rhs}",
+            "${lhs} != ${rhs}",
+        )
+    }
+    let rhs_e = "${rhs} + (c & 1)"
+    if cmp.kind is .CmpSx {
+        return (
+            "(int32_t)${lhs} < (int32_t)(${rhs_e})",
+            "(int32_t)${lhs} >= (int32_t)(${rhs_e})",
+            "${lhs} == (${rhs_e})",
+            "${lhs} != (${rhs_e})",
+        )
+    }
+    (
+        "${lhs} < (${rhs_e})",
+        "${lhs} >= (${rhs_e})",
+        "${lhs} == (${rhs_e})",
+        "${lhs} != (${rhs_e})",
+    )
+}
+
+/// Renders the boolean condition for an `if_*` code, optionally folded from a compare producer.
+priv fn dpr_cond_expr(cc: str, cmp: Option<DprCmp>) -> str {
+    if cc.is_empty() || cc == "if_always" {
+        return "1"
+    }
+    if cc == "if_never" {
+        return "0"
+    }
+    let c_true = "c"
+    let c_false = "!c"
+    let z_true = "z"
+    let z_false = "!z"
+    if cmp is .Some(cm) {
+        let parts = dpr_cmp_parts(cm)
+        c_true = parts.0
+        c_false = parts.1
+        z_true = parts.2
+        z_false = parts.3
+    }
+    if cc == "if_a" {
+        return "(${c_false} && ${z_false})"
+    }
+    if cc == "if_nc_and_z" {
+        return "(${c_false} && ${z_true})"
+    }
+    if cc == "if_nc" {
+        return c_false
+    }
+    if cc == "if_c_and_nz" {
+        return "(${c_true} && ${z_false})"
+    }
+    if cc == "if_nz" {
+        return z_false
+    }
+    if cc == "if_c_ne_z" {
+        return "((${c_true}) != (${z_true}))"
+    }
+    if cc == "if_nc_or_nz" {
+        return "(${c_false} || ${z_false})"
+    }
+    if cc == "if_c_and_z" {
+        return "(${c_true} && ${z_true})"
+    }
+    if cc == "if_c_eq_z" {
+        return "((${c_true}) == (${z_true}))"
+    }
+    if cc == "if_z" {
+        return z_true
+    }
+    if cc == "if_nc_or_z" {
+        return "(${c_false} || ${z_true})"
+    }
+    if cc == "if_c" {
+        return c_true
+    }
+    if cc == "if_c_or_nz" {
+        return "(${c_true} || ${z_false})"
+    }
+    if cc == "if_c_or_z" {
+        return "(${c_true} || ${z_true})"
+    }
+    "1"
+}
+
+/// Recognizes `test`/`testn`/`cmp*`/`cmpsub` flag producers with valid operands.
+priv fn dpr_parse_compare(insn: Instruction) -> Option<DprCmp> {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let .Some(split) = dpr_split_mnemonic(m) else { return .None }
+    if !split.0.is_empty() {
+        return .None
+    }
+    let base = split.1
+    if !dpr_is_compare_base(base) {
+        return .None
+    }
+    let .Some(ds) = dpr_parse_ds(insn) else { return .None }
+    let kind: DprCmpKind = .Cmp
+    if base == "test" {
+        kind = .Test
+    } else if base == "testn" {
+        kind = .Testn
+    } else if base == "cmps" {
+        kind = .CmpS
+    } else if base == "cmpx" {
+        kind = .Cmpx
+    } else if base == "cmpsx" {
+        kind = .CmpSx
+    } else if base == "cmpsub" {
+        kind = .CmpSub
+    }
+    .Some(DprCmp {
+        kind,
+        lhs: dpr_reg_name(ds.d),
+        rhs: dpr_src_expr(ds.s_imm, ds.s_val),
+    })
+}
+
+/// Reads the raw instruction's Z-write (bit 25) or C-write (bit 24) enable bit.
+priv fn dpr_writes_flag(insn: Instruction, is_c: bool) -> bool {
+    if insn.bytes.len() < 4 {
+        return true
+    }
+    let w = insn.bytes[0].to_u64() | (insn.bytes[1].to_u64() << 8)
+        | (insn.bytes[2].to_u64() << 16) | (insn.bytes[3].to_u64() << 24)
+    if is_c {
+        return ((w >> 24) & 1) != 0
+    }
+    ((w >> 25) & 1) != 0
+}
+
+/// Finds the immediately preceding compare/test producer (skipping only nops).
+priv fn dpr_find_compare(before: [Instruction], term_i: u64) -> Option<DprCmpInfo> {
+    let j = term_i
+    let steps: u64 = 0
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let insn = before[j]
+        let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dpr_parse_compare(insn) is .Some(cmp) {
+            return .Some(DprCmpInfo {
+                cmp,
+                writes_c: dpr_writes_flag(insn, true),
+                writes_z: dpr_writes_flag(insn, false),
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for an `if_*` prefix, folding a preceding compare when enabled.
+priv fn dpr_fold_cond(prefix: str, before: [Instruction], idx: u64) -> (str, str) {
+    if prefix.is_empty() || prefix == "if_always" {
+        return ("", "")
+    }
+    let inv_cc = dpr_inv_cc(prefix)
+    let needs_a = dpr_cond_needs(prefix)
+    let needs_b = dpr_cond_needs(inv_cc)
+    let need_c = needs_a.0 || needs_b.0
+    let need_z = needs_a.1 || needs_b.1
+    if dpr_find_compare(before, idx) is .Some(info) {
+        if (!need_c || info.writes_c) && (!need_z || info.writes_z) {
+            return (
+                dpr_cond_expr(prefix, .Some(info.cmp.clone())),
+                dpr_cond_expr(inv_cc, .Some(info.cmp)),
+            )
+        }
+    }
+    (dpr_cond_expr(prefix, .None), dpr_cond_expr(inv_cc, .None))
+}
+
+priv fn dpr_line(mut st: DCState, indent: u64, text: str) {
+    dc_push_indent(mut st, indent)
+    st.out.push(text)
+    st.out.push("\n")
+}
+
+/// Emits a statement, guarding it with `if (cond)` when the instruction is predicated.
+priv fn dpr_emit_cond_line(mut st: DCState, indent: u64, cond: str, body: str) {
+    if cond.is_empty() || cond == "1" {
+        dpr_line(mut st, indent, body)
+        return
+    }
+    dpr_line(mut st, indent, "if (${cond}) ${body}")
+}
+
+/// Direct branch/call target from `Instruction.target`, else an immediate operand.
+priv fn dpr_target(insn: Instruction) -> Option<u64> {
+    if insn.target is .Some(t) {
+        return .Some(t)
+    }
+    let .Some(ops) = dpr_split_ops(insn.operands) else { return .None }
+    for i in 0..ops.len() {
+        let .Some(src) = dpr_parse_src(ops[i]) else { continue }
+        if src.0 {
+            return .Some(src.1)
+        }
+    }
+    .None
+}
+
+/// Builds `(condition, inverse)` for a `tjz`/`tjnz`/`djnz` branch from its register operand.
+priv fn dpr_tj_pair(
+    base: str,
+    insn: Instruction,
+    prefix: str,
+    before: [Instruction],
+    idx: u64,
+) -> Option<(str, str)> {
+    let .Some(ds) = dpr_parse_ds(insn) else { return .None }
+    let rn = dpr_reg_name(ds.d)
+    let true_c = ""
+    let false_c = ""
+    if base == "tjz" {
+        true_c = "${rn} == 0"
+        false_c = "${rn} != 0"
+    } else if base == "tjnz" {
+        true_c = "${rn} != 0"
+        false_c = "${rn} == 0"
+    } else if base == "djnz" {
+        true_c = "--${rn} != 0"
+        false_c = "--${rn} == 0"
+    } else {
+        return .None
+    }
+    if prefix.is_empty() || prefix == "if_always" {
+        return .Some((true_c, false_c))
+    }
+    let pp = dpr_fold_cond(prefix, before, idx)
+    if pp.0.is_empty() || pp.0 == "1" {
+        return .Some((true_c, false_c))
+    }
+    let cond = "(${pp.0}) && (${true_c})"
+    .Some((cond.clone(), dc_not(cond)))
+}
+
+priv fn dpr_emit_tj_fallback(
+    mut st: DCState,
+    insn: Instruction,
+    raw_m: str,
+    indent: u64,
+    cond: str,
+    base: str,
+) {
+    let .Some(ds) = dpr_parse_ds(insn) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let rn = dpr_reg_name(ds.d)
+    let target_text = ""
+    let target_imm: Option<u64> = .None
+    if ds.s_imm {
+        let t = ds.s_val
+        target_text = "loc_${hex_u64(t)};"
+        target_imm = .Some(t)
+    } else {
+        target_text = "${dpr_reg_name(ds.s_val)};"
+    }
+    if base == "djnz" {
+        dpr_emit_cond_line(mut st, indent, cond, "${rn} -= 0x1;")
+    }
+    let inner = if base == "tjz" { "${rn} == 0" } else { "${rn} != 0" }
+    let full = if cond.is_empty() || cond == "1" {
+        inner
+    } else {
+        "(${cond}) && (${inner})"
+    }
+    dpr_line(mut st, indent, "if (${full}) goto ${target_text}")
+    if target_imm is .Some(t) {
+        st.labels.insert(t)
+    }
+    st.structured = false
+}
+
+/// Translates one decoded Propeller instruction into pseudo-C statements.
+priv fn dpr_emit_stmt(
+    mut st: DCState,
+    insn: Instruction,
+    indent: u64,
+    before: [Instruction],
+    idx: u64,
+) {
+    let raw_m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    if raw_m.is_empty() || raw_m == "???" {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let .Some(split) = dpr_split_mnemonic(raw_m) else {
+        dc_comment_insn(mut st, insn, raw_m, indent)
+        return
+    }
+    let prefix = split.0.clone()
+    let base = split.1.clone()
+    if base == "nop" {
+        return
+    }
+    let cond = dpr_fold_cond(prefix, before, idx).0
+
+    if base == "ret" {
+        if !insn.operands.trim().is_empty() {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        dpr_emit_cond_line(mut st, indent, cond, "return;")
+        return
+    }
+    if base == "jmp" {
+        let .Some(ops) = dpr_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dpr_parse_src(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if src.0 {
+            let t = if insn.target is .Some(x) { x } else { src.1 }
+            dpr_emit_cond_line(mut st, indent, cond, "goto loc_${hex_u64(t)};")
+            st.labels.insert(t)
+            st.structured = false
+        } else {
+            let rn = dpr_reg_name(src.1)
+            dpr_emit_cond_line(mut st, indent, cond, "goto ${rn};")
+            st.structured = false
+        }
+        return
+    }
+    if base == "call" {
+        let .Some(ops) = dpr_split_ops(insn.operands) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ops.len() != 1 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let .Some(src) = dpr_parse_src(ops[0]) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if !src.0 {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let t = if insn.target is .Some(x) { x } else { src.1 }
+        dpr_emit_cond_line(mut st, indent, cond, "call 0x${hex_u64(t)};")
+        return
+    }
+    if base == "jmpret" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        if ds.s_imm {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let rs = dpr_reg_name(ds.s_val)
+        dpr_emit_cond_line(mut st, indent, cond, "jmpret(${rd}, ${rs});")
+        st.structured = false
+        return
+    }
+    if base == "tjz" || base == "tjnz" || base == "djnz" {
+        dpr_emit_tj_fallback(mut st, insn, raw_m, indent, cond, base)
+        return
+    }
+    if base == "wrbyte" || base == "rdbyte" || base == "wrword" || base == "rdword"
+        || base == "wrlong" || base == "rdlong" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let mem = if base.ends_with("byte") {
+            "mem8"
+        } else if base.ends_with("word") {
+            "mem16"
+        } else {
+            "mem32"
+        }
+        if base.starts_with("wr") {
+            dpr_emit_cond_line(mut st, indent, cond, "${mem}[${src}] = ${rd};")
+        } else {
+            dpr_emit_cond_line(mut st, indent, cond, "${rd} = ${mem}[${src}];")
+        }
+        return
+    }
+    if base == "mov" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        if !ds.s_imm && ds.s_val == ds.d {
+            return
+        }
+        dpr_emit_cond_line(mut st, indent, cond, "${rd} = ${src};")
+        return
+    }
+    if base == "movs" || base == "movd" || base == "movi" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let body = if base == "movs" {
+            "${rd} = (${rd} & 0xfffffe00) | (${src} & 0x1ff);"
+        } else if base == "movd" {
+            "${rd} = (${rd} & 0xfffc01ff) | ((${src} & 0x1ff) << 0x9);"
+        } else {
+            "${rd} = (${rd} & 0x007fffff) | ((${src} & 0x1ff) << 0x17);"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "and" || base == "andn" || base == "or" || base == "xor" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let same = !ds.s_imm && ds.s_val == ds.d
+        let zero = ds.s_imm && ds.s_val == 0
+        if base == "xor" && same {
+            dpr_emit_cond_line(mut st, indent, cond, "${rd} = 0;")
+            return
+        }
+        if (base == "and" || base == "andn") && zero {
+            dpr_emit_cond_line(mut st, indent, cond, "${rd} = 0;")
+            return
+        }
+        if (base == "and" || base == "or") && same {
+            return
+        }
+        if (base == "or" || base == "xor") && zero {
+            return
+        }
+        let body = if base == "and" {
+            "${rd} &= ${src};"
+        } else if base == "andn" {
+            "${rd} &= ~${src};"
+        } else if base == "or" {
+            "${rd} |= ${src};"
+        } else {
+            "${rd} ^= ${src};"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "add" || base == "addabs" || base == "addx" || base == "adds" || base == "addsx"
+        || base == "sub" || base == "subabs" || base == "subx" || base == "subs"
+        || base == "subsx" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let same = !ds.s_imm && ds.s_val == ds.d
+        let zero = ds.s_imm && ds.s_val == 0
+        if (base == "add" || base == "adds") && zero {
+            return
+        }
+        if (base == "sub" || base == "subs") && zero {
+            return
+        }
+        if (base == "sub" || base == "subs") && same {
+            dpr_emit_cond_line(mut st, indent, cond, "${rd} = 0;")
+            return
+        }
+        let body = if base == "add" || base == "adds" {
+            "${rd} += ${src};"
+        } else if base == "addabs" {
+            "${rd} += abs(${src});"
+        } else if base == "addx" || base == "addsx" {
+            "${rd} += ${src} + (c & 0x1);"
+        } else if base == "sub" || base == "subs" {
+            "${rd} -= ${src};"
+        } else if base == "subabs" {
+            "${rd} -= abs(${src});"
+        } else {
+            "${rd} -= ${src} + (c & 0x1);"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "neg" || base == "abs" || base == "absneg" || base == "negc" || base == "negnc"
+        || base == "negz" || base == "negnz" || base == "not" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let body = if base == "neg" {
+            "${rd} = -${rd};"
+        } else if base == "abs" {
+            "${rd} = abs(${rd});"
+        } else if base == "absneg" {
+            "${rd} = -abs(${rd});"
+        } else if base == "not" {
+            "${rd} = ~${rd};"
+        } else if base == "negc" {
+            "${rd} = c ? -${rd} : ${rd};"
+        } else if base == "negnc" {
+            "${rd} = !c ? -${rd} : ${rd};"
+        } else if base == "negz" {
+            "${rd} = z ? -${rd} : ${rd};"
+        } else {
+            "${rd} = !z ? -${rd} : ${rd};"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "min" || base == "max" || base == "mins" || base == "maxs" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let body = if base == "min" {
+            "${rd} = ${rd} < ${src} ? ${rd} : ${src};"
+        } else if base == "max" {
+            "${rd} = ${rd} > ${src} ? ${rd} : ${src};"
+        } else if base == "mins" {
+            "${rd} = (int32_t)${rd} < (int32_t)${src} ? ${rd} : ${src};"
+        } else {
+            "${rd} = (int32_t)${rd} > (int32_t)${src} ? ${rd} : ${src};"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "muxc" || base == "muxnc" || base == "muxz" || base == "muxnz" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let sel = if base == "muxc" {
+            "c"
+        } else if base == "muxnc" {
+            "!c"
+        } else if base == "muxz" {
+            "z"
+        } else {
+            "!z"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, "${rd} = ${sel} ? ${src} : ${rd};")
+        return
+    }
+    if base == "sumc" || base == "sumnc" || base == "sumz" || base == "sumnz" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let sel = if base == "sumc" {
+            "c"
+        } else if base == "sumnc" {
+            "!c"
+        } else if base == "sumz" {
+            "z"
+        } else {
+            "!z"
+        }
+        dpr_emit_cond_line(
+            mut st,
+            indent,
+            cond,
+            "${rd} = ${sel} ? ${rd} - ${src} : ${rd} + ${src};",
+        )
+        return
+    }
+    if base == "test" || base == "testn" || base == "cmp" || base == "cmps" || base == "cmpx"
+        || base == "cmpsx" {
+        if dpr_parse_compare(insn) is .None {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+        }
+        return
+    }
+    if base == "cmpsub" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        dpr_emit_cond_line(
+            mut st,
+            indent,
+            cond,
+            "${rd} = ${rd} >= ${src} ? ${rd} - ${src} : ${rd};",
+        )
+        return
+    }
+    if base == "mul" || base == "muls" || base == "mulu" || base == "div" || base == "divu"
+        || base == "mod" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        let body = if base == "mod" {
+            "${rd} %= ${src};"
+        } else if base == "div" || base == "divu" {
+            "${rd} /= ${src};"
+        } else {
+            "${rd} *= ${src};"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "ror" || base == "rol" || base == "shr" || base == "shl" || base == "rcr"
+        || base == "rcl" || base == "sar" || base == "rev" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let body = if base == "ror" {
+            "${rd} = (${rd} >> 0x1) | (${rd} << 0x1f);"
+        } else if base == "rol" {
+            "${rd} = (${rd} << 0x1) | (${rd} >> 0x1f);"
+        } else if base == "shr" {
+            "${rd} >>= 0x1;"
+        } else if base == "shl" {
+            "${rd} <<= 0x1;"
+        } else if base == "rcr" {
+            "${rd} = (${rd} >> 0x1) | ((c & 0x1) << 0x1f);"
+        } else if base == "rcl" {
+            "${rd} = (${rd} << 0x1) | (c & 0x1);"
+        } else if base == "sar" {
+            "${rd} = (int32_t)${rd} >> 0x1;"
+        } else {
+            "${rd} = rev(${rd});"
+        }
+        dpr_emit_cond_line(mut st, indent, cond, body)
+        return
+    }
+    if base == "waitpeq" || base == "waitpne" || base == "waitcnt" || base == "waitvid" {
+        let .Some(ds) = dpr_parse_ds(insn) else {
+            dc_comment_insn(mut st, insn, raw_m, indent)
+            return
+        }
+        let rd = dpr_reg_name(ds.d)
+        let src = dpr_src_expr(ds.s_imm, ds.s_val)
+        dpr_emit_cond_line(mut st, indent, cond, "${base}(${rd}, ${src});")
+        return
+    }
+    dc_comment_insn(mut st, insn, raw_m, indent)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding and block/CFG analysis.
+// ---------------------------------------------------------------------------
+
+priv fn dpr_decode_at(img: Image, addr: u64) -> Option<Instruction> {
+    let .Some(buf) = img.read_upto(addr, 4) else { return .None }
+    if buf.len() < 4 {
+        return .None
+    }
+    decode_propeller(buf.view_of(), addr)
+}
+
+/// Whether a decoded instruction transfers control unconditionally (no sequential fallthrough).
+priv fn dpr_terminates_insn(insn: Instruction) -> bool {
+    let m = pc_sanitize(insn.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+    let .Some(split) = dpr_split_mnemonic(m) else { return false }
+    let prefix = split.0
+    let base = split.1
+    if base == "ret" {
+        return true
+    }
+    if prefix.is_empty() || prefix == "if_always" {
+        return base == "jmp" || base == "jmpret"
+    }
+    false
+}
+
+priv fn dpr_decode_block(img: Image, addr: u64, size: u64) -> DCBlockCode {
+    let insns: Vec<Instruction> = Vec.new()
+    let undecodable: Option<u64> = .None
+    let hit_block_limit = false
+    let cur = addr
+    let end = if size > std.u64.MAX - addr { std.u64.MAX } else { addr + size }
+    let scanning = true
+    while scanning && cur < end {
+        if insns.len() >= DC_MAX_BLOCK_INSNS {
+            hit_block_limit = true
+            break
+        }
+        let .Some(insn) = dpr_decode_at(img, cur) else {
+            undecodable = .Some(cur)
+            break
+        }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            undecodable = .Some(cur)
+            break
+        }
+        let step = insn.size
+        insns.push(insn)
+        cur += step
+    }
+
+    let term: u8 = DC_TERM_NONE
+    let term_idx = insns.len()
+    let target: Option<u64> = .None
+    let cond = ""
+    let inv_cond = ""
+    let cond_comment = ""
+    if undecodable is .None && !hit_block_limit && insns.len() > 0 {
+        let last_i = insns.len() - 1
+        let last = insns[last_i]
+        let m = pc_sanitize(last.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if dpr_split_mnemonic(m) is .Some(sp) {
+            let prefix = sp.0.clone()
+            let base = sp.1.clone()
+            if base == "ret" {
+                term = DC_TERM_RET
+                term_idx = last_i
+            } else if base == "jmp" {
+                if dpr_target(last) is .Some(t) {
+                    term_idx = last_i
+                    target = .Some(t)
+                    if prefix.is_empty() || prefix == "if_always" {
+                        term = DC_TERM_JMP
+                    } else {
+                        term = DC_TERM_JCC
+                        let pair = dpr_fold_cond(prefix, insns.view_of(), last_i)
+                        cond = pair.0
+                        inv_cond = pair.1
+                    }
+                }
+            } else if base == "tjz" || base == "tjnz" || base == "djnz" {
+                if dpr_target(last) is .Some(t) {
+                    if dpr_tj_pair(base, last, prefix, insns.view_of(), last_i) is .Some(pair) {
+                        term = DC_TERM_JCC
+                        term_idx = last_i
+                        target = .Some(t)
+                        cond = pair.0
+                        inv_cond = pair.1
+                    }
+                }
+            }
+        }
+    }
+
+    DCBlockCode {
+        insns,
+        undecodable,
+        hit_block_limit,
+        term,
+        term_idx,
+        target,
+        cond,
+        inv_cond,
+        cond_comment,
+    }
+}
+
+priv fn dpr_emit_block_statements(mut st: DCState, code: DCBlockCode, indent: u64) {
+    let skip_idx = code.insns.len()
+    if code.term == DC_TERM_JMP || code.term == DC_TERM_JCC {
+        skip_idx = code.term_idx
+    }
+    for i in 0..code.insns.len() {
+        if st.stop || st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        if st.total_insns >= DC_MAX_FUNC_INSNS {
+            dc_push_indent(mut st, indent)
+            st.out.push("// ... (truncated: instruction limit)\n")
+            st.stop = true
+            return
+        }
+        if i != skip_idx {
+            dpr_emit_stmt(mut st, code.insns[i], indent, code.insns.view_of(), i)
+        }
+        st.total_insns += 1
+    }
+    if st.stop {
+        return
+    }
+    if code.hit_block_limit {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: block instruction limit)\n")
+    }
+    if code.undecodable is .Some(at) {
+        dc_push_indent(mut st, indent)
+        st.out.push("// 0x")
+        st.out.push(hex_u64(at))
+        st.out.push(": <undecodable>\n")
+    }
+}
+
+priv fn dpr_branch_only(code: DCBlockCode) -> bool {
+    for i in 0..code.term_idx {
+        let m = pc_sanitize(code.insns[i].mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+        if m == "nop" {
+            continue
+        }
+        if dpr_parse_compare(code.insns[i]) is .Some(_) {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Structured rendering (same strategy/caps as decompile.blood/decompile_m68k.blood).
+// ---------------------------------------------------------------------------
+
+priv fn dpr_render_seq(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    start: u64,
+    boundary: Option<u64>,
+    loopf: DCLoopFrame,
+    indent: u64,
+    depth: u64,
+) {
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return
+    }
+    let cur = start
+    let allow_entry = loopf.entry_header is .Some(eh) && eh == start
+    let steps: u64 = 0
+    while !st.stop && steps < DC_MAX_BLOCKS + 1 {
+        steps += 1
+        if st.out.len() >= DC_MAX_OUTPUT {
+            st.stop = true
+            return
+        }
+        let this_entry = allow_entry
+        allow_entry = false
+
+        if boundary is .Some(bnd) && cur == bnd {
+            return
+        }
+        if loopf.latch_stop is .Some(latch) && cur == latch {
+            let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+            let code = dpr_decode_block(img, blk.addr, blk.size)
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dpr_emit_block_statements(mut st, code, indent)
+            return
+        }
+        if loopf.active is .Some(active) && cur == active && !this_entry {
+            return
+        }
+        if loopf.active is .Some(active) {
+            let lopt = ctx.loop_by_header.lookup(active)
+            if lopt is .Some(li) && !dc_in_loop(ctx, li, cur) {
+                dc_emit_goto(mut st, indent, cur)
+                return
+            }
+        }
+        if st.visited.contains(cur) {
+            dc_emit_goto(mut st, indent, cur)
+            return
+        }
+        let .Some(blk) = dc_find_block(ctx.g, cur) else { return }
+
+        let is_active_header = loopf.active is .Some(active) && cur == active
+        if !is_active_header {
+            if ctx.loop_by_header.lookup(cur) is .Some(li) {
+                let next_opt = dpr_render_loop(mut st, img, ctx, li, indent, depth)
+                if next_opt is .Some(nxt) {
+                    cur = nxt
+                    continue
+                }
+                return
+            }
+        }
+
+        let code = dpr_decode_block(img, blk.addr, blk.size)
+        if code.term == DC_TERM_JCC {
+            if !dc_begin_block(mut st, cur, indent) {
+                return
+            }
+            dpr_emit_block_statements(mut st, code, indent)
+            if st.stop {
+                return
+            }
+            let succs = ctx.succ.lookup(cur) ?? Vec.new()
+            if code.target is .Some(tcmd) {
+                if succs.len() == 1 && succs[0] == tcmd {
+                    cur = succs[0]
+                    continue
+                }
+                if succs.len() == 2 && (succs[0] == tcmd || succs[1] == tcmd) {
+                    let t = tcmd
+                    let f = if succs[0] == tcmd { succs[1] } else { succs[0] }
+                    let merge_opt = dc_find_if_merge(ctx, cur, t, f)
+                    if merge_opt is .Some(merge) {
+                        if depth >= DC_MAX_DEPTH {
+                            dc_emit_cond_comment(mut st, code, indent)
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") goto loc_")
+                            st.out.push(hex_u64(t))
+                            st.out.push(";\n")
+                            st.labels.insert(t)
+                            st.structured = false
+                            return
+                        }
+                        dc_emit_cond_comment(mut st, code, indent)
+                        let child = dc_child_loop(loopf)
+                        if merge == t {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.inv_cond)
+                            st.out.push(") {\n")
+                            dpr_render_seq(mut st, img, ctx, f, .Some(t), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = t
+                            continue
+                        } else if merge == f {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dpr_render_seq(mut st, img, ctx, t, .Some(f), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = f
+                            continue
+                        } else {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("if (")
+                            st.out.push(code.cond)
+                            st.out.push(") {\n")
+                            dpr_render_seq(mut st, img, ctx, t, .Some(merge), child, indent + 1, depth + 1)
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("} else {\n")
+                                dpr_render_seq(mut st, img, ctx, f, .Some(merge), child, indent + 1, depth + 1)
+                            }
+                            if !st.stop {
+                                dc_push_indent(mut st, indent)
+                                st.out.push("}\n")
+                            }
+                            cur = merge
+                            continue
+                        }
+                    }
+                    let ts = ctx.succ.lookup(t) ?? Vec.new()
+                    let fs = ctx.succ.lookup(f) ?? Vec.new()
+                    let child = dc_child_loop(loopf)
+                    if ts.len() == 0 && fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dpr_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("} else {\n")
+                            dpr_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        }
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return
+                    } else if ts.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") {\n")
+                        dpr_render_seq(mut st, img, ctx, t, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = f
+                        continue
+                    } else if fs.len() == 0 {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.inv_cond)
+                        st.out.push(") {\n")
+                        dpr_render_seq(mut st, img, ctx, f, .None, child, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        cur = t
+                        continue
+                    } else {
+                        dc_emit_cond_comment(mut st, code, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("if (")
+                        st.out.push(code.cond)
+                        st.out.push(") goto loc_")
+                        st.out.push(hex_u64(t))
+                        st.out.push(";\n")
+                        st.labels.insert(t)
+                        st.structured = false
+                        cur = f
+                        continue
+                    }
+                }
+                dc_emit_cond_comment(mut st, code, indent)
+                dc_push_indent(mut st, indent)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(tcmd))
+                st.out.push(";\n")
+                st.labels.insert(tcmd)
+                st.structured = false
+                let fall_opt: Option<u64> = .None
+                for i in 0..succs.len() {
+                    if succs[i] != tcmd {
+                        if fall_opt is .None {
+                            fall_opt = .Some(succs[i])
+                        }
+                    }
+                }
+                if fall_opt is .Some(fb) {
+                    cur = fb
+                    continue
+                }
+                return
+            }
+            return
+        }
+
+        if !dc_begin_block(mut st, cur, indent) {
+            return
+        }
+        dpr_emit_block_statements(mut st, code, indent)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_RET {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            let .Some(t) = code.target else { return }
+            if boundary is .Some(bnd) && t == bnd {
+                return
+            }
+            if loopf.active is .Some(active) && t == active {
+                return
+            }
+            if st.visited.contains(t) {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            if dc_find_block(ctx.g, t) is .None {
+                dc_emit_goto(mut st, indent, t)
+                return
+            }
+            cur = t
+            continue
+        }
+
+        let succs = ctx.succ.lookup(cur) ?? Vec.new()
+        if succs.len() == 0 {
+            return
+        }
+        if succs.len() == 1 {
+            cur = succs[0]
+            continue
+        }
+        for i in 0..succs.len() {
+            dc_emit_goto(mut st, indent, succs[i])
+        }
+        return
+    }
+}
+
+priv fn dpr_render_loop(
+    mut st: DCState,
+    img: Image,
+    ctx: DCGraph,
+    li: u64,
+    indent: u64,
+    depth: u64,
+) -> Option<u64> {
+    if st.stop {
+        return .None
+    }
+    if depth > DC_MAX_DEPTH {
+        dc_push_indent(mut st, indent)
+        st.out.push("// ... (truncated: nesting limit)\n")
+        st.stop = true
+        return .None
+    }
+    let header = ctx.loops[li].header
+    let latches = dc_latches(ctx, li, header)
+    let exits = dc_loop_exits(ctx, li)
+
+    // Case A: clean header check with one exit and one unconditional latch.
+    let hsize: u64 = if dc_find_block(ctx.g, header) is .Some(hb) { hb.size } else { 0 }
+    let hcode = dpr_decode_block(img, header, hsize)
+    if hcode.term == DC_TERM_JCC && exits.len() == 1 && dpr_branch_only(hcode) {
+        let exit_block = exits[0]
+        let hss = ctx.succ.lookup(header) ?? Vec.new()
+        if hss.len() == 2 && !latches.contains(header) {
+            let inside: Option<u64> = .None
+            let outside: Option<u64> = .None
+            for i in 0..hss.len() {
+                if dc_in_loop(ctx, li, hss[i]) {
+                    inside = .Some(hss[i])
+                } else {
+                    outside = .Some(hss[i])
+                }
+            }
+            let htarget: Option<u64> = hcode.target
+            let latches_ok = true
+            for i in 0..latches.len() {
+                let l = latches[i]
+                if l == header {
+                    latches_ok = false
+                } else {
+                    let lsize: u64 = if dc_find_block(ctx.g, l) is .Some(lb) { lb.size } else { 0 }
+                    let lcode = dpr_decode_block(img, l, lsize)
+                    if lcode.term == DC_TERM_JCC {
+                        latches_ok = false
+                    }
+                }
+            }
+            if latches_ok && inside is .Some(body_start) {
+                if outside is .Some(exit_block2) && exit_block2 == exit_block {
+                    if htarget is .Some(ht) && (ht == body_start || ht == exit_block) {
+                        let cond_stay = if ht == exit_block { hcode.inv_cond } else { hcode.cond }
+                        if !dc_begin_block(mut st, header, indent) {
+                            return .None
+                        }
+                        dpr_emit_block_statements(mut st, hcode, indent)
+                        if st.stop {
+                            return .None
+                        }
+                        dc_emit_cond_comment(mut st, hcode, indent)
+                        dc_push_indent(mut st, indent)
+                        st.out.push("while (")
+                        st.out.push(cond_stay)
+                        st.out.push(") {\n")
+                        let lp = DCLoopFrame {
+                            active: .Some(header),
+                            latch_stop: .None,
+                            entry_header: .None,
+                        }
+                        dpr_render_seq(mut st, img, ctx, body_start, .Some(exit_block), lp, indent + 1, depth + 1)
+                        if !st.stop {
+                            dc_push_indent(mut st, indent)
+                            st.out.push("}\n")
+                        }
+                        return .Some(exit_block)
+                    }
+                }
+            }
+        }
+    }
+
+    // Case B: one conditional latch and one exit.
+    if latches.len() == 1 && exits.len() == 1 {
+        let latch = latches[0]
+        let exit_block = exits[0]
+        let lsize: u64 = if dc_find_block(ctx.g, latch) is .Some(lb) { lb.size } else { 0 }
+        let lcode = dpr_decode_block(img, latch, lsize)
+        if lcode.term == DC_TERM_JCC && dc_exit_edges_clear(ctx, li, latch, exit_block) {
+            let lss = ctx.succ.lookup(latch) ?? Vec.new()
+            if lss.len() == 2 && lss.contains(header) && lss.contains(exit_block) {
+                if lcode.target is .Some(lt) && (lt == header || lt == exit_block) {
+                    let cond = if lt == header { lcode.cond } else { lcode.inv_cond }
+                    dc_emit_cond_comment(mut st, lcode, indent)
+                    dc_push_indent(mut st, indent)
+                    st.out.push("while (")
+                    st.out.push(cond)
+                    st.out.push(") {\n")
+                    let lp = DCLoopFrame {
+                        active: .Some(header),
+                        latch_stop: .Some(latch),
+                        entry_header: .Some(header),
+                    }
+                    dpr_render_seq(mut st, img, ctx, header, .Some(exit_block), lp, indent + 1, depth + 1)
+                    if !st.stop {
+                        dc_push_indent(mut st, indent)
+                        st.out.push("}\n")
+                    }
+                    return .Some(exit_block)
+                }
+            }
+        }
+    }
+
+    // Case C: bounds-safe fallback for other natural loops.
+    dc_push_indent(mut st, indent)
+    st.out.push("// loop condition not recovered\n")
+    dc_push_indent(mut st, indent)
+    st.out.push("while (true) {\n")
+    let exit_opt: Option<u64> = if exits.len() == 1 { .Some(exits[0]) } else { .None }
+    let lp = DCLoopFrame { active: .Some(header), latch_stop: .None, entry_header: .Some(header) }
+    dpr_render_seq(mut st, img, ctx, header, exit_opt, lp, indent + 1, depth + 1)
+    if !st.stop {
+        dc_push_indent(mut st, indent)
+        st.out.push("}\n")
+    }
+    exit_opt
+}
+
+priv fn dpr_render_unreachable(mut st: DCState, img: Image, ctx: DCGraph) {
+    for i in 0..ctx.g.blocks.len() {
+        if st.stop {
+            return
+        }
+        let b = ctx.g.blocks[i]
+        if st.visited.contains(b.addr) {
+            continue
+        }
+        st.labels.insert(b.addr)
+        if !dc_begin_block(mut st, b.addr, 1) {
+            return
+        }
+        st.structured = false
+        let code = dpr_decode_block(img, b.addr, b.size)
+        dpr_emit_block_statements(mut st, code, 1)
+        if st.stop {
+            return
+        }
+        if code.term == DC_TERM_JMP {
+            if code.target is .Some(t) {
+                dc_emit_goto(mut st, 1, t)
+            }
+        } else if code.term == DC_TERM_JCC {
+            dc_emit_cond_comment(mut st, code, 1)
+            if code.target is .Some(t) {
+                dc_push_indent(mut st, 1)
+                st.out.push("if (")
+                st.out.push(code.cond)
+                st.out.push(") goto loc_")
+                st.out.push(hex_u64(t))
+                st.out.push(";\n")
+                st.labels.insert(t)
+                let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+                for k in 0..succs.len() {
+                    if succs[k] != t {
+                        dc_emit_goto(mut st, 1, succs[k])
+                    }
+                }
+            }
+        } else if code.term == DC_TERM_NONE {
+            let succs = ctx.succ.lookup(b.addr) ?? Vec.new()
+            for k in 0..succs.len() {
+                dc_emit_goto(mut st, 1, succs[k])
+            }
+        }
+    }
+}
+
+priv fn dpr_render_once(img: Image, ctx: DCGraph, f: Function, seed_labels: Vec<u64>) -> DCResult {
+    let labels = Set.new<u64>()
+    for i in 0..seed_labels.len() {
+        labels.insert(seed_labels[i])
+    }
+    let name = pc_fn_name(f.name, f.addr)
+    let out = "// "
+    out.push(name)
+    out.push(" @ 0x")
+    out.push(hex_u64(f.addr))
+    out.push(" size=0x")
+    out.push(hex_u64(f.size))
+    out.push("\n")
+    out.push(name)
+    out.push("(...) {\n")
+    let st = DCState {
+        out,
+        visited: Set.new<u64>(),
+        labels,
+        blocks_rendered: 0,
+        total_insns: 0,
+        structured: true,
+        stop: false,
+    }
+    let root_loop = DCLoopFrame { active: .None, latch_stop: .None, entry_header: .None }
+    dpr_render_seq(mut st, img, ctx, ctx.g.entry, .None, root_loop, 1, 0)
+    if !st.stop {
+        dpr_render_unreachable(mut st, img, ctx)
+    }
+    st.out.push("}\n")
+    let text = pc_cap_output(st.out)
+    let ls: Vec<u64> = Vec.new()
+    let items = st.labels.items_view()
+    for i in 0..items.len() {
+        ls.push(items[i])
+    }
+    ls.sort()
+    DCResult {
+        text,
+        structured: st.structured,
+        blocks_rendered: st.blocks_rendered,
+        labels: ls,
+    }
+}
+
+priv fn dpr_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn dpr_block_index_at(blocks: [FlowBlock], addr: u64) -> Option<u64> {
+    if blocks.len() == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if blocks[mid].addr <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let cand = lo
+    let steps: u64 = 0
+    while cand > 0 && steps < 64 {
+        cand -= 1
+        let b = blocks[cand]
+        if addr - b.addr < b.size {
+            return .Some(cand)
+        }
+        steps += 1
+    }
+    .None
+}
+
+priv fn dpr_xref_lower(xs: [Xref], addr: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].from < addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn dpr_sequential_transfer(img: Image, b: FlowBlock, limit: u64) -> bool {
+    if limit <= b.addr {
+        return true
+    }
+    let cur = b.addr
+    let term = false
+    let steps: u64 = 0
+    while cur < limit && steps < 4096 {
+        let .Some(insn) = dpr_decode_at(img, cur) else { return true }
+        let step = insn.size
+        if step == 0 {
+            return true
+        }
+        term = dpr_terminates_insn(insn)
+        cur += step
+        steps += 1
+    }
+    !term
+}
+
+priv fn dpr_dedup_edges(move edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    edges.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    let keep: Vec<(u64, u64)> = Vec.new()
+    for i in 0..edges.len() {
+        let e = edges[i]
+        let dup = false
+        if keep.len() > 0 {
+            let prev = keep[keep.len() - 1]
+            if prev.0 == e.0 && prev.1 == e.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            keep.push(e)
+        }
+    }
+    keep
+}
+
+/// Last decoded instruction in a block (bounded), used to add branch edges without xrefs.
+priv fn dpr_block_last_insn(img: Image, b: FlowBlock) -> Option<Instruction> {
+    let cur = b.addr
+    let end = dpr_sat_add(b.addr, b.size)
+    let last: Option<Instruction> = .None
+    let steps: u64 = 0
+    while cur < end && steps < 4096 {
+        let .Some(insn) = dpr_decode_at(img, cur) else { break }
+        if insn.size == 0 || insn.size > std.u64.MAX - cur {
+            break
+        }
+        cur += insn.size
+        last = .Some(insn)
+        steps += 1
+    }
+    last
+}
+
+/// Propeller-aware counterpart to `build_flow_graphs` so unconditional branches/returns stop
+/// fallthrough edges and direct branch targets still get edges without xrefs.
+priv fn dpr_flow_graphs(img: Image, analysis: Analysis) -> Vec<FlowGraph> {
+    let out: Vec<FlowGraph> = Vec.new()
+    let fns: Vec<Function> = std.slice.to_vec(analysis.functions.view_of())
+    fns.sort_by_key { f => f.addr }
+    let xs: Vec<Xref> = std.slice.to_vec(analysis.xrefs.view_of())
+    xs.sort_by_key { x => x.from }
+
+    for fi in 0..fns.len() {
+        let f = fns[fi]
+        let blocks: Vec<FlowBlock> = Vec.new()
+        let src: Vec<BasicBlock> = std.slice.to_vec(f.blocks.view_of())
+        src.sort_by_key { b => b.addr }
+        let last_end = f.addr
+        for bi in 0..src.len() {
+            if blocks.len() >= 65536 {
+                break
+            }
+            let b = src[bi]
+            if b.size == 0 {
+                continue
+            }
+            if blocks.len() > 0 && blocks[blocks.len() - 1].addr == b.addr {
+                continue
+            }
+            let end = dpr_sat_add(b.addr, b.size)
+            if end > last_end {
+                last_end = end
+            }
+            blocks.push(FlowBlock { addr: b.addr, size: b.size })
+        }
+        let entry = if blocks.len() > 0 { blocks[0].addr } else { f.addr }
+        let edges: Vec<(u64, u64)> = Vec.new()
+        if blocks.len() > 0 {
+            let first = blocks[0].addr
+            let xi = dpr_xref_lower(xs.view_of(), first)
+            let scan = xi
+            while scan < xs.len() && xs[scan].from < last_end {
+                let x = xs[scan]
+                scan += 1
+                if !(x.kind is .Jump) && !(x.kind is .CondJump) {
+                    continue
+                }
+                let .Some(from) = dpr_block_index_at(blocks.view_of(), x.from) else { continue }
+                let .Some(to) = dpr_block_index_at(blocks.view_of(), x.to) else { continue }
+                edges.push((blocks[from].addr, blocks[to].addr))
+            }
+            for bi in 0..blocks.len() {
+                if dpr_block_last_insn(img, blocks[bi]) is .Some(li) {
+                    let m = pc_sanitize(li.mnemonic.trim().clone(), DC_MAX_MNEMONIC)
+                    if dpr_split_mnemonic(m) is .Some(sp) {
+                        let base = sp.1
+                        if base == "jmp" || base == "tjz" || base == "tjnz" || base == "djnz" {
+                            if dpr_target(li) is .Some(t) {
+                                if dpr_block_index_at(blocks.view_of(), t) is .Some(toi) {
+                                    edges.push((blocks[bi].addr, blocks[toi].addr))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for bi in 0..blocks.len() {
+                if bi + 1 >= blocks.len() {
+                    break
+                }
+                let b = blocks[bi]
+                let nb = blocks[bi + 1]
+                if nb.addr > dpr_sat_add(b.addr, b.size) {
+                    continue
+                }
+                if dpr_sequential_transfer(img, b, nb.addr) {
+                    edges.push((b.addr, nb.addr))
+                }
+            }
+        }
+        out.push(FlowGraph { entry, blocks, edges: dpr_dedup_edges(edges) })
+    }
+    out
+}
+
+/// Decompiles one analyzed Propeller function into bounded, structured pseudo-C.
+priv fn dpr_decompile_function(
+    img: Image,
+    analysis: Analysis,
+    func_index: u64,
+) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Propeller) {
+        return .None
+    }
+    if func_index >= analysis.functions.len() {
+        return .None
+    }
+    let f = analysis.functions[func_index]
+    if f.blocks.len() == 0 && f.size == 0 {
+        return .None
+    }
+
+    let gs = dpr_flow_graphs(img, analysis)
+    let found: Option<FlowGraph> = dc_match_graph(gs, f.addr)
+    let g0 = if found is .Some(g) {
+        g
+    } else {
+        FlowGraph { entry: f.addr, blocks: Vec.new(), edges: Vec.new() }
+    }
+    let g = if g0.blocks.len() == 0 {
+        if f.size == 0 {
+            return .None
+        }
+        let bs: Vec<FlowBlock> = Vec.new()
+        bs.push(FlowBlock { addr: f.addr, size: f.size })
+        FlowGraph { entry: f.addr, blocks: bs, edges: Vec.new() }
+    } else {
+        g0
+    }
+
+    let ctx = dc_build_ctx(g)
+    let seed0: Vec<u64> = Vec.new()
+    let plan = dpr_render_once(img, ctx, f, seed0)
+    let res = dpr_render_once(img, ctx, f, plan.labels)
+    let name = pc_fn_name(f.name, f.addr)
+    let structured = res.structured
+    let blocks_rendered = res.blocks_rendered
+    let text = res.text
+    .Some(DecompiledFunction { name, addr: f.addr, text, structured, blocks_rendered })
+}
+
+/// Decompiles the Propeller function containing `addr` (convenience wrapper).
+pub fn decompile_propeller_at(img: Image, analysis: Analysis, addr: u64) -> Option<DecompiledFunction> {
+    if !(img.info.arch is .Propeller) {
+        return .None
+    }
+    let .Some(i) = engine.Analysis.function_at(analysis, addr) else { return .None }
+    dpr_decompile_function(img, analysis, i)
+}
