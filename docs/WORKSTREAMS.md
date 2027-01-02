@@ -626,6 +626,16 @@ train. Next active work is Phase 3 debugger parity.
 | WS-54.5 | `WS-54.5-windows-debug-model.md` | Pure Windows x64 debug model & codecs (`blure.debug/windows_debug.blood`) | DONE |
 | WS-54.6 | `WS-54.6-daemon-watchpoint-rpc.md` | Daemon `/rpc/debug/{set,clear,list}_watchpoint` endpoints | DONE |
 
+### Wave 55 — Phase 3 polish: remote watchpoints, live GDB backend, backend facade, core arches, hit events (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-55.1 | `WS-55.1-tui-remote-watchpoints.md` | TUI remote watchpoint RPC wiring + Debug pane display + remote PTY checks | DONE |
+| WS-55.2 | `WS-55.2-gdb-live-backend.md` | Live ptrace backend for GDB RSP bridge (`gdb_live_backend.blood`) + script checks | DONE |
+| WS-55.3 | `WS-55.3-debug-backend-facade.md` | Cross-platform debug backend facade/capabilities/requests (`blure.debug/backend.blood`) | DONE |
+| WS-55.4 | `WS-55.4-core-debug-more-arches.md` | Core-debug/backtrace mappings for ARM/Thumb, RISC-V, MIPS, PowerPC | DONE |
+| WS-55.5 | `WS-55.5-debug-watchpoint-hit-events.md` | DebugSession watchpoint hit events/stop reporting | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

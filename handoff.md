@@ -9,16 +9,16 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-54 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
-  (long-tail parked in Phase 6); Phase 3 debugger waves core complete. Wave 54 is the latest wave.
+- Waves 25-55 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
+  (long-tail parked in Phase 6); Phase 3 debugger waves complete. Wave 55 is the latest wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-54 are post-v0.5.0 on main.
-- Gates passing after Wave 54: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3958 tests**), both binaries build, both headless PTY scripts + `verify_gdb_net.py` pass,
+  (waves 33-34). Waves 35-55 are post-v0.5.0 on main.
+- Gates passing after Wave 55: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3995 tests**), both binaries build, both headless PTY scripts + `verify_gdb_net.py` pass,
   corpus (170 fixtures, 180 checks) + parser fuzz (31 fixtures, 744 mutations) + MCP
   malformed-arg fuzz (223 tools, 1382 calls, server alive/state unchanged) + secret scan
-  (1319 files) pass.
+  (1329 files) pass.
 - MCP catalog: **223 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
@@ -147,6 +147,10 @@ documentation.
   `:dbg watch` commands + Debug pane watchpoint display; pure macOS/Darwin and Windows x64
   debug models (`macos_debug.blood`, `windows_debug.blood`); daemon `/rpc/debug/*watchpoint*`
   endpoints. Live AArch64/macOS/Windows execution remains unverified on this Linux x86-64 host.
+- **Wave 55 (Phase 3 polish)**: TUI remote watchpoint RPC wiring + remote PTY checks; live
+  ptrace backend for GDB RSP bridge (`gdb_live_backend.blood`); cross-platform debug backend
+  facade (`blure.debug/backend.blood`); core-debug/backtrace mappings for ARM/Thumb/RISC-V/
+  MIPS/PowerPC; DebugSession watchpoint hit events/stop reporting.
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -303,14 +307,14 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Phase 3 debugger completion/polish: remote TUI watchpoint RPC wiring, GDB backend live
-   process wiring, non-Linux backend native host call layers (pure models/tests now in place,
-   unverified on Linux host), watchpoint hit reporting/UX polish.
-2. Phase 4 UX/plugin parity: remaining Cutter dialogs/widgets/preferences/layouts/help,
-   multi-binary/project UX polish, native plugin runtime/scripting API expansion.
-3. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
+1. Phase 4 UX/plugin parity: remaining Cutter dialogs/widgets/preferences/layouts/help,
+   multi-binary/project UX polish, native plugin runtime/scripting API expansion, graph/
+   decompiler interactions, write commands, FLIRT/types interactions.
+2. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
    review; 0.6.0 release target.
-4. Phase 6 (optional post-release): parked Phase 2 long-tail expansion per `docs/PORT_PLAN.md`.
+3. Phase 6 (optional post-release): parked Phase 2 long-tail expansion per `docs/PORT_PLAN.md`.
+   Phase 3 live non-Linux host call layers also remain unverified/parked if native execution
+   on macOS/Windows is required.
 
 ## Blood 0.0.25 notes / gotchas
 
@@ -341,7 +345,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3958 tests / 223 tools / 170 fixtures /
+2. Run the full gate above to confirm baseline (3995 tests / 223 tools / 170 fixtures /
    744 fuzz mutations expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,

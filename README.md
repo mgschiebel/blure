@@ -49,7 +49,8 @@ for the full scope, phases, and workstreams.
   (`gdb_backend.blood`), AArch64 Linux debug regset/control model
   (`blure.debug/aarch64_linux.blood` + `aarch64_ptrace.blood`), x86-64 live hardware watchpoints
   (`blure.debug/ptrace_watch.blood` + `watchpoint.blood`), pure macOS/Windows debug models
-  (`macos_debug.blood`, `windows_debug.blood`); ROM/cartridge
+  (`macos_debug.blood`, `windows_debug.blood`) + cross-platform backend facade (`backend.blood`),
+  live GDB RSP tracee backend (`gdb_live_backend.blood`); ROM/cartridge
   (GB/NES/SNES/GBA/Genesis) detection in
   `Image.from_bytes`; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for every dispatched
   architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/
