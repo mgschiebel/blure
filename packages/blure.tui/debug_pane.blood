@@ -16,6 +16,8 @@ pub const DEBUG_MAX_BREAKPOINTS: u64 = 64
 pub const DEBUG_MAX_MEMORY_BYTES: u64 = 256
 /// Memory read length when `:dbg mem <addr>` has no explicit length.
 pub const DEBUG_DEFAULT_MEMORY_BYTES: u64 = 64
+/// Watch width in bytes when `:dbg watch <addr>` has no explicit length.
+pub const DEBUG_DEFAULT_WATCH_LENGTH: u64 = 8
 /// Longest accepted path for `:dbg launch`.
 pub const DEBUG_MAX_PATH_BYTES: u64 = 4096
 /// Most recent remote `:dbg` output lines kept in the Debug pane.
@@ -46,6 +48,8 @@ pub struct DebugPaneState {
     pub memory: Vec<u8> = Vec.new()
     pub log: Vec<str> = Vec.new()
     pub backtrace: Option<engine.Backtrace> = .None
+    /// Cached hardware watchpoints (live local session) or read-only session model entries.
+    pub watchpoints: Vec<blure.debug.Watchpoint> = Vec.new()
 }
 
 /// An inactive debug session with no pid, breakpoints, registers or memory.
@@ -61,11 +65,197 @@ pub fn DebugPaneState.none() -> DebugPaneState {
         memory_addr: 0,
         memory: Vec.new(),
         log: Vec.new(),
+        watchpoints: Vec.new(),
     }
 }
 
 priv fn failure_text(f: blure.debug.Failure) -> str {
     "${f.kind} failed (errno ${f.errno}): ${f.message}"
+}
+
+priv fn watch_failure_text(f: blure.debug.WatchFailure) -> str {
+    "${f.kind} failed (errno ${f.errno}): ${f.message}"
+}
+
+priv fn debug_watch_kind_name(kind: blure.debug.WatchKind) -> str {
+    match kind {
+        .Execute => "execute",
+        .Write => "write",
+        .ReadWrite => "read-write",
+    }
+}
+
+priv fn watch_validate_error_text(e: blure.debug.WatchError) -> str {
+    match e {
+        .Slot => "watchpoint slot must be 0..=3",
+        .Alignment => "watchpoint address must be aligned to its length",
+        .Length => "execute watchpoint must have length 1",
+        .Range => "watchpoint range overflows the address space",
+        .Duplicate => "duplicate watchpoint",
+        .Reserved => "watchpoint control has reserved bits",
+        .Encoding => "unsupported watchpoint encoding",
+    }
+}
+
+/// Validates a user watch spec and returns a slot-0 probe watchpoint for planning.
+priv fn debug_watchpoint_from_spec(
+    addr: u64,
+    len_bytes: u64,
+    kind: blure.debug.WatchKind,
+) -> Result<blure.debug.Watchpoint, str> {
+    let .Some(length) = blure.debug.WatchLength.from_bytes(len_bytes) else {
+        return .Err("watchpoint length must be 1, 2, 4 or 8")
+    }
+    let probe = blure.debug.Watchpoint { slot: 0, addr, length, kind, enabled: true }
+    match blure.debug.watchpoint_encode(probe) {
+        .Ok(_) => .Ok(probe),
+        .Err(e) => .Err(watch_validate_error_text(e)),
+    }
+}
+
+priv fn watchpoints_contain_slot(wps: [blure.debug.Watchpoint], slot: u64) -> bool {
+    for i in 0..wps.len() {
+        if wps[i].slot == slot {
+            return true
+        }
+    }
+    false
+}
+
+priv fn debug_next_free_watch_slot(wps: [blure.debug.Watchpoint]) -> Option<u64> {
+    let slot: u64 = 0
+    while slot < blure.debug.DR_SLOT_COUNT {
+        if !watchpoints_contain_slot(wps, slot) {
+            return .Some(slot)
+        }
+        slot += 1
+    }
+    .None
+}
+
+/// Assigns the lowest free slot and rejects duplicates; pure so it is testable without ptrace.
+priv fn debug_plan_watchpoint(
+    wps: [blure.debug.Watchpoint],
+    probe: blure.debug.Watchpoint,
+) -> Result<blure.debug.Watchpoint, str> {
+    for i in 0..wps.len() {
+        let cur = wps[i]
+        if cur.addr == probe.addr && cur.kind == probe.kind && cur.length == probe.length {
+            return .Err("duplicate watchpoint at 0x${engine.hex_u64(cur.addr)} (slot ${cur.slot})")
+        }
+    }
+    let .Some(slot) = debug_next_free_watch_slot(wps) else {
+        return .Err("watchpoint slot limit reached (${blure.debug.DR_SLOT_COUNT})")
+    }
+    let wp = blure.debug.Watchpoint {
+        slot,
+        addr: probe.addr,
+        length: probe.length,
+        kind: probe.kind,
+        enabled: true,
+    }
+    match blure.debug.watchpoint_encode(wp) {
+        .Ok(_) => .Ok(wp),
+        .Err(e) => .Err(watch_validate_error_text(e)),
+    }
+}
+
+/// Inserts/replaces `wp` in slot order, preserving all other slots and their enabled flags.
+priv fn debug_watchpoints_after_set(
+    wps: [blure.debug.Watchpoint],
+    wp: blure.debug.Watchpoint,
+) -> Vec<blure.debug.Watchpoint> {
+    let out: Vec<blure.debug.Watchpoint> = Vec.new()
+    let i: u64 = 0
+    let inserted = false
+    while i < wps.len() {
+        let cur = wps[i]
+        if cur.slot == wp.slot {
+            out.push(wp)
+            inserted = true
+            i += 1
+            continue
+        }
+        if !inserted && wp.slot < cur.slot {
+            out.push(wp)
+            inserted = true
+            continue
+        }
+        out.push(cur)
+        i += 1
+    }
+    if !inserted {
+        out.push(wp)
+    }
+    out
+}
+
+priv fn debug_watchpoints_after_clear(
+    wps: [blure.debug.Watchpoint],
+    slot: u64,
+) -> Vec<blure.debug.Watchpoint> {
+    let out: Vec<blure.debug.Watchpoint> = Vec.new()
+    for i in 0..wps.len() {
+        if wps[i].slot != slot {
+            out.push(wps[i])
+        }
+    }
+    out
+}
+
+/// One Debug-pane/summary text row for a hardware watchpoint (width-clamped).
+pub fn debug_watchpoint_line(wp: blure.debug.Watchpoint) -> str {
+    let enabled = if wp.enabled { "yes" } else { "no" }
+    let len = blure.debug.WatchLength.bytes(wp.length)
+    let kind = debug_watch_kind_name(wp.kind)
+    clamp_type_line("  slot ${wp.slot} addr=0x${engine.hex_u64(wp.addr)} len=${len} kind=${kind} enabled=${enabled}")
+}
+
+/// Bounded watchpoint section rows for the Debug pane (local cache or remote notice).
+pub fn debug_watchpoint_lines(wps: [blure.debug.Watchpoint], remote: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if remote {
+        out.push(clamp_type_line("watchpoints (remote): local mode only"))
+        return out
+    }
+    let total = wps.len()
+    out.push(clamp_type_line("watchpoints (${total})"))
+    if total == 0 {
+        out.push("  (none — use :dbg watch <addr> [len] [r|w|rw])")
+        return out
+    }
+    let limit = if total > blure.debug.DR_SLOT_COUNT {
+        blure.debug.DR_SLOT_COUNT
+    } else {
+        total
+    }
+    for i in 0..limit {
+        out.push(debug_watchpoint_line(wps[i]))
+    }
+    if total > limit {
+        out.push(clamp_type_line("  // truncated (${total} watchpoints, showing ${limit})"))
+    }
+    out
+}
+
+priv fn debug_watch_status(wps: [blure.debug.Watchpoint]) -> str {
+    let out = "watchpoints: ${wps.len()}"
+    for i in 0..wps.len() {
+        let wp = wps[i]
+        let len = blure.debug.WatchLength.bytes(wp.length)
+        let kind = debug_watch_kind_name(wp.kind)
+        out.push("; slot ${wp.slot} 0x${engine.hex_u64(wp.addr)} len=${len} ${kind}")
+    }
+    clamp_type_line(out)
+}
+
+priv fn debug_watch_lookup_addr(wps: [blure.debug.Watchpoint], addr: u64) -> Option<u64> {
+    for i in 0..wps.len() {
+        if wps[i].addr == addr {
+            return .Some(wps[i].slot)
+        }
+    }
+    .None
 }
 
 priv fn make_debuggee(st: DebugPaneState) -> blure.debug.Debuggee {
@@ -96,6 +286,21 @@ priv fn cleanup_debuggee(d: blure.debug.Debuggee) -> bool needs { blure.debug.Li
     }
 }
 
+/// Best-effort removal of live hardware watchpoints before detaching so no debug register stays
+/// armed on the released process.
+priv fn clear_live_watchpoints_best_effort(d: blure.debug.Debuggee) needs { blure.debug.LinuxSys } {
+    let wps = match blure.debug.list_watchpoints(d) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for i in 0..wps.len() {
+        let _ = match blure.debug.clear_watchpoint(d, wps[i].slot) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
 /// Restores breakpoints and detaches (or kills) the active debuggee, then clears the session.
 pub fn debug_cleanup(mut s: UiState) needs { http.Client, blure.debug.LinuxSys, blure.debug.LaunchSys } {
     if !s.debug.active {
@@ -109,6 +314,7 @@ pub fn debug_cleanup(mut s: UiState) needs { http.Client, blure.debug.LinuxSys, 
         return
     }
     let d = make_debuggee(s.debug)
+    clear_live_watchpoints_best_effort(d)
     let _ = cleanup_debuggee(d)
     s.debug = DebugPaneState.none()
 }
@@ -539,6 +745,9 @@ fn debug_execute_remote(mut s: UiState, cmd: DebugCommand) -> str needs { http.C
             s.debug.memory = data
             "read ${n} bytes at 0x${engine.hex_u64(data_addr)}"
         }
+        .Watch(_, _, _) => "remote debug: watchpoints available in local mode only",
+        .WatchClear(_) => "remote debug: watchpoints available in local mode only",
+        .Watches => "remote debug: watchpoints available in local mode only",
     }
 }
 
@@ -786,6 +995,7 @@ pub fn core_pane_lines_for_thread(core: engine.CoreDebug, thread: u64) -> Vec<st
             out.push(clamp_type_line("  // truncated (${rtotal} registers, showing ${rlimit})"))
         }
     }
+    out.push(clamp_type_line("watchpoints: none (core post-mortem read-only)"))
     out.push(clamp_type_line("limits: read-only snapshot; no live control or register/memory writes"))
     out
 }
@@ -960,12 +1170,24 @@ pub fn core_stack_view(img: engine.Image, core: engine.CoreDebug, thread: u64) -
     (out, status)
 }
 
-/// Rows shown in the Debug pane: session status, breakpoints, registers and cached memory.
-pub fn debug_pane_lines(st: DebugPaneState) -> Vec<str> {
+/// Rows shown in the Debug pane: session status, breakpoints, watchpoints, registers and cached
+/// memory. `remote` replaces the watchpoint list with a local-only notice.
+pub fn debug_pane_lines_mode(st: DebugPaneState, remote: bool) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     if !st.active {
         out.push("no live debug session")
         out.push("use :dbg launch <path> or :dbg attach <pid>")
+        if remote {
+            out.push(clamp_type_line("watchpoints (remote): local mode only"))
+        } else if st.watchpoints.len() > 0 {
+            // Pure/session watchpoints are displayed read-only when no live session is active.
+            let wlines = debug_watchpoint_lines(st.watchpoints.view_of(), false)
+            for i in 0..wlines.len() {
+                out.push(wlines[i].clone())
+            }
+        } else {
+            out.push("watchpoints: no live debug session")
+        }
         out.push("backtrace: no live debug session")
         append_debug_log(mut out, st)
         return out
@@ -980,6 +1202,10 @@ pub fn debug_pane_lines(st: DebugPaneState) -> Vec<str> {
             let bp = st.breakpoints[i]
             out.push("  0x${engine.hex_u64(bp.0)}")
         }
+    }
+    let wlines = debug_watchpoint_lines(st.watchpoints.view_of(), remote)
+    for i in 0..wlines.len() {
+        out.push(wlines[i].clone())
     }
     out.push("registers")
     if st.regs is .Some(r) {
@@ -1024,12 +1250,17 @@ pub fn debug_pane_lines(st: DebugPaneState) -> Vec<str> {
     out
 }
 
+/// Local-mode Debug pane rows (kept as the default wrapper for existing callers/tests).
+pub fn debug_pane_lines(st: DebugPaneState) -> Vec<str> {
+    debug_pane_lines_mode(st, false)
+}
+
 priv fn status_text(st: DebugPaneState) -> str {
     if !st.active {
         return "no live debug session"
     }
     let state = if st.stopped { "stopped" } else { "running" }
-    "pid=${st.pid} state=${state} signal=${st.signal} breakpoints=${st.breakpoints.len()}"
+    "pid=${st.pid} state=${state} signal=${st.signal} breakpoints=${st.breakpoints.len()} watchpoints=${st.watchpoints.len()}"
 }
 
 /// Executes one parsed `:dbg` command, mutating `s.debug` and returning the status line.
@@ -1048,6 +1279,9 @@ pub fn debug_execute(mut s: UiState, cmd: DebugCommand) -> str needs { http.Clie
                 clamp_type_line("backtrace: core pc=${core_pc_text(core)} (best-effort)")
             }
             return status
+        }
+        if cmd is .Watches {
+            return "watchpoints: none (core mode read-only)"
         }
         return "core mode: read-only post-mortem; :dbg is unsupported"
     }
@@ -1104,6 +1338,7 @@ pub fn debug_execute(mut s: UiState, cmd: DebugCommand) -> str needs { http.Clie
             }
             let pid = s.debug.pid
             let d = make_debuggee(s.debug)
+            clear_live_watchpoints_best_effort(d)
             let result = match blure.debug.detach_clean(d) {
                 .Ok(_) => "detached pid ${pid}",
                 .Err(df) => match blure.debug.kill_debuggee(d) {
@@ -1358,6 +1593,102 @@ pub fn debug_execute(mut s: UiState, cmd: DebugCommand) -> str needs { http.Clie
                     "read ${n} bytes at 0x${engine.hex_u64(addr)}"
                 }
                 .Err(f) => "memory read failed: ${failure_text(f)}",
+            }
+        }
+        .Watch(addr, len, kind) => {
+            if !s.debug.active {
+                return "no live debug session"
+            }
+            if !s.debug.stopped {
+                return "live process is not stopped"
+            }
+            let probe = match debug_watchpoint_from_spec(addr, len, kind) {
+                .Ok(wp) => wp,
+                .Err(message) => return message,
+            }
+            let d = make_debuggee(s.debug)
+            let current = match blure.debug.list_watchpoints(d) {
+                .Ok(wps) => wps,
+                .Err(f) => return "watchpoint list failed: ${watch_failure_text(f)}",
+            }
+            let wp = match debug_plan_watchpoint(current.view_of(), probe) {
+                .Ok(wp) => wp,
+                .Err(message) => return message,
+            }
+            match blure.debug.set_watchpoint(d, wp) {
+                .Ok(added) => {
+                    s.debug.watchpoints = debug_watchpoints_after_set(current.view_of(), wp)
+                    let len_bytes = blure.debug.WatchLength.bytes(wp.length)
+                    let kind_name = debug_watch_kind_name(wp.kind)
+                    let action = if added { "set" } else { "replaced" }
+                    "watchpoint ${action} slot ${wp.slot} at 0x${engine.hex_u64(wp.addr)} len=${len_bytes} kind=${kind_name}"
+                }
+                .Err(f) => "watchpoint set failed: ${watch_failure_text(f)}",
+            }
+        }
+        .WatchClear(target) => {
+            if !s.debug.active {
+                return "no live debug session"
+            }
+            if !s.debug.stopped {
+                return "live process is not stopped"
+            }
+            let target_slot: u64 = match target {
+                .Slot(slot) => {
+                    if slot >= blure.debug.DR_SLOT_COUNT {
+                        return "watchpoint slot must be 0..=3"
+                    }
+                    slot
+                }
+                .Addr(_) => 0,
+            }
+            let target_addr: Option<u64> = match target {
+                .Addr(addr) => .Some(addr),
+                .Slot(_) => .None,
+            }
+            let d = make_debuggee(s.debug)
+            let current = match blure.debug.list_watchpoints(d) {
+                .Ok(wps) => wps,
+                .Err(f) => return "watchpoint list failed: ${watch_failure_text(f)}",
+            }
+            let slot = target_slot
+            if target_addr is .Some(addr) {
+                let .Some(found) = debug_watch_lookup_addr(current.view_of(), addr) else {
+                    return "no watchpoint at 0x${engine.hex_u64(addr)}"
+                }
+                slot = found
+            }
+            match blure.debug.clear_watchpoint(d, slot) {
+                .Ok(removed) => {
+                    s.debug.watchpoints = debug_watchpoints_after_clear(current.view_of(), slot)
+                    if removed {
+                        "watchpoint cleared from slot ${slot}"
+                    } else {
+                        "no watchpoint in slot ${slot}"
+                    }
+                }
+                .Err(f) => "watchpoint clear failed: ${watch_failure_text(f)}",
+            }
+        }
+        .Watches => {
+            if !s.debug.active {
+                if s.debug.watchpoints.len() > 0 {
+                    let status = debug_watch_status(s.debug.watchpoints.view_of())
+                    return clamp_type_line("${status} (read-only session model)")
+                }
+                return "no live debug session"
+            }
+            if !s.debug.stopped {
+                return "live process is not stopped"
+            }
+            let d = make_debuggee(s.debug)
+            match blure.debug.list_watchpoints(d) {
+                .Ok(wps) => {
+                    let status = debug_watch_status(wps.view_of())
+                    s.debug.watchpoints = wps
+                    status
+                }
+                .Err(f) => "watchpoint list failed: ${watch_failure_text(f)}",
             }
         }
     }
