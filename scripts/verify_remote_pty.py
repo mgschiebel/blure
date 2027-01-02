@@ -173,6 +173,7 @@ def main():
         watch_no_session_ok = True
         watch_malformed_ok = True
         watch_unknown_ok = True
+        watch_empty_ok = True
         for path, payload, label in watch_paths:
             st, _, _ = https_req(ctx, port, "POST", path, json.dumps(payload),
                                  {"Authorization": "Bearer wrong"})
@@ -193,10 +194,14 @@ def main():
                                     json.dumps({"bogus": 1}), auth)
             if not (st == 400 and f"invalid debug {label} request" in body):
                 watch_unknown_ok = False
+            st, _, _ = https_req(ctx, port, "POST", path, "", auth)
+            if st != 400:
+                watch_empty_ok = False
         checks["debug_watchpoint_rejects_bad_token"] = watch_bad_token_ok
         checks["debug_watchpoint_no_session_404"] = watch_no_session_ok
         checks["debug_watchpoint_malformed_json_400"] = watch_malformed_ok
         checks["debug_watchpoint_unknown_field_400"] = watch_unknown_ok
+        checks["debug_watchpoint_empty_body_400"] = watch_empty_ok
 
         st, hdrs, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
         no_session = json.loads(body) if body else {}
@@ -241,7 +246,8 @@ def main():
         st, _, body = https_req(ctx, port, "POST", "/rpc/debug/launch",
                                 json.dumps({"path": "/bin/true"}), auth)
         launched = json.loads(body) if st == 200 else {}
-        if st == 200 and launched.get("pid", 0) > 0:
+        live_launch_ok = st == 200 and launched.get("pid", 0) > 0
+        if live_launch_ok:
             pid = launched["pid"]
             checks["debug_launch_ok"] = True
             st, _, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
@@ -294,6 +300,11 @@ def main():
                 st == 400 and "access must be" in body
             )
             st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps({"len": 8}), auth)
+            checks["debug_watchpoint_missing_addr_400"] = (
+                st == 400 and "invalid debug set_watchpoint request" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
                                     json.dumps(wp_body), auth)
             checks["debug_watchpoint_duplicate_409"] = (
                 st == 409 and "already occupies" in body
@@ -317,6 +328,11 @@ def main():
             st, _, body = https_req(ctx, port, "POST", "/rpc/debug/clear_watchpoint",
                                     json.dumps({}), auth)
             checks["debug_watchpoint_clear_bad_request_400"] = (
+                st == 400 and "exactly one" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/clear_watchpoint",
+                                    json.dumps({"slot": 0, "addr": wp_addr}), auth)
+            checks["debug_watchpoint_clear_both_400"] = (
                 st == 400 and "exactly one" in body
             )
             st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
@@ -535,6 +551,108 @@ def main():
             and "no live debug session" in bt_text
             and "unavailable" not in bt_text
         )
+
+        # Remote watchpoint RPCs: unavailable session status, then TUI set/list/clear commands
+        # against a live daemon debug session when ptrace is available.
+        mark = len(out)
+        os.write(master, b":")
+        pump(0.2)
+        os.write(master, b"dbg watches")
+        pump(0.2)
+        os.write(master, b"\n")
+        pump(0.8)
+        watch_err_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+        checks["tui_remote_dbg_watch_no_session"] = (
+            "remote debug" in watch_err_text
+            and "404" in watch_err_text
+            and "no live debug session" in watch_err_text
+        )
+        if live_launch_ok:
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg launch /bin/true")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(1.0)
+            watch_launch_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_launch"] = "launched pid" in watch_launch_text
+
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg watch 0x1000 8 w")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(1.0)
+            watch_set_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_set"] = (
+                "watchpoint set slot 0" in watch_set_text
+                and "0x1000" in watch_set_text
+            )
+
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg watches")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(1.0)
+            watch_list_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_list"] = (
+                "watchpoints: 1" in watch_list_text
+                and "slot 0" in watch_list_text
+                and "0x1000" in watch_list_text
+            )
+
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg watch-clear 0")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(1.0)
+            watch_clear_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_clear"] = (
+                "watchpoint cleared from slot 0" in watch_clear_text
+            )
+
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg watches")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(1.0)
+            watch_empty_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_empty"] = "watchpoints: 0" in watch_empty_text
+
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg detach")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(1.0)
+            watch_detach_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_detach"] = (
+                "detached pid" in watch_detach_text
+                or "killed pid" in watch_detach_text
+            )
+        else:
+            mark = len(out)
+            os.write(master, b":")
+            pump(0.2)
+            os.write(master, b"dbg watch 0x1000 8 w")
+            pump(0.2)
+            os.write(master, b"\n")
+            pump(0.8)
+            watch_unavail_text = bytes(out[mark:]).decode("utf-8", errors="replace")
+            checks["tui_remote_dbg_watch_unavailable"] = (
+                "remote debug" in watch_unavail_text
+                and "no live debug session" in watch_unavail_text
+            )
+
         mark = len(out)
         os.write(master, b":")
         pump(0.2)
