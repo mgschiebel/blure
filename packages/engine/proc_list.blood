@@ -1,0 +1,323 @@
+/// Linux `/proc` process-list parsers and a bounded host process listing helper.
+///
+/// The parsers are pure and bounded: malformed input returns `.None`/skips entries and never
+/// traps. Command names and states are sanitized to printable text and capped in length. The host
+/// helper reads `/proc` through `std.sys.Fs` and treats permission/race failures as skipped
+/// entries; a missing `/proc` yields an empty list.
+///
+/// File formats relied on:
+/// - `/proc/<pid>/stat`: `pid (comm) state ppid ...`, where `comm` may contain spaces and
+///   parentheses, so the last `)` is the closing delimiter.
+/// - `/proc/<pid>/comm`: the command name on the first line.
+namespace engine
+
+/// Most bytes accepted from one `/proc/<pid>/{stat,comm}` text.
+pub const MAX_PROC_TEXT_BYTES: u64 = 4096
+/// Maximum stored command-name length in bytes.
+pub const MAX_PROC_COMM_BYTES: u64 = 256
+/// Maximum stored state length in bytes.
+pub const MAX_PROC_STATE_BYTES: u64 = 8
+/// Most process ids accepted by `parse_pid_names`.
+pub const MAX_PID_NAMES: u64 = 4096
+/// Upper bound for rows produced by `format_proc_rows`.
+pub const MAX_PROC_ROWS: u64 = 4096
+/// Upper bound for `list_host_processes`.
+pub const MAX_HOST_PROCESSES: u64 = 1024
+
+/// One `/proc` process entry with bounded printable text.
+@derive(Eq, Show)
+pub struct ProcEntry {
+    pub pid: u32
+    pub comm: str
+    pub state: str
+    pub ppid: Option<u32>
+}
+
+/// Parses strict unsigned decimal digits into a `u32`, rejecting empty text, signs, whitespace
+/// and overflow. Leading zeros are accepted.
+priv fn parse_decimal_u32(text: str) -> Option<u32> {
+    if text.is_empty() || text.len() > 10 {
+        return .None
+    }
+    let value: u64 = 0
+    let max = std.u32.MAX.to_u64()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if value > (max - d) / 10 {
+            return .None
+        }
+        value = value * 10 + d
+    }
+    .Some(value.to_u32())
+}
+
+/// Replaces control characters with `?` and caps the result at `max_bytes` on a UTF-8 boundary.
+priv fn sanitize_printable(raw: str, max_bytes: u64) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if out.len() >= max_bytes {
+            break
+        }
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("?")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    if out.len() > max_bytes {
+        let end = std.text.floor_char_boundary(out, max_bytes)
+        return out[0..end].clone()
+    }
+    out
+}
+
+/// Parses one `/proc/<pid>/stat` line. `comm` is the text between the first `(` and the last
+/// `)`, so spaces and embedded parentheses survive. Missing or malformed pid/state/ppid fields,
+/// an empty comm, or input over `MAX_PROC_TEXT_BYTES` yields `.None`.
+pub fn parse_proc_stat(text: str) -> Option<ProcEntry> {
+    if text.is_empty() || text.len() > MAX_PROC_TEXT_BYTES {
+        return .None
+    }
+    let newline: Option<u64> = for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let line = match newline {
+        .Some(at) => text[0..at],
+        .None => text,
+    }
+    let open: Option<u64> = for i in 0..line.len() {
+        if line.byte(i) == '(' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(open) = open else { return .None }
+    let close: u64 = 0
+    let have_close = false
+    for i in 0..line.len() {
+        if line.byte(i) == ')' {
+            close = i
+            have_close = true
+        }
+    }
+    if !have_close || close <= open {
+        return .None
+    }
+
+    let .Some(pid) = parse_decimal_u32(line[0..open].trim()) else { return .None }
+    if pid == 0 {
+        return .None
+    }
+    let comm_raw = line[open + 1..close]
+    if comm_raw.is_empty() {
+        return .None
+    }
+    let comm = sanitize_printable(comm_raw, MAX_PROC_COMM_BYTES)
+    if comm.is_empty() {
+        return .None
+    }
+
+    let pos = close + 1
+    while pos < line.len() && (line.byte(pos) == ' ' || line.byte(pos) == '\t') {
+        pos += 1
+    }
+    if pos >= line.len() {
+        return .None
+    }
+    let state_start = pos
+    while pos < line.len() && line.byte(pos) != ' ' && line.byte(pos) != '\t' {
+        pos += 1
+    }
+    let state_raw = line[state_start..pos]
+    if state_raw.is_empty() || state_raw.len() > MAX_PROC_STATE_BYTES {
+        return .None
+    }
+    let state = sanitize_printable(state_raw, MAX_PROC_STATE_BYTES)
+
+    while pos < line.len() && (line.byte(pos) == ' ' || line.byte(pos) == '\t') {
+        pos += 1
+    }
+    if pos >= line.len() {
+        return .None
+    }
+    let ppid_start = pos
+    while pos < line.len() && line.byte(pos) != ' ' && line.byte(pos) != '\t' {
+        pos += 1
+    }
+    let ppid_raw = line[ppid_start..pos]
+    if ppid_raw.is_empty() {
+        return .None
+    }
+    let .Some(ppid) = parse_decimal_u32(ppid_raw) else { return .None }
+
+    .Some(ProcEntry { pid, comm, state, ppid: .Some(ppid) })
+}
+
+/// Parses `/proc/<pid>/comm`: the first line trimmed, sanitized and capped at
+/// `MAX_PROC_COMM_BYTES`. Empty text, an empty/blank first line, or input over
+/// `MAX_PROC_TEXT_BYTES` yields `.None`.
+pub fn parse_proc_comm(text: str) -> Option<str> {
+    if text.is_empty() || text.len() > MAX_PROC_TEXT_BYTES {
+        return .None
+    }
+    let newline: Option<u64> = for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let line = match newline {
+        .Some(at) => text[0..at],
+        .None => text,
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let comm = sanitize_printable(trimmed, MAX_PROC_COMM_BYTES)
+    if comm.is_empty() {
+        return .None
+    }
+    .Some(comm)
+}
+
+/// Sorts ids ascending and drops duplicates.
+priv fn sorted_unique(move ids: Vec<u32>) -> Vec<u32> {
+    ids.sort()
+    let out = Vec.with_capacity<u32>(ids.len())
+    let last: u32 = 0
+    let have = false
+    for id in ids {
+        if !have || id != last {
+            out.push(id)
+        }
+        last = id
+        have = true
+    }
+    out
+}
+
+/// Parses directory names as non-zero decimal process ids, sorted ascending, deduplicated and
+/// capped at `MAX_PID_NAMES`. Non-numeric names, zero and overflow are skipped.
+pub fn parse_pid_names(names: [str]) -> Vec<u32> {
+    let ids = Vec.new<u32>()
+    for name in names {
+        if ids.len() >= MAX_PID_NAMES {
+            break
+        }
+        let .Some(pid) = parse_decimal_u32(name) else { continue }
+        if pid == 0 {
+            continue
+        }
+        ids.push(pid)
+    }
+    sorted_unique(ids)
+}
+
+/// Formats at most `limit` entries (also capped at `MAX_PROC_ROWS`) as single-line printable
+/// rows. When entries are dropped, one trailing truncation notice row is appended.
+pub fn format_proc_rows(entries: [ProcEntry], limit: u64) -> Vec<str> {
+    let rows = Vec.new<str>()
+    let cap = if limit > MAX_PROC_ROWS { MAX_PROC_ROWS } else { limit }
+    let total = entries.len()
+    let count = if total < cap { total } else { cap }
+    for i in 0..count {
+        let e = entries[i]
+        let state = sanitize_printable(e.state, MAX_PROC_STATE_BYTES)
+        let comm = sanitize_printable(e.comm, MAX_PROC_COMM_BYTES)
+        let ppid = match e.ppid {
+            .Some(p) => "${p}",
+            .None => "-",
+        }
+        rows.push("pid ${e.pid} ppid=${ppid} state=${state} comm=${comm}")
+    }
+    if total > count {
+        let more = total - count
+        rows.push("... ${more} more processes (truncated)")
+    }
+    rows
+}
+
+/// Reads `path` (at most `max_bytes`) through an open descriptor because procfs reports size 0
+/// in `stat`. Any open/read/UTF-8 failure yields `.None`.
+priv fn read_bounded_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < max_bytes {
+        let n = try { std.sys.Fs.read_at(fd, at, max_bytes - at, mut buf)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        at += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let text = buf.to_str() ?? ""
+    .Some(text)
+}
+
+/// Builds one process entry from `/proc/<pid>/stat`, falling back to `/proc/<pid>/comm` with
+/// unknown state `?` and no ppid when `stat` is unreadable or malformed.
+priv fn host_proc_entry(pid: u32) -> Option<ProcEntry> needs { std.sys.Fs } {
+    let stat_text = read_bounded_text("/proc/${pid}/stat", MAX_PROC_TEXT_BYTES + 1)
+    if stat_text is .Some(text) {
+        if parse_proc_stat(text) is .Some(entry) {
+            if entry.pid == pid {
+                return .Some(entry)
+            }
+        }
+    }
+    let comm_text = read_bounded_text("/proc/${pid}/comm", MAX_PROC_TEXT_BYTES + 1)
+    if comm_text is .Some(text) {
+        if parse_proc_comm(text) is .Some(comm) {
+            return .Some(ProcEntry { pid, comm, state: "?", ppid: .None })
+        }
+    }
+    .None
+}
+
+/// Lists host processes from `/proc`, sorted by pid and capped at `max` clamped to 1..=1024.
+/// Entries whose `stat` cannot be read or parsed fall back to `comm` (state `?`, ppid `.None`);
+/// unreadable and disappearing processes are skipped. A missing `/proc` yields an empty list.
+pub fn list_host_processes(max: u64) -> Vec<ProcEntry> needs { std.sys.Fs } {
+    let out = Vec.new<ProcEntry>()
+    let cap = if max < 1 {
+        1
+    } else if max > MAX_HOST_PROCESSES {
+        MAX_HOST_PROCESSES
+    } else {
+        max
+    }
+    let entries = try { std.sys.Fs.list("/proc")? } catch {
+        std.sys.IoError { .. } => { return out },
+    }
+    let names = Vec.new<str>()
+    for entry in entries {
+        if entry.kind is .Dir {
+            names.push(entry.name.clone())
+        }
+    }
+    let pids = parse_pid_names(names)
+    for pid in pids {
+        if out.len() >= cap {
+            break
+        }
+        let .Some(proc) = host_proc_entry(pid) else { continue }
+        out.push(proc)
+    }
+    out
+}
