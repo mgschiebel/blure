@@ -615,6 +615,17 @@ train. Next active work is Phase 3 debugger parity.
 | WS-53.5 | `WS-53.5-debug-session-watchpoints.md` | Pure `DebugSession` watchpoint model/hit checks | DONE |
 | WS-53.6 | `WS-53.6-gdb-server-backend.md` | GDB RSP backend adapter over core dumps/debug sessions (`engine/gdb_backend.blood`) | DONE |
 
+### Wave 54 — Phase 3 debugger: watchpoint TUI/MCP/RPC, AArch64 bindings, macOS/Windows models (DONE)
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-54.1 | `WS-54.1-aarch64-ptrace-bindings.md` | AArch64 Linux ptrace host bindings (`blure.debug/aarch64_ptrace.blood`) | DONE |
+| WS-54.2 | `WS-54.2-mcp-watchpoint-tools.md` | MCP live + session watchpoint tools (223 tools) | DONE |
+| WS-54.3 | `WS-54.3-tui-watchpoints.md` | TUI `:dbg watch` commands + Debug pane watchpoint display | DONE |
+| WS-54.4 | `WS-54.4-macos-debug-model.md` | Pure macOS/Darwin debug model & codecs (`blure.debug/macos_debug.blood`) | DONE |
+| WS-54.5 | `WS-54.5-windows-debug-model.md` | Pure Windows x64 debug model & codecs (`blure.debug/windows_debug.blood`) | DONE |
+| WS-54.6 | `WS-54.6-daemon-watchpoint-rpc.md` | Daemon `/rpc/debug/{set,clear,list}_watchpoint` endpoints | DONE |
+
 ### Wave 3 — Debugger parity (planned)
 
 - WS-3.1 Linux x86-64 ptrace backend (attach/launch, breakpoints, step, continue, regs, memory,

@@ -20,7 +20,7 @@ for the full scope, phases, and workstreams.
 > EBC/Hexagon/TMS320/TriCore/VAX/XCore/M680X + JVM + .NET CIL decoders with ESIL lifters for
 > dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
-> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 217 structured tools,
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 223 structured tools,
 > resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
 > metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
 
@@ -47,8 +47,9 @@ for the full scope, phases, and workstreams.
   sans-I/O GDB remote debug client/session (`gdb_debug.blood`) and server (`gdb_server.blood`)
   with bounded `--gdb-listen` network bridge (`gdb_net.blood`) and core/session backend adapter
   (`gdb_backend.blood`), AArch64 Linux debug regset/control model
-  (`blure.debug/aarch64_linux.blood`), x86-64 live hardware watchpoints
-  (`blure.debug/ptrace_watch.blood` + `watchpoint.blood`); ROM/cartridge
+  (`blure.debug/aarch64_linux.blood` + `aarch64_ptrace.blood`), x86-64 live hardware watchpoints
+  (`blure.debug/ptrace_watch.blood` + `watchpoint.blood`), pure macOS/Windows debug models
+  (`macos_debug.blood`, `windows_debug.blood`); ROM/cartridge
   (GB/NES/SNES/GBA/Genesis) detection in
   `Image.from_bytes`; SSE-group/AArch64-SVE decoder fallbacks; ESIL lifters for every dispatched
   architecture (x86-64/AArch64/ARM/Thumb/MIPS/PPC/RISC-V/SPARC/6502/Z80/m68k/AVR/8051/Game Boy/

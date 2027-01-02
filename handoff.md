@@ -9,17 +9,17 @@ documentation.
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-53 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
-  (long-tail parked in Phase 6); Phase 3 debugger waves in progress. Wave 53 is the latest wave.
+- Waves 25-54 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
+  (long-tail parked in Phase 6); Phase 3 debugger waves core complete. Wave 54 is the latest wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-53 are post-v0.5.0 on main.
-- Gates passing after Wave 53: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3920 tests**), both binaries build, both headless PTY scripts + `verify_gdb_net.py` pass,
+  (waves 33-34). Waves 35-54 are post-v0.5.0 on main.
+- Gates passing after Wave 54: `blood check`, `blood lint` (0 findings), `blood test`
+  (**3958 tests**), both binaries build, both headless PTY scripts + `verify_gdb_net.py` pass,
   corpus (170 fixtures, 180 checks) + parser fuzz (31 fixtures, 744 mutations) + MCP
-  malformed-arg fuzz (217 tools, 1346 calls, server alive/state unchanged) + secret scan
-  (1304 files) pass.
-- MCP catalog: **217 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  malformed-arg fuzz (223 tools, 1382 calls, server alive/state unchanged) + secret scan
+  (1319 files) pass.
+- MCP catalog: **223 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr
@@ -140,8 +140,13 @@ documentation.
 - **Wave 53 (Phase 3)**: live x86-64 ptrace hardware watchpoints (`ptrace_watch.blood`);
   pure `DebugSession` watchpoint model/hit checks; GDB RSP server backend adapter over core
   dumps/sessions (`gdb_backend.blood`); bounded GDB RSP network bridge in `blure-mcp`
-  (`--gdb-listen`, `gdb_net.blood`, `scripts/verify_gdb_net.py`); MCP `core_backtrace` tool
-  (217 tools); TUI core CFI backtrace/selected-thread registers in Debug/Stack panes.
+  (`--gdb-listen`, `gdb_net.blood`, `scripts/verify_gdb_net.py`); MCP `core_backtrace` tool;
+  TUI core CFI backtrace/selected-thread registers in Debug/Stack panes.
+- **Wave 54 (Phase 3)**: AArch64 Linux ptrace host bindings (`aarch64_ptrace.blood`); MCP live
+  + session watchpoint tools (`live_debug_*watchpoint`, `debug_*watchpoint`; 223 tools); TUI
+  `:dbg watch` commands + Debug pane watchpoint display; pure macOS/Darwin and Windows x64
+  debug models (`macos_debug.blood`, `windows_debug.blood`); daemon `/rpc/debug/*watchpoint*`
+  endpoints. Live AArch64/macOS/Windows execution remains unverified on this Linux x86-64 host.
 
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
@@ -258,7 +263,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   plugins manifest/JSON/registry; config/project v3 annotations/types/persistence.
 - `packages/protocol`: Snapshot/Instruction/Function/Xref/Project DTOs, SSE framing, debug RPC
   DTOs (`debug.blood`), analysis DTOs (`analysis.blood`).
-- `packages/blure.mcp`: 217 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
+- `packages/blure.mcp`: 223 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
   resources/prompts, stdio + TLS HTTP `/mcp` (JSON + one-shot SSE, sessions isolated/capped 64)
   + `/rpc/*` (snapshot/disasm/read/functions/xrefs/data_xrefs + live `/rpc/debug/*` incl.
   backtrace), bearer auth.
@@ -298,10 +303,9 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 ## Suggested next wave order
 
-1. Phase 3 debugger waves: wire live watchpoints into TUI/MCP `dbg` commands; AArch64 live
-   backend host wiring/live tracee support; non-Linux/macOS/Windows backends; debugger polish
-   (register/thread stack/maps panes integration, watchpoint hit reporting, GDB backend live
-   process wiring).
+1. Phase 3 debugger completion/polish: remote TUI watchpoint RPC wiring, GDB backend live
+   process wiring, non-Linux backend native host call layers (pure models/tests now in place,
+   unverified on Linux host), watchpoint hit reporting/UX polish.
 2. Phase 4 UX/plugin parity: remaining Cutter dialogs/widgets/preferences/layouts/help,
    multi-binary/project UX polish, native plugin runtime/scripting API expansion.
 3. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
@@ -337,7 +341,7 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3920 tests / 217 tools / 170 fixtures /
+2. Run the full gate above to confirm baseline (3958 tests / 223 tools / 170 fixtures /
    744 fuzz mutations expected).
 3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
    for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
