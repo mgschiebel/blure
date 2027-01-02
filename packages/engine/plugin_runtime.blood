@@ -1,0 +1,581 @@
+/// Stateful native plugin runtime layered over `PluginHost`.
+///
+/// Runtime state (per-plugin key/value entries, bounded event log) lives in `PluginRuntime`
+/// and is separate from `PluginHost`; callers keep managing host lifecycle with the existing
+/// `plugin_host_*` APIs and pass the host to runtime operations.
+///
+/// Bounds and validation:
+/// - State holds at most 4096 entries. Plugin ids are 1..=32 printable bytes, keys are
+///   1..=256 printable bytes and values are 0..=4096 printable bytes. Printable means no
+///   control characters (`< 0x20` or `0x7f`).
+/// - Log holds at most 1024 records, trimming the oldest first. Record details are cleaned
+///   and capped at 1024 printable bytes. Sequence numbers start at 1 and never reset when
+///   the log is cleared.
+/// - Inputs over a byte cap fail `.OversizedArguments`; empty required fields and control
+///   characters fail `.InvalidArguments`; exceeding the state entry cap fails `.InvalidState`;
+///   oversized command results fail `.OversizedResult`. Host errors pass through unchanged.
+///
+/// Hook dispatch:
+/// - `plugin_runtime_dispatch_hook` validates the payload (printable, <=4096 bytes), then
+///   walks host entries in registration order. Each entry appends one log record:
+///   disabled plugins and plugins not declaring the hook are `skipped` (`ok = false`),
+///   plugins lacking the required capability (`UiCommands` for `OnCommand`, `AnalysisHooks`
+///   otherwise, checked against both host and plugin grants) are `denied` (`ok = false`),
+///   and permitted plugins are `delivered` (`ok = true`, detail is the bounded payload).
+///   The return value contains only delivered records, sorted by plugin registration order.
+///
+/// Command invocation:
+/// - `plugin_runtime_invoke` delegates host built-ins (`noop`/`echo`/`version`/`hash`) to
+///   `plugin_host_invoke_command`. On `.UnsupportedCommand` it handles runtime pure built-ins
+///   `upper`, `lower`, `len` and `rev` after confirming the command is declared by an enabled
+///   plugin and `UiCommands` is granted. All four take exactly one argument; `upper`/`lower`
+///   transform ASCII letters only, `len` returns byte length in decimal and `rev` reverses
+///   Unicode scalar values. Results are capped at 4096 bytes.
+/// - Every invocation attempt records one log event: success has `ok = true` and detail set
+///   to the result text; failures have `ok = false` and detail set to the error message.
+///   `hook` is `.None`, `command` is the requested name and `plugin_id` is the resolved
+///   plugin id when any host entry declares the command, otherwise `""`.
+///
+/// State operations:
+/// - `plugin_runtime_state_set` requires a registered enabled plugin, validates all fields,
+///   upserts and returns the total entry count. The other state operations are pure runtime
+///   operations that validate inputs and never require or mutate the host.
+/// - `plugin_runtime_state_list` returns entries sorted by `(plugin_id, key)`.
+namespace engine
+
+/// Maximum key/value state entries held by one runtime.
+pub const MAX_PLUGIN_RUNTIME_STATE_ENTRIES: u64 = 4096
+/// Maximum plugin id length in state/log records.
+pub const MAX_PLUGIN_RUNTIME_PLUGIN_ID_BYTES: u64 = 32
+/// Maximum state key length in bytes.
+pub const MAX_PLUGIN_RUNTIME_KEY_BYTES: u64 = 256
+/// Maximum state value length in bytes.
+pub const MAX_PLUGIN_RUNTIME_VALUE_BYTES: u64 = 4096
+/// Maximum hook payload length in bytes.
+pub const MAX_PLUGIN_RUNTIME_PAYLOAD_BYTES: u64 = 4096
+/// Maximum event detail length in bytes.
+pub const MAX_PLUGIN_RUNTIME_DETAIL_BYTES: u64 = 1024
+/// Maximum event records retained in the runtime log.
+pub const MAX_PLUGIN_RUNTIME_LOG: u64 = 1024
+
+/// One per-plugin key/value state entry.
+@derive(Eq, Show)
+pub struct PluginStateEntry {
+    pub plugin_id: str
+    pub key: str
+    pub value: str
+}
+
+/// One bounded runtime audit log record.
+@derive(Eq, Show)
+pub struct PluginEventRecord {
+    pub seq: u64
+    pub plugin_id: str
+    pub hook: Option<PluginHook>
+    pub command: str
+    pub detail: str
+    pub ok: bool
+}
+
+/// Runtime state separate from the host: monotonic sequence, state entries and bounded log.
+@derive(Eq, Show)
+pub struct PluginRuntime {
+    pub next_seq: u64
+    pub state: Vec<PluginStateEntry>
+    pub log: Vec<PluginEventRecord>
+}
+
+/// Fresh runtime with no state or log entries; first event sequence is 1.
+pub fn plugin_runtime_new() -> PluginRuntime {
+    PluginRuntime { next_seq: 1, state: Vec.new(), log: Vec.new() }
+}
+
+priv fn plr_has_controls(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plr_id_ok(id: str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_PLUGIN_RUNTIME_PLUGIN_ID_BYTES
+        && !plr_has_controls(id)
+}
+
+priv fn plr_key_ok(key: str) -> bool {
+    !key.is_empty() && key.len() <= MAX_PLUGIN_RUNTIME_KEY_BYTES && !plr_has_controls(key)
+}
+
+priv fn plr_value_ok(value: str) -> bool {
+    value.len() <= MAX_PLUGIN_RUNTIME_VALUE_BYTES && !plr_has_controls(value)
+}
+
+priv fn plr_validate_id(id: str) -> Result<bool, PluginHostError> {
+    if id.len() > MAX_PLUGIN_RUNTIME_PLUGIN_ID_BYTES {
+        return .Err(.OversizedArguments("plugin runtime: plugin id exceeds 32 bytes"))
+    }
+    if id.is_empty() {
+        return .Err(.InvalidArguments("plugin runtime: plugin id must not be empty"))
+    }
+    if plr_has_controls(id) {
+        return .Err(.InvalidArguments("plugin runtime: plugin id contains control characters"))
+    }
+    .Ok(true)
+}
+
+priv fn plr_validate_key(key: str) -> Result<bool, PluginHostError> {
+    if key.len() > MAX_PLUGIN_RUNTIME_KEY_BYTES {
+        return .Err(.OversizedArguments("plugin runtime: state key exceeds 256 bytes"))
+    }
+    if key.is_empty() {
+        return .Err(.InvalidArguments("plugin runtime: state key must not be empty"))
+    }
+    if plr_has_controls(key) {
+        return .Err(.InvalidArguments("plugin runtime: state key contains control characters"))
+    }
+    .Ok(true)
+}
+
+priv fn plr_validate_value(value: str) -> Result<bool, PluginHostError> {
+    if value.len() > MAX_PLUGIN_RUNTIME_VALUE_BYTES {
+        return .Err(.OversizedArguments("plugin runtime: state value exceeds 4096 bytes"))
+    }
+    if plr_has_controls(value) {
+        return .Err(.InvalidArguments("plugin runtime: state value contains control characters"))
+    }
+    .Ok(true)
+}
+
+priv fn plr_validate_payload(payload: str) -> Result<bool, PluginHostError> {
+    if payload.len() > MAX_PLUGIN_RUNTIME_PAYLOAD_BYTES {
+        return .Err(.OversizedArguments("plugin runtime: hook payload exceeds 4096 bytes"))
+    }
+    if plr_has_controls(payload) {
+        return .Err(.InvalidArguments("plugin runtime: hook payload contains control characters"))
+    }
+    .Ok(true)
+}
+
+priv fn plr_sanitize(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if c < 0x20 || c == 0x7f {
+            out.push("?")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn plr_clean_detail(raw: str) -> str {
+    let clean = plr_sanitize(raw)
+    if clean.len() <= MAX_PLUGIN_RUNTIME_DETAIL_BYTES {
+        return clean
+    }
+    let end = std.text.floor_char_boundary(clean, MAX_PLUGIN_RUNTIME_DETAIL_BYTES)
+    clean[0..end].clone()
+}
+
+priv fn plr_append_event(
+    mut rt: PluginRuntime,
+    plugin_id: str,
+    hook: Option<PluginHook>,
+    command: str,
+    detail: str,
+    ok: bool,
+) -> PluginEventRecord {
+    let rec = PluginEventRecord {
+        seq: rt.next_seq,
+        plugin_id: plugin_id.clone(),
+        hook: hook,
+        command: command.clone(),
+        detail: plr_clean_detail(detail),
+        ok: ok,
+    }
+    rt.next_seq += 1
+    if rt.log.len() >= MAX_PLUGIN_RUNTIME_LOG {
+        let keep: Vec<PluginEventRecord> = Vec.with_capacity(MAX_PLUGIN_RUNTIME_LOG)
+        let start = rt.log.len() - (MAX_PLUGIN_RUNTIME_LOG - 1)
+        for i in start..rt.log.len() {
+            keep.push(rt.log[i].clone())
+        }
+        rt.log = keep
+    }
+    rt.log.push(rec.clone())
+    rec
+}
+
+priv fn plr_hook_capability(hook: PluginHook) -> PluginCapability {
+    match hook {
+        .OnCommand => .UiCommands,
+        .OnOpen | .OnSeek | .OnAnalyze | .OnShutdown => .AnalysisHooks,
+    }
+}
+
+priv fn plr_cap_name(cap: PluginCapability) -> str {
+    match cap {
+        .ReadTools => "ReadTools",
+        .AnalysisHooks => "AnalysisHooks",
+        .UiCommands => "UiCommands",
+        .AnnotationWrites => "AnnotationWrites",
+    }
+}
+
+priv fn plr_manifest_has_hook(m: PluginManifest, hook: PluginHook) -> bool {
+    for i in 0..m.hooks.len() {
+        if m.hooks[i] == hook {
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatches `hook` with a validated payload to enabled host plugins declaring it.
+///
+/// Every host entry appends a skipped/denied/delivered record to the runtime log; the
+/// returned list contains only delivered records in host registration order.
+pub fn plugin_runtime_dispatch_hook(
+    mut rt: PluginRuntime,
+    host: PluginHost,
+    hook: PluginHook,
+    payload: str,
+) -> Result<Vec<PluginEventRecord>, PluginHostError> {
+    match plr_validate_payload(payload) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let delivered: Vec<PluginEventRecord> = Vec.new()
+    for i in 0..host.entries.len() {
+        let entry = host.entries[i]
+        let id = entry.manifest.id.clone()
+        if entry.lifecycle != .Enabled {
+            let _ = plr_append_event(mut rt, id, .Some(hook), "", "plugin disabled", false)
+            continue
+        }
+        if !plr_manifest_has_hook(entry.manifest, hook) {
+            let _ = plr_append_event(mut rt, id, .Some(hook), "", "hook not declared", false)
+            continue
+        }
+        let cap = plr_hook_capability(hook)
+        if !host.capabilities.has(cap) || !entry.capabilities.has(cap) {
+            let detail = "capability denied: ${plr_cap_name(cap)}"
+            let _ = plr_append_event(mut rt, id, .Some(hook), "", detail, false)
+            continue
+        }
+        let rec = plr_append_event(mut rt, id, .Some(hook), "", payload, true)
+        delivered.push(rec)
+    }
+    .Ok(delivered)
+}
+
+priv fn plr_find_entry_for_command(
+    host: PluginHost,
+    name: str,
+) -> Result<PluginHostEntry, PluginHostError> {
+    for i in 0..host.entries.len() {
+        let entry = host.entries[i]
+        let manifest = entry.manifest
+        for j in 0..manifest.commands.len() {
+            if manifest.commands[j].name == name {
+                if entry.lifecycle != .Enabled {
+                    return .Err(.PluginDisabled("plugin: plugin is not enabled"))
+                }
+                return .Ok(entry.clone())
+            }
+        }
+    }
+    .Err(.UnknownCommand("plugin: unknown command"))
+}
+
+priv fn plr_command_plugin_id(host: PluginHost, name: str) -> str {
+    for i in 0..host.entries.len() {
+        let manifest = host.entries[i].manifest
+        for j in 0..manifest.commands.len() {
+            if manifest.commands[j].name == name {
+                return manifest.id.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn plr_upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 'a' && c <= 'z' {
+            out.push(std.text.from_scalar(c - 32))
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn plr_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 'A' && c <= 'Z' {
+            out.push(std.text.from_scalar(c + 32))
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn plr_reverse(s: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for c in s.chars() {
+        parts.push(std.text.from_scalar(c))
+    }
+    let out = ""
+    let n = parts.len()
+    for i in 0..n {
+        out.push(parts[n - 1 - i])
+    }
+    out
+}
+
+priv fn plr_runtime_builtin(
+    host: PluginHost,
+    command: str,
+    args: Vec<str>,
+) -> Result<PluginCommandResult, PluginHostError> {
+    let entry = match plr_find_entry_for_command(host, command) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    if !host.capabilities.has(.UiCommands) || !entry.capabilities.has(.UiCommands) {
+        return .Err(.CapabilityDenied("plugin: command requires UiCommands capability"))
+    }
+    let supported = command == "upper" || command == "lower" || command == "len" || command == "rev"
+    if !supported {
+        return .Err(.UnsupportedCommand("plugin: command has no built-in pure handler"))
+    }
+    if args.len() != 1 {
+        return .Err(.InvalidArguments("plugin: ${command} requires exactly one argument"))
+    }
+    let text = if command == "upper" {
+        plr_upper(args[0])
+    } else if command == "lower" {
+        plr_lower(args[0])
+    } else if command == "len" {
+        let out = ""
+        std.text.push_u64(mut out, args[0].len())
+        out
+    } else {
+        plr_reverse(args[0])
+    }
+    if text.len() > MAX_PLUGIN_HOST_RESULT_BYTES {
+        return .Err(.OversizedResult("plugin: result exceeds 4096 bytes"))
+    }
+    .Ok(PluginCommandResult {
+        plugin_id: entry.manifest.id.clone(),
+        command: command.clone(),
+        text: text,
+    })
+}
+
+priv fn plr_error_detail(e: PluginHostError) -> str {
+    match e {
+        .InvalidManifest(m) => m.clone(),
+        .DuplicatePlugin(m) => m.clone(),
+        .DuplicateCommand(m) => m.clone(),
+        .UnknownPlugin(m) => m.clone(),
+        .PluginDisabled(m) => m.clone(),
+        .CapabilityDenied(m) => m.clone(),
+        .UnknownCommand(m) => m.clone(),
+        .UnsupportedCommand(m) => m.clone(),
+        .InvalidArguments(m) => m.clone(),
+        .OversizedArguments(m) => m.clone(),
+        .OversizedResult(m) => m.clone(),
+        .InvalidState(m) => m.clone(),
+    }
+}
+
+/// Invokes a host or runtime built-in command on an enabled plugin and logs the outcome.
+///
+/// Existing `plugin_host_invoke_command` handlers run unchanged; `.UnsupportedCommand`
+/// falls back to the runtime pure built-ins `upper`, `lower`, `len` and `rev` after checking
+/// declaration, enabled state and `UiCommands`. Every attempt records a log event (success
+/// detail = result text, failure detail = error message).
+pub fn plugin_runtime_invoke(
+    mut rt: PluginRuntime,
+    host: PluginHost,
+    command: str,
+    args: Vec<str>,
+) -> Result<PluginCommandResult, PluginHostError> {
+    let outcome: Result<PluginCommandResult, PluginHostError> = match plugin_host_invoke_command(host, command, args) {
+        .Ok(result) => .Ok(result),
+        .Err(e) => match e {
+            .UnsupportedCommand(_) => plr_runtime_builtin(host, command, args),
+            other => .Err(other),
+        },
+    }
+    match outcome {
+        .Ok(result) => {
+            let _ = plr_append_event(
+                mut rt,
+                result.plugin_id,
+                .None,
+                result.command,
+                result.text,
+                true,
+            )
+            .Ok(result)
+        }
+        .Err(e) => {
+            let plugin_id = plr_command_plugin_id(host, command)
+            let detail = plr_error_detail(e)
+            let _ = plr_append_event(mut rt, plugin_id, .None, command, detail, false)
+            .Err(e)
+        }
+    }
+}
+
+/// Upserts a state entry for a registered enabled plugin; returns the total entry count.
+pub fn plugin_runtime_state_set(
+    mut rt: PluginRuntime,
+    host: PluginHost,
+    plugin_id: str,
+    key: str,
+    value: str,
+) -> Result<u64, PluginHostError> {
+    match plr_validate_id(plugin_id) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let found = false
+    let enabled = false
+    for i in 0..host.entries.len() {
+        if host.entries[i].manifest.id == plugin_id {
+            found = true
+            enabled = host.entries[i].lifecycle == .Enabled
+            break
+        }
+    }
+    if !found {
+        return .Err(.UnknownPlugin("plugin: not found"))
+    }
+    if !enabled {
+        return .Err(.PluginDisabled("plugin: plugin is not enabled"))
+    }
+    match plr_validate_key(key) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    match plr_validate_value(value) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..rt.state.len() {
+        if rt.state[i].plugin_id == plugin_id && rt.state[i].key == key {
+            rt.state[i].value = value.clone()
+            return .Ok(rt.state.len())
+        }
+    }
+    if rt.state.len() >= MAX_PLUGIN_RUNTIME_STATE_ENTRIES {
+        return .Err(.InvalidState("plugin runtime: state cap reached (max 4096)"))
+    }
+    rt.state.push(PluginStateEntry {
+        plugin_id: plugin_id.clone(),
+        key: key.clone(),
+        value: value.clone(),
+    })
+    .Ok(rt.state.len())
+}
+
+/// Reads one state value; invalid or missing inputs return `.None`.
+pub fn plugin_runtime_state_get(rt: PluginRuntime, plugin_id: str, key: str) -> Option<str> {
+    if !plr_id_ok(plugin_id) || !plr_key_ok(key) {
+        return .None
+    }
+    for i in 0..rt.state.len() {
+        if rt.state[i].plugin_id == plugin_id && rt.state[i].key == key {
+            return .Some(rt.state[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Lists state entries sorted by `(plugin_id, key)`, optionally filtered by plugin id.
+pub fn plugin_runtime_state_list(rt: PluginRuntime, plugin_id: Option<str>) -> Vec<PluginStateEntry> {
+    let out: Vec<PluginStateEntry> = Vec.new()
+    match plugin_id {
+        .Some(id) => {
+            if !plr_id_ok(id) {
+                return out
+            }
+            for i in 0..rt.state.len() {
+                if rt.state[i].plugin_id == id {
+                    out.push(rt.state[i].clone())
+                }
+            }
+        }
+        .None => {
+            for i in 0..rt.state.len() {
+                out.push(rt.state[i].clone())
+            }
+        }
+    }
+    out.sort_by { a, b => a.plugin_id.cmp(b.plugin_id).then(a.key.cmp(b.key)) }
+    out
+}
+
+/// Removes one state entry; returns whether one matched.
+pub fn plugin_runtime_state_remove(mut rt: PluginRuntime, plugin_id: str, key: str) -> bool {
+    if !plr_id_ok(plugin_id) || !plr_key_ok(key) {
+        return false
+    }
+    let keep: Vec<PluginStateEntry> = Vec.with_capacity(rt.state.len())
+    let removed = false
+    for i in 0..rt.state.len() {
+        let entry = rt.state[i]
+        if entry.plugin_id == plugin_id && entry.key == key {
+            removed = true
+        } else {
+            keep.push(entry.clone())
+        }
+    }
+    rt.state = keep
+    removed
+}
+
+/// Removes every state entry for `plugin_id`; returns how many were removed.
+pub fn plugin_runtime_state_clear(mut rt: PluginRuntime, plugin_id: str) -> u64 {
+    if !plr_id_ok(plugin_id) {
+        return 0
+    }
+    let keep: Vec<PluginStateEntry> = Vec.with_capacity(rt.state.len())
+    let removed: u64 = 0
+    for i in 0..rt.state.len() {
+        let entry = rt.state[i]
+        if entry.plugin_id == plugin_id {
+            removed += 1
+        } else {
+            keep.push(entry.clone())
+        }
+    }
+    rt.state = keep
+    removed
+}
+
+/// Copies the retained audit log records in chronological (oldest-first) order.
+pub fn plugin_runtime_log(rt: PluginRuntime) -> Vec<PluginEventRecord> {
+    let out: Vec<PluginEventRecord> = Vec.with_capacity(rt.log.len())
+    for i in 0..rt.log.len() {
+        out.push(rt.log[i].clone())
+    }
+    out
+}
+
+/// Clears the audit log; returns how many records were removed. Sequence stays monotonic.
+pub fn plugin_runtime_clear_log(mut rt: PluginRuntime) -> u64 {
+    let removed = rt.log.len()
+    rt.log.clear()
+    removed
+}
