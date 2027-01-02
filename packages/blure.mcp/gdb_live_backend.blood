@@ -1,0 +1,1538 @@
+/// Live Linux x86-64 process backend for the bounded GDB RSP bridge (`--gdb-live` /
+/// `--gdb-attach`).
+///
+/// `GdbLiveState` tracks one traced process using `blure.debug` ptrace primitives. Live sessions
+/// bypass the static `engine.GdbServer` packet handling and drive the tracee directly:
+/// - registers use the 24 x 8-byte x86-64 GDB layout documented in `engine/gdb_backend.blood`
+///   (`rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15, rip, eflags, cs, ss, ds, es, fs, gs`)
+///   in little-endian target byte order; `G` preserves `orig_rax`, `fs_base` and `gs_base`;
+/// - memory reads/writes are capped (`GDB_LIVE_MAX_READ_BYTES`/`GDB_LIVE_MAX_WRITE_BYTES`) and
+///   require the tracee stopped;
+/// - `Z0`/`z0` use `blure.debug.set_breakpoint`/`clear_breakpoint` (`int3` plus saved byte);
+/// - `Z2`/`Z3`/`Z4` hardware watchpoints use `blure.debug` debug registers (four slots, x86
+///   read-only watchpoints use the read-write encoding); `Z1` is unsupported;
+/// - `c` resumes asynchronously and stop replies are drained by `gdb_live_poll`, so raw `0x03`
+///   interrupts a running tracee with SIGSTOP and replies `T02`; `s` single-steps synchronously
+///   and steps over an installed `int3` at the stopped PC;
+/// - `D` restores breakpoints/watchpoints and detaches; `k` kills and reaps the tracee.
+///
+/// All ptrace errors become `E01`/empty replies; bounds are enforced before any syscall.
+namespace blure.mcp
+
+/// Maximum bytes in one live memory read (`m` packet).
+pub const GDB_LIVE_MAX_READ_BYTES: u64 = 65536
+/// Maximum bytes in one live memory write (`M` packet).
+pub const GDB_LIVE_MAX_WRITE_BYTES: u64 = 65536
+/// Maximum simultaneous live software breakpoints.
+pub const GDB_LIVE_MAX_BREAKPOINTS: u64 = 64
+/// Maximum live hardware watchpoints (x86 DR0-DR3).
+pub const GDB_LIVE_MAX_WATCHPOINTS: u64 = 4
+/// Bounded WNOHANG poll budget (1 ms per poll) for step/stop transitions.
+pub const GDB_LIVE_MAX_POLLS: u64 = 2000
+/// Maximum breakpoint step-overs performed before one continue.
+pub const GDB_LIVE_MAX_SKIP_STEPS: u64 = 64
+/// Linux SIGSTOP sent to interrupt a running tracee.
+pub const GDB_LIVE_SIGSTOP: i32 = 19
+/// RSP interrupt stop signal (SIGINT).
+pub const GDB_LIVE_SIGINT: i32 = 2
+
+/// High-level state of a live tracee connection.
+@derive(Copy, Eq, Show)
+pub enum GdbLiveStatus {
+    Stopped
+    Running
+    Exited
+    Detached
+}
+
+/// One installed hardware watchpoint and the debug-register slot it occupies.
+@derive(Copy, Eq, Show)
+pub struct GdbLiveWatch {
+    pub slot: u64
+    pub kind: u8
+    pub addr: u64
+    pub size: u64
+}
+
+/// Live process state stored inside a `GdbNetSession`.
+pub struct GdbLiveState {
+    pub active: bool
+    pub pid: i32
+    pub tid: u32
+    pub status: GdbLiveStatus
+    pub stop_signal: i32
+    pub exit_code: i32
+    pub was_attached: bool
+    pub breakpoints: Vec<(u64, u8)>
+    pub watchpoints: Vec<GdbLiveWatch>
+    pub pending: Vec<u8>
+}
+
+pub fn GdbLiveState.none() -> GdbLiveState {
+    GdbLiveState {
+        active: false,
+        pid: 0,
+        tid: 0,
+        status: .Detached,
+        stop_signal: 5,
+        exit_code: -1,
+        was_attached: false,
+        breakpoints: Vec.new(),
+        watchpoints: Vec.new(),
+        pending: Vec.new(),
+    }
+}
+
+/// Fresh stopped live state for `pid` at its initial stop signal.
+pub fn gdb_live_state_new(pid: i32, signal: i32, was_attached: bool) -> GdbLiveState {
+    GdbLiveState {
+        active: pid > 0,
+        pid: pid,
+        tid: pid.to_u32(),
+        status: .Stopped,
+        stop_signal: signal,
+        exit_code: -1,
+        was_attached: was_attached,
+        breakpoints: Vec.new(),
+        watchpoints: Vec.new(),
+        pending: Vec.new(),
+    }
+}
+
+/// Launches `path` traced and stops at exec entry.
+pub fn gdb_live_launch(
+    path: str,
+    argv: Vec<str>,
+) -> Result<GdbLiveState, str> needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    if path.is_empty() {
+        return .Err("gdb live path is empty")
+    }
+    match blure.debug.spawn_traced(path, argv) {
+        .Ok(l) => .Ok(gdb_live_state_new(l.pid, l.signal, false)),
+        .Err(f) => .Err("launch failed: ${f.kind} (errno ${f.errno}): ${f.message}"),
+    }
+}
+
+/// Attaches to `pid` and waits for its initial stop.
+pub fn gdb_live_attach(pid: i32) -> Result<GdbLiveState, str> needs { blure.debug.LinuxSys } {
+    if pid <= 0 || pid > 2147483647 {
+        return .Err("gdb attach pid must be between 1 and 2147483647")
+    }
+    match blure.debug.attach_pid(pid) {
+        .Ok(l) => .Ok(gdb_live_state_new(l.pid, l.signal, true)),
+        .Err(f) => .Err("attach failed: ${f.kind} (errno ${f.errno}): ${f.message}"),
+    }
+}
+
+priv fn gdb_live_debuggee(l: GdbLiveState) -> blure.debug.Debuggee {
+    let bps: Vec<(u64, u8)> = Vec.with_capacity(l.breakpoints.len())
+    for i in 0..l.breakpoints.len() {
+        let entry = l.breakpoints[i]
+        bps.push((entry.0, entry.1))
+    }
+    blure.debug.Debuggee { pid: l.pid, breakpoints: bps }
+}
+
+priv fn gdb_live_copy_bps(d: blure.debug.Debuggee) -> Vec<(u64, u8)> {
+    let bps: Vec<(u64, u8)> = Vec.with_capacity(d.breakpoints.len())
+    for i in 0..d.breakpoints.len() {
+        let entry = d.breakpoints[i]
+        bps.push((entry.0, entry.1))
+    }
+    bps
+}
+
+priv fn gdb_live_bp_orig(l: GdbLiveState, addr: u64) -> Option<u8> {
+    for i in 0..l.breakpoints.len() {
+        if l.breakpoints[i].0 == addr {
+            return .Some(l.breakpoints[i].1)
+        }
+    }
+    .None
+}
+
+priv fn gdb_live_bp_at(l: GdbLiveState, rip: u64) -> Option<u64> {
+    if gdb_live_bp_orig(l, rip) is .Some(_) {
+        return .Some(rip)
+    }
+    if rip > 0 && gdb_live_bp_orig(l, rip - 1) is .Some(_) {
+        return .Some(rip - 1)
+    }
+    .None
+}
+
+priv fn gdb_live_push_u64_le(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        out.push(((v >> (i * 8)) & 0xff).to_u8())
+        i += 1
+    }
+}
+
+priv fn gdb_live_read_u64_le(bytes: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (bytes[off + i].to_u64() << (i * 8))
+        i += 1
+    }
+    v
+}
+
+/// Encodes x86-64 ptrace registers in the GDB `g`/`G` order (24 little-endian u64 words).
+pub fn gdb_live_encode_regs(r: blure.debug.Regs) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(192)
+    gdb_live_push_u64_le(mut out, r.rax)
+    gdb_live_push_u64_le(mut out, r.rbx)
+    gdb_live_push_u64_le(mut out, r.rcx)
+    gdb_live_push_u64_le(mut out, r.rdx)
+    gdb_live_push_u64_le(mut out, r.rsi)
+    gdb_live_push_u64_le(mut out, r.rdi)
+    gdb_live_push_u64_le(mut out, r.rbp)
+    gdb_live_push_u64_le(mut out, r.rsp)
+    gdb_live_push_u64_le(mut out, r.r8)
+    gdb_live_push_u64_le(mut out, r.r9)
+    gdb_live_push_u64_le(mut out, r.r10)
+    gdb_live_push_u64_le(mut out, r.r11)
+    gdb_live_push_u64_le(mut out, r.r12)
+    gdb_live_push_u64_le(mut out, r.r13)
+    gdb_live_push_u64_le(mut out, r.r14)
+    gdb_live_push_u64_le(mut out, r.r15)
+    gdb_live_push_u64_le(mut out, r.rip)
+    gdb_live_push_u64_le(mut out, r.eflags)
+    gdb_live_push_u64_le(mut out, r.cs)
+    gdb_live_push_u64_le(mut out, r.ss)
+    gdb_live_push_u64_le(mut out, r.ds)
+    gdb_live_push_u64_le(mut out, r.es)
+    gdb_live_push_u64_le(mut out, r.fs)
+    gdb_live_push_u64_le(mut out, r.gs)
+    out
+}
+
+/// Decodes a 192-byte GDB `G` register payload over `base`, preserving `orig_rax`, `fs_base`
+/// and `gs_base`. Returns `.None` when the length is not exactly 192 bytes.
+pub fn gdb_live_decode_regs(bytes: [u8], base: blure.debug.Regs) -> Option<blure.debug.Regs> {
+    if bytes.len() != 192 {
+        return .None
+    }
+    let r = base.clone()
+    r.rax = gdb_live_read_u64_le(bytes, 0)
+    r.rbx = gdb_live_read_u64_le(bytes, 8)
+    r.rcx = gdb_live_read_u64_le(bytes, 16)
+    r.rdx = gdb_live_read_u64_le(bytes, 24)
+    r.rsi = gdb_live_read_u64_le(bytes, 32)
+    r.rdi = gdb_live_read_u64_le(bytes, 40)
+    r.rbp = gdb_live_read_u64_le(bytes, 48)
+    r.rsp = gdb_live_read_u64_le(bytes, 56)
+    r.r8 = gdb_live_read_u64_le(bytes, 64)
+    r.r9 = gdb_live_read_u64_le(bytes, 72)
+    r.r10 = gdb_live_read_u64_le(bytes, 80)
+    r.r11 = gdb_live_read_u64_le(bytes, 88)
+    r.r12 = gdb_live_read_u64_le(bytes, 96)
+    r.r13 = gdb_live_read_u64_le(bytes, 104)
+    r.r14 = gdb_live_read_u64_le(bytes, 112)
+    r.r15 = gdb_live_read_u64_le(bytes, 120)
+    r.rip = gdb_live_read_u64_le(bytes, 128)
+    r.eflags = gdb_live_read_u64_le(bytes, 136)
+    r.cs = gdb_live_read_u64_le(bytes, 144)
+    r.ss = gdb_live_read_u64_le(bytes, 152)
+    r.ds = gdb_live_read_u64_le(bytes, 160)
+    r.es = gdb_live_read_u64_le(bytes, 168)
+    r.fs = gdb_live_read_u64_le(bytes, 176)
+    r.gs = gdb_live_read_u64_le(bytes, 184)
+    .Some(r)
+}
+
+priv fn gdb_live_hex_u8(v: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(v.to_u64(), 2, std.enc.Case.Lower)
+    out.into_str_lossy()
+}
+
+priv fn gdb_live_sig_u8(sig: i32) -> u8 {
+    if sig < 0 {
+        0
+    } else if sig > 255 {
+        255
+    } else {
+        sig.to_u8()
+    }
+}
+
+priv fn gdb_live_stop_payload(sig: i32, tid: u32) -> str {
+    let out = "T"
+    out.push(gdb_live_hex_u8(gdb_live_sig_u8(sig)))
+    out.push("thread:")
+    out.push(engine.hex_u64(tid.to_u64()))
+    out.push(";")
+    out
+}
+
+priv fn gdb_live_exit_payload(code: i32) -> str {
+    let out = "W"
+    out.push(gdb_live_hex_u8(gdb_live_sig_u8(code)))
+    out
+}
+
+priv fn gdb_live_signal_exit_payload(sig: i32) -> str {
+    let out = "X"
+    out.push(gdb_live_hex_u8(gdb_live_sig_u8(sig)))
+    out
+}
+
+priv fn gdb_live_push_raw(mut s: GdbNetSession, mut out: Vec<str>, wire: str) {
+    s.packets_out += 1
+    s.bytes_out += wire.len()
+    out.push(wire.clone())
+}
+
+priv fn gdb_live_ack(mut s: GdbNetSession, mut out: Vec<str>, wire: str) {
+    gdb_live_push_raw(mut s, mut out, wire)
+}
+
+priv fn gdb_live_reply(mut s: GdbNetSession, mut out: Vec<str>, payload: str) {
+    let wire = engine.rsp_encode(payload)
+    gdb_live_push_raw(mut s, mut out, wire)
+}
+
+priv fn gdb_live_parse_hex(text: str) -> Option<u64> {
+    let len = text.len()
+    if len == 0 || len > 16 {
+        return .None
+    }
+    let v: u64 = 0
+    for i in 0..len {
+        let .Some(n) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        v = v * 16 + n.to_u64()
+    }
+    .Some(v)
+}
+
+priv fn gdb_live_parse_tid(text: str) -> Option<u32> {
+    let .Some(v) = gdb_live_parse_hex(text) else { return .None }
+    if v > 0xffffffff {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+priv fn gdb_live_parse_m(payload: str) -> Option<(u64, u64)> {
+    let len = payload.len()
+    if len < 2 || payload.byte(0) != 'm' {
+        return .None
+    }
+    let rest = payload[1..len].clone()
+    let parts = rest.split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(addr) = gdb_live_parse_hex(parts[0]) else { return .None }
+    let .Some(count) = gdb_live_parse_hex(parts[1]) else { return .None }
+    .Some((addr, count))
+}
+
+priv fn gdb_live_parse_M(payload: str) -> Option<(u64, u64, Vec<u8>)> {
+    let len = payload.len()
+    if len < 2 || payload.byte(0) != 'M' {
+        return .None
+    }
+    let rest = payload[1..len].clone()
+    let colon_parts = rest.split(":")
+    if colon_parts.len() != 2 {
+        return .None
+    }
+    let parts = colon_parts[0].split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(addr) = gdb_live_parse_hex(parts[0]) else { return .None }
+    let .Some(count) = gdb_live_parse_hex(parts[1]) else { return .None }
+    let .Some(bytes) = engine.hex_decode(colon_parts[1]) else { return .None }
+    if bytes.len() != count {
+        return .None
+    }
+    .Some((addr, count, bytes))
+}
+
+priv fn gdb_live_parse_z(payload: str) -> Option<(u8, u64, u64)> {
+    let len = payload.len()
+    if len < 2 || (payload.byte(0) != 'Z' && payload.byte(0) != 'z') {
+        return .None
+    }
+    let rest = payload[1..len].clone()
+    let parts = rest.split(",")
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(kind64) = gdb_live_parse_hex(parts[0]) else { return .None }
+    if kind64 > 255 {
+        return .None
+    }
+    let .Some(addr) = gdb_live_parse_hex(parts[1]) else { return .None }
+    let .Some(size_kind) = gdb_live_parse_hex(parts[2]) else { return .None }
+    .Some((kind64.to_u8(), addr, size_kind))
+}
+
+priv fn gdb_live_need_stopped(s: GdbNetSession) -> bool {
+    s.live.active && (s.live.status is .Stopped)
+}
+
+priv fn gdb_live_watch_length(size: u64) -> Option<blure.debug.WatchLength> {
+    if size == 1 {
+        .Some(.Len1)
+    } else if size == 2 {
+        .Some(.Len2)
+    } else if size == 4 {
+        .Some(.Len4)
+    } else if size == 8 {
+        .Some(.Len8)
+    } else {
+        .None
+    }
+}
+
+priv fn gdb_live_watch_kind(code: u8) -> Option<blure.debug.WatchKind> {
+    if code == 2 {
+        .Some(.Write)
+    } else if code == 3 || code == 4 {
+        // x86-64 has no read-only DR7 encoding; read watchpoints use read-write.
+        .Some(.ReadWrite)
+    } else {
+        .None
+    }
+}
+
+priv fn gdb_live_clear_watchpoints(live: GdbLiveState) needs { blure.debug.LinuxSys } {
+    if live.watchpoints.len() == 0 {
+        return
+    }
+    let d = gdb_live_debuggee(live)
+    for i in 0..live.watchpoints.len() {
+        let wp = live.watchpoints[i]
+        let _ = match blure.debug.clear_watchpoint(d, wp.slot) {
+            .Ok(b) => b,
+            .Err(_) => false,
+        }
+    }
+}
+
+/// Restores/clears hardware watchpoints and software breakpoints, then detaches (attached) or
+/// kills (launched), clearing the live session state.
+pub fn gdb_live_cleanup(mut s: GdbNetSession) -> bool needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    gdb_live_cleanup_state(mut s.live)
+}
+
+priv fn gdb_live_finish_exit(mut s: GdbNetSession, mut out: Vec<str>, code: i32) {
+    s.live.active = false
+    s.live.status = .Exited
+    s.live.exit_code = code
+    s.live.breakpoints = Vec.new()
+    s.live.watchpoints = Vec.new()
+    gdb_live_reply(mut s, mut out, gdb_live_exit_payload(code))
+}
+
+priv fn gdb_live_finish_signal_exit(mut s: GdbNetSession, mut out: Vec<str>, sig: i32) {
+    s.live.active = false
+    s.live.status = .Exited
+    s.live.exit_code = 0
+    s.live.breakpoints = Vec.new()
+    s.live.watchpoints = Vec.new()
+    gdb_live_reply(mut s, mut out, gdb_live_signal_exit_payload(sig))
+}
+
+priv fn gdb_live_stop(mut s: GdbNetSession, mut out: Vec<str>, sig: i32) {
+    s.live.status = .Stopped
+    s.live.stop_signal = sig
+    gdb_live_reply(mut s, mut out, gdb_live_stop_payload(sig, s.live.tid))
+}
+
+priv fn gdb_live_rewind_after_bp(live: GdbLiveState, d: blure.debug.Debuggee) needs { blure.debug.LinuxSys } {
+    if live.breakpoints.len() == 0 {
+        return
+    }
+    let regs = match blure.debug.get_regs(d) {
+        .Ok(r) => r,
+        .Err(_) => return,
+    }
+    if regs.rip > 0 && gdb_live_bp_orig(live, regs.rip - 1) is .Some(_) {
+        regs.rip = regs.rip - 1
+        let _ = blure.debug.set_regs(d, regs)
+    }
+}
+
+/// Drains a pending stop/exit from a running tracee and returns the RSP stop wire (or none when
+/// still running). Called by the live connection loop alongside socket polling.
+pub fn gdb_live_poll(mut s: GdbNetSession) -> Vec<str> needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    let out: Vec<str> = Vec.new()
+    if !s.live_enabled || !s.live.active || !(s.live.status is .Running) {
+        return out
+    }
+    let d = gdb_live_debuggee(s.live)
+    let st = match blure.debug.wait_tracee(d, false) {
+        .Ok(v) => v,
+        .Err(f) => {
+            if f.errno == 10 {
+                gdb_live_finish_exit(mut s, mut out, 0)
+            } else {
+                s.closed = true
+                s.close_reason = "wait failed"
+            }
+            return out
+        }
+    }
+    if st.pid == 0 {
+        return out
+    }
+    if st.stopped {
+        if st.signal == blure.debug.SIGTRAP {
+            gdb_live_rewind_after_bp(s.live, d)
+        }
+        gdb_live_stop(mut s, mut out, st.signal)
+    } else if st.exited {
+        gdb_live_finish_exit(mut s, mut out, st.exit_code)
+    } else {
+        gdb_live_finish_signal_exit(mut s, mut out, st.signal)
+    }
+    out
+}
+
+priv fn gdb_live_set_pc(mut s: GdbNetSession, addr: u64) -> bool needs { blure.debug.LinuxSys } {
+    let d = gdb_live_debuggee(s.live)
+    let regs = match blure.debug.get_regs(d) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    regs.rip = addr
+    match blure.debug.set_regs(d, regs) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn gdb_live_handle_wait(
+    mut s: GdbNetSession,
+    mut out: Vec<str>,
+    st: blure.debug.WaitStatus,
+) {
+    if st.exited {
+        gdb_live_finish_exit(mut s, mut out, st.exit_code)
+    } else if st.stopped {
+        gdb_live_stop(mut s, mut out, st.signal)
+    } else {
+        gdb_live_finish_signal_exit(mut s, mut out, st.signal)
+    }
+}
+
+priv fn gdb_live_do_step(mut s: GdbNetSession, mut out: Vec<str>, sig: i32) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    let d = gdb_live_debuggee(s.live)
+    let regs = match blure.debug.get_regs(d) {
+        .Ok(r) => r,
+        .Err(_) => {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+    }
+    let at_opt = gdb_live_bp_at(s.live, regs.rip)
+    if at_opt is .Some(at) {
+        let .Some(original) = gdb_live_bp_orig(s.live, at) else {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if regs.rip != at {
+            regs.rip = at
+            if blure.debug.set_regs(d, regs).is_err() {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        if blure.debug.write_memory(d, at, [original]).is_err() {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if blure.debug.single_step(d, sig).is_err() {
+            let _ = blure.debug.write_memory(d, at, b"\xcc")
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        let st = match blure.debug.wait_stop_or_exit(d, false, GDB_LIVE_MAX_POLLS) {
+            .Ok(v) => v,
+            .Err(_) => {
+                let _ = gdb_live_cleanup(mut s)
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        if st.pid == 0 {
+            let _ = gdb_live_cleanup(mut s)
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if !st.stopped {
+            gdb_live_handle_wait(mut s, mut out, st)
+            return
+        }
+        if blure.debug.write_memory(d, at, b"\xcc").is_err() {
+            let _ = gdb_live_cleanup(mut s)
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        gdb_live_handle_wait(mut s, mut out, st)
+        return
+    }
+    if blure.debug.single_step(d, sig).is_err() {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let st = match blure.debug.wait_stop_or_exit(d, false, GDB_LIVE_MAX_POLLS) {
+        .Ok(v) => v,
+        .Err(_) => {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+    }
+    if st.pid == 0 {
+        // Step is still pending; let the async poll drain the eventual stop.
+        s.live.status = .Running
+        return
+    }
+    gdb_live_handle_wait(mut s, mut out, st)
+}
+
+priv fn gdb_live_do_continue(mut s: GdbNetSession, mut out: Vec<str>, sig: i32) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    let d = gdb_live_debuggee(s.live)
+    let steps: u64 = 0
+    loop {
+        let regs = match blure.debug.get_regs(d) {
+            .Ok(r) => r,
+            .Err(_) => {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        let at_opt = gdb_live_bp_at(s.live, regs.rip)
+        let .Some(at) = at_opt else { break }
+        if steps >= GDB_LIVE_MAX_SKIP_STEPS {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        let .Some(original) = gdb_live_bp_orig(s.live, at) else {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if regs.rip != at {
+            regs.rip = at
+            if blure.debug.set_regs(d, regs).is_err() {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        if blure.debug.write_memory(d, at, [original]).is_err() {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if blure.debug.single_step(d, 0).is_err() {
+            let _ = blure.debug.write_memory(d, at, b"\xcc")
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        let st = match blure.debug.wait_stop_or_exit(d, false, GDB_LIVE_MAX_POLLS) {
+            .Ok(v) => v,
+            .Err(_) => {
+                let _ = gdb_live_cleanup(mut s)
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        if st.pid == 0 {
+            let _ = gdb_live_cleanup(mut s)
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if !st.stopped {
+            gdb_live_handle_wait(mut s, mut out, st)
+            return
+        }
+        if blure.debug.write_memory(d, at, b"\xcc").is_err() {
+            let _ = gdb_live_cleanup(mut s)
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if st.signal != blure.debug.SIGTRAP {
+            gdb_live_stop(mut s, mut out, st.signal)
+            return
+        }
+        steps += 1
+    }
+    match blure.debug.resume(d, sig) {
+        .Ok(_) => {
+            s.live.status = .Running
+        }
+        .Err(_) => {
+            gdb_live_reply(mut s, mut out, "E01")
+        }
+    }
+}
+
+priv fn gdb_live_interrupt(mut s: GdbNetSession, mut out: Vec<str>) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    if !s.live.active {
+        return
+    }
+    if s.live.status is .Running {
+        let _ = blure.debug.LinuxSys.kill(s.live.pid, GDB_LIVE_SIGSTOP)
+        let d = gdb_live_debuggee(s.live)
+        let st = match blure.debug.wait_stop_or_exit(d, false, GDB_LIVE_MAX_POLLS) {
+            .Ok(v) => v,
+            .Err(_) => {
+                let _ = gdb_live_cleanup(mut s)
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        if st.pid == 0 {
+            let _ = gdb_live_cleanup(mut s)
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if st.exited {
+            gdb_live_finish_exit(mut s, mut out, st.exit_code)
+            return
+        }
+        if !st.stopped {
+            gdb_live_finish_signal_exit(mut s, mut out, st.signal)
+            return
+        }
+        if st.signal == GDB_LIVE_SIGSTOP {
+            // Report SIGINT to the client while the tracee is actually SIGSTOP-stopped.
+            gdb_live_stop(mut s, mut out, GDB_LIVE_SIGINT)
+        } else {
+            if st.signal == blure.debug.SIGTRAP {
+                gdb_live_rewind_after_bp(s.live, d)
+            }
+            gdb_live_stop(mut s, mut out, st.signal)
+        }
+        return
+    }
+    if s.live.status is .Stopped {
+        gdb_live_stop(mut s, mut out, GDB_LIVE_SIGINT)
+    }
+}
+
+priv fn gdb_live_do_detach(mut s: GdbNetSession, mut out: Vec<str>) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    if !s.live.active {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    if !(s.live.status is .Stopped) {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let d = gdb_live_debuggee(s.live)
+    gdb_live_clear_watchpoints(s.live)
+    let ok = match blure.debug.detach_clean(d) {
+        .Ok(_) => true,
+        .Err(_) => match blure.debug.kill_debuggee(d) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        },
+    }
+    s.live.active = false
+    s.live.status = .Detached
+    s.live.breakpoints = Vec.new()
+    s.live.watchpoints = Vec.new()
+    if ok {
+        gdb_live_reply(mut s, mut out, "OK")
+    } else {
+        gdb_live_reply(mut s, mut out, "E01")
+    }
+}
+
+priv fn gdb_live_do_kill(mut s: GdbNetSession, mut out: Vec<str>) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    if !s.live.active {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let d = gdb_live_debuggee(s.live)
+    let ok = match blure.debug.kill_debuggee(d) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    s.live.active = false
+    s.live.status = .Exited
+    s.live.exit_code = 0
+    s.live.breakpoints = Vec.new()
+    s.live.watchpoints = Vec.new()
+    if ok {
+        gdb_live_reply(mut s, mut out, "OK")
+    } else {
+        gdb_live_reply(mut s, mut out, "E01")
+    }
+}
+
+priv fn gdb_live_handle_memory(
+    mut s: GdbNetSession,
+    payload: str,
+    mut out: Vec<str>,
+    is_write: bool,
+) needs { blure.debug.LinuxSys } {
+    if !gdb_live_need_stopped(s) {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let d = gdb_live_debuggee(s.live)
+    if is_write {
+        let .Some(req) = gdb_live_parse_M(payload) else {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        let addr = req.0
+        let count = req.1
+        let bytes = req.2
+        if count > GDB_LIVE_MAX_WRITE_BYTES {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        match blure.debug.write_memory(d, addr, bytes.view_of()) {
+            .Ok(_) => gdb_live_reply(mut s, mut out, "OK"),
+            .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+        }
+        return
+    }
+    let .Some(pair) = gdb_live_parse_m(payload) else {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let addr = pair.0
+    let count = pair.1
+    if count > GDB_LIVE_MAX_READ_BYTES {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    match blure.debug.read_memory(d, addr, count) {
+        .Ok(bytes) => gdb_live_reply(mut s, mut out, engine.hex_encode(bytes.view_of())),
+        .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+    }
+}
+
+priv fn gdb_live_handle_regs(
+    mut s: GdbNetSession,
+    payload: str,
+    mut out: Vec<str>,
+) needs { blure.debug.LinuxSys } {
+    if !gdb_live_need_stopped(s) {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let d = gdb_live_debuggee(s.live)
+    if payload.len() == 1 {
+        match blure.debug.get_regs(d) {
+            .Ok(r) => gdb_live_reply(mut s, mut out, engine.hex_encode(gdb_live_encode_regs(r).view_of())),
+            .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+        }
+        return
+    }
+    let .Some(bytes) = engine.hex_decode(payload[1..payload.len()]) else {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    if bytes.len() != 192 {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let base = match blure.debug.get_regs(d) {
+        .Ok(r) => r,
+        .Err(_) => {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+    }
+    let .Some(next) = gdb_live_decode_regs(bytes.view_of(), base) else {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    match blure.debug.set_regs(d, next) {
+        .Ok(_) => gdb_live_reply(mut s, mut out, "OK"),
+        .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+    }
+}
+
+priv fn gdb_live_handle_z(
+    mut s: GdbNetSession,
+    payload: str,
+    mut out: Vec<str>,
+    insert: bool,
+) needs { blure.debug.LinuxSys } {
+    let .Some(req) = gdb_live_parse_z(payload) else {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    let kind = req.0
+    let addr = req.1
+    let size_kind = req.2
+    if kind == 1 {
+        gdb_live_reply(mut s, mut out, "")
+        return
+    }
+    if kind == 0 {
+        if !gdb_live_need_stopped(s) {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if insert {
+            if gdb_live_bp_orig(s.live, addr) is .None && s.live.breakpoints.len() >= GDB_LIVE_MAX_BREAKPOINTS {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            let d = gdb_live_debuggee(s.live)
+            match blure.debug.set_breakpoint(mut d, addr) {
+                .Ok(_) => {
+                    s.live.breakpoints = gdb_live_copy_bps(d)
+                    gdb_live_reply(mut s, mut out, "OK")
+                }
+                .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+            }
+        } else {
+            let d = gdb_live_debuggee(s.live)
+            match blure.debug.clear_breakpoint(mut d, addr) {
+                .Ok(removed) => {
+                    s.live.breakpoints = gdb_live_copy_bps(d)
+                    if removed {
+                        gdb_live_reply(mut s, mut out, "OK")
+                    } else {
+                        gdb_live_reply(mut s, mut out, "E01")
+                    }
+                }
+                .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+            }
+        }
+        return
+    }
+    if kind == 2 || kind == 3 || kind == 4 {
+        if !gdb_live_need_stopped(s) {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if insert {
+            for i in 0..s.live.watchpoints.len() {
+                let wp = s.live.watchpoints[i]
+                if wp.kind == kind && wp.addr == addr && wp.size == size_kind {
+                    gdb_live_reply(mut s, mut out, "OK")
+                    return
+                }
+            }
+            if s.live.watchpoints.len() >= GDB_LIVE_MAX_WATCHPOINTS {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            let .Some(length) = gdb_live_watch_length(size_kind) else {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            let .Some(wkind) = gdb_live_watch_kind(kind) else {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            let slot = gdb_live_free_watch_slot(s.live)
+            let .Some(free_slot) = slot else {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            let d = gdb_live_debuggee(s.live)
+            let wp = blure.debug.Watchpoint {
+                slot: free_slot,
+                addr: addr,
+                length: length,
+                kind: wkind,
+                enabled: true,
+            }
+            match blure.debug.set_watchpoint(d, wp) {
+                .Ok(_) => {
+                    s.live.watchpoints.push(GdbLiveWatch {
+                        slot: free_slot,
+                        kind: kind,
+                        addr: addr,
+                        size: size_kind,
+                    })
+                    gdb_live_reply(mut s, mut out, "OK")
+                }
+                .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+            }
+        } else {
+            let idx: Option<u64> = .None
+            for i in 0..s.live.watchpoints.len() {
+                let wp = s.live.watchpoints[i]
+                if wp.kind == kind && wp.addr == addr && wp.size == size_kind {
+                    idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(found) = idx else {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            let wp = s.live.watchpoints[found]
+            let d = gdb_live_debuggee(s.live)
+            match blure.debug.clear_watchpoint(d, wp.slot) {
+                .Ok(_) => {
+                    let keep: Vec<GdbLiveWatch> = Vec.with_capacity(s.live.watchpoints.len() - 1)
+                    for i in 0..s.live.watchpoints.len() {
+                        if i != found {
+                            keep.push(s.live.watchpoints[i])
+                        }
+                    }
+                    s.live.watchpoints = keep
+                    gdb_live_reply(mut s, mut out, "OK")
+                }
+                .Err(_) => gdb_live_reply(mut s, mut out, "E01"),
+            }
+        }
+        return
+    }
+    gdb_live_reply(mut s, mut out, "")
+}
+
+priv fn gdb_live_free_watch_slot(l: GdbLiveState) -> Option<u64> {
+    let slot: u64 = 0
+    while slot < GDB_LIVE_MAX_WATCHPOINTS {
+        let used = for i in 0..l.watchpoints.len() {
+            if l.watchpoints[i].slot == slot {
+                break true
+            }
+        } else {
+            false
+        }
+        if !used {
+            return .Some(slot)
+        }
+        slot += 1
+    }
+    .None
+}
+
+priv fn gdb_live_handle_vcont(
+    mut s: GdbNetSession,
+    payload: str,
+    mut out: Vec<str>,
+) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    let len = payload.len()
+    let rest = payload[6..len].clone()
+    let parts = rest.split(";")
+    let do_cont = false
+    let do_step = false
+    let cont_sig: i32 = 0
+    let step_sig: i32 = 0
+    let bad = for i in 0..parts.len() {
+        let item = parts[i].trim().clone()
+        if !item.is_empty() {
+            let halves = item.split(":")
+            if halves.len() > 2 {
+                break true
+            }
+            let action = halves[0].clone()
+            if halves.len() == 2 {
+                let .Some(tid) = gdb_live_parse_tid(halves[1]) else { break true }
+                if tid != 0 && tid != s.live.tid {
+                    break true
+                }
+            }
+            if action.is_empty() {
+                break true
+            }
+            let kind = action.byte(0)
+            let tail = action[1..action.len()].clone()
+            if (kind == 'c' || kind == 'C' || kind == 's' || kind == 'S') && !tail.is_empty() {
+                let .Some(sigval) = gdb_live_parse_hex(tail) else { break true }
+                if sigval > 64 {
+                    break true
+                }
+                if kind == 'C' {
+                    cont_sig = sigval.to_i32()
+                } else if kind == 'S' {
+                    step_sig = sigval.to_i32()
+                }
+            }
+            if kind == 'c' || kind == 'C' {
+                do_cont = true
+            } else if kind == 's' || kind == 'S' {
+                do_step = true
+            } else {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if bad {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    if !do_cont && !do_step {
+        gdb_live_reply(mut s, mut out, "")
+        return
+    }
+    if !gdb_live_need_stopped(s) {
+        gdb_live_reply(mut s, mut out, "E01")
+        return
+    }
+    if do_step {
+        gdb_live_do_step(mut s, mut out, step_sig)
+    } else {
+        gdb_live_do_continue(mut s, mut out, cont_sig)
+    }
+}
+
+priv fn gdb_live_handle(mut s: GdbNetSession, payload: str, mut out: Vec<str>) needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    let len = payload.len()
+    if len == 0 {
+        gdb_live_reply(mut s, mut out, "")
+        return
+    }
+    let first = payload.byte(0)
+    if len == 1 && first == '?' {
+        if !s.live.active {
+            if s.live.status is .Exited {
+                gdb_live_reply(mut s, mut out, gdb_live_exit_payload(s.live.exit_code))
+            } else {
+                gdb_live_reply(mut s, mut out, "W00")
+            }
+            return
+        }
+        gdb_live_reply(mut s, mut out, gdb_live_stop_payload(s.live.stop_signal, s.live.tid))
+        return
+    }
+    if payload.starts_with("qSupported") {
+        let q = "PacketSize="
+        q.push(engine.hex_u64(engine.GDB_SERVER_PACKET_SIZE))
+        q.push(";swbreak+;hwbreak-;vContSupported+")
+        gdb_live_reply(mut s, mut out, q)
+        return
+    }
+    if payload == "qC" {
+        let q = "QC"
+        q.push(engine.hex_u64(s.live.tid.to_u64()))
+        gdb_live_reply(mut s, mut out, q)
+        return
+    }
+    if payload == "qAttached" {
+        if s.live.was_attached {
+            gdb_live_reply(mut s, mut out, "1")
+        } else {
+            gdb_live_reply(mut s, mut out, "0")
+        }
+        return
+    }
+    if payload == "qfThreadInfo" {
+        if !s.live.active {
+            gdb_live_reply(mut s, mut out, "l")
+            return
+        }
+        let q = "m"
+        q.push(engine.hex_u64(s.live.tid.to_u64()))
+        gdb_live_reply(mut s, mut out, q)
+        return
+    }
+    if payload == "qsThreadInfo" {
+        gdb_live_reply(mut s, mut out, "l")
+        return
+    }
+    if payload.starts_with("Hg") || payload.starts_with("Hc") {
+        if len < 3 {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        let .Some(tid) = gdb_live_parse_tid(payload[2..len]) else {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if tid == 0 || tid == s.live.tid {
+            gdb_live_reply(mut s, mut out, "OK")
+        } else {
+            gdb_live_reply(mut s, mut out, "E01")
+        }
+        return
+    }
+    if payload == "vCont?" {
+        gdb_live_reply(mut s, mut out, "vCont;c;C;s;S")
+        return
+    }
+    if payload.starts_with("vCont;") {
+        gdb_live_handle_vcont(mut s, payload, mut out)
+        return
+    }
+    if first == 'm' || first == 'M' {
+        gdb_live_handle_memory(mut s, payload, mut out, first == 'M')
+        return
+    }
+    if first == 'g' && len == 1 {
+        gdb_live_handle_regs(mut s, payload, mut out)
+        return
+    }
+    if first == 'G' {
+        gdb_live_handle_regs(mut s, payload, mut out)
+        return
+    }
+    if first == 'Z' || first == 'z' {
+        gdb_live_handle_z(mut s, payload, mut out, first == 'Z')
+        return
+    }
+    if first == 'c' || first == 's' {
+        let is_continue = first == 'c'
+        let rest = payload[1..len]
+        let addr: Option<u64> = if rest.is_empty() {
+            .None
+        } else {
+            let .Some(a) = gdb_live_parse_hex(rest) else {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+            .Some(a)
+        }
+        if !gdb_live_need_stopped(s) {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if addr is .Some(a) {
+            if !gdb_live_set_pc(mut s, a) {
+                gdb_live_reply(mut s, mut out, "E01")
+                return
+            }
+        }
+        if is_continue {
+            gdb_live_do_continue(mut s, mut out, 0)
+        } else {
+            gdb_live_do_step(mut s, mut out, 0)
+        }
+        return
+    }
+    if first == 'T' {
+        if len < 2 {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        let .Some(tid) = gdb_live_parse_tid(payload[1..len]) else {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        if tid == s.live.tid {
+            gdb_live_reply(mut s, mut out, "OK")
+        } else {
+            gdb_live_reply(mut s, mut out, "E01")
+        }
+        return
+    }
+    if payload == "D" || payload.starts_with("D;") {
+        if s.live.status is .Running {
+            gdb_live_reply(mut s, mut out, "E01")
+            return
+        }
+        gdb_live_do_detach(mut s, mut out)
+        return
+    }
+    if payload == "k" {
+        gdb_live_do_kill(mut s, mut out)
+        return
+    }
+    gdb_live_reply(mut s, mut out, "")
+}
+
+/// Feeds inbound transport bytes into a live session's pending buffer and handles complete RSP
+/// frames. Enforces the same frame/total-byte caps as the static bridge; malformed frames get a
+/// NAK and never trap.
+pub fn gdb_live_ingest(mut s: GdbNetSession, bytes: [u8]) -> Vec<str> needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    let out: Vec<str> = Vec.new()
+    if s.closed || bytes.len() == 0 {
+        return out
+    }
+    if bytes.len() > s.config.max_frame_bytes {
+        s.closed = true
+        s.close_reason = "frame too large"
+        return out
+    }
+    if s.bytes_in > s.config.max_total_bytes
+        || bytes.len() > s.config.max_total_bytes - s.bytes_in
+    {
+        s.closed = true
+        s.close_reason = "connection byte limit"
+        return out
+    }
+    if bytes.len() > engine.MAX_GDB_SERVER_BUFFER
+        || s.live.pending.len() > engine.MAX_GDB_SERVER_BUFFER - bytes.len()
+    {
+        s.closed = true
+        s.close_reason = "frame too large"
+        return out
+    }
+    s.bytes_in += bytes.len()
+    for i in 0..bytes.len() {
+        s.live.pending.push(bytes[i])
+    }
+    let n = s.live.pending.len()
+    let pos: u64 = 0
+    let done = false
+    while pos < n && !done {
+        let b = s.live.pending[pos]
+        if b == '+' || b == '-' {
+            pos += 1
+        } else if b == 0x03 {
+            gdb_live_interrupt(mut s, mut out)
+            pos += 1
+        } else if b != '$' {
+            pos += 1
+        } else {
+            let frame_start = pos
+            let j = pos + 1
+            let escaped = false
+            let hash: Option<u64> = .None
+            let restart = false
+            while j < n {
+                let c = s.live.pending[j]
+                if escaped {
+                    escaped = false
+                    j += 1
+                } else if c == '}' {
+                    escaped = true
+                    j += 1
+                } else if c == '#' {
+                    hash = .Some(j)
+                    break
+                } else if c == '$' {
+                    restart = true
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if restart {
+                pos = j
+            } else if hash is .None {
+                pos = frame_start
+                done = true
+            } else {
+                let h = hash ?? 0
+                if h + 2 >= n {
+                    pos = frame_start
+                    done = true
+                } else {
+                    let wire_bytes = std.bytes.Bytes.new()
+                    let k = frame_start
+                    while k < h + 3 {
+                        wire_bytes.push_byte(s.live.pending[k])
+                        k += 1
+                    }
+                    let line = wire_bytes.into_str_lossy()
+                    pos = h + 3
+                    match engine.rsp_decode(line) {
+                        .Some(pkt) => {
+                            if pkt.checksum_ok && pkt.payload.len() <= engine.MAX_GDB_PAYLOAD {
+                                gdb_live_ack(mut s, mut out, "+")
+                                gdb_live_handle(mut s, pkt.payload, mut out)
+                            } else {
+                                gdb_live_ack(mut s, mut out, "-")
+                            }
+                        }
+                        .None => gdb_live_ack(mut s, mut out, "-"),
+                    }
+                }
+            }
+        }
+    }
+    if pos > 0 {
+        s.live.pending = s.live.pending.slice(pos, n)
+    }
+    if s.live.pending.len() > s.config.max_frame_bytes {
+        s.closed = true
+        s.close_reason = "frame too large"
+    }
+    out
+}
+
+/// Serves one accepted connection with a live tracee until detach/exit/EOF/timeout/cap.
+pub fn gdb_net_serve_conn_live(
+    move conn: std.os.Fd,
+    move live: GdbLiveState,
+    config: GdbNetConfig,
+) -> GdbNetSession needs { std.sys.Net, std.sys.Poll, blure.debug.LinuxSys, blure.debug.LaunchSys } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move conn)
+    let session = GdbNetSession.new_live(move live, config)
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(
+        mut poll,
+        conn.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let scratch = std.bytes.Bytes.with_capacity(GDB_NET_READ_CHUNK)
+    let live_idle_ms: u64 = 0
+    while !gdb_net_done(session) {
+        if session.live_enabled && (session.live.status is .Running) {
+            let polled = gdb_live_poll(mut session)
+            let keep = for wire in polled {
+                let ok = try {
+                    std.sys.Net.send(conn, wire)?
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        session.closed = true
+                        session.close_reason = kind.message()
+                        false
+                    }
+                }
+                if !ok {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !keep {
+                break
+            }
+            if !(session.live.status is .Running) {
+                live_idle_ms = 0
+                continue
+            }
+        }
+        events.clear()
+        let running_live = session.live_enabled && (session.live.status is .Running)
+        let wait_ms = if running_live {
+            live_idle_ms += 10
+            if config.timeout_ms < 10 { config.timeout_ms } else { 10 }
+        } else {
+            live_idle_ms = 0
+            config.timeout_ms
+        }
+        let ready = std.sys.Poll.wait(
+            mut poll,
+            mut events,
+            Option.Some(gdb_net_timeout_ns(wait_ms)),
+        )?
+        if ready == 0 {
+            if running_live {
+                if live_idle_ms >= config.timeout_ms {
+                    session.closed = true
+                    session.close_reason = "idle timeout"
+                    break
+                }
+                continue
+            }
+            session.closed = true
+            session.close_reason = "idle timeout"
+            break
+        }
+        live_idle_ms = 0
+        scratch.clear()
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(conn, mut scratch, GDB_NET_READ_CHUNK)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                session.closed = true
+                session.close_reason = kind.message()
+                Option.None
+            }
+        }
+        let .Some(n) = got else { break }
+        if n == 0 {
+            break
+        }
+        let out = gdb_live_ingest(mut session, scratch.view_of())
+        let keep_going = for wire in out {
+            let ok = try {
+                std.sys.Net.send(conn, wire)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    session.closed = true
+                    session.close_reason = kind.message()
+                    false
+                }
+            }
+            if !ok {
+                break false
+            }
+        } else {
+            true
+        }
+        if !keep_going {
+            break
+        }
+    }
+    if session.live_enabled && session.live.active {
+        let _ = gdb_live_cleanup(mut session)
+    }
+    session
+}
+
+/// Waits up to `config.timeout_ms` for one live connection, serves it and returns its session.
+pub fn gdb_net_serve_once_live(
+    listener: std.os.Fd,
+    move live: GdbLiveState,
+    config: GdbNetConfig,
+) -> Option<GdbNetSession> needs { std.sys.Net, std.sys.Poll, blure.debug.LinuxSys, blure.debug.LaunchSys } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(
+        mut poll,
+        listener.borrow(),
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let ready = std.sys.Poll.wait(
+        mut poll,
+        mut events,
+        Option.Some(gdb_net_timeout_ns(config.timeout_ms)),
+    )?
+    if ready == 0 {
+        let _ = gdb_live_cleanup_state(mut live)
+        return .None
+    }
+    let conn = std.sys.Net.accept(listener)?
+    .Some(gdb_net_serve_conn_live(move conn, move live, config)?)
+}
+
+priv fn gdb_live_cleanup_state(mut live: GdbLiveState) -> bool needs { blure.debug.LinuxSys, blure.debug.LaunchSys } {
+    if !live.active {
+        return true
+    }
+    let d = gdb_live_debuggee(live)
+    gdb_live_clear_watchpoints(live)
+    let ok = if live.was_attached {
+        match blure.debug.detach_clean(d) {
+            .Ok(_) => true,
+            .Err(_) => match blure.debug.kill_debuggee(d) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            },
+        }
+    } else {
+        match blure.debug.kill_debuggee(d) {
+            .Ok(_) => true,
+            .Err(_) => match blure.debug.detach_clean(d) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            },
+        }
+    }
+    live.active = false
+    live.status = if live.was_attached { .Detached } else { .Exited }
+    live.breakpoints = Vec.new()
+    live.watchpoints = Vec.new()
+    ok
+}
+
+/// Serves one live connection over an existing listener and returns aggregate counters.
+pub fn gdb_net_run_live(
+    listener: std.os.Fd,
+    move live: GdbLiveState,
+    config: GdbNetConfig,
+) -> GdbNetStats needs { std.sys.Net, std.sys.Poll, blure.debug.LinuxSys, blure.debug.LaunchSys } fails { std.sys.IoError } {
+    let totals = GdbNetStats { connections: 0, bytes_in: 0, bytes_out: 0, packets_out: 0 }
+    let got = gdb_net_serve_once_live(listener, move live, config)?
+    if got is .Some(session) {
+        totals.connections += 1
+        totals.bytes_in += session.bytes_in
+        totals.bytes_out += session.bytes_out
+        totals.packets_out += session.packets_out
+    }
+    totals
+}
