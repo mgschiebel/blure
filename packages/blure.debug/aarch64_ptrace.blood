@@ -1,0 +1,865 @@
+/// Host-facing Linux AArch64 `ptrace(2)` bindings built on the pure model in
+/// `aarch64_linux.blood` (`Aarch64Regs`, `Aarch64RegsetRequest`, `Aarch64HwDebugReg`).
+///
+/// Linux AArch64 ptrace notes (asm-generic request numbers, Linux arch/arm64):
+/// - Attach/detach/continue/single-step use the generic request numbers 16/17/7/9 with the
+///   same `addr = 0`, `data = signal` shape as other Linux architectures.
+/// - `PTRACE_GETREGSET`/`SETREGSET` (0x4204/0x4205) take the note type in `addr` and a pointer
+///   to a 16-byte 64-bit little-endian `struct iovec { void *iov_base; size_t iov_len }` in
+///   `data`. The kernel updates `iov_len` to the number of bytes transferred, so a shorter
+///   result is detected as a short transfer. `NT_PRSTATUS` carries the 272-byte `user_pt_regs`
+///   block (not the 392-byte ELF core `elf_prstatus` wrapper), and is decoded/encoded through
+///   `aarch64_prstatus_regs_decode`/`aarch64_prstatus_regs_encode`.
+/// - `PTRACE_PEEKDATA`/`POKEDATA` (2/5) move one 64-bit Linux `unsigned long` word per call on
+///   64-bit AArch64. Memory reads/writes align each access down to an 8-byte word and merge
+///   partial/unaligned byte ranges with read-modify-write so neighbouring bytes are preserved.
+/// - Hardware debug registers use the `user_hwdebug_state` regset (`NT_ARM_HW_BREAK` 0x402,
+///   `NT_ARM_HW_WATCH` 0x403; 264 bytes little-endian): `dbg_info` u32 at 0, pad u32 at 4, then
+///   16 slots of 16 bytes where each slot holds `addr` u64 (DBGBVRn/DBGWVRn) at slot offset 0
+///   and `ctrl` u32 (DBGBCRn/DBGWCRn) at slot offset 8 plus a zero u32 pad at slot offset 12.
+///   Slot `n` therefore has its address word at byte `8 + 16*n` and control word at
+///   `16 + 16*n`. Breakpoint/watchpoint specs are encoded by the pure Wave 52 helpers and
+///   written back with GETREGSET/SETREGSET read-modify-write.
+///
+/// The host-facing functions reuse `$LinuxSys` from `ptrace.blood` and return its `Failure`.
+/// `LinuxSys.ptrace_iov` carries an extra ignored slice argument (5th register) so the Blood
+/// compiler knows the backing buffer is borrowed mutably across the FFI call; the Linux kernel
+/// reads only the first four arguments. A tiny `memset(..., n = 0)` call obtains the stack
+/// buffer's address without unsafe raw pointer access and without changing its contents.
+///
+/// Live AArch64 execution is **unverified on this x86-64 host**; the tests here exercise pure
+/// encoders/plans/error paths and gate the optional live smoke test on the host CPU.
+namespace blure.debug
+
+/// Linux `PTRACE_TRACEME`.
+pub const AARCH64_PTRACE_TRACEME: u32 = 0
+/// Linux `PTRACE_PEEKDATA`; moves one 8-byte little-endian word.
+pub const AARCH64_PTRACE_PEEKDATA: u32 = 2
+/// Linux `PTRACE_POKEDATA`; writes one 8-byte little-endian word.
+pub const AARCH64_PTRACE_POKEDATA: u32 = 5
+/// Linux `PTRACE_CONT`.
+pub const AARCH64_PTRACE_CONT: u32 = 7
+/// Linux `PTRACE_SINGLESTEP`.
+pub const AARCH64_PTRACE_SINGLESTEP: u32 = 9
+/// Linux `PTRACE_ATTACH`.
+pub const AARCH64_PTRACE_ATTACH: u32 = 16
+/// Linux `PTRACE_DETACH`.
+pub const AARCH64_PTRACE_DETACH: u32 = 17
+
+/// Width of one Linux 64-bit `PTRACE_PEEKDATA`/`POKEDATA` word on AArch64 (`sizeof(long)`).
+pub const AARCH64_PTRACE_WORD_BYTES: u64 = 8
+/// Size of AArch64 `struct user_fpsimd_state` (`NT_FPREGSET`, 32 128-bit vregs + fpsr/fpcr).
+pub const AARCH64_FPSIMD_BYTES: u64 = 528
+
+/// Size of `struct user_hwdebug_state` (`NT_ARM_HW_BREAK`/`NT_ARM_HW_WATCH`).
+pub const AARCH64_HWDEBUG_STATE_BYTES: u64 = 264
+/// Byte offset of the first slot's address register (DBGBVR0/DBGWVR0) in `user_hwdebug_state`.
+pub const AARCH64_HWDEBUG_REGS_OFFSET: u64 = 8
+/// Byte stride between hardware debug slots in `user_hwdebug_state`.
+pub const AARCH64_HWDEBUG_SLOT_BYTES: u64 = 16
+/// Byte offset of a slot's control register (DBGBCRn/DBGWCRn) relative to its slot start.
+pub const AARCH64_HWDEBUG_CTRL_OFFSET: u64 = 8
+
+/// One modeled AArch64 `ptrace(2)` call (`request`, `pid`, `addr`, `data`).
+@derive(Copy, Eq, Show)
+pub struct Aarch64PtraceCall {
+    pub request: u32
+    pub pid: i32
+    pub addr: u64
+    pub data: u64
+}
+
+/// A 16-byte little-endian Linux `struct iovec` crossing FFI as a `@repr(C)` pointer.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Aarch64IovecC {
+    pub base: u64
+    pub len: u64
+}
+
+/// One aligned 8-byte `PTRACE_PEEKDATA`/`POKEDATA` window needed to cover a byte range.
+@derive(Copy, Eq, Show)
+pub struct Aarch64MemoryWindow {
+    /// Aligned word address passed to `ptrace`.
+    pub addr: u64
+    /// Offset of the requested bytes inside the 8-byte little-endian word (0..=7).
+    pub skip: u64
+    /// Number of requested bytes taken from this word (1..=8).
+    pub count: u64
+    /// Byte offset of these bytes in the caller's range/output.
+    pub out_offset: u64
+}
+
+/// Encoded AArch64 `struct user_hwdebug_state` (info + 16 address/control slot pairs).
+@derive(Eq, Show)
+pub struct Aarch64HwdebugState {
+    pub info: u32
+    pub regs: [Aarch64HwDebugReg; 16]
+}
+
+priv fn a64p_push_u32_le(mut out: Vec<u8>, value: u32) {
+    let v = value.to_u64()
+    let k: u64 = 0
+    while k < 4 {
+        out.push(((v >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+priv fn a64p_push_i32_le(mut out: Vec<u8>, value: i32) {
+    let raw = (value.to_i64().to_u64() & 0xffffffff).to_u32()
+    a64p_push_u32_le(mut out, raw)
+}
+
+priv fn a64p_push_u64_le(mut out: Vec<u8>, value: u64) {
+    let k: u64 = 0
+    while k < 8 {
+        out.push(((value >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+priv fn a64p_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        v = v | (bytes[at + k].to_u32() << (k * 8).to_u32())
+        k += 1
+    }
+    v
+}
+
+priv fn a64p_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        v = v | (bytes[at + k].to_u64() << (k * 8))
+        k += 1
+    }
+    v
+}
+
+priv fn a64p_valid_signal(sig: i32) -> bool {
+    sig >= 0 && sig <= 64
+}
+
+priv fn a64p_call(request: u32, pid: i32, addr: u64, data: u64) -> Result<Aarch64PtraceCall, str> {
+    if pid <= 0 {
+        return .Err("pid must be positive")
+    }
+    .Ok(Aarch64PtraceCall { request, pid, addr, data })
+}
+
+/// Builds a validated `PTRACE_ATTACH` call for `pid`.
+pub fn aarch64_ptrace_call_attach(pid: i32) -> Result<Aarch64PtraceCall, str> {
+    a64p_call(AARCH64_PTRACE_ATTACH, pid, 0, 0)
+}
+
+/// Builds a validated `PTRACE_DETACH` call for `pid` (no signal delivered).
+pub fn aarch64_ptrace_call_detach(pid: i32) -> Result<Aarch64PtraceCall, str> {
+    a64p_call(AARCH64_PTRACE_DETACH, pid, 0, 0)
+}
+
+/// Builds a validated `PTRACE_CONT` call for `pid` with optional signal `sig` (0..=64).
+pub fn aarch64_ptrace_call_continue(pid: i32, sig: i32) -> Result<Aarch64PtraceCall, str> {
+    if !a64p_valid_signal(sig) {
+        return .Err("signal must be 0..=64")
+    }
+    a64p_call(AARCH64_PTRACE_CONT, pid, 0, sig.to_u64())
+}
+
+/// Builds a validated `PTRACE_SINGLESTEP` call for `pid` with optional signal `sig` (0..=64).
+pub fn aarch64_ptrace_call_single_step(pid: i32, sig: i32) -> Result<Aarch64PtraceCall, str> {
+    if !a64p_valid_signal(sig) {
+        return .Err("signal must be 0..=64")
+    }
+    a64p_call(AARCH64_PTRACE_SINGLESTEP, pid, 0, sig.to_u64())
+}
+
+/// Builds a validated `PTRACE_PEEKDATA` call for `pid` at `addr`.
+pub fn aarch64_ptrace_call_peek(pid: i32, addr: u64) -> Result<Aarch64PtraceCall, str> {
+    a64p_call(AARCH64_PTRACE_PEEKDATA, pid, addr, 0)
+}
+
+/// Builds a validated `PTRACE_POKEDATA` call for `pid` at `addr` with one 8-byte `value`.
+pub fn aarch64_ptrace_call_poke(pid: i32, addr: u64, value: u64) -> Result<Aarch64PtraceCall, str> {
+    a64p_call(AARCH64_PTRACE_POKEDATA, pid, addr, value)
+}
+
+/// Deterministic 24-byte model encoding of a ptrace call: `request` u32 at 0, `pid` i32 at 4,
+/// `addr` u64 at 8, `data` u64 at 16 (not a kernel struct; real ptrace takes four arguments).
+pub fn aarch64_ptrace_call_encode(call: Aarch64PtraceCall) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(24)
+    a64p_push_u32_le(mut out, call.request)
+    a64p_push_i32_le(mut out, call.pid)
+    a64p_push_u64_le(mut out, call.addr)
+    a64p_push_u64_le(mut out, call.data)
+    out
+}
+
+priv fn a64p_call_request_supported(request: u32) -> bool {
+    request == AARCH64_PTRACE_PEEKDATA
+        || request == AARCH64_PTRACE_POKEDATA
+        || request == AARCH64_PTRACE_CONT
+        || request == AARCH64_PTRACE_SINGLESTEP
+        || request == AARCH64_PTRACE_ATTACH
+        || request == AARCH64_PTRACE_DETACH
+}
+
+/// Decodes the 24-byte model encoding, rejecting unknown requests, bad pids, signals, and
+/// nonzero addr/data on calls whose shape does not use them.
+pub fn aarch64_ptrace_call_decode(bytes: [u8]) -> Option<Aarch64PtraceCall> {
+    if bytes.len() != 24 {
+        return .None
+    }
+    let request = a64p_read_u32_le(bytes, 0)
+    if !a64p_call_request_supported(request) {
+        return .None
+    }
+    let pid = a64p_read_u32_le(bytes, 4).to_i32()
+    if pid <= 0 {
+        return .None
+    }
+    let addr = a64p_read_u64_le(bytes, 8)
+    let data = a64p_read_u64_le(bytes, 16)
+    if request == AARCH64_PTRACE_CONT || request == AARCH64_PTRACE_SINGLESTEP {
+        if addr != 0 || data > 64 {
+            return .None
+        }
+    } else if request == AARCH64_PTRACE_ATTACH || request == AARCH64_PTRACE_DETACH {
+        if addr != 0 || data != 0 {
+            return .None
+        }
+    } else if request == AARCH64_PTRACE_PEEKDATA {
+        if data != 0 {
+            return .None
+        }
+    }
+    .Some(Aarch64PtraceCall { request, pid, addr, data })
+}
+
+/// Expected byte size of the `PTRACE_GETREGSET`/`SETREGSET` payload for `note`; `.None` for
+/// note types not modeled by this backend.
+pub fn aarch64_regset_bytes(note: u32) -> Option<u64> {
+    if note == NT_PRSTATUS {
+        .Some(AARCH64_PRSTATUS_REGS_BYTES)
+    } else if note == NT_FPREGSET {
+        .Some(AARCH64_FPSIMD_BYTES)
+    } else if note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH {
+        .Some(AARCH64_HWDEBUG_STATE_BYTES)
+    } else {
+        .None
+    }
+}
+
+/// Builds a validated iovec for `note` at `base` with the note's expected regset size.
+pub fn aarch64_regset_iovec(note: u32, base: u64) -> Result<Aarch64Iovec, str> {
+    let .Some(len) = aarch64_regset_bytes(note) else {
+        return .Err("unsupported regset note type: ${note}")
+    }
+    if base == 0 {
+        return .Err("regset iovec base must be nonzero")
+    }
+    .Ok(Aarch64Iovec { base, len })
+}
+
+/// Checks the kernel-reported post-transfer length against the expected size for `note`; a
+/// short or oversized transfer is an error, never silently accepted.
+pub fn aarch64_regset_checked_len(note: u32, got: u64) -> Result<u64, str> {
+    let .Some(want) = aarch64_regset_bytes(note) else {
+        return .Err("unsupported regset note type: ${note}")
+    }
+    if got < want {
+        return .Err("short regset transfer: got ${got} of ${want} bytes")
+    }
+    if got > want {
+        return .Err("oversized regset transfer: got ${got} of ${want} bytes")
+    }
+    .Ok(got)
+}
+
+/// Plans the aligned 8-byte `PTRACE_PEEKDATA`/`POKEDATA` windows covering `[addr, addr+len)`.
+/// `len == 0` returns an empty plan; more than `MAX_MEMORY_BYTES` or a wrapping range is an
+/// error before any kernel call. Each window records the in-word byte skip, byte count and
+/// output offset so unaligned/partial ranges read-modify-write without touching neighbours.
+pub fn aarch64_memory_words(addr: u64, len: u64) -> Result<Vec<Aarch64MemoryWindow>, str> {
+    let out: Vec<Aarch64MemoryWindow> = Vec.new()
+    if len == 0 {
+        return .Ok(out)
+    }
+    if len > MAX_MEMORY_BYTES {
+        return .Err("memory range is longer than the 1 MiB cap")
+    }
+    if len > std.u64.MAX - addr {
+        return .Err("memory range overflows the address space")
+    }
+    let cur = addr
+    let remaining = len
+    let out_offset: u64 = 0
+    while remaining > 0 {
+        let skip = cur % AARCH64_PTRACE_WORD_BYTES
+        let word_addr = cur - skip
+        let available = AARCH64_PTRACE_WORD_BYTES - skip
+        let count = if remaining < available { remaining } else { available }
+        out.push(Aarch64MemoryWindow { addr: word_addr, skip, count, out_offset })
+        cur += count
+        out_offset += count
+        remaining -= count
+    }
+    .Ok(out)
+}
+
+/// Extracts `count` little-endian bytes starting at byte `skip` (0..=7) from `word`.
+pub fn aarch64_memory_extract_word(word: u64, skip: u64, count: u64) -> Result<Vec<u8>, str> {
+    if skip >= AARCH64_PTRACE_WORD_BYTES {
+        return .Err("memory word skip must be 0..=7")
+    }
+    if count > AARCH64_PTRACE_WORD_BYTES - skip {
+        return .Err("memory word byte count crosses the 8-byte word")
+    }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let j: u64 = 0
+    while j < count {
+        out.push(((word >> ((skip + j) * 8)) & 0xff).to_u8())
+        j += 1
+    }
+    .Ok(out)
+}
+
+/// Replaces `count` bytes of `word` starting at `skip` with `bytes[0..count]` (read-modify-write
+/// merge); rejects out-of-word ranges and a short `bytes` input without trapping.
+pub fn aarch64_memory_merge_word(
+    word: u64,
+    bytes: [u8],
+    skip: u64,
+    count: u64,
+) -> Result<u64, str> {
+    if skip >= AARCH64_PTRACE_WORD_BYTES {
+        return .Err("memory word skip must be 0..=7")
+    }
+    if count > AARCH64_PTRACE_WORD_BYTES - skip {
+        return .Err("memory word byte count crosses the 8-byte word")
+    }
+    if count > bytes.len() {
+        return .Err("memory write has fewer bytes than the window count")
+    }
+    let out = word
+    let j: u64 = 0
+    while j < count {
+        let shift = (skip + j) * 8
+        let ff: u64 = 0xff
+        let mask = ff << shift
+        let b = bytes[j].to_u64() << shift
+        out = (out & ~mask) | b
+        j += 1
+    }
+    .Ok(out)
+}
+
+/// Byte offset of slot `slot`'s address register (DBGBVRn for breakpoints, DBGWVRn for
+/// watchpoints) inside the 264-byte `user_hwdebug_state`; `.None` outside 0..=15.
+pub fn aarch64_hwdebug_addr_offset(slot: u64) -> Option<u64> {
+    if slot >= AARCH64_HWDEBUG_SLOTS {
+        return .None
+    }
+    .Some(AARCH64_HWDEBUG_REGS_OFFSET + slot * AARCH64_HWDEBUG_SLOT_BYTES)
+}
+
+/// Byte offset of slot `slot`'s control register (DBGBCRn/DBGWCRn) inside the 264-byte
+/// `user_hwdebug_state`; `.None` outside 0..=15.
+pub fn aarch64_hwdebug_ctrl_offset(slot: u64) -> Option<u64> {
+    let .Some(base) = aarch64_hwdebug_addr_offset(slot) else {
+        return .None
+    }
+    .Some(base + AARCH64_HWDEBUG_CTRL_OFFSET)
+}
+
+/// Zeroed `user_hwdebug_state` with no configured hardware slots.
+pub fn aarch64_hwdebug_zero() -> Aarch64HwdebugState {
+    let regs: [Aarch64HwDebugReg; 16] = [Aarch64HwDebugReg { slot: 0, address: 0, control: 0 }; 16]
+    let i: u64 = 0
+    while i < AARCH64_HWDEBUG_SLOTS {
+        regs[i].slot = i.to_u8()
+        i += 1
+    }
+    Aarch64HwdebugState { info: 0, regs }
+}
+
+/// Encodes `state` as the 264-byte little-endian `user_hwdebug_state` image.
+pub fn aarch64_hwdebug_encode(state: Aarch64HwdebugState) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(AARCH64_HWDEBUG_STATE_BYTES)
+    a64p_push_u32_le(mut out, state.info)
+    a64p_push_u32_le(mut out, 0)
+    let i: u64 = 0
+    while i < AARCH64_HWDEBUG_SLOTS {
+        let reg = state.regs[i]
+        a64p_push_u64_le(mut out, reg.address)
+        a64p_push_u32_le(mut out, reg.control)
+        a64p_push_u32_le(mut out, 0)
+        i += 1
+    }
+    out
+}
+
+/// Decodes exactly 264 bytes of `user_hwdebug_state`; other lengths return `.None`.
+pub fn aarch64_hwdebug_decode(bytes: [u8]) -> Option<Aarch64HwdebugState> {
+    if bytes.len() != AARCH64_HWDEBUG_STATE_BYTES {
+        return .None
+    }
+    let regs: [Aarch64HwDebugReg; 16] = [Aarch64HwDebugReg { slot: 0, address: 0, control: 0 }; 16]
+    let i: u64 = 0
+    while i < AARCH64_HWDEBUG_SLOTS {
+        let base = AARCH64_HWDEBUG_REGS_OFFSET + i * AARCH64_HWDEBUG_SLOT_BYTES
+        regs[i] = Aarch64HwDebugReg {
+            slot: i.to_u8(),
+            address: a64p_read_u64_le(bytes, base),
+            control: a64p_read_u32_le(bytes, base + AARCH64_HWDEBUG_CTRL_OFFSET),
+        }
+        i += 1
+    }
+    .Some(Aarch64HwdebugState { info: a64p_read_u32_le(bytes, 0), regs })
+}
+
+/// Returns a copy of `state` with breakpoint `spec` encoded into its hardware slot.
+pub fn aarch64_hwdebug_break_set(
+    state: Aarch64HwdebugState,
+    spec: Aarch64BreakpointSpec,
+) -> Result<Aarch64HwdebugState, str> {
+    let enc = match aarch64_breakpoint_encode(spec) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out = state.clone()
+    out.regs[spec.slot.to_u64()] = Aarch64HwDebugReg {
+        slot: spec.slot,
+        address: enc.address,
+        control: enc.control,
+    }
+    .Ok(out)
+}
+
+/// Returns a copy of `state` with breakpoint slot `slot` zeroed and whether it was occupied.
+pub fn aarch64_hwdebug_break_clear(
+    state: Aarch64HwdebugState,
+    slot: u8,
+) -> Result<(Aarch64HwdebugState, bool), str> {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("breakpoint slot must be 0..=15")
+    }
+    let out = state.clone()
+    let old = out.regs[slot.to_u64()]
+    let occupied = old.address != 0 || old.control != 0
+    out.regs[slot.to_u64()] = Aarch64HwDebugReg { slot, address: 0, control: 0 }
+    .Ok((out, occupied))
+}
+
+/// Decodes the occupied breakpoint slots in `state` into validated specs; a malformed occupied
+/// slot returns an error naming the slot.
+pub fn aarch64_hwdebug_breakpoints(state: Aarch64HwdebugState) -> Result<Vec<Aarch64BreakpointSpec>, str> {
+    let out: Vec<Aarch64BreakpointSpec> = Vec.new()
+    let i: u64 = 0
+    while i < AARCH64_HWDEBUG_SLOTS {
+        let reg = state.regs[i]
+        if reg.address != 0 || reg.control != 0 {
+            let .Some(spec) = aarch64_breakpoint_decode(reg) else {
+                return .Err("invalid hardware breakpoint slot: ${i}")
+            }
+            out.push(spec)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Returns a copy of `state` with watchpoint `spec` encoded into its hardware slot.
+pub fn aarch64_hwdebug_watch_set(
+    state: Aarch64HwdebugState,
+    spec: Aarch64WatchpointSpec,
+) -> Result<Aarch64HwdebugState, str> {
+    let enc = match aarch64_watchpoint_encode(spec) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out = state.clone()
+    out.regs[spec.slot.to_u64()] = Aarch64HwDebugReg {
+        slot: spec.slot,
+        address: enc.address,
+        control: enc.control,
+    }
+    .Ok(out)
+}
+
+/// Returns a copy of `state` with watchpoint slot `slot` zeroed and whether it was occupied.
+pub fn aarch64_hwdebug_watch_clear(
+    state: Aarch64HwdebugState,
+    slot: u8,
+) -> Result<(Aarch64HwdebugState, bool), str> {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err("watchpoint slot must be 0..=15")
+    }
+    let out = state.clone()
+    let old = out.regs[slot.to_u64()]
+    let occupied = old.address != 0 || old.control != 0
+    out.regs[slot.to_u64()] = Aarch64HwDebugReg { slot, address: 0, control: 0 }
+    .Ok((out, occupied))
+}
+
+/// Decodes the occupied watchpoint slots in `state` into validated specs; a malformed occupied
+/// slot returns an error naming the slot.
+pub fn aarch64_hwdebug_watchpoints(state: Aarch64HwdebugState) -> Result<Vec<Aarch64WatchpointSpec>, str> {
+    let out: Vec<Aarch64WatchpointSpec> = Vec.new()
+    let i: u64 = 0
+    while i < AARCH64_HWDEBUG_SLOTS {
+        let reg = state.regs[i]
+        if reg.address != 0 || reg.control != 0 {
+            let .Some(spec) = aarch64_watchpoint_decode(reg) else {
+                return .Err("invalid hardware watchpoint slot: ${i}")
+            }
+            out.push(spec)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+priv fn a64p_failure(kind: Error, e: std.os.Errno) -> Failure {
+    Failure { kind, errno: e.code, message: std.os.Errno.message(e) }
+}
+
+priv fn a64p_rejected(kind: Error, message: str) -> Failure {
+    Failure { kind, errno: 0, message: message.clone() }
+}
+
+/// `PTRACE_ATTACH` to `pid` on Linux AArch64; the caller waits for the stop with `wait_tracee`.
+pub fn aarch64_ptrace_attach(pid: i32) -> Result<Debuggee, Failure> needs { LinuxSys } {
+    let call = match aarch64_ptrace_call_attach(pid) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(a64p_rejected(.Attach, m)),
+    }
+    let _ = try { LinuxSys.ptrace(call.request.to_i32(), call.pid, call.addr, call.data)? } catch { e => { return .Err(a64p_failure(.Attach, e)) } }
+    .Ok(Debuggee.new(call.pid))
+}
+
+/// Restores any saved software breakpoints and `PTRACE_DETACH`es the AArch64 debuggee.
+pub fn aarch64_ptrace_detach(mut d: Debuggee) -> Result<bool, Failure> needs { LinuxSys } {
+    let call = match aarch64_ptrace_call_detach(d.pid) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(a64p_rejected(.Detach, m)),
+    }
+    while d.breakpoints.len() > 0 {
+        let addr: u64 = d.breakpoints[0].0
+        let _ = clear_breakpoint(mut d, addr)?
+    }
+    let _ = try { LinuxSys.ptrace(call.request.to_i32(), call.pid, call.addr, call.data)? } catch { e => { return .Err(a64p_failure(.Detach, e)) } }
+    .Ok(true)
+}
+
+/// `PTRACE_CONT` on the AArch64 debuggee, delivering `sig` (0 for none).
+pub fn aarch64_ptrace_continue(d: Debuggee, sig: i32) -> Result<bool, Failure> needs { LinuxSys } {
+    let call = match aarch64_ptrace_call_continue(d.pid, sig) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(a64p_rejected(.Cont, m)),
+    }
+    let _ = try { LinuxSys.ptrace(call.request.to_i32(), call.pid, call.addr, call.data)? } catch { e => { return .Err(a64p_failure(.Cont, e)) } }
+    .Ok(true)
+}
+
+/// `PTRACE_SINGLESTEP` on the AArch64 debuggee, delivering `sig` (0 for none).
+pub fn aarch64_ptrace_single_step(d: Debuggee, sig: i32) -> Result<bool, Failure> needs { LinuxSys } {
+    let call = match aarch64_ptrace_call_single_step(d.pid, sig) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(a64p_rejected(.Step, m)),
+    }
+    let _ = try { LinuxSys.ptrace(call.request.to_i32(), call.pid, call.addr, call.data)? } catch { e => { return .Err(a64p_failure(.Step, e)) } }
+    .Ok(true)
+}
+
+/// One 8-byte `PTRACE_PEEKDATA`, preserving values whose bit 63 is set by re-reading raw when
+/// the failing binding reports a negative long; a real failure is exactly `-1` with errno.
+priv fn a64p_peek_word(d: Debuggee, addr: u64) -> Result<u64, Failure> needs { LinuxSys } {
+    let call = match aarch64_ptrace_call_peek(d.pid, addr) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let v = try { LinuxSys.ptrace(call.request.to_i32(), call.pid, call.addr, 0)? } catch { e => { return a64p_peek_negative(call, e) } }
+    .Ok(v.to_u64())
+}
+
+priv fn a64p_peek_negative(call: Aarch64PtraceCall, e: std.os.Errno) -> Result<u64, Failure> needs { LinuxSys } {
+    let raw = LinuxSys.ptrace_raw(call.request.to_i32(), call.pid, call.addr, 0)
+    if raw == std.u64.MAX && e.code != 0 {
+        return .Err(a64p_failure(.Peek, e))
+    }
+    .Ok(raw)
+}
+
+/// One 8-byte `PTRACE_POKEDATA`.
+priv fn a64p_poke_word(d: Debuggee, addr: u64, value: u64) -> Result<bool, Failure> needs { LinuxSys } {
+    let call = match aarch64_ptrace_call_poke(d.pid, addr, value) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let _ = try { LinuxSys.ptrace(call.request.to_i32(), call.pid, call.addr, call.data)? } catch { e => { return .Err(a64p_failure(.Poke, e)) } }
+    .Ok(true)
+}
+
+/// Reads `len` bytes from the AArch64 debuggee at `addr` in aligned 8-byte words. `len == 0`
+/// returns an empty vector; the same 1 MiB cap and address overflow checks as the x86-64
+/// backend apply before any ptrace call.
+pub fn aarch64_ptrace_read_memory(
+    d: Debuggee,
+    addr: u64,
+    len: u64,
+) -> Result<Vec<u8>, Failure> needs { LinuxSys } {
+    let windows = match aarch64_memory_words(addr, len) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for w in windows {
+        let word = a64p_peek_word(d, w.addr)?
+        let part = match aarch64_memory_extract_word(word, w.skip, w.count) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(a64p_rejected(.Range, m)),
+        }
+        for b in part {
+            out.push(b)
+        }
+    }
+    .Ok(out)
+}
+
+/// Writes `bytes` at `addr` in the AArch64 debuggee using aligned 8-byte read-modify-write
+/// windows, preserving every neighbouring byte of partial/unaligned edges. Empty input writes
+/// nothing; cap and overflow checks run before any ptrace call.
+pub fn aarch64_ptrace_write_memory(
+    d: Debuggee,
+    addr: u64,
+    bytes: [u8],
+) -> Result<u64, Failure> needs { LinuxSys } {
+    let windows = match aarch64_memory_words(addr, bytes.len()) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    for w in windows {
+        let old = a64p_peek_word(d, w.addr)?
+        let slice = bytes[w.out_offset..w.out_offset + w.count]
+        let merged = match aarch64_memory_merge_word(old, slice, w.skip, w.count) {
+            .Ok(v) => v,
+            .Err(m) => return .Err(a64p_rejected(.Range, m)),
+        }
+        let _ = a64p_poke_word(d, w.addr, merged)?
+    }
+    .Ok(bytes.len())
+}
+
+/// `PTRACE_GETREGSET` into `buf` for `note`. `buf.len()` must be at least the modeled size;
+/// the kernel-updated iovec length must equal that exact size or the call fails with a
+/// `Range` short/oversized-transfer failure (`errno == 0`).
+pub fn aarch64_ptrace_get_regset(
+    d: Debuggee,
+    note: u32,
+    mut buf: [u8],
+) -> Result<u64, Failure> needs { LinuxSys } {
+    let .Some(want) = aarch64_regset_bytes(note) else {
+        return .Err(a64p_rejected(.Range, "unsupported regset note type: ${note}"))
+    }
+    if buf.len() < want {
+        return .Err(a64p_rejected(.Range, "regset buffer shorter than ${want} bytes"))
+    }
+    if d.pid <= 0 {
+        return .Err(a64p_rejected(.GetRegs, "pid must be positive"))
+    }
+    let addr = LinuxSys.memset_addr(mut buf, 0, 0)
+    let iov = match aarch64_regset_iovec(note, addr) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let iov_c = Aarch64IovecC { base: iov.base, len: iov.len }
+    let _ = try { LinuxSys.ptrace_iov(PTRACE_GETREGSET.to_i32(), d.pid, note.to_u64(), mut iov_c, mut buf)? } catch { e => { return .Err(a64p_failure(.GetRegs, e)) } }
+    match aarch64_regset_checked_len(note, iov_c.len) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(a64p_rejected(.Range, m)),
+    }
+}
+
+/// `PTRACE_SETREGSET` from `buf` for `note`; same buffer-size and exact-transfer validation as
+/// `aarch64_ptrace_get_regset`.
+pub fn aarch64_ptrace_set_regset(
+    d: Debuggee,
+    note: u32,
+    mut buf: [u8],
+) -> Result<u64, Failure> needs { LinuxSys } {
+    let .Some(want) = aarch64_regset_bytes(note) else {
+        return .Err(a64p_rejected(.Range, "unsupported regset note type: ${note}"))
+    }
+    if buf.len() < want {
+        return .Err(a64p_rejected(.Range, "regset buffer shorter than ${want} bytes"))
+    }
+    if d.pid <= 0 {
+        return .Err(a64p_rejected(.SetRegs, "pid must be positive"))
+    }
+    let addr = LinuxSys.memset_addr(mut buf, 0, 0)
+    let iov = match aarch64_regset_iovec(note, addr) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let iov_c = Aarch64IovecC { base: iov.base, len: iov.len }
+    let _ = try { LinuxSys.ptrace_iov(PTRACE_SETREGSET.to_i32(), d.pid, note.to_u64(), mut iov_c, mut buf)? } catch { e => { return .Err(a64p_failure(.SetRegs, e)) } }
+    match aarch64_regset_checked_len(note, iov_c.len) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(a64p_rejected(.Range, m)),
+    }
+}
+
+/// Reads the AArch64 general-purpose register block via `PTRACE_GETREGSET(NT_PRSTATUS)` and
+/// decodes the 272-byte `user_pt_regs` payload.
+pub fn aarch64_ptrace_get_regs(d: Debuggee) -> Result<Aarch64Regs, Failure> needs { LinuxSys } {
+    let buf: [u8; 272] = [0u8; 272]
+    let _ = aarch64_ptrace_get_regset(d, NT_PRSTATUS, mut buf)?
+    let .Some(regs) = aarch64_prstatus_regs_decode(buf) else {
+        return .Err(a64p_rejected(.Range, "malformed NT_PRSTATUS register payload"))
+    }
+    .Ok(regs)
+}
+
+/// Writes the AArch64 general-purpose register block via `PTRACE_SETREGSET(NT_PRSTATUS)`.
+pub fn aarch64_ptrace_set_regs(d: Debuggee, regs: Aarch64Regs) -> Result<bool, Failure> needs { LinuxSys } {
+    let encoded = aarch64_prstatus_regs_encode(regs)
+    let _ = aarch64_ptrace_set_regset(d, NT_PRSTATUS, mut encoded)?
+    .Ok(true)
+}
+
+priv fn a64p_hwdebug_note(note: u32) -> bool {
+    note == NT_ARM_HW_BREAK || note == NT_ARM_HW_WATCH
+}
+
+/// Reads the raw `user_hwdebug_state` for `NT_ARM_HW_BREAK` or `NT_ARM_HW_WATCH`.
+pub fn aarch64_ptrace_get_hwdebug(
+    d: Debuggee,
+    note: u32,
+) -> Result<Aarch64HwdebugState, Failure> needs { LinuxSys } {
+    if !a64p_hwdebug_note(note) {
+        return .Err(a64p_rejected(.Range, "note must be NT_ARM_HW_BREAK or NT_ARM_HW_WATCH"))
+    }
+    let buf: [u8; 264] = [0u8; 264]
+    let _ = aarch64_ptrace_get_regset(d, note, mut buf)?
+    let .Some(state) = aarch64_hwdebug_decode(buf) else {
+        return .Err(a64p_rejected(.Range, "malformed hardware debug state"))
+    }
+    .Ok(state)
+}
+
+/// Writes `state` as the raw `user_hwdebug_state` for `NT_ARM_HW_BREAK` or `NT_ARM_HW_WATCH`.
+pub fn aarch64_ptrace_set_hwdebug(
+    d: Debuggee,
+    note: u32,
+    state: Aarch64HwdebugState,
+) -> Result<bool, Failure> needs { LinuxSys } {
+    if !a64p_hwdebug_note(note) {
+        return .Err(a64p_rejected(.Range, "note must be NT_ARM_HW_BREAK or NT_ARM_HW_WATCH"))
+    }
+    let encoded = aarch64_hwdebug_encode(state)
+    let _ = aarch64_ptrace_set_regset(d, note, mut encoded)?
+    .Ok(true)
+}
+
+/// Reads the armed hardware breakpoints from `NT_ARM_HW_BREAK`.
+pub fn aarch64_ptrace_get_hw_breakpoints(
+    d: Debuggee,
+) -> Result<Vec<Aarch64BreakpointSpec>, Failure> needs { LinuxSys } {
+    let state = aarch64_ptrace_get_hwdebug(d, NT_ARM_HW_BREAK)?
+    match aarch64_hwdebug_breakpoints(state) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(a64p_rejected(.Range, m)),
+    }
+}
+
+/// Reads-modifies-writes `NT_ARM_HW_BREAK` to place `spec` in its slot; returns `.Ok(true)` when
+/// the slot was empty and `.Ok(false)` when it replaced an occupied slot.
+pub fn aarch64_ptrace_set_hw_breakpoint(
+    d: Debuggee,
+    spec: Aarch64BreakpointSpec,
+) -> Result<bool, Failure> needs { LinuxSys } {
+    match aarch64_breakpoint_encode(spec) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let current = aarch64_ptrace_get_hwdebug(d, NT_ARM_HW_BREAK)?
+    let old = current.regs[spec.slot.to_u64()]
+    let occupied = old.address != 0 || old.control != 0
+    let next = match aarch64_hwdebug_break_set(current, spec) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let _ = aarch64_ptrace_set_hwdebug(d, NT_ARM_HW_BREAK, next)?
+    .Ok(!occupied)
+}
+
+/// Reads-modifies-writes `NT_ARM_HW_BREAK` to clear `slot`; returns whether it was occupied.
+pub fn aarch64_ptrace_clear_hw_breakpoint(
+    d: Debuggee,
+    slot: u8,
+) -> Result<bool, Failure> needs { LinuxSys } {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err(a64p_rejected(.Range, "breakpoint slot must be 0..=15"))
+    }
+    let current = aarch64_ptrace_get_hwdebug(d, NT_ARM_HW_BREAK)?
+    let cleared = match aarch64_hwdebug_break_clear(current, slot) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let (next, occupied) = cleared
+    let _ = aarch64_ptrace_set_hwdebug(d, NT_ARM_HW_BREAK, next)?
+    .Ok(occupied)
+}
+
+/// Reads the armed hardware watchpoints from `NT_ARM_HW_WATCH`.
+pub fn aarch64_ptrace_get_hw_watchpoints(
+    d: Debuggee,
+) -> Result<Vec<Aarch64WatchpointSpec>, Failure> needs { LinuxSys } {
+    let state = aarch64_ptrace_get_hwdebug(d, NT_ARM_HW_WATCH)?
+    match aarch64_hwdebug_watchpoints(state) {
+        .Ok(v) => .Ok(v),
+        .Err(m) => .Err(a64p_rejected(.Range, m)),
+    }
+}
+
+/// Reads-modifies-writes `NT_ARM_HW_WATCH` to place `spec` in its slot; returns `.Ok(true)` when
+/// the slot was empty and `.Ok(false)` when it replaced an occupied slot.
+pub fn aarch64_ptrace_set_hw_watchpoint(
+    d: Debuggee,
+    spec: Aarch64WatchpointSpec,
+) -> Result<bool, Failure> needs { LinuxSys } {
+    match aarch64_watchpoint_encode(spec) {
+        .Ok(_) => {}
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let current = aarch64_ptrace_get_hwdebug(d, NT_ARM_HW_WATCH)?
+    let old = current.regs[spec.slot.to_u64()]
+    let occupied = old.address != 0 || old.control != 0
+    let next = match aarch64_hwdebug_watch_set(current, spec) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let _ = aarch64_ptrace_set_hwdebug(d, NT_ARM_HW_WATCH, next)?
+    .Ok(!occupied)
+}
+
+/// Reads-modifies-writes `NT_ARM_HW_WATCH` to clear `slot`; returns whether it was occupied.
+pub fn aarch64_ptrace_clear_hw_watchpoint(
+    d: Debuggee,
+    slot: u8,
+) -> Result<bool, Failure> needs { LinuxSys } {
+    if slot.to_u64() >= AARCH64_HWDEBUG_SLOTS {
+        return .Err(a64p_rejected(.Range, "watchpoint slot must be 0..=15"))
+    }
+    let current = aarch64_ptrace_get_hwdebug(d, NT_ARM_HW_WATCH)?
+    let cleared = match aarch64_hwdebug_watch_clear(current, slot) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(a64p_rejected(.Range, m)),
+    }
+    let (next, occupied) = cleared
+    let _ = aarch64_ptrace_set_hwdebug(d, NT_ARM_HW_WATCH, next)?
+    .Ok(occupied)
+}
