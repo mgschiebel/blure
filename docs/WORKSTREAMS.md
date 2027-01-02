@@ -697,3 +697,32 @@ At the end of a wave the integrator:
 3. Updates this status board and creates the next wave's briefs.
 4. If a Blood bug was hit, confirms it is recorded in `docs/BLOOD_NOTES.md` with a minimal repro
    and workaround.
+
+### Phase 4 — Full UX parity (Waves 56-61)
+
+Phase 4 closes the Cutter UX/plugin parity list in `docs/UPSTREAM.md` and
+`docs/PHASE4_PARITY.md`. Waves 56-61 are tracked below as they are claimed and integrated.
+
+#### Wave 56 — Phase 4 UX foundations: write/session/heap/register/task models, TUI inspection panes
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-56.1 | `WS-56.1-write-ops.md` | Engine bounded write operations (`write_ops.blood`) | DOING |
+| WS-56.2 | `WS-56.2-session-db.md` | Engine bounded session database (`session_db.blood`) | DOING |
+| WS-56.3 | `WS-56.3-heap-arena.md` | Engine glibc heap arena/bins model (`heap_arena.blood`) | DOING |
+| WS-56.4 | `WS-56.4-reg-profile-task-model.md` | Engine register profiles + bounded task model | DOING |
+| WS-56.5 | `WS-56.5-tui-inspection-panes.md` | TUI Symbols/Classes/Globals/Headers/Overview panes + list filter | DOING |
+
+#### Waves 57-61 — planned Phase 4 continuation
+
+- Wave 57: function-variable/rename model; MCP Phase 4 tool pack (write/session DB/heap/
+  register profile/tasks); TUI Heap/Flirt/Basefind/SDB panes + write/hexdump commands.
+- Wave 58: procfs process-list parser; MCP function-vars/rename tools; TUI Processes pane,
+  annotation modes (flags/comments/bookmarks), edit string/instruction/function/variables/
+  global/interval/hexdump-range commands, register-profile view.
+- Wave 59: extended Config preferences, custom themes/keymap editing, layout manager engine +
+  TUI Preferences/themes/keymaps/layouts/init-file/shortcut/color editor UX.
+- Wave 60: plugin runtime expansion, multi-binary project UX helpers, task/register-profile
+  engine integration.
+- Wave 61: TUI/MCP plugin runtime + project UX + types/tasks integration; Phase 4 PTY coverage
+  and parity sign-off docs (`docs/PHASE4_PARITY.md`, architecture/README/handoff updates).
