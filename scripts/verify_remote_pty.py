@@ -154,7 +154,8 @@ def main():
             "/rpc/debug/step", "/rpc/debug/registers", "/rpc/debug/set_register",
             "/rpc/debug/read_memory", "/rpc/debug/write_memory",
             "/rpc/debug/set_breakpoint", "/rpc/debug/clear_breakpoint",
-            "/rpc/debug/backtrace",
+            "/rpc/debug/backtrace", "/rpc/debug/set_watchpoint",
+            "/rpc/debug/clear_watchpoint", "/rpc/debug/list_watchpoints",
         ]
         debug_unauth_ok = True
         for path in debug_paths:
@@ -162,6 +163,40 @@ def main():
             if st != 401:
                 debug_unauth_ok = False
         checks["debug_rpc_requires_auth"] = debug_unauth_ok
+
+        watch_paths = [
+            ("/rpc/debug/set_watchpoint", {"addr": 4096, "len": 1, "access": "write"}, "set_watchpoint"),
+            ("/rpc/debug/clear_watchpoint", {"slot": 0}, "clear_watchpoint"),
+            ("/rpc/debug/list_watchpoints", {}, "list_watchpoints"),
+        ]
+        watch_bad_token_ok = True
+        watch_no_session_ok = True
+        watch_malformed_ok = True
+        watch_unknown_ok = True
+        for path, payload, label in watch_paths:
+            st, _, _ = https_req(ctx, port, "POST", path, json.dumps(payload),
+                                 {"Authorization": "Bearer wrong"})
+            if st != 401:
+                watch_bad_token_ok = False
+            st, hdrs, body = https_req(ctx, port, "POST", path, json.dumps(payload), auth)
+            parsed = json.loads(body) if body else {}
+            if not (
+                st == 404
+                and hdrs.get("content-type", "").startswith("application/json")
+                and "no live debug session" in parsed.get("message", "")
+            ):
+                watch_no_session_ok = False
+            st, _, _ = https_req(ctx, port, "POST", path, "{bad", auth)
+            if st != 400:
+                watch_malformed_ok = False
+            st, _, body = https_req(ctx, port, "POST", path,
+                                    json.dumps({"bogus": 1}), auth)
+            if not (st == 400 and f"invalid debug {label} request" in body):
+                watch_unknown_ok = False
+        checks["debug_watchpoint_rejects_bad_token"] = watch_bad_token_ok
+        checks["debug_watchpoint_no_session_404"] = watch_no_session_ok
+        checks["debug_watchpoint_malformed_json_400"] = watch_malformed_ok
+        checks["debug_watchpoint_unknown_field_400"] = watch_unknown_ok
 
         st, hdrs, body = https_req(ctx, port, "POST", "/rpc/debug/status", "{}", auth)
         no_session = json.loads(body) if body else {}
@@ -221,6 +256,80 @@ def main():
                 st == 200 and regs.get("rip", 0) != 0
                 and "rax" in regs and "rsp" in regs
             )
+
+            wp_addr = regs.get("rsp", 0) & ~7
+            wp_body = {"addr": wp_addr, "len": 8, "access": "write"}
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps(wp_body), auth)
+            wp = json.loads(body) if st == 200 else {}
+            checks["debug_watchpoint_set_ok"] = (
+                st == 200 and wp.get("slot") == 0 and wp.get("addr") == wp_addr
+                and wp.get("len") == 8 and wp.get("access") == "write"
+                and wp.get("added") is True and wp.get("count") == 1
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/list_watchpoints",
+                                    "{}", auth)
+            wp_list = json.loads(body) if st == 200 else {}
+            wp_items = wp_list.get("watchpoints", []) if isinstance(wp_list, dict) else []
+            checks["debug_watchpoint_list_ok"] = (
+                st == 200 and wp_list.get("count") == 1 and len(wp_items) == 1
+                and wp_items[0].get("slot") == 0
+                and wp_items[0].get("addr") == wp_addr
+                and wp_items[0].get("len") == 8
+                and wp_items[0].get("access") == "write"
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps({"addr": wp_addr + 1, "len": 4, "access": "write"}), auth)
+            checks["debug_watchpoint_alignment_400"] = (
+                st == 400 and "not aligned" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps({"addr": wp_addr, "len": 3, "access": "write"}), auth)
+            checks["debug_watchpoint_len_400"] = (
+                st == 400 and "len must be" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps({"addr": wp_addr, "len": 1, "access": "read"}), auth)
+            checks["debug_watchpoint_access_400"] = (
+                st == 400 and "access must be" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps(wp_body), auth)
+            checks["debug_watchpoint_duplicate_409"] = (
+                st == 409 and "already occupies" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/clear_watchpoint",
+                                    json.dumps({"addr": wp_addr}), auth)
+            wp_clear = json.loads(body) if st == 200 else {}
+            checks["debug_watchpoint_clear_addr_ok"] = (
+                st == 200 and wp_clear.get("slot") == 0
+                and wp_clear.get("addr") == wp_addr
+                and wp_clear.get("removed") is True
+                and wp_clear.get("count") == 0
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/list_watchpoints",
+                                    "{}", auth)
+            wp_after = json.loads(body) if st == 200 else {}
+            checks["debug_watchpoint_list_empty_ok"] = (
+                st == 200 and wp_after.get("count") == 0
+                and wp_after.get("watchpoints") == []
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/clear_watchpoint",
+                                    json.dumps({}), auth)
+            checks["debug_watchpoint_clear_bad_request_400"] = (
+                st == 400 and "exactly one" in body
+            )
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/set_watchpoint",
+                                    json.dumps(wp_body), auth)
+            wp2 = json.loads(body) if st == 200 else {}
+            st, _, body = https_req(ctx, port, "POST", "/rpc/debug/clear_watchpoint",
+                                    json.dumps({"slot": wp2.get("slot", 0)}), auth)
+            wp_clear_slot = json.loads(body) if st == 200 else {}
+            checks["debug_watchpoint_clear_slot_ok"] = (
+                st == 200 and wp_clear_slot.get("removed") is True
+                and wp_clear_slot.get("count") == 0
+            )
+
             bt_reg_names = [
                 "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
                 "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip",
