@@ -1,0 +1,433 @@
+/// Bounded glibc 64-bit little-endian malloc arena (`malloc_state`) and bin model.
+///
+/// Layout (x86-64 glibc, 2200 bytes total):
+/// - `mutex` u32 @ 0, `flags` u32 @ 4, `have_fastchunks` u32 @ 8
+/// - `fastbinsY[10]` u64 @ 16..96 (80 bytes)
+/// - `top` u64 @ 96, `last_remainder` u64 @ 104
+/// - `bins[254]` u64 @ 112..2144 (127 fd/bk pairs)
+/// - `binmap[4]` u32 @ 2144..2160 (128 bits)
+/// - `next` u64 @ 2160, `next_free` u64 @ 2168
+/// - `attached_threads` u64 @ 2176, `system_mem` u64 @ 2184, `max_system_mem` u64 @ 2192
+///
+/// Bin classification (glibc bin numbers are 1-based; pair index = bin number - 1):
+/// - pair 0 (bin 1): unsorted bin
+/// - pairs 1..62 (bins 2..63): 62 small bins
+/// - pairs 63..126 (bins 64..127): 64 large bins
+/// - fastbins indices 0..9 are the ten `fastbinsY` slots.
+///
+/// Emptiness is derived from the stored fd/bk pair: both zero is empty; a self-referential
+/// empty-list pair (`head == tail == base + 96 + pair * 16`) is empty when a nonzero arena base
+/// is known (from `parse_heap_arena_image`); any other nonzero head/tail is non-empty. Corrupt,
+/// truncated, unmapped or hostile pointer values are reported as plain u64 data and are never
+/// dereferenced, so every helper is total and non-trapping.
+///
+/// `binmap` follows glibc: bit index `b` is `(binmap[b / 32] >> (b % 32)) & 1`; glibc marks
+/// bin number `b` (1..127), leaving bit 0 unused. For each summary `binmap_set` reads the bit
+/// at the glibc bin number, while `heap_binmap_set_bins` decodes all raw bits 0..127.
+///
+/// Only the 64-bit little-endian layout is supported; 32-bit arenas are out of scope.
+namespace engine
+
+/// Minimum byte length of a glibc 64-bit `malloc_state`.
+pub const HEAP_ARENA_SIZE: u64 = 2200
+/// Hard upper bound on lines returned by `arena_summary_lines`.
+pub const HEAP_ARENA_MAX_SUMMARY_LINES: u64 = 32
+
+priv const HA_MUTEX_OFF: u64 = 0
+priv const HA_FLAGS_OFF: u64 = 4
+priv const HA_HAVE_FASTCHUNKS_OFF: u64 = 8
+priv const HA_FASTBINS_OFF: u64 = 16
+priv const HA_TOP_OFF: u64 = 96
+priv const HA_LAST_REMAINDER_OFF: u64 = 104
+priv const HA_BINS_OFF: u64 = 112
+priv const HA_BINMAP_OFF: u64 = 2144
+priv const HA_NEXT_OFF: u64 = 2160
+priv const HA_NEXT_FREE_OFF: u64 = 2168
+priv const HA_ATTACHED_THREADS_OFF: u64 = 2176
+priv const HA_SYSTEM_MEM_OFF: u64 = 2184
+priv const HA_MAX_SYSTEM_MEM_OFF: u64 = 2192
+priv const HA_FASTBIN_COUNT: u64 = 10
+priv const HA_BIN_ENTRY_COUNT: u64 = 254
+priv const HA_BIN_PAIR_COUNT: u64 = 127
+priv const HA_SMALL_FIRST_PAIR: u64 = 1
+priv const HA_LARGE_FIRST_PAIR: u64 = 63
+/// glibc `bin_at(bin)` points `SIZE_SZ` before the pair slot inside `bins`.
+priv const HA_BIN_AT_DELTA: u64 = 96
+
+/// Decoded fields and raw bin entries of one glibc malloc arena.
+@derive(Eq, Show)
+pub struct HeapArena {
+    /// Arena virtual address when known (`parse_heap_arena_image`); 0 for a raw byte parse.
+    pub base: u64 = 0
+    pub mutex: u32
+    pub flags: u32
+    pub have_fastchunks: u32
+    pub fastbins: [u64; 10]
+    pub top: u64
+    pub last_remainder: u64
+    /// Raw `bins[254]` entries: pair `p` is `bins[2*p]` (fd) and `bins[2*p+1]` (bk).
+    pub bins: [u64; 254]
+    pub binmap: [u32; 4]
+    pub next: u64
+    pub next_free: u64
+    pub attached_threads: u64
+    pub system_mem: u64
+    pub max_system_mem: u64
+}
+
+/// Classification of one fastbin or bin pair.
+@derive(Eq, Show)
+pub struct HeapBinSummary {
+    /// `"fast"`, `"unsorted"`, `"small"` or `"large"`.
+    pub kind: str
+    /// Fastbin index `0..9`, or bin pair index `0..126`.
+    pub index: u64
+    /// glibc 1-based bin number (`index + 1`); 0 for fastbins.
+    pub bin_number: u64
+    /// First stored pointer (`fastbinsY[index]` or `bins[2*index]`).
+    pub head: u64
+    /// Second stored pointer (`bins[2*index+1]`); 0 for fastbins.
+    pub tail: u64
+    pub non_empty: bool
+    /// glibc binmap bit for `bin_number`; false for fastbins.
+    pub binmap_set: bool
+}
+
+/// Classified view of all arena fastbins and bin pairs.
+@derive(Eq, Show)
+pub struct HeapBins {
+    /// All summaries in `classify_heap_arena` order: unsorted, small, large, fast.
+    pub entries: Vec<HeapBinSummary>
+    pub unsorted: Vec<HeapBinSummary>
+    pub small: Vec<HeapBinSummary>
+    pub large: Vec<HeapBinSummary>
+    pub fastbins: Vec<HeapBinSummary>
+    pub unsorted_non_empty: u64
+    pub small_non_empty: u64
+    pub large_non_empty: u64
+    pub fast_non_empty: u64
+    /// Number of set bits across all 128 raw `binmap` bits.
+    pub binmap_set_bits: u64
+}
+
+priv fn ha_u64_le(data: [u8], off: u64) -> Option<u64> {
+    if off > data.len() || 8 > data.len() - off {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..8 {
+        value |= data[off + i].to_u64() << (i * 8)
+    }
+    .Some(value)
+}
+
+priv fn ha_u32_le(data: [u8], off: u64) -> Option<u32> {
+    if off > data.len() || 4 > data.len() - off {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..4 {
+        value |= data[off + i].to_u64() << (i * 8)
+    }
+    .Some(value.to_u32())
+}
+
+priv fn ha_parse(data: [u8], base: u64) -> Option<HeapArena> {
+    if data.len() < HEAP_ARENA_SIZE {
+        return .None
+    }
+    let fastbins: [u64; 10] = [0; 10]
+    for i in 0..HA_FASTBIN_COUNT {
+        fastbins[i] = ha_u64_le(data, HA_FASTBINS_OFF + i * 8) ?? 0
+    }
+    let bins: [u64; 254] = [0; 254]
+    for i in 0..HA_BIN_ENTRY_COUNT {
+        bins[i] = ha_u64_le(data, HA_BINS_OFF + i * 8) ?? 0
+    }
+    let binmap: [u32; 4] = [0; 4]
+    for i in 0..4 {
+        binmap[i] = ha_u32_le(data, HA_BINMAP_OFF + i * 4) ?? 0
+    }
+    .Some(HeapArena {
+        base,
+        mutex: ha_u32_le(data, HA_MUTEX_OFF) ?? 0,
+        flags: ha_u32_le(data, HA_FLAGS_OFF) ?? 0,
+        have_fastchunks: ha_u32_le(data, HA_HAVE_FASTCHUNKS_OFF) ?? 0,
+        fastbins,
+        top: ha_u64_le(data, HA_TOP_OFF) ?? 0,
+        last_remainder: ha_u64_le(data, HA_LAST_REMAINDER_OFF) ?? 0,
+        bins,
+        binmap,
+        next: ha_u64_le(data, HA_NEXT_OFF) ?? 0,
+        next_free: ha_u64_le(data, HA_NEXT_FREE_OFF) ?? 0,
+        attached_threads: ha_u64_le(data, HA_ATTACHED_THREADS_OFF) ?? 0,
+        system_mem: ha_u64_le(data, HA_SYSTEM_MEM_OFF) ?? 0,
+        max_system_mem: ha_u64_le(data, HA_MAX_SYSTEM_MEM_OFF) ?? 0,
+    })
+}
+
+/// Parses a glibc 64-bit little-endian arena from at least `HEAP_ARENA_SIZE` bytes.
+///
+/// Returns `.None` for short input (0..2199 bytes); extra trailing bytes are ignored.
+pub fn parse_heap_arena(data: [u8]) -> Option<HeapArena> {
+    ha_parse(data, 0)
+}
+
+/// Reads and parses an arena at `addr` from an image, bounded to `HEAP_ARENA_SIZE` bytes.
+///
+/// Returns `.None` when `addr` is unmapped or the containing section is shorter than 2200 bytes.
+pub fn parse_heap_arena_image(img: Image, addr: u64) -> Option<HeapArena> {
+    let .Some(bytes) = img.read_at(addr, HEAP_ARENA_SIZE) else { return .None }
+    ha_parse(bytes.view_of(), addr)
+}
+
+/// Returns raw bit `bit` (0..127) from the four little-endian `binmap` words.
+pub fn heap_binmap_bit(binmap: [u32; 4], bit: u64) -> bool {
+    if bit >= 128 {
+        return false
+    }
+    let word = binmap[bit / 32].to_u64()
+    ((word >> (bit % 32)) & 1) != 0
+}
+
+/// Returns all set raw bit indices (0..127) in ascending order.
+pub fn heap_binmap_set_bins(binmap: [u32; 4]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for bit in 0..128 {
+        if heap_binmap_bit(binmap, bit) {
+            out.push(bit)
+        }
+    }
+    out
+}
+
+/// Counts all set bits across the four `binmap` words (0..128).
+pub fn heap_binmap_set_count(binmap: [u32; 4]) -> u64 {
+    heap_binmap_set_bins(binmap).len()
+}
+
+/// Returns the binmap bit for a glibc 1-based bin number (1..127); out-of-range is false.
+pub fn arena_binmap_bit(arena: HeapArena, bin_number: u64) -> bool {
+    heap_binmap_bit(arena.binmap, bin_number)
+}
+
+priv fn ha_bin_pair_non_empty(arena: HeapArena, pair: u64, head: u64, tail: u64) -> bool {
+    if head == 0 && tail == 0 {
+        return false
+    }
+    if arena.base != 0 && arena.base <= std.u64.MAX - HEAP_ARENA_SIZE {
+        let expected = arena.base + HA_BIN_AT_DELTA + pair * 16
+        if head == expected && tail == expected {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ha_bin_summary(arena: HeapArena, kind: str, pair: u64) -> HeapBinSummary {
+    let head = arena.bins[pair * 2]
+    let tail = arena.bins[pair * 2 + 1]
+    let bin_number = pair + 1
+    HeapBinSummary {
+        kind: kind.clone(),
+        index: pair,
+        bin_number,
+        head,
+        tail,
+        non_empty: ha_bin_pair_non_empty(arena, pair, head, tail),
+        binmap_set: heap_binmap_bit(arena.binmap, bin_number),
+    }
+}
+
+/// Classifies all fastbins and bin pairs.
+///
+/// The returned list has 137 entries in order: unsorted pair 0, small pairs 1..62, large pairs
+/// 63..126, then fastbins 0..9. Every entry is present with `non_empty`/`binmap_set` flags.
+pub fn classify_heap_arena(arena: HeapArena) -> Vec<HeapBinSummary> {
+    let out: Vec<HeapBinSummary> = Vec.new()
+    out.push(ha_bin_summary(arena, "unsorted", 0))
+    for pair in HA_SMALL_FIRST_PAIR..HA_LARGE_FIRST_PAIR {
+        out.push(ha_bin_summary(arena, "small", pair))
+    }
+    for pair in HA_LARGE_FIRST_PAIR..HA_BIN_PAIR_COUNT {
+        out.push(ha_bin_summary(arena, "large", pair))
+    }
+    for i in 0..HA_FASTBIN_COUNT {
+        let head = arena.fastbins[i]
+        out.push(HeapBinSummary {
+            kind: "fast",
+            index: i,
+            bin_number: 0,
+            head,
+            tail: 0,
+            non_empty: head != 0,
+            binmap_set: false,
+        })
+    }
+    out
+}
+
+/// Classifies the arena and groups summaries with non-empty counts per bin family.
+pub fn arena_bins(arena: HeapArena) -> HeapBins {
+    let entries = classify_heap_arena(arena)
+    let unsorted: Vec<HeapBinSummary> = Vec.new()
+    let small: Vec<HeapBinSummary> = Vec.new()
+    let large: Vec<HeapBinSummary> = Vec.new()
+    let fastbins: Vec<HeapBinSummary> = Vec.new()
+    let unsorted_non_empty: u64 = 0
+    let small_non_empty: u64 = 0
+    let large_non_empty: u64 = 0
+    let fast_non_empty: u64 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind == "unsorted" {
+            unsorted.push(e.clone())
+            if e.non_empty {
+                unsorted_non_empty += 1
+            }
+        } else if e.kind == "small" {
+            small.push(e.clone())
+            if e.non_empty {
+                small_non_empty += 1
+            }
+        } else if e.kind == "large" {
+            large.push(e.clone())
+            if e.non_empty {
+                large_non_empty += 1
+            }
+        } else if e.kind == "fast" {
+            fastbins.push(e.clone())
+            if e.non_empty {
+                fast_non_empty += 1
+            }
+        }
+    }
+    let binmap_set_bits = heap_binmap_set_count(arena.binmap)
+    HeapBins {
+        entries,
+        unsorted,
+        small,
+        large,
+        fastbins,
+        unsorted_non_empty,
+        small_non_empty,
+        large_non_empty,
+        fast_non_empty,
+        binmap_set_bits,
+    }
+}
+
+priv fn ha_push_hex(mut s: str, v: u64) {
+    s.push("0x")
+    s.push(hex_u64(v))
+}
+
+priv fn ha_bin_line(e: HeapBinSummary) -> str {
+    let line = ""
+    if e.kind == "fast" {
+        line.push("fastbin index=")
+        std.text.push_u64(mut line, e.index)
+        line.push(" head=")
+        ha_push_hex(mut line, e.head)
+    } else {
+        line.push("bin kind=")
+        line.push(e.kind)
+        line.push(" pair=")
+        std.text.push_u64(mut line, e.index)
+        line.push(" bin=")
+        std.text.push_u64(mut line, e.bin_number)
+        line.push(" head=")
+        ha_push_hex(mut line, e.head)
+        line.push(" tail=")
+        ha_push_hex(mut line, e.tail)
+        line.push(" binmap=")
+        if e.binmap_set {
+            line.push("1")
+        } else {
+            line.push("0")
+        }
+    }
+    line
+}
+
+/// Builds bounded human-readable arena status lines for the TUI.
+///
+/// Always returns at most `HEAP_ARENA_MAX_SUMMARY_LINES` lines; non-empty bins are listed after
+/// the fixed header and stop with `"... truncated"` when the cap is reached. Only numeric fields
+/// and fixed labels are emitted, so hostile pointer values cannot inject terminal control bytes.
+pub fn arena_summary_lines(arena: HeapArena) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let bins = arena_bins(arena)
+
+    let l1 = "arena mutex="
+    ha_push_hex(mut l1, arena.mutex.to_u64())
+    l1.push(" flags=")
+    ha_push_hex(mut l1, arena.flags.to_u64())
+    l1.push(" have_fastchunks=")
+    std.text.push_u64(mut l1, arena.have_fastchunks.to_u64())
+    lines.push(l1)
+
+    let l2 = "arena top="
+    ha_push_hex(mut l2, arena.top)
+    l2.push(" last_remainder=")
+    ha_push_hex(mut l2, arena.last_remainder)
+    lines.push(l2)
+
+    let l3 = "arena system_mem="
+    ha_push_hex(mut l3, arena.system_mem)
+    l3.push(" max_system_mem=")
+    ha_push_hex(mut l3, arena.max_system_mem)
+    l3.push(" attached_threads=")
+    std.text.push_u64(mut l3, arena.attached_threads)
+    lines.push(l3)
+
+    let l4 = "arena next="
+    ha_push_hex(mut l4, arena.next)
+    l4.push(" next_free=")
+    ha_push_hex(mut l4, arena.next_free)
+    l4.push(" base=")
+    ha_push_hex(mut l4, arena.base)
+    lines.push(l4)
+
+    let l5 = "binmap"
+    for i in 0..4 {
+        l5.push(" 0x")
+        l5.push(hex_u64(arena.binmap[i].to_u64()))
+    }
+    l5.push(" set_bits=")
+    std.text.push_u64(mut l5, bins.binmap_set_bits)
+    lines.push(l5)
+
+    let l6 = "bins fast="
+    std.text.push_u64(mut l6, bins.fast_non_empty)
+    l6.push(" unsorted=")
+    std.text.push_u64(mut l6, bins.unsorted_non_empty)
+    l6.push(" small=")
+    std.text.push_u64(mut l6, bins.small_non_empty)
+    l6.push(" large=")
+    std.text.push_u64(mut l6, bins.large_non_empty)
+    lines.push(l6)
+
+    let truncated = for i in 0..bins.entries.len() {
+        let e = bins.entries[i]
+        if !e.non_empty {
+            continue
+        }
+        if lines.len() + 1 >= HEAP_ARENA_MAX_SUMMARY_LINES {
+            break true
+        }
+        lines.push(ha_bin_line(e))
+    } else {
+        false
+    }
+    if truncated {
+        lines.push("... truncated")
+    }
+    lines
+}
+
+/// Joins `arena_summary_lines` with newlines (bounded to `HEAP_ARENA_MAX_SUMMARY_LINES` lines).
+pub fn format_arena_summary(arena: HeapArena) -> str {
+    let lines = arena_summary_lines(arena)
+    std.text.join(lines, "\n")
+}
