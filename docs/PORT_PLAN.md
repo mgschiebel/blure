@@ -121,9 +121,10 @@ Exit criteria:
 
 ### Phase 2 — Static parity and breadth
 
-**Status: Wave 2 transport slice landed** — `packages/protocol`, authenticated TLS HTTP MCP
-(`/mcp`) + daemon RPC (`/rpc/*`), and `blure-tui --connect` (verified headlessly with
-`scripts/verify_remote_pty.py`). Remaining Wave 2 engine/UI breadth below is next.
+**Status: Waves 2-51 complete** — `packages/protocol`, authenticated TLS HTTP MCP (`/mcp`) +
+daemon RPC (`/rpc/*`), `blure-tui --connect`, multi-arch decoders/assemblers/lifters/
+decompilers, format loaders/metadata, analysis/IL/C++ types/FLIRT/magic/diff/projects, and TUI
+panes/commands. Phase 6 parks optional long-tail depth (see below).
 
 Parallel waves after Wave 1:
 
@@ -142,6 +143,10 @@ remote MCP + daemon + TUI remote client work end-to-end with tests.
 
 ### Phase 3 — Debugger parity
 
+**Status: Waves 52-55 complete.** Linux x86-64 live ptrace/watchpoints, GDB RSP client/server
+and live bridge, core-dump post-mortem debug/backtrace, pure AArch64/macOS/Windows backend
+models/facade are implemented; non-Linux live execution remains unverified on Linux hosts.
+
 - Linux x86-64 ptrace backend, then aarch64; gdb remote protocol; macOS/Windows later.
 - Engine: reg state, breakpoints (sw/hw), stepping, memory maps, threads, backtrace, heap
   (glibc) analysis.
@@ -151,11 +156,18 @@ remote MCP + daemon + TUI remote client work end-to-end with tests.
 
 ### Phase 4 — Full UX parity
 
+**Status: complete (Waves 56-61).** Parity sign-off checklist with tests/equivalents per feature
+is in [`PHASE4_PARITY.md`](PHASE4_PARITY.md); wave results are in `WORKSTREAMS.md`.
+
 - Every Cutter widget/dialog listed in `UPSTREAM.md` implemented as TUI pane/overlay or
   equivalent command; graph view; native decompiler; basefind; glibc heap; FLIRT; types
   interactions; write commands; preferences; themes; shortcut customization; multi-binary;
   plugin system.
-- Exit criteria: parity checklist sign-off per feature with tests and docs.
+- Exit criteria: parity checklist sign-off per feature with tests and docs. Delivered: new
+  inspection/analysis/process/project/task panes, bounded write/edit commands, extended prefs/
+  custom theme/keymap/layout/init editor UX, multi-binary project editing, native plugin runtime
+  (hooks/state/log/commands) with TUI/MCP tools, and Phase 4 PTY coverage. Native plugins remain
+  Blood-native manifests/built-ins because Blood 0.0.25 has no Lua package.
 
 ### Phase 5 — Hardening, performance, releases
 
@@ -166,7 +178,7 @@ remote MCP + daemon + TUI remote client work end-to-end with tests.
 
 Phase 2 wave plan is complete (Waves 25-51: every dispatched architecture has a decoder, ESIL
 lifter/emulation wiring and structured decompiler; ROM/ELF core/PDB/.NET/DEX/WASM detail;
-216 MCP tools; full TUI pane/dialog/command set; expanded corpus/fuzz/hardening). Deprioritized
+251 MCP tools; full TUI pane/dialog/command set; expanded corpus/fuzz/hardening; Phase 4 UX parity complete in Waves 56-61). Deprioritized
 long-tail depth is intentionally parked here for post-release work, not required for 0.6.0:
 
 - **Architecture depth**: expand documented decoder/assembler subsets toward full ISA coverage

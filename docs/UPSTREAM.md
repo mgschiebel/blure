@@ -65,6 +65,9 @@ Notes on Blood packages that replace upstream pieces:
 
 ## Cutter features → TUI/MCP parity list
 
+Phase 4 implementation/sign-off mapping for every item below (equivalent pane/command/dialog,
+tests and scope notes) lives in [`PHASE4_PARITY.md`](PHASE4_PARITY.md).
+
 Widgets under `../cutter/src/widgets` (each becomes a TUI pane or is folded into one):
 
 Dashboard, Disassembly, DisassemblerGraphView, Hexdump/HexWidget, Decompiler, Functions,

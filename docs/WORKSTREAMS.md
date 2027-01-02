@@ -721,16 +721,39 @@ Phase 4 closes the Cutter UX/plugin parity list in `docs/UPSTREAM.md` and
 | WS-57.2 | `WS-57.2-mcp-phase4-tools.md` | MCP write/session DB/heap/register-profile/task tools (238 tools) | DONE |
 | WS-57.3 | `WS-57.3-tui-analysis-panes.md` | TUI Heap/Flirt/Basefind/SDB panes + write/hexdump range commands | DONE |
 
-#### Waves 57-61 — planned Phase 4 continuation
+#### Wave 58 — Phase 4 dialogs/processes: procfs helpers, MCP function vars, TUI edit/dialog parity
 
-- Wave 57: function-variable/rename model; MCP Phase 4 tool pack (write/session DB/heap/
-  register profile/tasks); TUI Heap/Flirt/Basefind/SDB panes + write/hexdump commands.
-- Wave 58: procfs process-list parser; MCP function-vars/rename tools; TUI Processes pane,
-  annotation modes (flags/comments/bookmarks), edit string/instruction/function/variables/
-  global/interval/hexdump-range commands, register-profile view.
-- Wave 59: extended Config preferences, custom themes/keymap editing, layout manager engine +
-  TUI Preferences/themes/keymaps/layouts/init-file/shortcut/color editor UX.
-- Wave 60: plugin runtime expansion, multi-binary project UX helpers, task/register-profile
-  engine integration.
-- Wave 61: TUI/MCP plugin runtime + project UX + types/tasks integration; Phase 4 PTY coverage
-  and parity sign-off docs (`docs/PHASE4_PARITY.md`, architecture/README/handoff updates).
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-58.1 | `WS-58.1-proc-list.md` | Engine procfs process-list parsers + bounded host listing (`proc_list.blood`) | DONE |
+| WS-58.2 | `WS-58.2-mcp-function-vars.md` | MCP rename/function-var tools (244 tools) | DONE |
+| WS-58.3 | `WS-58.3-tui-dialogs-processes.md` | TUI Processes/Regprofile panes, annotation modes, rename/var/editstr/editinsn/interval/global/newfile/version commands | DONE |
+
+#### Wave 59 — Phase 4 preferences/themes/keymaps/layouts
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-59.1 | `WS-59.1-config-prefs.md` | Extended optional `engine.Config` preference fields/helpers/validation | DONE |
+| WS-59.2 | `WS-59.2-custom-theme-keymap.md` | Engine custom theme color editing + keymap bind/unbind/JSON helpers | DONE |
+| WS-59.3 | `WS-59.3-layout-manager.md` | Engine layout presets wide/tall/compact/focus (`layout.blood`) | DONE |
+| WS-59.4 | `WS-59.4-tui-prefs-themes-layouts.md` | TUI categorized prefs, custom theme/keymap editors, layout application, `Dialog.Init` editor, persistence | DONE |
+
+#### Wave 60 — Phase 4 plugin runtime/project/init models
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-60.1 | `WS-60.1-plugin-runtime.md` | Engine plugin runtime: hook dispatch, state CRUD, log, expanded pure commands (`plugin_runtime.blood`) | DONE |
+| WS-60.2 | `WS-60.2-project-multi-ux.md` | Multi-project UX editing/lookup helpers (labels/seek/comments/notes/arch/base/active) | DONE |
+| WS-60.3 | `WS-60.3-init-file.md` | Bounded init-file parse/join/validate model (`init_file.blood`) | DONE |
+
+#### Wave 61 — Phase 4 finish: TUI plugin/project/tasks, MCP runtime tools, PTY coverage, sign-off
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-61.1 | `WS-61.1-tui-plugin-project-tasks.md` | TUI `:plugin runtime ...`, Projects pane + project editing/mapfile/subbin, Tasks pane + `:task` commands | DONE |
+| WS-61.2 | `WS-61.2-mcp-plugin-runtime.md` | MCP plugin runtime tools (7 new => 251 tools) | DONE |
+| WS-61.3 | `WS-61.3-phase4-pty-coverage.md` | Headless Phase 4 PTY parity script (`scripts/verify_phase4_pty.py`) + CI wiring | DONE |
+| WS-61.4 | `PHASE4_PARITY.md` | Phase 4 parity sign-off checklist and docs updates | DONE |
+
+Phase 4 is complete (Waves 56-61). Remaining work is Phase 5 hardening/release (next release
+target 0.6.0); optional Phase 2 long-tail depth stays parked in Phase 6 per `docs/PORT_PLAN.md`.

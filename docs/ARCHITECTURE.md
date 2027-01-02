@@ -35,7 +35,7 @@ DTOs).
 
 | Package | Kind | Deps | Purpose |
 |---|---|---|---|
-| `packages/engine` | library | `binfmt` | Binary model, ELF64/ELF32/PE/Mach-O/ROM loaders, formatting |
+| `packages/engine` | library | `binfmt` | Binary model, ELF64/ELF32/PE/Mach-O/ROM loaders, formatting; Phase 4 adds `write_ops`, `session_db`, `heap_arena`, `reg_profile`, `task_model`, `function_vars`, `proc_list`, `layout`, `plugin_runtime`, `init_file` and extended `config`/`theme`/`keymap`/`project_multi` models |
 | `packages/blure.mcp` | binary (`blure.mcp.main`) | `engine`, `mcp`, `mcp.stdio` | MCP stdio server + tools |
 | `packages/blure.tui` | binary (`blure.tui.main`) | `engine`, `tui` | Terminal UI shell |
 
@@ -123,14 +123,15 @@ addresses to bytes through sections (NWB/NOBITS sections have no file bytes and 
 
 ## MCP surface
 
-Structured tools only (no raw rizin command passthrough). Current catalog (216 tools) lives in
+Structured tools only (no raw rizin command passthrough). Current catalog (251 tools) lives in
 `packages/blure.mcp/catalog.blood`; handlers in `tools.blood`, `tools_extra.blood`,
 `tools_more.blood`, `tools_wave27.blood`, `tools_wave29.blood`, `tools_wave30.blood`,
 `tools_wave31.blood`, `tools_wave32.blood`, `tools_wave33.blood`, `tools_wave34.blood`,
 `tools_wave35.blood`, `tools_wave36.blood`, `tools_wave37.blood`, `tools_wave38.blood`,
 `tools_wave39.blood`, `tools_wave42.blood`, `tools_wave44.blood`, `tools_wave45.blood`,
 `tools_wave45b.blood`, `tools_wave46.blood`, `tools_wave47.blood`, `tools_wave48.blood`,
-`tools_wave49_tests.blood`, `tools_live_debug.blood` and `types_tools.blood`.
+`tools_wave49_tests.blood`, `tools_wave53.blood`, `tools_wave54.blood`, `tools_wave57.blood`,
+`tools_wave58.blood`, `tools_wave61.blood`, `tools_live_debug.blood` and `types_tools.blood`.
 Group new tools by domain in separate files (`tools/disasm.blood`, `tools/analysis.blood`, ...)
 to keep parallel workstreams conflict-free.
 
@@ -148,7 +149,7 @@ to keep parallel workstreams conflict-free.
 | Debug | `debug_open`, `debug_close`, `debug_status`, `debug_add_breakpoint`, `debug_remove_breakpoint`, `debug_list_breakpoints`, `debug_add_thread`, `debug_select_thread`, `debug_set_register`, `debug_get_register`, `debug_read_memory`, `debug_write_memory` (done; pure debug-session model); `live_debug_launch`, `live_debug_attach`, `live_debug_detach`, `live_debug_kill`, `live_debug_status`, `live_debug_continue`, `live_debug_step`, `live_debug_registers`, `live_debug_set_register`, `live_debug_read_memory`, `live_debug_write_memory`, `live_debug_set_breakpoint`, `live_debug_clear_breakpoint` (done; Linux x86-64 ptrace via `blure.debug`); `memory_map`, `backtrace` (planned) |
 | Extended | `emulate`, `eval_esil`, `list_abi`, `dex_class_defs`, `elf_symbol_hash`, `list_classes`, `dex_code_info`, `dex_debug_info`, `dex_try`, `dwarf_expr_eval` (done); `decompile` (x86-64/AArch64/ARM/Thumb/MIPS/RISC-V/PPC/SPARC/M68K/WASM/6502/6800/65816/6809/Z80/Game Boy/SuperH/8051/AVR/SPC700/i8080/XCore/ARC/MSP430/V850/H8/300H/XAP/i4004/M680X/
 Xtensa/S390/M*CORE/V810/RL78/H8/500/MCS-96/OR1K/LoongArch/CHIP-8/eBPF/Alpha/RX/Propeller/C166/
-CR16/EBC/Hexagon/TMS320/TriCore/VAX/x86-32/Dalvik), `search_rop`, `assemble` (x86-64), `assemble_aarch64`, `assemble_riscv`, `assemble_mips`, `assemble_arm`, `assemble_thumb`, `assemble_ppc`, `assemble_sparc`, `assemble_6502`, `assemble_z80`, `assemble_8051`, `assemble_avr`, `assemble_m68k`, `assemble_6809`, `assemble_65816`, `assemble_6800`, `assemble_gb`, `assemble_spc700`, `core_debug_info`, `core_debug_read`, `dex_annotations`, `dotnet_method_bodies`, `plugin_host_load`/`list`/`enable`/`disable`/`remove`/`command`, `save_multi_project`, `load_multi_project`, `pdb_lookup`, `wasm_detail`, `dotnet_tables`, `macho_objc_meta`, `pdb_info`, `pdb_lines`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind` (done); `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` (done); `dwarf_cfi`, `macho_unwind`, `pe_rich`, `pdb_symbols`, `function_signature` (done); `list_data_xrefs`, `pdb_types`, `search_rop_aarch64`, `search_rop_multi`, `backtrace`, `firmware_hints`, `dex_class_data`, `dwarf_types`, `java_disassemble`, `aarch64_dataflow`, `riscv_dataflow`, `pe_cert`, `open_raw`, `plugin_load`/`plugin_list`/`plugin_show`/`plugin_enable`/`plugin_disable`/`plugin_remove`, `open_rom`, `cil_disassemble`, `ssa`, `calling_convention`, `struct_recover`, `hash_data`, `extract_archive` (done); `list_data_xrefs` covers x86-64 plus multi-arch fallback (done) |
+CR16/EBC/Hexagon/TMS320/TriCore/VAX/x86-32/Dalvik), `search_rop`, `assemble` (x86-64), `assemble_aarch64`, `assemble_riscv`, `assemble_mips`, `assemble_arm`, `assemble_thumb`, `assemble_ppc`, `assemble_sparc`, `assemble_6502`, `assemble_z80`, `assemble_8051`, `assemble_avr`, `assemble_m68k`, `assemble_6809`, `assemble_65816`, `assemble_6800`, `assemble_gb`, `assemble_spc700`, `core_debug_info`, `core_debug_read`, `dex_annotations`, `dotnet_method_bodies`, `plugin_host_load`/`list`/`enable`/`disable`/`remove`/`command`, `save_multi_project`, `load_multi_project`, `pdb_lookup`, `wasm_detail`, `dotnet_tables`, `macho_objc_meta`, `pdb_info`, `pdb_lines`, `parse_ihex`, `parse_srec`, `java_class_info`, `dotnet_info`, `macho_codesign`, `elf_debuglink`, `elf_core`, `basefind`, `write_base64`, `write_duplicate`, `write_increment`, `write_decrement`, `session_db_set`/`get`/`list`/`remove`, `heap_chunks`, `heap_arena`, `register_profile`, `task_create`/`update`/`list`/`cancel`, `rename_function`, `list_renames`, `function_var_add`/`list`/`edit`/`remove`, `plugin_runtime_dispatch_hook`/`invoke`/`state_set`/`state_get`/`state_list`/`state_remove`/`log` (done); `demangle_rust`, `wasm_sections`, `macho_fat`, `list_objc_classes` (done); `dwarf_cfi`, `macho_unwind`, `pe_rich`, `pdb_symbols`, `function_signature` (done); `list_data_xrefs`, `pdb_types`, `search_rop_aarch64`, `search_rop_multi`, `backtrace`, `firmware_hints`, `dex_class_data`, `dwarf_types`, `java_disassemble`, `aarch64_dataflow`, `riscv_dataflow`, `pe_cert`, `open_raw`, `plugin_load`/`plugin_list`/`plugin_show`/`plugin_enable`/`plugin_disable`/`plugin_remove`, `open_rom`, `cil_disassemble`, `ssa`, `calling_convention`, `struct_recover`, `hash_data`, `extract_archive` (done); `list_data_xrefs` covers x86-64 plus multi-arch fallback (done) |
 | Project | `save_project`, `load_project` (done; JSON v1 path+seek) |
 
 Conventions:
@@ -232,6 +233,18 @@ Backend:
   propeller/mcore/arc/c166/cr16/ebc/hexagon/tms320/tricore/vax). `Esc` cancels,
   Backspace edits. Command semantics are intentionally Blood-native, not rizin-compatible (per
   `docs/DECISIONS.md`).
+- Phase 4 UX parity additions (Waves 56-61, checklist in `docs/PHASE4_PARITY.md`):
+  panes `Symbols`/`Classes`/`Globals`/`Headers`/`Overview`/`Heap`/`Flirt`/`Basefind`/`SDB`/
+  `Processes`/`Regprofile`/`Projects`/`Tasks` (plus earlier panes above), generic `:filter`
+  on list panes, write/edit commands (`:write base64|dup|inc|dec`, `:hexdump <addr> [len]`,
+  `:editstr`, `:editinsn`, `:rename`/`:unrename`, `:var ...`, `:interval`, `:global`),
+  `:proc`/`:attach`, annotation modes (`:annotations`, `:flags`, `:comments`, `:bookmarks`),
+  categorized Preferences with extended `Config` prefs, custom theme/keymap editors
+  (`:theme edit|reset|list`, `:keymap bind|unbind|reset|list`), layout presets
+  (`:layout [name|list|next]` driving sidebar/header/tab rendering), bounded init-file
+  overlay (`Dialog.Init`, `:init`), plugin runtime commands (`:plugin runtime ...`),
+  project pane/editing (`:projects`, `:project label|seek|comment|notes|switch`,
+  `:mapfile`/`:subbin`), and task commands (`:tasks`/`:task ...`).
 - Mouse (familiar to Neovim/agent-oriented TUIs): click tabs to switch panes; click a list row
   to select it, click the selected row again (or Enter) to seek/jump; click a disassembly or
   hexdump line to seek there; mouse wheel up/down scrolls the selection or content cursor

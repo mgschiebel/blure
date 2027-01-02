@@ -20,9 +20,11 @@ for the full scope, phases, and workstreams.
 > EBC/Hexagon/TMS320/TriCore/VAX/XCore/M680X + JVM + .NET CIL decoders with ESIL lifters for
 > dispatched archs and `emulate_any` straight-line emulation,
 > x86-64/AArch64/RISC-V/MIPS/ARM/Thumb/PPC/SPARC/6502/Z80 mini assemblers, SSA IR and multi-arch data
-> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 223 structured tools,
-> resources and prompts, and a multi-pane TUI with themes, keymaps, decompiler, DWARF-type/dataflow/
-> metadata/struct/callconv and live-debug panes. The rest is planned in `docs/`.
+> xrefs, a static analysis/decompiler foundation, an MCP stdio/remote server with 251 structured tools,
+> resources and prompts, and a multi-pane TUI with themes, keymaps, layouts, preferences,
+> decompiler, DWARF-type/dataflow/metadata/struct/callconv, analysis-tool (Heap/Flirt/Basefind/SDB),
+> process/task/plugin-runtime and live-debug panes. Phase 4 full UX parity is complete (see
+> `docs/PHASE4_PARITY.md`); Phase 5 hardening/release is next. The rest is planned in `docs/`.
 
 ## What works today
 
@@ -73,9 +75,13 @@ for the full scope, phases, and workstreams.
   xrefs, callgraph, CFG, dataflow, SSA IR, stack vars, switch tables, noreturn,
   RTTI/vtables/classes, ABI, DWARF types, PDB C13 lines, multi-arch data xrefs, calling
   convention and struct recovery, richer C type parser); FLIRT/signatures, magic/inquiry,
-  diff, ROP gadget search (x86-64/AArch64 + multi-arch), glibc heap chunks, basefind, PE
-  certificates, raw firmware loading, hashes/entropy, archive member extraction; byte
-  search, hexdump and formatting helpers.
+  diff, ROP gadget search (x86-64/AArch64 + multi-arch), glibc heap chunks/arena/bins, basefind,
+  PE certificates, raw firmware loading, hashes/entropy, archive member extraction; bounded write
+  operations (`write_ops`: base64/duplicate/inc/dec), native session database (`session_db`),
+  register profiles/directive parser, bounded task queue (`task_model`), function variables/name
+  overrides (`function_vars`), procfs process-list parsers, layout presets (`layout`), stateful
+  capability-scoped plugin runtime (`plugin_runtime`), bounded init-file model (`init_file`) and
+  extended config/theme/keymap/multi-project models; byte search, hexdump and formatting helpers.
 - `packages/blure.mcp` — MCP server (stdio or authenticated TLS HTTP) with structured tools:
   `open`, `info`, `list_sections`, `list_segments`, `list_symbols`, `list_imports`,
   `list_exports`, `list_strings`, `hexdump`, `seek`, `disassemble`, `list_functions`,
@@ -114,7 +120,11 @@ for the full scope, phases, and workstreams.
   `gb`/`spc700`, `pdb_lines`, `core_debug_info`, `core_debug_read`, `dex_annotations`,
   `dotnet_method_bodies`, `plugin_host_load`/`list`/`enable`/`disable`/`remove`/`command`,
   `save_multi_project`, `load_multi_project`, `pdb_lookup`, `wasm_detail`, `dotnet_tables`,
-  `macho_objc_meta`.
+  `macho_objc_meta`, `write_base64`/`write_duplicate`/`write_increment`/`write_decrement`,
+  `session_db_set`/`get`/`list`/`remove`, `heap_chunks`, `heap_arena`, `register_profile`,
+  `task_create`/`update`/`list`/`cancel`, `rename_function`, `list_renames`,
+  `function_var_add`/`list`/`edit`/`remove`, `plugin_runtime_dispatch_hook`/`invoke`/
+  `state_set`/`state_get`/`state_list`/`state_remove`/`log` (251 tools total).
 - `packages/protocol` — shared JSON wire DTOs (`Snapshot`, `InstructionInfo`, RPC requests) used
   by the daemon and TUI backend.
 - `packages/blure-mcp` remote mode — TLS 1.3 HTTP server (`--listen`, bearer token, optional
@@ -123,9 +133,15 @@ for the full scope, phases, and workstreams.
 - `packages/blure.tui` remote mode — `--connect https://HOST:PORT --token TOKEN --ca CA.pem`
   fetches a protocol snapshot and disassembly/bytes over the authenticated TLS daemon API.
 - `packages/blure.tui` — multi-pane terminal UI: header, tab bar, sidebar lists (sections,
-  functions, imports, exports, strings), segments/relocs/resources/xrefs/types/graph/
-  annotations/structured-decompiler/DWARF-types/dataflow/structs/callconv/vtables/plugins/
-  debug/maps/threads/stack/preferences panes, hexdump and disassembly panes (including JVM class methods via `:method`) with
+  functions, imports, exports, symbols, globals, classes, strings), headers/overview/segments/
+  relocs/resources/xrefs/types/graph/annotations/structured-decompiler/DWARF-types/dataflow/
+  structs/callconv/vtables/heap/flirt/basefind/sdb/processes/regprofile/plugins/projects/tasks/
+  debug/maps/threads/stack/preferences panes (Phase 4 parity: generic `:filter`, `:write
+  base64|dup|inc|dec`, `:hexdump <addr> [len]`, `:editstr`/`:editinsn`, `:rename`/`:var`,
+  `:theme edit|reset`, `:keymap bind|unbind`, `:layout [name|list|next]`, `Dialog.Init` `:init`
+  editor, `:plugin runtime ...`, project editing `:projects`/`:project label|seek|comment|notes|
+  switch`/`:mapfile`/`:subbin`, tasks `:tasks`/`:task ...`), hexdump and disassembly panes
+  (including JVM class methods via `:method`) with
   cursor scrolling, selection, Enter-to-seek, status bar; M68K/SPARC/multi-arch Pseudo; runtime
   themes/keymaps (`:theme`, `:keymap`), live local debug commands
   (`:dbg launch|attach|cont|step|bp|regs|mem|...`), PE
@@ -197,6 +213,7 @@ docs/
   PORT_PLAN.md           Scope, parity inventory, phases, milestones
   ARCHITECTURE.md        Package graph, data model, MCP surface, transports
   WORKSTREAMS.md         Fanned-out contributor/agent workflow
+  PHASE4_PARITY.md       Cutter UX/dialog/preferences parity sign-off checklist
   BLOOD_NOTES.md         Blood 0.0.25 syntax notes, gotchas, workarounds
   UPSTREAM.md            Cutter/rizin module mapping and attribution
   workstreams/           Self-contained briefs, one per workstream

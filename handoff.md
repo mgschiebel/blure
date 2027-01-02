@@ -4,22 +4,27 @@ Reconnect document for the autonomous porting session. Keep this tracked on `ori
 fresh session can resume without chat history. This is working handoff material, not release
 documentation.
 
-## Current state (2026-12-31, session cleaned up)
+## Current state (2027-01-01, Phase 4 complete, session cleaned up)
 
 - Project: **blure** — native Blood port of Cutter/rizin with engine library, `blure-mcp`
   (stdio + TLS HTTP MCP/daemon), `blure-tui`, `blure-protocol`, and `blure.debug`.
 - Origin: `https://github.com/mgschiebel/blure` (branch `main`).
-- Waves 25-55 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
-  (long-tail parked in Phase 6); Phase 3 debugger waves complete. Wave 55 is the latest wave.
+- Waves 25-61 integrated on `main` (post-v0.5.0); Phase 2 static parity waves complete
+  (long-tail parked in Phase 6); Phase 3 debugger waves complete; **Phase 4 full UX parity
+  Waves 56-61 complete** (`docs/PHASE4_PARITY.md` all DONE). Wave 61 is the latest wave.
 - Version: **0.5.0** in all `packages/*/package.blood` manifests and MCP server identity.
+  Next release target: **0.6.0** (Phase 5 hardening/release).
 - Tags: `v0.1.0`, `v0.2.0`, `v0.3.0` (waves 25-28), `v0.4.0` (waves 29-32), `v0.5.0`
-  (waves 33-34). Waves 35-55 are post-v0.5.0 on main.
-- Gates passing after Wave 55: `blood check`, `blood lint` (0 findings), `blood test`
-  (**3995 tests**), both binaries build, both headless PTY scripts + `verify_gdb_net.py` pass,
+  (waves 33-34). Waves 35-61 are post-v0.5.0 on main.
+- Gates passing after Wave 61: `blood check`, `blood lint` (0 findings), `blood test`
+  (**4193 tests**), both binaries build, headless PTY scripts `verify_tui_pty.py`,
+  `verify_phase4_pty.py` (154 checks), `verify_remote_pty.py` and `verify_gdb_net.py` pass,
   corpus (170 fixtures, 180 checks) + parser fuzz (31 fixtures, 744 mutations) + MCP
-  malformed-arg fuzz (223 tools, 1382 calls, server alive/state unchanged) + secret scan
-  (1329 files) pass.
-- MCP catalog: **223 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+  malformed-arg fuzz (251 tools, 1551 calls, server alive/state unchanged) + secret scan
+  (1388 files) pass.
+- MCP catalog: **251 structured tools** (+ resources/prompts, stdio + TLS HTTP/SSE).
+- Latest code commit: `d91ef1d` (`[WS 61.3] Add Phase 4 headless PTY coverage script`);
+  Phase 4 sign-off docs follow. `docs/PHASE4_PARITY.md` is the completed parity checklist.
 - Session cleanup done: all wave worktrees removed (`git worktree list` clean), all local
   `ws/*` workstream branches deleted, `/tmp/blure-*` / `/tmp/ws*-dist` technical artifacts
   removed, no Herdr wave workspaces or worker agents left running. Only the user's Herdr
@@ -152,6 +157,36 @@ documentation.
   facade (`blure.debug/backend.blood`); core-debug/backtrace mappings for ARM/Thumb/RISC-V/
   MIPS/PowerPC; DebugSession watchpoint hit events/stop reporting.
 
+### Phase 4 waves 56-61 landed (full UX parity; see `docs/PHASE4_PARITY.md`)
+
+- **Wave 56 (Phase 4 foundations)**: engine `write_ops` (base64/duplicate/inc/dec in-memory),
+  `session_db` (bounded SDB key/value + strict JSON/file), `heap_arena` (glibc64 arena/bins),
+  `reg_profile` (built-in profiles + directive parser) and `task_model`; TUI Symbols/Classes/
+  Globals/Headers/Overview panes + generic list `:filter`.
+- **Wave 57 (analysis tools + MCP pack 1)**: engine `function_vars` (function vars + name
+  override map); MCP 15 tools: `write_*`, `session_db_*`, `heap_chunks`/`heap_arena`,
+  `register_profile`, `task_*` (238 tools); TUI Heap/Flirt/Basefind/SDB panes + `:write`
+  commands + `:hexdump <addr> [len]`.
+- **Wave 58 (dialogs/processes + MCP pack 2)**: engine `proc_list` (procfs parsers + bounded
+  host listing); MCP rename/function-var tools (`rename_function`, `list_renames`,
+  `function_var_*`, 244 tools); TUI Processes/Regprofile panes, annotation modes
+  (`:annotations`/`:flags`/`:comments`/`:bookmarks`), `:rename`/`:unrename`, `:var ...`,
+  `:editstr`, `:editinsn`, `:interval`, `:global`, `:newfile`, `:version` and `:attach`.
+- **Wave 59 (preferences/themes/keymaps/layouts)**: extended optional `Config` prefs
+  (asm/appearance/graph/debug/plugins/analysis/symbols/interface/init/custom JSON) with
+  helpers/validation; custom theme color/JSON helpers; custom keymap bind/JSON helpers;
+  `layout` presets (wide/tall/compact/focus); TUI categorized prefs, rendered prefs/layout
+  application, `:theme edit|reset|list`, `:keymap bind|unbind|reset|list`, `:layout`,
+  `Dialog.Init` + `:init` bounded viewer/editor and persistence.
+- **Wave 60 (plugin runtime/project/init models)**: engine `plugin_runtime` (hook dispatch with
+  capability checks, plugin state CRUD, bounded audit log, expanded pure built-in commands);
+  multi-project UX helpers (labels/seek/comments/notes/arch/base/active); `init_file`
+  parse/join/validate model.
+- **Wave 61 (Phase 4 finish + sign-off)**: TUI plugin runtime commands/state/log, Projects pane
+  + project editing/mapfile/subbin, Tasks pane + `:task` commands; MCP plugin runtime tools (7
+  new => 251 tools); headless `scripts/verify_phase4_pty.py` (154 checks) wired into CI;
+  `docs/PHASE4_PARITY.md` sign-off + architecture/README/PORT_PLAN/WORKSTREAMS updates.
+
 Earlier waves 1-24 are summarized in `docs/WORKSTREAMS.md` and git history (starting from the
 Wave 1 static-analysis MVP through multi-arch/format breadth, remote TLS MCP/daemon, TUI panes,
 project/config/annotations, debug package).
@@ -260,61 +295,68 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
   (functions/blocks/xrefs/callgraph/CFG/dataflow x86+AArch64+RISC-V/
   SSA IR/stackvars/switch/ABI/noreturn/signatures/types calling-convention+struct recovery/
   data xrefs multi-arch/RTTI/classes/vtables/FLIRT/magic/diff/ROP/multi-arch ROP/heap/
-  basefind/hashes/entropy); decompilers (x86-64, AArch64, ARM/Thumb, MIPS, RISC-V, PPC, SPARC,
+  basefind/hashes/entropy; Phase 4: `write_ops`, `session_db`, `heap_arena`, `reg_profile`,
+  `task_model`, `function_vars`, `proc_list`, `layout`, `plugin_runtime`, `init_file`, extended
+  config/theme/keymap/project_multi models); decompilers (x86-64, AArch64, ARM/Thumb, MIPS, RISC-V, PPC, SPARC,
   M68K, WASM) with CFG structuring/types/expressions and x86/AArch64/ARM/MIPS/PPC/RISC-V
   quality passes; DWARF line/info/ranges/loclists/expr/lookup/str/CFI/unwind/backtrace/types;
   PDB/MSF info/DBI/symbols/TPI types/C13 lines; GDB RSP codec/client/transport; syscalls;
   plugins manifest/JSON/registry; config/project v3 annotations/types/persistence.
 - `packages/protocol`: Snapshot/Instruction/Function/Xref/Project DTOs, SSE framing, debug RPC
   DTOs (`debug.blood`), analysis DTOs (`analysis.blood`).
-- `packages/blure.mcp`: 223 tools across `catalog.blood`/`tools*.blood` (see catalog), MCP
+- `packages/blure.mcp`: 251 tools across `catalog.blood`/`tools*.blood` (see catalog; Wave 57/58/61
+  added write/session-db/heap/register/task, rename/function-var and plugin-runtime tools), MCP
   resources/prompts, stdio + TLS HTTP `/mcp` (JSON + one-shot SSE, sessions isolated/capped 64)
   + `/rpc/*` (snapshot/disasm/read/functions/xrefs/data_xrefs + live `/rpc/debug/*` incl.
   backtrace), bearer auth.
 - `packages/blure.tui`: panes Sections/Functions/Imports/Exports/Strings/Disassembly/Hexdump/
   Xrefs(code/data)/Types/Graph(CFG/call)/Annotations/Pseudo(structured x86-64/AArch64/ARM/Thumb/
   MIPS/PPC/RISC-V/SPARC/M68K/WASM + flat)/Vtables/Debug/Plugins/Dwarf/Dataflow/Segments/Relocs/
-  Resources/Structs/Callconv/Pdb; themes/keymaps runtime; console commands (`:method`, `:pecert`,
-  `:hash`, `:pdb`, `:pdblines`, `:open`, `:search bytes`, `:config set`, `:plugin ...`, `:dbg ...`); live
-  local ptrace + remote `/rpc/debug/*` debug; remote `--connect`; `--raw` CLI for raw firmware.
+  Resources/Structs/Callconv/Pdb; Phase 4 adds Symbols/Classes/Globals/Headers/Overview/Heap/
+  Flirt/Basefind/SDB/Processes/Regprofile/Projects/Tasks panes, `:filter`, write/edit/var/rename
+  commands, annotation modes, categorized prefs/layouts/custom themes/keymaps, `Dialog.Init`
+  `:init` editor, plugin runtime `:plugin runtime ...`, project editing (`:projects`, `:project
+  label|seek|comment|notes|switch`, `:mapfile`/`:subbin`) and `:task` commands; themes/keymaps/
+  layout runtime; console commands (`:method`, `:pecert`, `:hash`, `:pdb`, `:pdblines`, `:open`,
+  `:search bytes`, `:config set`, `:plugin ...`, `:dbg ...`); live local ptrace + remote
+  `/rpc/debug/*` debug; remote `--connect`; `--raw` CLI for raw firmware.
 - `packages/blure.debug`: Linux x86-64 ptrace backend/launch/procfs + pure AArch64 primitives.
 
 ## Known limitations / remaining work
 
-- **Integration backlog**: waves 36-40 finished the MCP/TUI backlog (arch dispatch through
-  6800/RL78/etc., M68K decompiler, dataflow, assemblers, plugin tools, raw firmware, DWARF/PDB/CIL/
-  SSA/metadata/struct/callconv tools & panes, PDB C13 lines + pane, 6502/Z80 asm, lifters everywhere). Only long-lived
-  SSE/streaming remains blocked on the http package lacking a streaming response API.
+- **Integration backlog**: waves 36-40 finished the MCP/TUI backlog; Wave 61 leaves only
+  long-lived SSE/streaming blocked on the http package lacking a streaming response API.
 - **Lifter/emulation gaps**: all decoded architectures now have ESIL lifters and
   `lift_instruction`/`emulate_any` dispatch apart from `.X86` (32-bit), `.Dalvik`, `.Wasm`,
-  `.V850`, `.S390` (unsupported in `emulate_any`/lift); lifters remain documented subsets of
-  each decoder's ISA (see each module header for approximations/known gaps).
+  `.V850`, `.S390` (unsupported in `emulate_any`/lift); lifters remain documented subsets
+  of each decoder's ISA (see each module header for approximations/known gaps).
 - **Phase 2 static parity**: wave plan complete (Waves 25-51; all dispatched archs have
-  decoders/lifters/emulation/structured decompilers; 216 MCP tools; ROM/core/PDB/.NET/DEX/WASM
-  detail; corpus 170 fixtures/180 checks, fuzz 744 mutations). Remaining long-tail depth is
-  **parked as Phase 6 post-release expansion** in `docs/PORT_PLAN.md` / `docs/WORKSTREAMS.md`:
-  full decoder/assembler ISA subsets, complete PDB/.NET/DEX/WASM and BIOS/raw/archive loaders,
-  analysis/decompiler fidelity, FLIRT/magic/diff/search/config/project/preferences and TUI/
-  plugin polish, and extra corpus/benchmarks.
-- **Phase 3 debugger**: Linux x86-64 ptrace works via MCP/TUI local+remote; no live AArch64
-  backend, no GDB remote network transport/server, no core-dump debugger loader, no
-  macOS/Windows backends; TUI lacks full stack/backtrace/threads/maps panes and watchpoint
-  polish.
-- **Phase 4 UX/plugins**: many Cutter dialogs/preferences/widgets not ported; native plugin
-  runtime (no Lua in Blood 0.0.25) not implemented; multi-binary/project UI incomplete.
-- **Phase 5 hardening/release**: full parity corpus/benchmarks/docs site still needed; 1.0.0
-  remains blocked on Blood GA + audited/GA TLS. Next release target 0.6.0.
+  decoders/lifters/emulation/structured decompilers; ROM/core/PDB/.NET/DEX/WASM detail; corpus
+  170 fixtures/180 checks, fuzz 744 mutations). Long-tail depth is **parked as Phase 6
+  post-release expansion** in `docs/PORT_PLAN.md` / `docs/WORKSTREAMS.md`: full decoder/
+  assembler ISA subsets, complete PDB/.NET/DEX/WASM and BIOS/raw/archive loaders, analysis/
+  decompiler fidelity, extra corpus/benchmarks.
+- **Phase 3 debugger**: Linux x86-64 ptrace/watchpoints, GDB RSP client/server/live bridge,
+  core-dump post-mortem debug/backtrace and pure AArch64/macOS/Windows models/facade are
+  implemented; non-Linux live execution remains unverified on Linux x86-64 hosts.
+- **Phase 4 UX/plugins**: Waves 56-61 complete (`docs/PHASE4_PARITY.md` all DONE). Known scope
+  notes: native plugins are Blood-native manifests/built-ins (no Lua in Blood 0.0.25);
+  `:mapfile`/`:subbin` are project-backed metadata aliases (no fake IO map claim); `:init`
+  edits/saves init files but does not execute them at startup; write/edit commands patch the
+  in-memory image only; `asm_syntax` stores/validates `att` but rendering remains Intel.
+- **Phase 5 hardening/release (next)**: full parity corpus/benchmarks/docs site, packaging,
+  security review, migration notes; 1.0.0 remains blocked on Blood GA + audited/GA TLS. Next
+  release target **0.6.0**.
 
 ## Suggested next wave order
 
-1. Phase 4 UX/plugin parity: remaining Cutter dialogs/widgets/preferences/layouts/help,
-   multi-binary/project UX polish, native plugin runtime/scripting API expansion, graph/
-   decompiler interactions, write commands, FLIRT/types interactions.
-2. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
-   review; 0.6.0 release target.
-3. Phase 6 (optional post-release): parked Phase 2 long-tail expansion per `docs/PORT_PLAN.md`.
+1. Phase 5 hardening/release: parity corpus/benchmarks/docs site, packaging/releases, security
+   review; prepare the 0.6.0 release (bump manifests/MCP identity, release notes, tag).
+2. Phase 6 (optional post-release): parked Phase 2 long-tail expansion per `docs/PORT_PLAN.md`.
    Phase 3 live non-Linux host call layers also remain unverified/parked if native execution
    on macOS/Windows is required.
+3. Optional follow-ups: init-file startup execution, long-lived MCP SSE/streaming when the
+   http package gains a streaming response API.
 
 ## Blood 0.0.25 notes / gotchas
 
@@ -345,10 +387,10 @@ Remove `/tmp/blure-corpus*` and test binaries when wiring down a session.
 
 1. Read this file, `docs/DECISIONS.md`, `docs/WORKSTREAMS.md` (wave table + statuses),
    `docs/ARCHITECTURE.md`, and `docs/BLOOD_NOTES.md`; check `git status`/`git log --oneline -5`.
-2. Run the full gate above to confirm baseline (3995 tests / 223 tools / 170 fixtures /
-   744 fuzz mutations expected).
-3. Pick next wave from "Suggested next wave order"; write briefs, launch parallel Herdr workers
-   for independent files, cherry-pick completed branches, run full gate, update docs/handoff,
-   commit/push `main`.
+2. Run the full gate above to confirm baseline (4193 tests / 251 tools / 170 fixtures /
+   744 fuzz mutations / 154 Phase 4 PTY checks expected; secret scan includes the new script).
+3. Pick next wave from "Suggested next wave order" (Phase 4 is complete; start Phase 5); write
+   briefs, launch parallel Herdr workers for independent files, cherry-pick completed branches,
+   run full gate, update docs/handoff, commit/push `main`.
 4. Repeat without pausing unless blocked or user says stop; clean up worktrees/temp/local branches
    and update this file at session end.
