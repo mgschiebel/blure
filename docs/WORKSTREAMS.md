@@ -707,11 +707,11 @@ Phase 4 closes the Cutter UX/plugin parity list in `docs/UPSTREAM.md` and
 
 | ID | Brief | Scope / result | Status |
 |---|---|---|---|
-| WS-56.1 | `WS-56.1-write-ops.md` | Engine bounded write operations (`write_ops.blood`) | DOING |
-| WS-56.2 | `WS-56.2-session-db.md` | Engine bounded session database (`session_db.blood`) | DOING |
-| WS-56.3 | `WS-56.3-heap-arena.md` | Engine glibc heap arena/bins model (`heap_arena.blood`) | DOING |
-| WS-56.4 | `WS-56.4-reg-profile-task-model.md` | Engine register profiles + bounded task model | DOING |
-| WS-56.5 | `WS-56.5-tui-inspection-panes.md` | TUI Symbols/Classes/Globals/Headers/Overview panes + list filter | DOING |
+| WS-56.1 | `WS-56.1-write-ops.md` | Engine bounded write operations (`write_ops.blood`) | DONE |
+| WS-56.2 | `WS-56.2-session-db.md` | Engine bounded session database (`session_db.blood`) | DONE |
+| WS-56.3 | `WS-56.3-heap-arena.md` | Engine glibc heap arena/bins model (`heap_arena.blood`) | DONE |
+| WS-56.4 | `WS-56.4-reg-profile-task-model.md` | Engine register profiles + bounded task model | DONE |
+| WS-56.5 | `WS-56.5-tui-inspection-panes.md` | TUI Symbols/Classes/Globals/Headers/Overview panes + list filter | DONE |
 
 #### Waves 57-61 — planned Phase 4 continuation
 
