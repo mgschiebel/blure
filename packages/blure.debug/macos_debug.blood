@@ -1,0 +1,1351 @@
+/// Pure macOS/Darwin debug backend model and codecs: arm64/x86_64 thread-state serialization,
+/// Mach message header/port-descriptor/exception-message codecs, breakpoint instruction helpers
+/// and a capability/state summary.
+///
+/// UNVERIFIED LIVE TARGET: this file is pure Blood. It performs no Mach or syscall operations
+/// (`task_for_pid`, `mach_thread_get_state`, `mach_thread_set_state`, `mach_vm_read_overwrite`,
+/// `mach_exception_raise`, ... are not bound or invoked here). Per `docs/DECISIONS.md`, macOS is
+/// a parity target modeled on Linux and must be marked unverified until exercised on a real
+/// Darwin host with a host-backed tracer. Every function is deterministic and unit-testable.
+///
+/// XNU layouts modeled (little-endian 64-bit Darwin):
+/// - `arm_thread_state64_t` (`osfmk/mach/arm/_structs.h`, flavor `ARM_THREAD_STATE64 = 6`,
+///   count 68 u32 words = 272 bytes): `x[29]` (x0..x28), `fp` (x29), `lr` (x30), `sp` (x31),
+///   `pc` at byte offsets 0, 232, 240, 248, 256; `cpsr` at 264 and the trailing `flags`/`__pad`
+///   word at 268. Both trailing fields are u32. Newer XNU kernels name the last word `flags`
+///   (pointer-auth metadata); older/user headers call it `__pad`.
+/// - `x86_thread_state64_t` (`osfmk/mach/i386/_structs.h`, flavor `x86_THREAD_STATE64 = 4`,
+///   count 42 u32 words = 168 bytes): 21 little-endian u64 fields in order `rax`, `rbx`, `rcx`,
+///   `rdx`, `rdi`, `rsi`, `rbp`, `rsp`, `r8`..`r15`, `rip`, `rflags`, `cs`, `fs`, `gs`
+///   (offsets 0, 8, ..., 160).
+/// - `mach_msg_header_t` (`osfmk/mach/message.h`, 24 bytes): `bits`, `size`, `remote_port`,
+///   `local_port`, `voucher_port`, `id` as six little-endian u32 words.
+/// - `mach_msg_port_descriptor_t` (user/PACK(4) layout, 12 bytes): `name` u32 at 0, reserved
+///   `pad1` u32 at 4 (must be zero), bit-packed u32 at 8 (`pad2:16`, `disposition:8`,
+///   `type:8`; `pad2` must be zero and `type` must be `MACH_MSG_PORT_DESCRIPTOR = 0`).
+/// - `mach_exception_raise` request (MIG subsystem `mach_exc = 2405`, `PACK(4)`, 68 + 8*codeCnt
+///   bytes, codeCnt 0..=2): header at 0, `msgh_body.msgh_descriptor_count` at 24 (must be 2),
+///   thread port descriptor at 28, task port descriptor at 40, `NDR_record_t` at 52 (the
+///   canonical little-endian `NDR_record` bytes are `00 00 00 00 01 00 00 00`), `exception` i32
+///   at 60, `codeCnt` u32 at 64, then `int64_t code[codeCnt]` at 68. The legacy `exc` subsystem
+///   (id 2401) uses 32-bit codes and is rejected as unsupported here.
+namespace blure.debug
+
+/// Darwin architecture modeled by this pure layer.
+@derive(Copy, Eq, Show)
+pub enum MacosArch {
+    Arm64
+    X86_64
+}
+
+/// Why a macOS/Darwin codec or backend-model operation was rejected.
+@derive(Copy, Eq, Show)
+pub enum MacError {
+    /// Input has the wrong byte length (short, extra, truncated, or declared size mismatch).
+    Size
+    /// Reserved/padding/unknown/unsupported field or encoding (id, type, NDR endianness,
+    /// exception type, architecture mismatch, unknown register name).
+    Field
+    /// Numeric value or capacity is out of bounds (pid, thread/breakpoint cap, value width,
+    /// alignment, address overflow).
+    Range
+    /// The operation requires an attached backend.
+    Detached
+    /// The operation requires a detached backend.
+    Attached
+    /// A thread id or breakpoint address already exists.
+    Duplicate
+    /// A selected/requested thread id or breakpoint address does not exist.
+    Missing
+}
+
+/// `ARM_THREAD_STATE64` Mach thread-state flavor.
+pub const ARM_THREAD_STATE64_FLAVOR: u32 = 6
+/// `ARM_THREAD_STATE64_COUNT` in u32 words.
+pub const ARM_THREAD_STATE64_COUNT: u32 = 68
+/// `sizeof(arm_thread_state64_t)` in bytes.
+pub const ARM64_THREAD_STATE64_BYTES: u64 = 272
+
+/// `x86_THREAD_STATE64` Mach thread-state flavor.
+pub const X86_THREAD_STATE64_FLAVOR: u32 = 4
+/// `x86_THREAD_STATE64_COUNT` in u32 words.
+pub const X86_THREAD_STATE64_COUNT: u32 = 42
+/// `sizeof(x86_thread_state64_t)` in bytes.
+pub const X86_THREAD_STATE64_BYTES: u64 = 168
+
+/// `sizeof(mach_msg_header_t)` in bytes.
+pub const MACH_MSG_HEADER_BYTES: u64 = 24
+/// `sizeof(mach_msg_body_t)` in bytes.
+pub const MACH_MSG_BODY_BYTES: u64 = 4
+/// `sizeof(mach_msg_port_descriptor_t)` in bytes on LP64.
+pub const MACH_MSG_PORT_DESCRIPTOR_BYTES: u64 = 12
+/// `MACH_MSG_PORT_DESCRIPTOR` descriptor type.
+pub const MACH_MSG_PORT_DESCRIPTOR: u32 = 0
+/// `MACH_MSGH_BITS_COMPLEX` flag.
+pub const MACH_MSGH_BITS_COMPLEX: u32 = 0x80000000
+/// Remote port right-type mask in `msgh_bits`.
+pub const MACH_MSGH_BITS_REMOTE_MASK: u32 = 0x0000001f
+/// Local port right-type mask in `msgh_bits`.
+pub const MACH_MSGH_BITS_LOCAL_MASK: u32 = 0x00001f00
+/// Voucher port right-type mask in `msgh_bits`.
+pub const MACH_MSGH_BITS_VOUCHER_MASK: u32 = 0x001f0000
+/// Combined remote/local/voucher port mask in `msgh_bits`.
+pub const MACH_MSGH_BITS_PORTS_MASK: u32 = 0x001f1f1f
+/// `MACH_MSG_TYPE_PORT_NAME`.
+pub const MACH_MSG_TYPE_PORT_NAME: u8 = 15
+/// `MACH_MSG_TYPE_MOVE_RECEIVE` / port receive disposition.
+pub const MACH_MSG_TYPE_MOVE_RECEIVE: u8 = 16
+/// `MACH_MSG_TYPE_MOVE_SEND` / `MACH_MSG_TYPE_PORT_SEND`.
+pub const MACH_MSG_TYPE_PORT_SEND: u8 = 17
+/// `MACH_MSG_TYPE_MOVE_SEND_ONCE`.
+pub const MACH_MSG_TYPE_MOVE_SEND_ONCE: u8 = 18
+/// `MACH_MSG_TYPE_COPY_SEND` (MIG's default port-descriptor disposition).
+pub const MACH_MSG_TYPE_COPY_SEND: u8 = 19
+/// `MACH_MSG_TYPE_MAKE_SEND`.
+pub const MACH_MSG_TYPE_MAKE_SEND: u8 = 20
+/// `MACH_MSG_TYPE_MAKE_SEND_ONCE`.
+pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u8 = 21
+/// `MACH_MSG_TYPE_COPY_RECEIVE` (not valid on send in modern XNU).
+pub const MACH_MSG_TYPE_COPY_RECEIVE: u8 = 22
+/// `MACH_MSG_TYPE_DISPOSE_RECEIVE`.
+pub const MACH_MSG_TYPE_DISPOSE_RECEIVE: u8 = 24
+/// `MACH_MSG_TYPE_DISPOSE_SEND`.
+pub const MACH_MSG_TYPE_DISPOSE_SEND: u8 = 25
+/// `MACH_MSG_TYPE_DISPOSE_SEND_ONCE`.
+pub const MACH_MSG_TYPE_DISPOSE_SEND_ONCE: u8 = 26
+
+/// `mach_exc` subsystem routine id for `mach_exception_raise`.
+pub const MACH_EXCEPTION_RAISE_ID: u32 = 2405
+/// `EXCEPTION_CODE_MAX` (code + subcode).
+pub const MACH_EXCEPTION_CODE_MAX: u64 = 2
+/// `sizeof(NDR_record_t)`.
+pub const NDR_RECORD_BYTES: u64 = 8
+/// Fixed part of a `mach_exception_raise` request up to and including `codeCnt`.
+pub const MACH_EXCEPTION_RAISE_BASE_BYTES: u64 = 68
+/// Maximum `mach_exception_raise` request size (two 64-bit codes).
+pub const MACH_EXCEPTION_RAISE_MAX_BYTES: u64 = 84
+
+/// `EXC_BAD_ACCESS`.
+pub const EXC_BAD_ACCESS: i32 = 1
+/// `EXC_BAD_INSTRUCTION`.
+pub const EXC_BAD_INSTRUCTION: i32 = 2
+/// `EXC_ARITHMETIC`.
+pub const EXC_ARITHMETIC: i32 = 3
+/// `EXC_EMULATION`.
+pub const EXC_EMULATION: i32 = 4
+/// `EXC_SOFTWARE`.
+pub const EXC_SOFTWARE: i32 = 5
+/// `EXC_BREAKPOINT`.
+pub const EXC_BREAKPOINT: i32 = 6
+/// `EXC_SYSCALL`.
+pub const EXC_SYSCALL: i32 = 7
+/// `EXC_MACH_SYSCALL`.
+pub const EXC_MACH_SYSCALL: i32 = 8
+/// `EXC_RPC_ALERT`.
+pub const EXC_RPC_ALERT: i32 = 9
+/// `EXC_CRASH`.
+pub const EXC_CRASH: i32 = 10
+/// `EXC_RESOURCE`.
+pub const EXC_RESOURCE: i32 = 11
+/// `EXC_GUARD`.
+pub const EXC_GUARD: i32 = 12
+/// `EXC_CORPSE_NOTIFY`.
+pub const EXC_CORPSE_NOTIFY: i32 = 13
+
+/// `EXCEPTION_DEFAULT` behavior.
+pub const EXCEPTION_DEFAULT: i32 = 1
+/// `EXCEPTION_STATE` behavior.
+pub const EXCEPTION_STATE: i32 = 2
+/// `EXCEPTION_STATE_IDENTITY` behavior.
+pub const EXCEPTION_STATE_IDENTITY: i32 = 3
+/// `MACH_EXCEPTION_CODES`: request 64-bit exception codes.
+pub const MACH_EXCEPTION_CODES: u32 = 0x80000000
+
+/// x86 `EXC_BREAKPOINT` code for single-step (`EXC_I386_SGL`).
+pub const EXC_I386_SGL: i64 = 1
+/// x86 `EXC_BREAKPOINT` code for `int3` (`EXC_I386_BPT`).
+pub const EXC_I386_BPT: i64 = 2
+/// arm64 `EXC_BREAKPOINT` code (`EXC_ARM_BREAKPOINT`).
+pub const EXC_ARM_BREAKPOINT: i64 = 1
+
+/// x86-64 `int3` breakpoint byte.
+pub const X86_64_BREAKPOINT_BYTE: u8 = 0xcc
+/// Pure-model thread cap for the backend state summary.
+pub const MACOS_MAX_THREADS: u64 = 64
+/// Pure-model software breakpoint cap for the backend state summary.
+pub const MACOS_MAX_BREAKPOINTS: u64 = 256
+
+/// Darwin `arm_thread_state64_t` (272 bytes, little-endian fields).
+@derive(Eq, Show)
+pub struct Arm64ThreadState64 {
+    pub x: [u64; 29]
+    pub fp: u64
+    pub lr: u64
+    pub sp: u64
+    pub pc: u64
+    pub cpsr: u32
+    pub flags: u32
+}
+
+/// Darwin `x86_thread_state64_t` (168 bytes, little-endian fields).
+@derive(Eq, Show)
+pub struct X86ThreadState64 {
+    pub rax: u64
+    pub rbx: u64
+    pub rcx: u64
+    pub rdx: u64
+    pub rdi: u64
+    pub rsi: u64
+    pub rbp: u64
+    pub rsp: u64
+    pub r8: u64
+    pub r9: u64
+    pub r10: u64
+    pub r11: u64
+    pub r12: u64
+    pub r13: u64
+    pub r14: u64
+    pub r15: u64
+    pub rip: u64
+    pub rflags: u64
+    pub cs: u64
+    pub fs: u64
+    pub gs: u64
+}
+
+/// `mach_msg_header_t` fields (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct MachMsgHeader {
+    pub bits: u32
+    pub size: u32
+    pub remote_port: u32
+    pub local_port: u32
+    pub voucher_port: u32
+    pub id: u32
+}
+
+/// `mach_msg_port_descriptor_t` modeled fields. Padding is always zero in the codec.
+@derive(Copy, Eq, Show)
+pub struct MachPortDescriptor {
+    pub name: u32
+    pub disposition: u8
+    pub descriptor_type: u8
+}
+
+/// Decoded `mach_exception_raise` request (`mach_exc` id 2405, 64-bit codes).
+@derive(Eq, Show)
+pub struct MachExceptionMessage {
+    pub header: MachMsgHeader
+    pub thread: MachPortDescriptor
+    pub task: MachPortDescriptor
+    pub exception: i32
+    pub codes: Vec<i64>
+}
+
+/// Thread register state carried by the backend model; matches the backend architecture.
+@derive(Eq, Show)
+pub enum MacosThreadState {
+    Arm64(Arm64ThreadState64)
+    X86_64(X86ThreadState64)
+}
+
+/// One modeled Darwin thread.
+@derive(Eq, Show)
+pub struct MacosThread {
+    pub tid: u64
+    pub state: MacosThreadState
+}
+
+/// One modeled software breakpoint and the saved original instruction word. For `X86_64` the
+/// original byte is the low 8 bits of `original_word`.
+@derive(Copy, Eq, Show)
+pub struct MacosBreakpoint {
+    pub addr: u64
+    pub arch: MacosArch
+    pub original_word: u32
+}
+
+/// Pure capability summary. The five supported domains are modeled; live syscalls are not
+/// invoked and verification on a Darwin host is still pending.
+@derive(Copy, Eq, Show)
+pub struct MacosDebugCapabilities {
+    pub attach: bool
+    pub detach: bool
+    pub threads: bool
+    pub registers: bool
+    pub memory: bool
+    pub breakpoints: bool
+    pub live_syscalls: bool
+    pub verified_on_host: bool
+}
+
+/// Pure backend state summary: attached pid/arch, thread register snapshots, selected thread
+/// and modeled software breakpoints. Operations are deterministic value transitions; live
+/// Mach I/O still requires a host-backed macOS tracer.
+@derive(Eq, Show)
+pub struct MacosDebugBackend {
+    pub arch: MacosArch
+    pub pid: u64
+    pub attached: bool
+    pub capabilities: MacosDebugCapabilities
+    pub threads: Vec<MacosThread>
+    pub selected_thread: Option<u64>
+    pub breakpoints: Vec<MacosBreakpoint>
+}
+
+priv fn mac_push_u32_le(mut out: Vec<u8>, value: u32) {
+    let v = value.to_u64()
+    let k: u64 = 0
+    while k < 4 {
+        out.push(((v >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+priv fn mac_push_i32_le(mut out: Vec<u8>, value: i32) {
+    let raw = (value.to_i64().to_u64() & 0xffffffff).to_u32()
+    mac_push_u32_le(mut out, raw)
+}
+
+priv fn mac_push_u64_le(mut out: Vec<u8>, value: u64) {
+    let k: u64 = 0
+    while k < 8 {
+        out.push(((value >> (k * 8)) & 0xff).to_u8())
+        k += 1
+    }
+}
+
+priv fn mac_push_i64_le(mut out: Vec<u8>, value: i64) {
+    mac_push_u64_le(mut out, value.to_u64())
+}
+
+priv fn mac_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    let k: u64 = 0
+    while k < 4 {
+        v = v | (bytes[at + k].to_u32() << (k * 8).to_u32())
+        k += 1
+    }
+    v
+}
+
+priv fn mac_read_i32_le(bytes: [u8], at: u64) -> i32 {
+    mac_read_u32_le(bytes, at).to_i32()
+}
+
+priv fn mac_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        v = v | (bytes[at + k].to_u64() << (k * 8))
+        k += 1
+    }
+    v
+}
+
+priv fn mac_read_i64_le(bytes: [u8], at: u64) -> i64 {
+    mac_read_u64_le(bytes, at).to_i64()
+}
+
+/// Mach thread-state flavor for `arch` (`ARM_THREAD_STATE64` or `x86_THREAD_STATE64`).
+pub fn macos_arch_thread_flavor(arch: MacosArch) -> u32 {
+    match arch {
+        .Arm64 => ARM_THREAD_STATE64_FLAVOR,
+        .X86_64 => X86_THREAD_STATE64_FLAVOR,
+    }
+}
+
+/// Mach thread-state `count` (u32 words) for `arch` (68 or 42).
+pub fn macos_arch_thread_state_count(arch: MacosArch) -> u32 {
+    match arch {
+        .Arm64 => ARM_THREAD_STATE64_COUNT,
+        .X86_64 => X86_THREAD_STATE64_COUNT,
+    }
+}
+
+/// Serialized thread-state size in bytes for `arch` (272 or 168).
+pub fn macos_arch_thread_state_bytes(arch: MacosArch) -> u64 {
+    match arch {
+        .Arm64 => ARM64_THREAD_STATE64_BYTES,
+        .X86_64 => X86_THREAD_STATE64_BYTES,
+    }
+}
+
+/// Zeroed Darwin `arm_thread_state64_t`.
+pub fn macos_arm64_thread_state_zero() -> Arm64ThreadState64 {
+    Arm64ThreadState64 {
+        x: [0u64; 29],
+        fp: 0,
+        lr: 0,
+        sp: 0,
+        pc: 0,
+        cpsr: 0,
+        flags: 0,
+    }
+}
+
+/// Encodes `r` as the 272-byte little-endian `arm_thread_state64_t` image.
+pub fn macos_arm64_thread_state_encode(r: Arm64ThreadState64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(ARM64_THREAD_STATE64_BYTES)
+    let i: u64 = 0
+    while i < 29 {
+        mac_push_u64_le(mut out, r.x[i])
+        i += 1
+    }
+    mac_push_u64_le(mut out, r.fp)
+    mac_push_u64_le(mut out, r.lr)
+    mac_push_u64_le(mut out, r.sp)
+    mac_push_u64_le(mut out, r.pc)
+    mac_push_u32_le(mut out, r.cpsr)
+    mac_push_u32_le(mut out, r.flags)
+    out
+}
+
+/// Decodes exactly 272 little-endian bytes of `arm_thread_state64_t`; any other length returns
+/// `.Err(.Size)` without reading out of bounds.
+pub fn macos_arm64_thread_state_decode(bytes: [u8]) -> Result<Arm64ThreadState64, MacError> {
+    if bytes.len() != ARM64_THREAD_STATE64_BYTES {
+        return .Err(.Size)
+    }
+    let r = macos_arm64_thread_state_zero()
+    let i: u64 = 0
+    while i < 29 {
+        r.x[i] = mac_read_u64_le(bytes, i * 8)
+        i += 1
+    }
+    r.fp = mac_read_u64_le(bytes, 232)
+    r.lr = mac_read_u64_le(bytes, 240)
+    r.sp = mac_read_u64_le(bytes, 248)
+    r.pc = mac_read_u64_le(bytes, 256)
+    r.cpsr = mac_read_u32_le(bytes, 264)
+    r.flags = mac_read_u32_le(bytes, 268)
+    .Ok(r)
+}
+
+/// XNU `arm_thread_state64_t` field names in layout order: `x0..x28`, `fp`, `lr`, `sp`, `pc`,
+/// `cpsr`, `flags` (35 entries).
+pub fn macos_arm64_reg_names() -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(35)
+    let i: u64 = 0
+    while i < 29 {
+        names.push("x${i}")
+        i += 1
+    }
+    names.push("fp")
+    names.push("lr")
+    names.push("sp")
+    names.push("pc")
+    names.push("cpsr")
+    names.push("flags")
+    names
+}
+
+priv fn mac_parse_reg_index(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 2 {
+        return .None
+    }
+    if text.len() > 1 && text.byte(0) == '0' {
+        return .None
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        n = n * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if n > 31 {
+        return .None
+    }
+    .Some(n)
+}
+
+/// Reads an `arm_thread_state64_t` field by name. Accepts the XNU names (`x0..x28`, `fp`, `lr`,
+/// `sp`, `pc`, `cpsr`, `flags`) plus `x29`/`x30`/`x31` aliases for `fp`/`lr`/`sp`. `xzr` reads
+/// zero. Unknown/malformed names return `.None`.
+pub fn macos_arm64_reg_by_name(r: Arm64ThreadState64, name: str) -> Option<u64> {
+    if name == "fp" {
+        return .Some(r.fp)
+    }
+    if name == "lr" {
+        return .Some(r.lr)
+    }
+    if name == "sp" {
+        return .Some(r.sp)
+    }
+    if name == "pc" {
+        return .Some(r.pc)
+    }
+    if name == "cpsr" {
+        return .Some(r.cpsr.to_u64())
+    }
+    if name == "flags" {
+        return .Some(r.flags.to_u64())
+    }
+    if name == "xzr" {
+        return .Some(0)
+    }
+    if name.len() < 2 || name.byte(0) != 'x' {
+        return .None
+    }
+    let .Some(n) = mac_parse_reg_index(name[1..name.len()]) else { return .None }
+    if n < 29 {
+        return .Some(r.x[n])
+    }
+    if n == 29 {
+        return .Some(r.fp)
+    }
+    if n == 30 {
+        return .Some(r.lr)
+    }
+    .Some(r.sp)
+}
+
+/// Returns a copy of `r` with the named register updated. `cpsr`/`flags` reject values above
+/// `u32` max with `.Err(.Range)`; `xzr` and unknown/malformed names return `.Err(.Field)`.
+pub fn macos_arm64_set_reg(
+    r: Arm64ThreadState64,
+    name: str,
+    value: u64,
+) -> Result<Arm64ThreadState64, MacError> {
+    let out = r
+    if name == "fp" {
+        out.fp = value
+        return .Ok(out)
+    }
+    if name == "lr" {
+        out.lr = value
+        return .Ok(out)
+    }
+    if name == "sp" {
+        out.sp = value
+        return .Ok(out)
+    }
+    if name == "pc" {
+        out.pc = value
+        return .Ok(out)
+    }
+    if name == "cpsr" || name == "flags" {
+        if value > std.u32.MAX.to_u64() {
+            return .Err(.Range)
+        }
+        if name == "cpsr" {
+            out.cpsr = value.to_u32()
+        } else {
+            out.flags = value.to_u32()
+        }
+        return .Ok(out)
+    }
+    if name == "xzr" {
+        return .Err(.Field)
+    }
+    if name.len() < 2 || name.byte(0) != 'x' {
+        return .Err(.Field)
+    }
+    let .Some(n) = mac_parse_reg_index(name[1..name.len()]) else { return .Err(.Field) }
+    if n < 29 {
+        out.x[n] = value
+    } else if n == 29 {
+        out.fp = value
+    } else if n == 30 {
+        out.lr = value
+    } else {
+        out.sp = value
+    }
+    .Ok(out)
+}
+
+/// Zeroed Darwin `x86_thread_state64_t`.
+pub fn macos_x86_thread_state_zero() -> X86ThreadState64 {
+    X86ThreadState64 {
+        rax: 0,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rdi: 0,
+        rsi: 0,
+        rbp: 0,
+        rsp: 0,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+        r11: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        rip: 0,
+        rflags: 0,
+        cs: 0,
+        fs: 0,
+        gs: 0,
+    }
+}
+
+/// Encodes `r` as the 168-byte little-endian `x86_thread_state64_t` image.
+pub fn macos_x86_thread_state_encode(r: X86ThreadState64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(X86_THREAD_STATE64_BYTES)
+    mac_push_u64_le(mut out, r.rax)
+    mac_push_u64_le(mut out, r.rbx)
+    mac_push_u64_le(mut out, r.rcx)
+    mac_push_u64_le(mut out, r.rdx)
+    mac_push_u64_le(mut out, r.rdi)
+    mac_push_u64_le(mut out, r.rsi)
+    mac_push_u64_le(mut out, r.rbp)
+    mac_push_u64_le(mut out, r.rsp)
+    mac_push_u64_le(mut out, r.r8)
+    mac_push_u64_le(mut out, r.r9)
+    mac_push_u64_le(mut out, r.r10)
+    mac_push_u64_le(mut out, r.r11)
+    mac_push_u64_le(mut out, r.r12)
+    mac_push_u64_le(mut out, r.r13)
+    mac_push_u64_le(mut out, r.r14)
+    mac_push_u64_le(mut out, r.r15)
+    mac_push_u64_le(mut out, r.rip)
+    mac_push_u64_le(mut out, r.rflags)
+    mac_push_u64_le(mut out, r.cs)
+    mac_push_u64_le(mut out, r.fs)
+    mac_push_u64_le(mut out, r.gs)
+    out
+}
+
+/// Decodes exactly 168 little-endian bytes of `x86_thread_state64_t`; any other length returns
+/// `.Err(.Size)` without reading out of bounds.
+pub fn macos_x86_thread_state_decode(bytes: [u8]) -> Result<X86ThreadState64, MacError> {
+    if bytes.len() != X86_THREAD_STATE64_BYTES {
+        return .Err(.Size)
+    }
+    .Ok(X86ThreadState64 {
+        rax: mac_read_u64_le(bytes, 0),
+        rbx: mac_read_u64_le(bytes, 8),
+        rcx: mac_read_u64_le(bytes, 16),
+        rdx: mac_read_u64_le(bytes, 24),
+        rdi: mac_read_u64_le(bytes, 32),
+        rsi: mac_read_u64_le(bytes, 40),
+        rbp: mac_read_u64_le(bytes, 48),
+        rsp: mac_read_u64_le(bytes, 56),
+        r8: mac_read_u64_le(bytes, 64),
+        r9: mac_read_u64_le(bytes, 72),
+        r10: mac_read_u64_le(bytes, 80),
+        r11: mac_read_u64_le(bytes, 88),
+        r12: mac_read_u64_le(bytes, 96),
+        r13: mac_read_u64_le(bytes, 104),
+        r14: mac_read_u64_le(bytes, 112),
+        r15: mac_read_u64_le(bytes, 120),
+        rip: mac_read_u64_le(bytes, 128),
+        rflags: mac_read_u64_le(bytes, 136),
+        cs: mac_read_u64_le(bytes, 144),
+        fs: mac_read_u64_le(bytes, 152),
+        gs: mac_read_u64_le(bytes, 160),
+    })
+}
+
+/// XNU `x86_thread_state64_t` field names in layout order (21 entries).
+pub fn macos_x86_reg_names() -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(21)
+    names.push("rax")
+    names.push("rbx")
+    names.push("rcx")
+    names.push("rdx")
+    names.push("rdi")
+    names.push("rsi")
+    names.push("rbp")
+    names.push("rsp")
+    names.push("r8")
+    names.push("r9")
+    names.push("r10")
+    names.push("r11")
+    names.push("r12")
+    names.push("r13")
+    names.push("r14")
+    names.push("r15")
+    names.push("rip")
+    names.push("rflags")
+    names.push("cs")
+    names.push("fs")
+    names.push("gs")
+    names
+}
+
+/// Reads an `x86_thread_state64_t` field by exact lowercase name; unknown names return `.None`.
+pub fn macos_x86_reg_by_name(r: X86ThreadState64, name: str) -> Option<u64> {
+    if name == "rax" {
+        .Some(r.rax)
+    } else if name == "rbx" {
+        .Some(r.rbx)
+    } else if name == "rcx" {
+        .Some(r.rcx)
+    } else if name == "rdx" {
+        .Some(r.rdx)
+    } else if name == "rdi" {
+        .Some(r.rdi)
+    } else if name == "rsi" {
+        .Some(r.rsi)
+    } else if name == "rbp" {
+        .Some(r.rbp)
+    } else if name == "rsp" {
+        .Some(r.rsp)
+    } else if name == "r8" {
+        .Some(r.r8)
+    } else if name == "r9" {
+        .Some(r.r9)
+    } else if name == "r10" {
+        .Some(r.r10)
+    } else if name == "r11" {
+        .Some(r.r11)
+    } else if name == "r12" {
+        .Some(r.r12)
+    } else if name == "r13" {
+        .Some(r.r13)
+    } else if name == "r14" {
+        .Some(r.r14)
+    } else if name == "r15" {
+        .Some(r.r15)
+    } else if name == "rip" {
+        .Some(r.rip)
+    } else if name == "rflags" {
+        .Some(r.rflags)
+    } else if name == "cs" {
+        .Some(r.cs)
+    } else if name == "fs" {
+        .Some(r.fs)
+    } else if name == "gs" {
+        .Some(r.gs)
+    } else {
+        .None
+    }
+}
+
+/// Returns a copy of `r` with the named x86-64 register updated; unknown names return
+/// `.Err(.Field)` and leave the input untouched.
+pub fn macos_x86_set_reg(
+    r: X86ThreadState64,
+    name: str,
+    value: u64,
+) -> Result<X86ThreadState64, MacError> {
+    let out = r
+    if name == "rax" {
+        out.rax = value
+    } else if name == "rbx" {
+        out.rbx = value
+    } else if name == "rcx" {
+        out.rcx = value
+    } else if name == "rdx" {
+        out.rdx = value
+    } else if name == "rdi" {
+        out.rdi = value
+    } else if name == "rsi" {
+        out.rsi = value
+    } else if name == "rbp" {
+        out.rbp = value
+    } else if name == "rsp" {
+        out.rsp = value
+    } else if name == "r8" {
+        out.r8 = value
+    } else if name == "r9" {
+        out.r9 = value
+    } else if name == "r10" {
+        out.r10 = value
+    } else if name == "r11" {
+        out.r11 = value
+    } else if name == "r12" {
+        out.r12 = value
+    } else if name == "r13" {
+        out.r13 = value
+    } else if name == "r14" {
+        out.r14 = value
+    } else if name == "r15" {
+        out.r15 = value
+    } else if name == "rip" {
+        out.rip = value
+    } else if name == "rflags" {
+        out.rflags = value
+    } else if name == "cs" {
+        out.cs = value
+    } else if name == "fs" {
+        out.fs = value
+    } else if name == "gs" {
+        out.gs = value
+    } else {
+        return .Err(.Field)
+    }
+    .Ok(out)
+}
+
+/// Remote port right-type bits of `msgh_bits`.
+pub fn macos_mach_bits_remote_type(bits: u32) -> u32 {
+    bits & MACH_MSGH_BITS_REMOTE_MASK
+}
+
+/// Local port right-type bits of `msgh_bits` (`MACH_MSGH_BITS_LOCAL`).
+pub fn macos_mach_bits_local_type(bits: u32) -> u32 {
+    (bits & MACH_MSGH_BITS_LOCAL_MASK) >> 8
+}
+
+/// Voucher port right-type bits of `msgh_bits` (`MACH_MSGH_BITS_VOUCHER`).
+pub fn macos_mach_bits_voucher_type(bits: u32) -> u32 {
+    (bits & MACH_MSGH_BITS_VOUCHER_MASK) >> 16
+}
+
+/// True when `MACH_MSGH_BITS_COMPLEX` is set.
+pub fn macos_mach_bits_is_complex(bits: u32) -> bool {
+    (bits & MACH_MSGH_BITS_COMPLEX) != 0
+}
+
+/// Encodes `h` as the 24-byte little-endian `mach_msg_header_t` image.
+pub fn macos_mach_header_encode(h: MachMsgHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(MACH_MSG_HEADER_BYTES)
+    mac_push_u32_le(mut out, h.bits)
+    mac_push_u32_le(mut out, h.size)
+    mac_push_u32_le(mut out, h.remote_port)
+    mac_push_u32_le(mut out, h.local_port)
+    mac_push_u32_le(mut out, h.voucher_port)
+    mac_push_u32_le(mut out, h.id)
+    out
+}
+
+/// Decodes exactly 24 little-endian bytes into `mach_msg_header_t`; other lengths give
+/// `.Err(.Size)`.
+pub fn macos_mach_header_decode(bytes: [u8]) -> Result<MachMsgHeader, MacError> {
+    if bytes.len() != MACH_MSG_HEADER_BYTES {
+        return .Err(.Size)
+    }
+    .Ok(MachMsgHeader {
+        bits: mac_read_u32_le(bytes, 0),
+        size: mac_read_u32_le(bytes, 4),
+        remote_port: mac_read_u32_le(bytes, 8),
+        local_port: mac_read_u32_le(bytes, 12),
+        voucher_port: mac_read_u32_le(bytes, 16),
+        id: mac_read_u32_le(bytes, 20),
+    })
+}
+
+priv fn mac_disposition_valid(d: u8) -> bool {
+    let n = d.to_u64()
+    n == 0 || (n >= 15 && n <= 22) || (n >= 24 && n <= 26)
+}
+
+/// Encodes a `mach_msg_port_descriptor_t` (12 bytes, zero padding). Rejects a non-port
+/// descriptor type or unknown disposition with `.Err(.Field)`.
+pub fn macos_port_descriptor_encode(d: MachPortDescriptor) -> Result<Vec<u8>, MacError> {
+    if d.descriptor_type.to_u32() != MACH_MSG_PORT_DESCRIPTOR {
+        return .Err(.Field)
+    }
+    if !mac_disposition_valid(d.disposition) {
+        return .Err(.Field)
+    }
+    let out: Vec<u8> = Vec.with_capacity(MACH_MSG_PORT_DESCRIPTOR_BYTES)
+    mac_push_u32_le(mut out, d.name)
+    mac_push_u32_le(mut out, 0)
+    let word: u32 = (d.disposition.to_u32() << 16) | (d.descriptor_type.to_u32() << 24)
+    mac_push_u32_le(mut out, word)
+    .Ok(out)
+}
+
+/// Decodes exactly 12 little-endian bytes of `mach_msg_port_descriptor_t`, requiring zero pad
+/// words, `type == MACH_MSG_PORT_DESCRIPTOR` and a known disposition; other shapes return
+/// `.Err(.Size)` or `.Err(.Field)`.
+pub fn macos_port_descriptor_decode(bytes: [u8]) -> Result<MachPortDescriptor, MacError> {
+    if bytes.len() != MACH_MSG_PORT_DESCRIPTOR_BYTES {
+        return .Err(.Size)
+    }
+    if mac_read_u32_le(bytes, 4) != 0 {
+        return .Err(.Field)
+    }
+    let word = mac_read_u32_le(bytes, 8)
+    if (word & 0xffff) != 0 {
+        return .Err(.Field)
+    }
+    let disposition = ((word >> 16) & 0xff).to_u8()
+    let descriptor_type = ((word >> 24) & 0xff).to_u8()
+    if descriptor_type.to_u32() != MACH_MSG_PORT_DESCRIPTOR {
+        return .Err(.Field)
+    }
+    if !mac_disposition_valid(disposition) {
+        return .Err(.Field)
+    }
+    .Ok(MachPortDescriptor {
+        name: mac_read_u32_le(bytes, 0),
+        disposition,
+        descriptor_type,
+    })
+}
+
+/// True for the modeled Darwin exception type ids 1..=13 (`EXC_BAD_ACCESS`..`EXC_CORPSE_NOTIFY`).
+pub fn macos_exception_type_valid(exc: i32) -> bool {
+    exc >= 1 && exc <= 13
+}
+
+/// Stable name for a Darwin exception type id; unknown ids return `"UNKNOWN"`.
+pub fn macos_exception_name(exc: i32) -> str {
+    if exc == 1 {
+        "EXC_BAD_ACCESS"
+    } else if exc == 2 {
+        "EXC_BAD_INSTRUCTION"
+    } else if exc == 3 {
+        "EXC_ARITHMETIC"
+    } else if exc == 4 {
+        "EXC_EMULATION"
+    } else if exc == 5 {
+        "EXC_SOFTWARE"
+    } else if exc == 6 {
+        "EXC_BREAKPOINT"
+    } else if exc == 7 {
+        "EXC_SYSCALL"
+    } else if exc == 8 {
+        "EXC_MACH_SYSCALL"
+    } else if exc == 9 {
+        "EXC_RPC_ALERT"
+    } else if exc == 10 {
+        "EXC_CRASH"
+    } else if exc == 11 {
+        "EXC_RESOURCE"
+    } else if exc == 12 {
+        "EXC_GUARD"
+    } else if exc == 13 {
+        "EXC_CORPSE_NOTIFY"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+/// Builds a canonical `mach_exception_raise` request with two exception codes (code, subcode)
+/// and the MIG default `MACH_MSG_TYPE_COPY_SEND` port descriptors.
+pub fn macos_exception_message_new(
+    thread_port: u32,
+    task_port: u32,
+    exception: i32,
+    code: i64,
+    subcode: i64,
+) -> MachExceptionMessage {
+    let codes: Vec<i64> = Vec.with_capacity(2)
+    codes.push(code)
+    codes.push(subcode)
+    MachExceptionMessage {
+        header: MachMsgHeader {
+            bits: MACH_MSGH_BITS_COMPLEX,
+            size: MACH_EXCEPTION_RAISE_MAX_BYTES.to_u32(),
+            remote_port: 0,
+            local_port: 0,
+            voucher_port: 0,
+            id: MACH_EXCEPTION_RAISE_ID,
+        },
+        thread: MachPortDescriptor {
+            name: thread_port,
+            disposition: MACH_MSG_TYPE_COPY_SEND,
+            descriptor_type: MACH_MSG_PORT_DESCRIPTOR.to_u8(),
+        },
+        task: MachPortDescriptor {
+            name: task_port,
+            disposition: MACH_MSG_TYPE_COPY_SEND,
+            descriptor_type: MACH_MSG_PORT_DESCRIPTOR.to_u8(),
+        },
+        exception,
+        codes,
+    }
+}
+
+priv fn mac_write_ndr_record(mut out: Vec<u8>) {
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(1)
+    out.push(0)
+    out.push(0)
+    out.push(0)
+}
+
+priv fn mac_ndr_record_valid(bytes: [u8], at: u64) -> bool {
+    bytes[at] == 0
+        && bytes[at + 1] == 0
+        && bytes[at + 2] == 0
+        && bytes[at + 3] == 0
+        && bytes[at + 4] == 1
+        && bytes[at + 5] == 0
+        && bytes[at + 6] == 0
+        && bytes[at + 7] == 0
+}
+
+/// Encodes a modeled `mach_exception_raise` request (`mach_exc` id 2405, 0..=2 int64 codes).
+/// The header `size` is recomputed from the message content; the complex bit, exception type,
+/// descriptor fields and code count are validated before producing bytes.
+pub fn macos_exception_message_encode(m: MachExceptionMessage) -> Result<Vec<u8>, MacError> {
+    if m.codes.len() > MACH_EXCEPTION_CODE_MAX {
+        return .Err(.Range)
+    }
+    if !macos_exception_type_valid(m.exception) {
+        return .Err(.Field)
+    }
+    if m.header.id != MACH_EXCEPTION_RAISE_ID {
+        return .Err(.Field)
+    }
+    if !macos_mach_bits_is_complex(m.header.bits) {
+        return .Err(.Field)
+    }
+    let thread = macos_port_descriptor_encode(m.thread)?
+    let task = macos_port_descriptor_encode(m.task)?
+    let total = MACH_EXCEPTION_RAISE_BASE_BYTES + m.codes.len() * 8
+    if total > MACH_EXCEPTION_RAISE_MAX_BYTES {
+        return .Err(.Range)
+    }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    mac_push_u32_le(mut out, m.header.bits)
+    mac_push_u32_le(mut out, total.to_u32())
+    mac_push_u32_le(mut out, m.header.remote_port)
+    mac_push_u32_le(mut out, m.header.local_port)
+    mac_push_u32_le(mut out, m.header.voucher_port)
+    mac_push_u32_le(mut out, m.header.id)
+    mac_push_u32_le(mut out, 2)
+    let i: u64 = 0
+    while i < thread.len() {
+        out.push(thread[i])
+        i += 1
+    }
+    let j: u64 = 0
+    while j < task.len() {
+        out.push(task[j])
+        j += 1
+    }
+    mac_write_ndr_record(mut out)
+    mac_push_i32_le(mut out, m.exception)
+    mac_push_u32_le(mut out, m.codes.len().to_u32())
+    let k: u64 = 0
+    while k < m.codes.len() {
+        mac_push_i64_le(mut out, m.codes[k])
+        k += 1
+    }
+    .Ok(out)
+}
+
+/// Decodes a `mach_exception_raise` request from 68..=84 little-endian bytes. Checks declared
+/// header size, complex bit, message id, descriptor count, thread/task port descriptors
+/// (including padding/type/disposition), canonical little-endian NDR record, exception type and
+/// exact `codeCnt` length; any truncation/extra byte gives `.Err(.Size)`, malformed fields give
+/// `.Err(.Field)` and out-of-range counts give `.Err(.Range)`.
+pub fn macos_exception_message_decode(bytes: [u8]) -> Result<MachExceptionMessage, MacError> {
+    if bytes.len() < MACH_EXCEPTION_RAISE_BASE_BYTES || bytes.len() > MACH_EXCEPTION_RAISE_MAX_BYTES {
+        return .Err(.Size)
+    }
+    if (bytes.len() - MACH_EXCEPTION_RAISE_BASE_BYTES) % 8 != 0 {
+        return .Err(.Size)
+    }
+    let header = macos_mach_header_decode(bytes[0..24])?
+    if header.size.to_u64() != bytes.len() {
+        return .Err(.Size)
+    }
+    if header.id != MACH_EXCEPTION_RAISE_ID {
+        return .Err(.Field)
+    }
+    if !macos_mach_bits_is_complex(header.bits) {
+        return .Err(.Field)
+    }
+    if mac_read_u32_le(bytes, 24) != 2 {
+        return .Err(.Field)
+    }
+    let thread = macos_port_descriptor_decode(bytes[28..40])?
+    let task = macos_port_descriptor_decode(bytes[40..52])?
+    if !mac_ndr_record_valid(bytes, 52) {
+        return .Err(.Field)
+    }
+    let exception = mac_read_i32_le(bytes, 60)
+    if !macos_exception_type_valid(exception) {
+        return .Err(.Field)
+    }
+    let code_count = mac_read_u32_le(bytes, 64).to_u64()
+    if code_count > MACH_EXCEPTION_CODE_MAX {
+        return .Err(.Range)
+    }
+    let expected = MACH_EXCEPTION_RAISE_BASE_BYTES + code_count * 8
+    if bytes.len() != expected {
+        return .Err(.Size)
+    }
+    let codes: Vec<i64> = Vec.with_capacity(code_count)
+    let i: u64 = 0
+    while i < code_count {
+        codes.push(mac_read_i64_le(bytes, 68 + i * 8))
+        i += 1
+    }
+    .Ok(MachExceptionMessage { header, thread, task, exception, codes })
+}
+
+/// Instruction bytes that install a software breakpoint on `arch`:
+/// - `X86_64`: one `int3` byte `0xcc`
+/// - `Arm64`: four little-endian bytes of `BRK #0` (`00 00 20 d4`, reused from `aarch64.blood`)
+pub fn macos_breakpoint_bytes(arch: MacosArch) -> Vec<u8> {
+    match arch {
+        .Arm64 => aarch64_encode_breakpoint(0),
+        .X86_64 => {
+            let out: Vec<u8> = Vec.with_capacity(1)
+            out.push(X86_64_BREAKPOINT_BYTE)
+            out
+        }
+    }
+}
+
+/// Bytes that restore the original instruction at a breakpoint site. For `X86_64` the low byte
+/// of `original_word` is returned; for `Arm64` it is the four-byte little-endian word.
+pub fn macos_restore_breakpoint_bytes(arch: MacosArch, original_word: u32) -> Vec<u8> {
+    match arch {
+        .Arm64 => aarch64_restore_breakpoint(original_word),
+        .X86_64 => {
+            let out: Vec<u8> = Vec.with_capacity(1)
+            out.push((original_word & 0xff).to_u8())
+            out
+        }
+    }
+}
+
+/// True when `bytes` is a breakpoint instruction for `arch`: exact `[0xcc]` on `X86_64`, or an
+/// exact 4-byte little-endian `BRK #imm16` on `Arm64` (same mask as `aarch64_is_breakpoint_word`).
+pub fn macos_is_breakpoint_bytes(arch: MacosArch, bytes: [u8]) -> bool {
+    if arch is .X86_64 {
+        return bytes.len() == 1 && bytes[0] == X86_64_BREAKPOINT_BYTE
+    }
+    if bytes.len() != 4 {
+        return false
+    }
+    let .Some(word) = aarch64_decode_word(bytes) else { return false }
+    aarch64_is_breakpoint_word(word)
+}
+
+/// Pure capability summary for the modeled Darwin backend. Every modeled domain is available in
+/// the model; `live_syscalls` and `verified_on_host` are false (no live Mach calls on this host).
+pub fn macos_debug_capabilities() -> MacosDebugCapabilities {
+    MacosDebugCapabilities {
+        attach: true,
+        detach: true,
+        threads: true,
+        registers: true,
+        memory: true,
+        breakpoints: true,
+        live_syscalls: false,
+        verified_on_host: false,
+    }
+}
+
+/// A fresh detached backend model for `arch` with no threads or breakpoints.
+pub fn MacosDebugBackend.new(arch: MacosArch) -> MacosDebugBackend {
+    MacosDebugBackend {
+        arch,
+        pid: 0,
+        attached: false,
+        capabilities: macos_debug_capabilities(),
+        threads: Vec.new(),
+        selected_thread: .None,
+        breakpoints: Vec.new(),
+    }
+}
+
+/// Returns a copy of `b` attached to `pid`. Rejects an already-attached backend (`.Attached`)
+/// or pid 0 (`.Range`); attaching starts with empty threads/selection/breakpoints.
+pub fn macos_backend_attach(b: MacosDebugBackend, pid: u64) -> Result<MacosDebugBackend, MacError> {
+    if b.attached {
+        return .Err(.Attached)
+    }
+    if pid == 0 {
+        return .Err(.Range)
+    }
+    let out = b.clone()
+    out.attached = true
+    out.pid = pid
+    out.threads = Vec.new()
+    out.selected_thread = .None
+    out.breakpoints = Vec.new()
+    .Ok(out)
+}
+
+/// Returns a copy of `b` detached, clearing pid, threads, selection and breakpoints while
+/// keeping arch and capabilities. Detaching an unattached backend returns `.Err(.Detached)`.
+pub fn macos_backend_detach(b: MacosDebugBackend) -> Result<MacosDebugBackend, MacError> {
+    if !b.attached {
+        return .Err(.Detached)
+    }
+    let out = b.clone()
+    out.attached = false
+    out.pid = 0
+    out.threads = Vec.new()
+    out.selected_thread = .None
+    out.breakpoints = Vec.new()
+    .Ok(out)
+}
+
+priv fn mac_thread_state_matches_arch(state: MacosThreadState, arch: MacosArch) -> bool {
+    match state {
+        .Arm64(_) => arch is .Arm64,
+        .X86_64(_) => arch is .X86_64,
+    }
+}
+
+/// Returns a copy of `b` with a new thread `tid` and matching register snapshot. Requires an
+/// attached backend (`.Detached`), nonzero unique tid (`.Range`/`.Duplicate`), state matching
+/// the backend architecture (`.Field`) and the thread cap.
+pub fn macos_backend_add_thread(
+    b: MacosDebugBackend,
+    tid: u64,
+    state: MacosThreadState,
+) -> Result<MacosDebugBackend, MacError> {
+    if !b.attached {
+        return .Err(.Detached)
+    }
+    if tid == 0 {
+        return .Err(.Range)
+    }
+    if b.threads.len() >= MACOS_MAX_THREADS {
+        return .Err(.Range)
+    }
+    if !mac_thread_state_matches_arch(state, b.arch) {
+        return .Err(.Field)
+    }
+    for i in 0..b.threads.len() {
+        if b.threads[i].tid == tid {
+            return .Err(.Duplicate)
+        }
+    }
+    let out = b.clone()
+    out.threads.push(MacosThread { tid, state: state.clone() })
+    .Ok(out)
+}
+
+/// Returns a copy of `b` with `tid` selected. Requires an attached backend (`.Detached`) and an
+/// existing thread id (`.Missing`).
+pub fn macos_backend_select_thread(b: MacosDebugBackend, tid: u64) -> Result<MacosDebugBackend, MacError> {
+    if !b.attached {
+        return .Err(.Detached)
+    }
+    let found = false
+    for i in 0..b.threads.len() {
+        if b.threads[i].tid == tid {
+            found = true
+        }
+    }
+    if !found {
+        return .Err(.Missing)
+    }
+    let out = b.clone()
+    out.selected_thread = .Some(tid)
+    .Ok(out)
+}
+
+/// Reads a register from the selected thread; `.None` when detached, no thread is selected,
+/// the selected thread is missing or the register name is unknown.
+pub fn macos_backend_reg(b: MacosDebugBackend, name: str) -> Option<u64> {
+    if !b.attached {
+        return .None
+    }
+    let .Some(tid) = b.selected_thread else { return .None }
+    let i: u64 = 0
+    while i < b.threads.len() {
+        if b.threads[i].tid == tid {
+            let state = b.threads[i].state.clone()
+            return match state {
+                .Arm64(r) => macos_arm64_reg_by_name(r, name),
+                .X86_64(r) => macos_x86_reg_by_name(r, name),
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Returns a copy of `b` with the named register updated on the selected thread. Requires an
+/// attached backend (`.Detached`), a selected existing thread (`.Missing`), a valid register
+/// and value range (`.Field`/`.Range`); errors leave input state untouched.
+pub fn macos_backend_set_reg(
+    b: MacosDebugBackend,
+    name: str,
+    value: u64,
+) -> Result<MacosDebugBackend, MacError> {
+    if !b.attached {
+        return .Err(.Detached)
+    }
+    let .Some(tid) = b.selected_thread else { return .Err(.Missing) }
+    let idx: u64 = 0
+    let found = false
+    while idx < b.threads.len() {
+        if b.threads[idx].tid == tid {
+            found = true
+            break
+        }
+        idx += 1
+    }
+    if !found {
+        return .Err(.Missing)
+    }
+    let cur = b.threads[idx].state.clone()
+    let next: MacosThreadState = match cur {
+        .Arm64(r) => {
+            let updated = macos_arm64_set_reg(r, name, value)?
+            MacosThreadState.Arm64(updated)
+        }
+        .X86_64(r) => {
+            let updated = macos_x86_set_reg(r, name, value)?
+            MacosThreadState.X86_64(updated)
+        }
+    }
+    let out = b.clone()
+    out.threads[idx].state = next
+    .Ok(out)
+}
+
+/// Returns a copy of `b` with a software breakpoint at `addr` saving `original_word`. Requires
+/// an attached backend (`.Detached`); `Arm64` requires a 4-byte-aligned address whose 4-byte
+/// instruction fits in `u64`; `X86_64` requires `original_word <= 0xff`; duplicates return
+/// `.Duplicate` and the cap/range failures return `.Range`.
+pub fn macos_backend_set_breakpoint(
+    b: MacosDebugBackend,
+    addr: u64,
+    original_word: u32,
+) -> Result<MacosDebugBackend, MacError> {
+    if !b.attached {
+        return .Err(.Detached)
+    }
+    if b.arch is .Arm64 {
+        if (addr & 3) != 0 || addr > std.u64.MAX - 3 {
+            return .Err(.Range)
+        }
+    } else if original_word > 0xff {
+        return .Err(.Range)
+    }
+    if b.breakpoints.len() >= MACOS_MAX_BREAKPOINTS {
+        return .Err(.Range)
+    }
+    for i in 0..b.breakpoints.len() {
+        if b.breakpoints[i].addr == addr {
+            return .Err(.Duplicate)
+        }
+    }
+    let out = b.clone()
+    out.breakpoints.push(MacosBreakpoint { addr, arch: b.arch, original_word })
+    .Ok(out)
+}
+
+/// Returns a copy of `b` with the software breakpoint at `addr` removed. Requires an attached
+/// backend (`.Detached`) and an existing address (`.Missing`).
+pub fn macos_backend_clear_breakpoint(
+    b: MacosDebugBackend,
+    addr: u64,
+) -> Result<MacosDebugBackend, MacError> {
+    if !b.attached {
+        return .Err(.Detached)
+    }
+    let keep: Vec<MacosBreakpoint> = Vec.with_capacity(b.breakpoints.len())
+    let removed = false
+    for i in 0..b.breakpoints.len() {
+        let bp = b.breakpoints[i]
+        if bp.addr == addr {
+            removed = true
+        } else {
+            keep.push(bp)
+        }
+    }
+    if !removed {
+        return .Err(.Missing)
+    }
+    let out = b.clone()
+    out.breakpoints = keep
+    .Ok(out)
+}
