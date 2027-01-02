@@ -713,6 +713,14 @@ Phase 4 closes the Cutter UX/plugin parity list in `docs/UPSTREAM.md` and
 | WS-56.4 | `WS-56.4-reg-profile-task-model.md` | Engine register profiles + bounded task model | DONE |
 | WS-56.5 | `WS-56.5-tui-inspection-panes.md` | TUI Symbols/Classes/Globals/Headers/Overview panes + list filter | DONE |
 
+#### Wave 57 — Phase 4 analysis tools: function vars/rename, MCP tool pack, TUI Heap/Flirt/Basefind/SDB
+
+| ID | Brief | Scope / result | Status |
+|---|---|---|---|
+| WS-57.1 | `WS-57.1-function-vars.md` | Engine function variables + name override model (`function_vars.blood`) | DONE |
+| WS-57.2 | `WS-57.2-mcp-phase4-tools.md` | MCP write/session DB/heap/register-profile/task tools (238 tools) | DONE |
+| WS-57.3 | `WS-57.3-tui-analysis-panes.md` | TUI Heap/Flirt/Basefind/SDB panes + write/hexdump range commands | DONE |
+
 #### Waves 57-61 — planned Phase 4 continuation
 
 - Wave 57: function-variable/rename model; MCP Phase 4 tool pack (write/session DB/heap/
